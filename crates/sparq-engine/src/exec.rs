@@ -88,6 +88,10 @@ fn filter_reordering_allowed() -> bool {
 
 #[path = "numeric_capacity.rs"]
 mod numeric_capacity;
+#[cfg(feature = "sep-0002")]
+mod date_arithmetic;
+#[cfg(feature = "sep-0002")]
+mod date_functions;
 
 // ---- Cooperative query budget (T15 server hardening) -------------------------
 //

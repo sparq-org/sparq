@@ -53,7 +53,9 @@ required-features = ["server"]
 # cost-optimal DP — the two shipped surfaces disagreed on join order. See the feature's own
 # comment below.
 # `rdfxml` lets the server load an RDF/XML file at startup, as it already does for request bodies.
-default = ["server", "jsonld", "rdfxml", "algebra-rewrite", "explain-json", "dp-planner", "value-join"]
+# `sep-0002` answers queries that calculate with dates, times and durations.
+default = ["server", "jsonld", "rdfxml", "algebra-rewrite", "explain-json", "dp-planner", "value-join", "sep-0002"]
+sep-0002 = ["sparq-engine/sep-0002"]
 # (sq-ixc3.19) `explain-json` (default ON): the STRUCTURED explain response —
 # `Accept: application/x-sparq-explain+json` on `/sparql` answers with sparq-engine's typed
 # plan tree (`explain_json::PlanNode`, sq-u4lgr/#902) as camelCase JSON

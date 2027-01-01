@@ -1368,10 +1368,18 @@ pub(super) fn or3(x: Option<bool>, y: Option<bool>) -> Value {
 pub(super) fn arith(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[Id], a: &Expression, c: &Expression, op: ArithOp) -> Result<Value, String> {
     let x = eval_expr(graph, local, b, row, a)?;
     let y = while_held(local, &x, || eval_expr(graph, local, b, row, c))?;
-    Ok(match (as_numeric(&x), as_numeric(&y)) {
-        (Some(p), Some(q)) => numeric_capacity::binop(p, q, op).map(Value::Num).unwrap_or(Value::Error),
-        _ => Value::Error,
-    })
+    binary(&x, &y, op)
+}
+
+/// The value of `+`, `-`, `*` or `/`.
+pub(super) fn binary(x: &Value, y: &Value, op: ArithOp) -> Result<Value, String> {
+    match (as_numeric(x), as_numeric(y)) {
+        (Some(p), Some(q)) => Ok(numeric_capacity::binop(p, q, op).map_or(Value::Error, Value::Num)),
+        #[cfg(feature = "sep-0002")]
+        _ => date_arithmetic::binop(x, y, op),
+        #[cfg(not(feature = "sep-0002"))]
+        _ => Ok(Value::Error),
+    }
 }
 
 /// The TYPED numeric value of an evaluated operand: a computed numeric as-is, a
@@ -1624,11 +1632,11 @@ pub(crate) fn compare_numeric_literals(a: &Literal, b: &Literal) -> Ordering {
 /// Evaluates the second operand of a binary operator while the first one is counted: each
 /// level of a nested expression keeps one.
 #[inline]
-fn while_held(
+fn while_held<T>(
     local: &LocalVocab,
     first: &Value,
-    second: impl FnOnce() -> Result<Value, String>,
-) -> Result<Value, String> {
+    second: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
     let held = local.strings.scoped();
     held.add_value(first)?;
     second()
@@ -1945,6 +1953,8 @@ pub(super) fn eval_function_inner<E: Fn(usize) -> Result<Value, String>>(
         #[cfg(all(not(target_os = "zkvm"), any(not(target_arch = "wasm32"), feature = "wasm-volatile-builtins")))]
         F::StrUuid => rand_unit::uuid_v4().map_or(Value::Error, simple),
         // xsd:dateTime accessors — parse the lexical form and return the numeric component.
+        #[cfg(feature = "sep-0002")]
+        F::Adjust if !budget::canonical_answers() => date_functions::adjust(&ev(0)?, &ev(1)?)?,
         F::Year => datetime_field(&ev(0)?, 0),
         F::Month => datetime_field(&ev(0)?, 1),
         F::Day => datetime_field(&ev(0)?, 2),
@@ -2533,6 +2543,45 @@ fn number_compiled(
     Ok(as_numeric(&eval_compiled(graph, local, b, row, e)?))
 }
 
+/// An operand of an operator that also takes times. A number leaves `other` empty, and so does
+/// a stored term that is neither.
+#[cfg(feature = "sep-0002")]
+fn number_or_time(
+    graph: &Graph,
+    local: &LocalVocab,
+    b: &Bindings,
+    row: &[Id],
+    e: &CompiledExpr,
+    other: &mut Option<Value>,
+) -> Result<Option<Num>, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(number) = stored_number(graph, row, e) {
+        if number.is_some() || !stored_time(graph, row, e) {
+            return Ok(number);
+        }
+    }
+    let value = eval_compiled(graph, local, b, row, e)?;
+    let number = as_numeric(&value);
+    if number.is_none() {
+        *other = Some(value);
+    }
+    Ok(number)
+}
+
+/// Whether a stored term or a constant that is no number has a datatype of times.
+#[cfg(all(feature = "sep-0002", not(target_arch = "wasm32")))]
+#[cold]
+fn stored_time(graph: &Graph, row: &[Id], e: &CompiledExpr) -> bool {
+    match e {
+        CompiledExpr::Literal(l, _) => date_arithmetic::covers(l.datatype().as_str()),
+        CompiledExpr::Captured(term) => captured_literal(term).is_some_and(|l| date_arithmetic::covers(l.datatype().as_str())),
+        _ => stored_operand(row, e).is_some_and(|id| match graph.dict().term_parts(id) {
+            dict::TermParts::Lit { datatype, lang: None, .. } => date_arithmetic::covers(datatype),
+            _ => false,
+        }),
+    }
+}
+
 /// For casts, only inline integers justify a shortcut. Check the ID before looking up
 /// the cast name, which the general evaluator will also do.
 #[cfg(not(target_arch = "wasm32"))]
@@ -2557,15 +2606,29 @@ pub(super) fn arith_compiled(
 ) -> Result<Value, String> {
     // Under capacity limits, evaluate both operands before converting either.
     // A failure on the right must precede a conversion failure on the left.
-    let (x, y) = if budget::evaluation_capacity_active() {
+    if budget::evaluation_capacity_active() {
         let x = eval_compiled(graph, local, b, row, a)?;
         let y = while_held(local, &x, || eval_compiled(graph, local, b, row, c))?;
-        (as_numeric(&x), as_numeric(&y))
-    } else {
-        (number_compiled(graph, local, b, row, a)?, number_compiled(graph, local, b, row, c)?)
-    };
-    Ok(match (x, y) {
-        (Some(p), Some(q)) => numeric_capacity::binop(p, q, op).map(Value::Num).unwrap_or(Value::Error),
+        return binary(&x, &y, op);
+    }
+    #[cfg(feature = "sep-0002")]
+    {
+        let (mut left, mut right) = (None, None);
+        let x = number_or_time(graph, local, b, row, a, &mut left)?;
+        let mut second = || number_or_time(graph, local, b, row, c, &mut right);
+        let y = match &left {
+            None => second()?,
+            Some(value) => while_held(local, value, second)?,
+        };
+        let value = |number: Option<Num>, other| number.map(Value::Num).or(other).unwrap_or(Value::Error);
+        match (x, y) {
+            (Some(p), Some(q)) => Ok(numeric_capacity::binop(p, q, op).map_or(Value::Error, Value::Num)),
+            _ => date_arithmetic::binop(&value(x, left), &value(y, right), op),
+        }
+    }
+    #[cfg(not(feature = "sep-0002"))]
+    Ok(match (number_compiled(graph, local, b, row, a)?, number_compiled(graph, local, b, row, c)?) {
+        (Some(p), Some(q)) => numeric_capacity::binop(p, q, op).map_or(Value::Error, Value::Num),
         _ => Value::Error,
     })
 }
@@ -2850,6 +2913,9 @@ pub(super) enum XsdCast {
     Decimal,
     Float,
     Double,
+    /// `xsd:time` or a datatype for durations.
+    #[cfg(feature = "sep-0002")]
+    Sep0002(oxrdf::NamedNodeRef<'static>),
 }
 
 impl XsdCast {
@@ -2865,6 +2931,10 @@ impl XsdCast {
             xsd::DECIMAL => Self::Decimal,
             xsd::FLOAT => Self::Float,
             xsd::DOUBLE => Self::Double,
+            #[cfg(feature = "sep-0002")]
+            _ if !budget::canonical_answers() => {
+                Self::Sep0002(date_functions::CASTS.into_iter().find(|target| *target == iri)?)
+            }
             _ => return None,
         })
     }
@@ -2926,6 +2996,10 @@ fn eval_cast(iri: oxrdf::NamedNodeRef<'_>, v: &Value) -> Option<Value> {
             Some("false") | Some("0") => Value::Bool(false),
             _ => Value::Error,
         });
+    }
+    #[cfg(feature = "sep-0002")]
+    if let XsdCast::Sep0002(datatype) = target {
+        return Some(date_functions::cast(datatype, v, src_str()));
     }
     if target == XsdCast::DateTime {
         return Some(match v {
@@ -3284,6 +3358,12 @@ pub(super) fn datetime_arg_tz(v: &Value) -> Option<String> {
         {
             l
         }
+        #[cfg(feature = "sep-0002")]
+        _ => {
+            let date = date_functions::as_datetime(v, xsd::DATE);
+            return datetime_arg_tz(&date.or_else(|| date_functions::as_datetime(v, xsd::TIME))?);
+        }
+        #[cfg(not(feature = "sep-0002"))]
         _ => return None,
     };
     temporal_of_lit(l)?; // Shared datatype validation includes dateTimeStamp's required timezone.
@@ -3372,7 +3452,13 @@ pub(super) fn datetime_field(v: &Value, idx: usize) -> Value {
                 }
                 l.value()
             },
-        _ => return Value::Error,
+        _ => {
+            #[cfg(feature = "sep-0002")]
+            if let Some(v) = date_functions::as_datetime(v, if idx < 3 { xsd::DATE } else { xsd::TIME }) {
+                return datetime_field(&v, idx);
+            }
+            return Value::Error;
+        }
     };
     let fields = match parse_datetime(s) {
         Some(f) => f,
