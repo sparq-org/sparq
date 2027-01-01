@@ -1102,7 +1102,9 @@ SPARQL Update `USING` identity behavior.
   correctness-preserving optimisation of the existing `SERVICE` path (the answer is identical to the
   unbound-then-local-join path; `SILENT`, `OPTIONAL`/left-join, multi-var and empty-binding edge cases
   are all preserved) — and **falls back to the verbatim forward** when it can't apply (no bound join
-  var, a join key bound to a blank node). The only tuning knob is the block
+  var, a join key that is unbound, a triple term or a literal with a base direction). No request is
+  sent when the left side is empty, or when its keys are blank nodes, which the endpoint cannot know.
+  The only tuning knob is the block
   size (distinct binding tuples per remote request): **opt-in** via
   `with_service_bound_join_block_size(n, || query(&g, q))` or the `SPARQ_SERVICE_BIND_BLOCK` env var
   (default ~50). The knob never changes results — only the remote-request count vs per-request size.
@@ -1110,16 +1112,34 @@ SPARQL Update `USING` identity behavior.
   bound by the surrounding query is evaluated per SPARQL 1.1: the bind-join path partitions the
   already-bound left rows by their `?ep` value and dispatches one bind-join **per distinct endpoint
   IRI**, tagging each remote row with `?ep = <that endpoint>` so the surrounding join re-attaches it
-  to exactly the left rows that named that endpoint. A left row whose `?ep` is unbound or not an IRI
-  names no valid endpoint and contributes no federated answer. A **top-level** `SERVICE ?ep` with
+  to exactly the left rows that named that endpoint. What binds `?ep` may stand before or after the
+  `SERVICE` in the group. A left row whose `?ep` is unbound or not an IRI
+  names no valid endpoint and contributes no federated answer; under `SILENT` a row with a non-IRI
+  stays as it is. For example, in `VALUES ?ep { <http://example.org/sparql> UNDEF }`
+  only the first row joins the endpoint's answers. With `OPTIONAL { SERVICE ?ep { … } }`
+  the unbound row also survives once, with no endpoint or remote values assigned.
+  A **top-level** `SERVICE ?ep` with
   nothing to bind it still errors (or, under `SILENT`, yields the join identity). (No new public API —
   this is a behavioural addition on the `service` feature.)
+- **`SERVICE` answers** — blank nodes of an answer are new nodes: they never equal a local node or one
+  of another answer, whatever their labels. Inside `EXISTS` the endpoint gets the values of the
+  solution under test, also for `FILTER`, `OPTIONAL` and `?ep`; that is one request per solution. An
+  HTTP redirect repeats the request with its query at the new address, which passes the same egress
+  filter.
+- **`SERVICE` and endpoints with a limit** — Virtuoso (DBpedia and many others) returns at most a
+  fixed number of solutions and reports a success; only its headers tell. sparq gives an error that
+  names the limit instead of computing with a part. A bound join first asks again with fewer bindings
+  per request. A blank node in the answers to two requests counts as two. To take a part on purpose,
+  write the limit into the pattern: `SERVICE <…> { SELECT * { … } LIMIT 10000 }`. An answer that
+  Virtuoso ended at a timeout is an error too. Under `SILENT` both count as a failure of the
+  endpoint.
 - **Per-query `SERVICE ?ep` remote-request cap** (`sq-b93pv`) — a `SERVICE ?ep` whose endpoint
   variable binds to **many distinct endpoint IRIs** fans out into one remote dispatch per distinct
   endpoint, so a hostile / high-cardinality `?ep` can amplify one client query into a burst of
   outbound calls (the amplification the per-host egress allowlist does not bound). The **opt-in**
   `with_service_remote_request_cap(n, || query(&g, q))` (or the `SPARQ_SERVICE_REMOTE_CAP` env var)
-  caps the number of distinct endpoints one `SERVICE ?ep` evaluation may dial; exceeding it is a
+  caps the number of distinct endpoints one `SERVICE ?ep` evaluation may dial (inside `EXISTS`, where
+  they cannot be counted ahead, `SERVICE ?ep` is an error under a cap); exceeding it is a
   typed refusal **enforced PRE-HTTP** (at eval time, before any socket opens — a true pre-dispatch
   bound, not a post-hoc cancellation) carrying the stable `sparq_engine::SERVICE_REMOTE_CAP_MARKER`
   substring (so a server can classify it like the egress marker). It is **not** swallowed by
@@ -1155,9 +1175,8 @@ SPARQL Update `USING` identity behavior.
   rewritten to the bound URLs), so the whole federated path — HTTP, content negotiation,
   SPARQL-Results parsing, the bind-join over the wire — is exercised, not a mock. It is the
   `sparq-conformance` crate's opt-in **`service`** feature (a ratcheted floor in the central scoreboard;
-  `SILENT`-swallow vs non-`SILENT`-propagate against a closed port is pinned directly). Honest scope: a
-  variable `SERVICE ?ep` and a nested non-`SILENT` `SERVICE` are documented divergences (the loopback
-  fixture serves a plain graph with onward federation disabled), tracked-not-asserted under sq-my8wd.
+  `SILENT`-swallow vs non-`SILENT`-propagate against a closed port is pinned directly). Every test of
+  the manifest runs, also `SERVICE ?ep` and the nested `SERVICE`.
 - **Window functions + custom aggregate registry** are the non-default `window-functions` cargo
   feature. **Window functions are a NON-STANDARD extension** — there is no W3C-REC SPARQL `OVER`
   syntax. sparq exposes them as a programmatic pass over a `QueryResult` (the SQL:2003 model

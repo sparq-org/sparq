@@ -2899,6 +2899,10 @@ pub(super) fn eval_pattern_to(
             if let Some(b) = path_group::try_group(graph, local, p, None)? {
                 return Ok(b);
             }
+            #[cfg(feature = "service")]
+            if let Some(ordered) = endpoints_first(p) {
+                return eval_graph_pattern(graph, local, &ordered);
+            }
             // Bind-join pushdown: if one side is a SERVICE and the other has already
             // bound its join variables, push those bindings to the remote as a VALUES
             // block instead of materialising the whole remote relation. Join is
@@ -2913,7 +2917,7 @@ pub(super) fn eval_pattern_to(
             {
                 let r = eval_graph_pattern(graph, local, right)?;
                 if let Some(sl) = try_bound_join_service(graph, local, &r, left)? {
-                    return Ok(join_bindings(r, sl));
+                    return Ok(sl.reattach(r));
                 }
                 let l = eval_graph_pattern(graph, local, left)?;
                 return Ok(join_bindings(l, r));
@@ -2932,7 +2936,7 @@ pub(super) fn eval_pattern_to(
             let l = eval_graph_pattern(graph, local, left)?;
             #[cfg(feature = "service")]
             if let Some(r) = try_bound_join_service(graph, local, &l, right)? {
-                return Ok(join_bindings(l, r));
+                return Ok(r.reattach(l));
             }
             // Sideways information passing (SIP): when the already-evaluated `l` is
             // SMALL, evaluate the big `right` child CORRELATED on it — seeding scans
@@ -3007,7 +3011,10 @@ pub(super) fn eval_pattern_to(
             if let Some(b) = try_local_service(graph, local, name, inner, *silent)? {
                 return Ok(b);
             }
-            eval_service(graph, local, name, inner, *silent)
+            match eval_service_in_exists(graph, local, name, inner, *silent)? {
+                Some(b) => Ok(b),
+                None => eval_service(graph, local, name, inner, *silent),
+            }
         }
         // (sq-lsp7k.2.2) `service-local` WITHOUT `service`: local handlers are
         // usable on their own — no HTTP/TLS stack is compiled, and an IRI with no
@@ -3210,8 +3217,8 @@ fn eval_conjunctive_to(
 /// a `VALUES` block (the bind-join, bead sq-sjkj) and this verbatim forward is skipped.
 /// A VARIABLE endpoint that the surrounding query binds is likewise handled there
 /// (per-endpoint dispatch, bead sq-d4p). `eval_service` still runs for a top-level /
-/// unbound SERVICE and for every case the bind-join declines (no bound join var,
-/// blank-node join key, or a variable endpoint with nothing to bind it).
+/// unbound SERVICE and for every case the bind-join declines (no bound join var, an
+/// unbound join key, or a variable endpoint with nothing to bind it).
 ///
 /// * `name` is a `NamedNodePattern`: a concrete IRI endpoint is evaluated; a
 ///   `?var` (variable) endpoint reaching THIS path has no surrounding binding to supply
@@ -3240,8 +3247,7 @@ pub(super) fn eval_service(
     let endpoint = match name {
         NamedNodePattern::NamedNode(n) => n.as_str().to_string(),
         NamedNodePattern::Variable(_) => {
-            // `SERVICE ?endpoint { … }` — not supported (would need a remote call per
-            // binding of ?endpoint). Documented scope-out.
+            // Nothing binds the endpoint, so there is nothing to call.
             if silent {
                 return Ok(identity());
             }
@@ -3273,11 +3279,18 @@ pub(super) fn eval_service(
     // a SILENT error can roll the partially-interned rows back out — see the SILENT arm.
     let vocab_mark = local.savepoint();
     let byte_mark = budget::byte_savepoint();
+    let mut nodes = RemoteNodes::default();
     let fetched = service_reader_transport::with(|t| {
-        sparq_engine_service::service::eval_remote_into_read(t, &endpoint, &query, &mut |row| {
-            id_rows.push(intern_remote_row(graph, local, &row));
-            Ok(())
-        })
+        sparq_engine_service::service::eval_remote_into_read(
+            t,
+            &endpoint,
+            &query,
+            &mut |mut row| {
+                nodes.rename(&mut row);
+                id_rows.push(intern_remote_row(graph, local, &row));
+                Ok(())
+            },
+        )
     });
     match fetched {
         Ok(vars) => {
@@ -3470,12 +3483,13 @@ pub(super) fn intern_remote_row(graph: &Graph, local: &mut LocalVocab, row: &[Op
 ///
 /// Returns:
 /// * `Ok(Some(service_bindings))` — the bound-join applied: a remote relation
-///   restricted to `left`'s bound join-key tuples, ready for the caller to join (or
-///   left-outer-join) with `left` exactly as it would the verbatim relation. The
-///   answer is identical to the unbound-then-local-join path.
-/// * `Ok(None)` — the pushdown does NOT apply (the right side is not a concrete-IRI
-///   SERVICE, there is no shared bound join var, a join key is bound to a blank node,
-///   or the left side is empty). The caller falls back to the verbatim SERVICE path.
+///   restricted to `left`'s bound join-key tuples. For a variable endpoint, the
+///   caller must match only left rows that supplied an endpoint. The
+///   answer is identical to the unbound-then-local-join path, except that a blank node
+///   in the answers to two requests counts as two: its name means nothing outside an answer.
+/// * `Ok(None)` — the pushdown does NOT apply (the right side is not a SERVICE, there is
+///   no shared bound join var, or a join key is unbound or cannot be sent). The caller
+///   falls back to the verbatim SERVICE path.
 /// * `Err(_)` — a non-SILENT remote failure (propagated, same as the verbatim path).
 ///
 /// ## Why it preserves semantics
@@ -3495,7 +3509,7 @@ pub(super) fn try_bound_join_service(
     local: &mut LocalVocab,
     left: &Bindings,
     right: &GraphPattern,
-) -> Result<Option<Bindings>, String> {
+) -> Result<Option<JoinOperand>, String> {
     let GraphPattern::Service { name, inner, silent } = right else {
         return Ok(None);
     };
@@ -3507,11 +3521,15 @@ pub(super) fn try_bound_join_service(
     let endpoint = match name {
         NamedNodePattern::NamedNode(n) => n.as_str().to_string(),
         NamedNodePattern::Variable(ep_var) => {
-            return bound_join_variable_endpoint(graph, local, left, ep_var, inner, silent);
+            let remote = bound_join_variable_endpoint(graph, local, left, ep_var, inner, silent)?;
+            return Ok(remote.map(|bindings| JoinOperand {
+                bindings,
+                endpoint: left.col(ep_var),
+            }));
         }
     };
 
-    bound_join_to_endpoint(graph, local, left, &endpoint, inner, silent)
+    bound_join_to_endpoint(graph, local, left, &endpoint, inner, silent).map(|r| r.map(Into::into))
 }
 
 /// Bind-join the SERVICE sub-`inner` against one CONCRETE `endpoint` over the `left`
@@ -3531,9 +3549,7 @@ pub(super) fn bound_join_to_endpoint(
     // (sq-lsp7k.2.2) A locally-handled IRI never reaches the network, so there
     // is nothing to push a `VALUES` block AT. Decline, and the caller falls back to the
     // verbatim path — where `try_local_service` answers it and the outer join happens
-    // locally. (This also covers `SERVICE ?ep` whose endpoint resolves to a handled
-    // IRI: that endpoint's sub-join declines, which abandons the whole variable-endpoint
-    // pushdown, matching the documented "concrete IRIs only" scope-out.)
+    // locally. (`SERVICE ?ep` never reaches a handler: see `bound_join_variable_endpoint`.)
     #[cfg(feature = "service-local")]
     if local_services::handles(endpoint) {
         return Ok(None);
@@ -3555,14 +3571,13 @@ pub(super) fn bound_join_to_endpoint(
         .filter(|v| inner_vars.contains(v))
         .cloned()
         .collect();
+    if left.rows.is_empty() {
+        // Whatever the endpoint answers, the join is empty.
+        return Ok(Some(Bindings::unsorted(inner_vars, Vec::new())));
+    }
     if join_vars.is_empty() {
         // No bound join variable to push — the verbatim path is the correct (and only)
         // evaluation.
-        return Ok(None);
-    }
-    if left.rows.is_empty() {
-        // Nothing to push. An empty left makes the whole join empty anyway, but the
-        // verbatim path also handles SILENT/error uniformly, so defer to it.
         return Ok(None);
     }
 
@@ -3571,11 +3586,15 @@ pub(super) fn bound_join_to_endpoint(
 
     // Collect the DISTINCT, fully-bound, pushable join-key tuples from the left side.
     // A row with any unbound (`NO_ID`) join key, or a key bound to a non-pushable
-    // term (blank node / triple term), means we cannot faithfully constrain the
+    // term (triple term), means we cannot faithfully constrain the
     // remote — abandon the pushdown for the verbatim path to keep exact semantics.
+    // No remote term equals a local blank node, so a row with one has no match where
+    // the remote pattern always binds that key.
+    let mut certain = FxHashSet::default();
+    certain_vars(inner, &mut certain);
     let mut seen: FxHashSet<Row> = FxHashSet::default();
     let mut tuples: Vec<Vec<Term>> = Vec::new();
-    for row in &left.rows {
+    'rows: for row in &left.rows {
         let mut key: Row = SmallVec::new();
         for &c in &key_cols {
             key.push(row[c]);
@@ -3587,20 +3606,26 @@ pub(super) fn bound_join_to_endpoint(
             continue; // already pushed this tuple
         }
         let mut terms: Vec<Term> = Vec::with_capacity(key.len());
-        for &id in &key {
+        for (&id, var) in key.iter().zip(&join_vars) {
             match term_of(graph, local, id) {
                 Some(t) if sparq_engine_service::service::pushable_term(&t) => terms.push(t),
-                _ => return Ok(None), // blank node / triple term / missing — fall back.
+                Some(Term::BlankNode(_)) if certain.contains(var) => continue 'rows,
+                _ => return Ok(None), // cannot be sent — fall back.
             }
         }
         tuples.push(terms);
     }
     if tuples.is_empty() {
-        return Ok(None);
+        return Ok(Some(Bindings::unsorted(inner_vars, Vec::new())));
     }
 
     // Render the inner pattern once; each block re-uses it with a fresh VALUES head.
-    let inner_sparql = format!("{inner}");
+    // Where the VALUES could change what the pattern means, it gets a group of its own.
+    let inner_sparql = if takes_values(inner, &join_vars) {
+        format!("{inner}")
+    } else {
+        format!("{{ {inner} }}")
+    };
     let block = sparq_engine_service::service::bind_block_size();
 
     // Accumulate the union of the per-block remote relations, interning each row to the
@@ -3618,7 +3643,8 @@ pub(super) fn bound_join_to_endpoint(
     let vocab_mark = local.savepoint();
     let byte_mark = budget::byte_savepoint();
 
-    for chunk in tuples.chunks(block) {
+    let mut blocks: Vec<_> = tuples.chunks(block).rev().collect();
+    while let Some(chunk) = blocks.pop() {
         let first = acc_rows.len();
         let values = sparq_engine_service::service::render_values_block(&join_vars, chunk);
         // Inject the VALUES inside the SELECT * group, alongside the inner pattern, so
@@ -3626,11 +3652,18 @@ pub(super) fn bound_join_to_endpoint(
         let query = format!("SELECT * WHERE {{ {values} {inner_sparql} }}");
         // (sq-my8wd.5) Use the reader seam here too: the bound-join path
         // fetches one block per VALUES chunk; each block's body is streamed, not buffered.
+        let mut nodes = RemoteNodes::default();
         let fetched = service_reader_transport::with(|t| {
-            sparq_engine_service::service::eval_remote_into_read(t, endpoint, &query, &mut |row| {
-                acc_rows.push(intern_remote_row(graph, local, &row));
-                Ok(())
-            })
+            sparq_engine_service::service::eval_remote_into_read(
+                t,
+                endpoint,
+                &query,
+                &mut |mut row| {
+                    nodes.rename(&mut row);
+                    acc_rows.push(intern_remote_row(graph, local, &row));
+                    Ok(())
+                },
+            )
         });
         match fetched {
             Ok(vars) => match &mut acc_vars {
@@ -3649,6 +3682,16 @@ pub(super) fn bound_join_to_endpoint(
                 }
                 Some(_) => {}
             },
+            // Too many solutions for the endpoint. It said so ahead of the first one: any other
+            // error can quote the same words from the answer.
+            Err(e)
+                if chunk.len() > 1
+                    && acc_rows.len() == first
+                    && e.contains(sparq_engine_service::service::SERVICE_CUT_MARKER) =>
+            {
+                let (first, second) = chunk.split_at(chunk.len() / 2);
+                blocks.extend([second, first]);
+            }
             // SILENT: a failed block means the SERVICE as a whole must behave EXACTLY
             // as the verbatim single-request SILENT path — which yields the JOIN
             // IDENTITY (a single empty solution) so the surrounding bindings are KEPT
@@ -3707,16 +3750,17 @@ fn map_columns(rows: &mut [Row], from: &[Variable], to: &[Variable]) {
 /// Returns:
 /// * `Ok(Some(rel))` — the per-endpoint dispatch applied; `rel` carries `?ep` plus the
 ///   remote variables, ready for the caller's `join_bindings` / `left_outer_join`.
-/// * `Ok(None)` — cannot dispatch (the endpoint variable is not bound by `left`, or the
-///   bind-join declined for every endpoint — e.g. no shared join variable); the caller
-///   falls back to the verbatim `eval_service`, which reports the documented
-///   variable-endpoint error (or, under SILENT, the join identity).
+///   An endpoint whose bind-join declines is asked for its whole relation instead.
+/// * `Ok(None)` — cannot dispatch (`left` has no endpoint variable, or it names a local
+///   handler, which only a concrete IRI reaches); the caller falls back to `eval_service`,
+///   which reports the documented variable-endpoint error (or, under SILENT, the join
+///   identity).
 /// * `Err(_)` — a non-SILENT remote failure (propagated).
 ///
 /// A left row whose `?ep` is UNBOUND or not an IRI names no valid endpoint, so it
-/// contributes no remote solution (it simply finds no `?ep`-tagged remote row to join
-/// with) — matching per-solution `evalService`, where substituting a non-IRI yields no
-/// federated answer for that solution.
+/// contributes no remote solution. The caller must exclude unbound endpoints from
+/// matching even though ordinary joins treat an unbound cell as a wildcard.
+/// Under SILENT a non-IRI is a failure, and its rows stay as they are.
 #[cfg(feature = "service")]
 pub(super) fn bound_join_variable_endpoint(
     graph: &Graph,
@@ -3726,14 +3770,18 @@ pub(super) fn bound_join_variable_endpoint(
     inner: &GraphPattern,
     silent: bool,
 ) -> Result<Option<Bindings>, String> {
+    // Endpoints may name any variables, so the header is `?ep` and those of the pattern.
+    let mut acc_vars: Vec<Variable> = vec![ep_var.clone()];
+    acc_vars.extend(in_scope_vars(inner).into_iter().filter(|v| v != ep_var));
+    let mut acc_rows: Vec<Row> = Vec::new();
+    if left.rows.is_empty() {
+        return Ok(Some(Bindings::unsorted(acc_vars, acc_rows)));
+    }
     // The endpoint variable must be a left column (bound by the surrounding query);
     // otherwise there is nothing to dispatch on — defer to the verbatim path.
     let Some(ep_col) = left.col(ep_var) else {
         return Ok(None);
     };
-    if left.rows.is_empty() {
-        return Ok(None);
-    }
 
     // Partition the left rows by their endpoint id, preserving first-seen order so the
     // dispatch (and the resulting row order) is deterministic. A row whose `?ep` is
@@ -3747,7 +3795,14 @@ pub(super) fn bound_join_variable_endpoint(
         }
         match term_of(graph, local, id) {
             Some(Term::NamedNode(_)) => {}
-            _ => continue, // a non-IRI ?ep is not a valid endpoint — skip.
+            _ => {
+                if silent && !acc_rows.iter().any(|row| row[0] == id) {
+                    let mut row: Row = smallvec::smallvec![NO_ID; acc_vars.len()];
+                    row[0] = id;
+                    acc_rows.push(row);
+                }
+                continue;
+            }
         }
         // The sub-left for an endpoint reuses the FULL left layout (same `vars`), so the
         // recursive bind-join reads join-key columns positionally exactly as before.
@@ -3759,13 +3814,6 @@ pub(super) fn bound_join_variable_endpoint(
             })
             .push(row.clone());
     }
-    if order.is_empty() {
-        // No left row binds `?ep` to a concrete endpoint IRI: nothing to dispatch, and
-        // (for an inner join) the result is empty. Defer to the verbatim path so SILENT
-        // vs error is decided uniformly.
-        return Ok(None);
-    }
-
     // (sq-b93pv) PRE-DISPATCH remote-request cap. `order` is the set of
     // DISTINCT endpoint IRIs this `SERVICE ?ep` would dial — known now, before any
     // socket is opened — so a high-cardinality `?ep` (an endpoint var bound to many
@@ -3786,41 +3834,33 @@ pub(super) fn bound_join_variable_endpoint(
         }
     }
 
-    // Resolve the endpoint IRI strings once (id -> "http://…").
-    // Endpoints may name any variables, so the header is `?ep` and those of the pattern.
-    let mut acc_vars: Vec<Variable> = vec![ep_var.clone()];
-    acc_vars.extend(in_scope_vars(inner).into_iter().filter(|v| v != ep_var));
-    let mut acc_rows: Vec<Row> = Vec::new();
-    // Whether at least one endpoint's bind-join actually applied. If EVERY endpoint
-    // declined (e.g. no shared join var), there is no faithful pushdown — defer wholly
-    // to the verbatim path rather than returning a partial/empty result.
-    let mut any_applied = false;
-
     for id in order {
         let sub_rows = groups.remove(&id).expect("group for ordered id");
-        let endpoint = match term_of(graph, local, id) {
-            Some(Term::NamedNode(n)) => n.into_string(),
-            _ => continue, // unreachable: filtered above.
+        let Some(Term::NamedNode(endpoint)) = term_of(graph, local, id) else {
+            continue; // unreachable: filtered above.
         };
         let sub_left = Bindings::unsorted(left.vars.clone(), sub_rows);
-        let Some(mut rel) = bound_join_to_endpoint(graph, local, &sub_left, &endpoint, inner, silent)?
-        else {
-            // This endpoint's sub-join declined the pushdown (no shared join var, an
-            // unbound/blank join key, …). For correctness we cannot mix a pushed
-            // endpoint with a verbatim one, so abandon the whole variable-endpoint
-            // pushdown and let the verbatim path handle it.
-            return Ok(None);
+        let mut rel = match bound_join_to_endpoint(
+            graph,
+            local,
+            &sub_left,
+            endpoint.as_str(),
+            inner,
+            silent,
+        )? {
+            Some(rel) => rel,
+            #[cfg(feature = "service-local")]
+            None if local_services::handles(endpoint.as_str()) => return Ok(None),
+            // No shared variable, or a key that cannot be sent: ask for the whole relation.
+            None => eval_service(graph, local, &endpoint.into(), inner, silent)?,
         };
-        any_applied = true;
-        // Tag every remote row with `?ep = <endpoint>`, its first column.
+        // Tag every remote row with `?ep = <endpoint>`, its first column. The pattern may bind
+        // `?ep` too, and then to this endpoint.
         map_columns(&mut rel.rows, &rel.vars, &acc_vars);
-        rel.rows.iter_mut().for_each(|row| row[0] = id);
+        rel.rows
+            .retain_mut(|row| [id, NO_ID].contains(&std::mem::replace(&mut row[0], id)));
         acc_rows.append(&mut rel.rows);
         budget::check_with_width(acc_rows.len(), acc_vars.len())?;
-    }
-
-    if !any_applied {
-        return Ok(None);
     }
 
     Ok(Some(Bindings::unsorted(acc_vars, acc_rows)))

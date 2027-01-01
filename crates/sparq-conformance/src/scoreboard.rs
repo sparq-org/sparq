@@ -198,14 +198,14 @@ pub struct Suite {
 ///   `D_ENTAIL_FLOOR = 1` (sq-e5atd; opt-in `d-entail` feature; the D-only
 ///   `sparql11/entailment` tests graduated from OutOfScope to Pass through
 ///   sparq-reason's `Profile::D` — rdfD1 typing + typed value-space equality).
-/// * sparql11/service evaluation 6 — `sparq-conformance`
-///   `tests/service_eval_suite.rs` `SERVICE_EVAL_FLOOR = 6` (sq-ddpgx + sq-my8wd.1;
+/// * sparql11/service evaluation 7 — `sparq-conformance`
+///   `tests/service_eval_suite.rs` `SERVICE_EVAL_FLOOR = 7` (sq-ddpgx + sq-my8wd.1;
 ///   opt-in `service` feature; the deferred SERVICE/federation tests graduated from the
 ///   SPARQL binary's skip bucket to Pass by serving each `qt:serviceData` block on
 ///   a REAL in-process loopback endpoint — the sq-ushvx harness — and driving the
 ///   federated query end-to-end through the engine's REAL ureq transport;
-///   nested non-SILENT SERVICE now handled by configuring outer-endpoint egress
-///   allowlists; a variable SERVICE endpoint is the one remaining documented Skip).
+///   nested non-SILENT SERVICE handled by configuring outer-endpoint egress
+///   allowlists; every test of the manifest runs).
 /// * SPARQL 1.1 Protocol (HTTP) 21 — `sparq-conformance`
 ///   `tests/http_protocol_suite.rs` `HTTP_PROTOCOL_FLOOR = 21` (sq-jaj38; opt-in
 ///   `http-protocol` feature; RAW HTTP requests at the in-process loopback server
@@ -980,10 +980,7 @@ pub const SUITES: &[Suite] = &[
     // well-known endpoint IRIs are rewritten to the bound loopback URLs, and the
     // federated SERVICE query runs end-to-end through the engine's REAL ureq
     // transport, compared to the `.srx` oracle. The floor is the MEASURED pass
-    // count at the pinned rdf-tests revision (NOT 100%: a variable SERVICE endpoint
-    // is the one remaining honest tracked-not-asserted divergence — documented Skip,
-    // never skip-laundered into the count; sq-my8wd.1 raised the floor
-    // from 5→6 by handling nested non-SILENT SERVICE via per-endpoint egress config).
+    // count at the pinned rdf-tests revision: every test of the manifest.
     // Floor kept in lock-step by `tests/scoreboard_floors.rs`.
     Suite {
         label: "W3C SPARQL 1.1 sparql11/service evaluation",
@@ -994,7 +991,7 @@ pub const SUITES: &[Suite] = &[
             feature: "service",
         },
         ci_job: "service-federation-conformance",
-        ratchet_floor: 6,
+        ratchet_floor: 7,
         floor_basis: "pass",
         note: "sparql11/service federated SERVICE queries run end-to-end through \
                REAL in-process loopback endpoints (the sq-ushvx harness) + the \
