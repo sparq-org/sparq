@@ -110,6 +110,9 @@ is not on npm or PyPI. 0.2.1 is the first complete release with the changes list
   works when the index directory is a mount point. In Rust, `Graph::compact_named_slot`
   (sparq-core) and `EmbeddedSparqClient::compact_graph` (sparq-lws-core) fold the log of one
   named graph and leave the other graphs alone. (#7189)
+- **sparq-core:** `Graph::compact` and `Graph::vacuum` open the named graphs of a store on
+  several threads. A store opens each graph on first use, so a whole compaction has to open
+  all that were not used yet.
 
 - **sparq-jsonld:** documents that name the same context by URL share the parsed and processed
   context, as long as the loader returns the same text. The loader is still asked for each
