@@ -340,6 +340,10 @@
       "floor": 0,
       "note": "The bindings job of zk-exact-engine builds the package and tests it natively, in Node and in Chromium. The shared coverage shards do not see code that runs as WebAssembly. The test count is checked separately."
     },
+    "sparq-zk-inference": {
+      "floor": 0,
+      "seed_pending": true
+    },
     "sparq-zk-query": {
       "floor": 84
     },
@@ -348,6 +352,10 @@
     },
     "sparq-zk-result-wasm": {
       "floor": 97
+    },
+    "sparq-zk-unlinkable": {
+      "floor": 0,
+      "seed_pending": true
     },
     "sparq-zkrdf": {
       "floor": 96

@@ -125,15 +125,14 @@ impl ScopeKey {
 
     /// The scope of a request whose accessible set is **empty** (fail-closed: no
     /// auth view, or no matching grants — `sparq-solid`'s empty-visibility case).
-    /// All such requests share one key; they all see zero rows, so caching one
-    /// empty answer per query is correct and cheap.
+    /// All such requests share one key. Queries can still return rows, for example
+    /// from a `VALUES` clause.
     pub fn empty() -> Self {
         ScopeKey::of_graphs(std::iter::empty::<&str>())
     }
 
-    /// Derives a scope key from the accessible graph-IRI set. The set is hashed
-    /// **order-independently** (sorted internally), so iteration order does not
-    /// matter — equal sets always hash equal. Pass
+    /// Derives a scope key from the accessible graph IRIs. Order is irrelevant,
+    /// but duplicates count. Pass each IRI once, for example via
     /// `accessible(session, mode).iter().map(NamedNode::as_str)`.
     ///
     /// Collision resistance is that of a 64-bit hash: distinct scopes almost surely
@@ -303,11 +302,8 @@ impl Lease {
 /// `(canonical-query, visibility-scope, format)`, epoch-validated on read,
 /// single-flight on miss.
 ///
-/// Cheap to share (`Arc<ResultCache>`); all methods take `&self`. The hot read path
-/// takes one mutex (the map) — the spike (§4.1) shows the contention that motivates
-/// the eventual arc-swap read snapshot, recorded as a follow-up; v1 ships the
-/// correct sharded-map shape and the bench measures the lock cost on a canonical
-/// host (this work-box is non-canonical, §below).
+/// Share the cache through `Arc<ResultCache>`. One mutex protects both the
+/// entry map and the in-flight leases.
 pub struct ResultCache {
     config: CacheConfig,
     inner: Mutex<Inner>,
@@ -434,7 +430,7 @@ pub struct CacheStats {
     pub inserts: u64,
     /// Entries LRU-evicted to stay under the byte budget.
     pub evictions: u64,
-    /// Bodies refused admission for exceeding `max_entry_bytes`.
+    /// Bodies refused because they exceed `max_entry_bytes` or the total byte budget.
     pub admission_rejects: u64,
 }
 

@@ -17,8 +17,8 @@
 //!    out-of-order/equal pair) to forge a COUNT-style "I hold >=2 tickets" claim
 //!    by including one credential twice at two block indices. The aggregate
 //!    fragment that would consume such a claim is out of v1 scope, so the class
-//!    is latent today, but the guard is ~free (one full-width `Field` comparison
-//!    per adjacent pair -- zero for K=1) and lands BEFORE any aggregate/COUNT
+//!    is latent today, but the guard is cheap (`digits::assert_increasing` for
+//!    each adjacent pair -- nothing for K=1) and lands BEFORE any aggregate/COUNT
 //!    support so the class is never reachable. The host builder canonicalises the
 //!    commitment order (and the matching per-graph witnesses) ascending; the
 //!    verifier additionally rejects non-increasing commitments structurally
@@ -58,7 +58,9 @@
 //! `sparq_zk::sig`); join consistency across patterns is verifier-side over
 //! disclosed rows, per the proof-vs-clear dispatch rule.
 
-use crate::hashes::{commit_fold, h3};
+use crate::digits::assert_increasing;
+use crate::graph::{commitment, place, places_in_use};
+use crate::hashes::h3;
 
 /// One BGP triple pattern, slot-wise: `is_const[s]` discloses whether slot
 /// `s` (subject/predicate/object) is a constant; for constant slots
@@ -67,6 +69,99 @@ use crate::hashes::{commit_fold, h3};
 pub struct PatternSpec {
     pub is_const: [bool; 3],
     pub const_enc: [Field; 3],
+}
+
+/// The pattern with zero in the places of the variables.
+struct Asked {
+    is_const: [Field; 3],
+    consts: [Field; 3],
+}
+
+impl Asked {
+    fn new(pattern: PatternSpec) -> Self {
+        let is_const = pattern.is_const.map(|c| c as Field);
+        let mut consts = pattern.const_enc;
+        for s in 0..3 {
+            consts[s] = is_const[s] * consts[s];
+        }
+        Self { is_const, consts }
+    }
+
+    /// All zero if the triple matches, and only then.
+    fn difference(self, triple: [Field; 3]) -> [Field; 3] {
+        let mut difference = [0; 3];
+        for s in 0..3 {
+            difference[s] = self.is_const[s] * triple[s] - self.consts[s];
+            std::as_witness(difference[s]);
+        }
+        difference
+    }
+}
+
+/// What the prover says about one triple of a graph.
+struct Triple {
+    /// One if the triple is in use and matches, else zero.
+    matches: Field,
+    /// If it doesn't match: numbers that take its differences from the pattern to one.
+    factors: [Field; 3],
+}
+
+unconstrained fn find_triple(difference: [Field; 3], used: Field) -> Triple {
+    let mut triple = Triple { matches: used, factors: [0; 3] };
+    for s in 0..3 {
+        if (triple.matches == 1) & (difference[s] != 0) {
+            triple.factors[s] = 1 / difference[s];
+            triple.matches = 0;
+        }
+    }
+    triple
+}
+
+/// If a triple is in use and matches, a row in use shows it. Gives its hash, and zero for any
+/// other triple.
+///
+/// There is one choice for `matches`. If it is not zero, a row has the hash of this triple. The
+/// row is in use, so it matches the pattern, and so does the triple. All differences are zero
+/// then, and `matches` is `used`, which is one. If it is zero, the triple is out of use or has a
+/// difference.
+fn check_triple<let R: u32>(
+    difference: [Field; 3],
+    used: Field,
+    leaf: Field,
+    row_leaves: [Field; R],
+    triple: Triple,
+    row: Field,
+) -> Field {
+    let mut sum = 0;
+    for s in 0..3 {
+        sum += triple.factors[s] * difference[s];
+    }
+    assert(sum + triple.matches == used, "a triple that matches the pattern is left out");
+    let found = triple.matches * leaf;
+    std::as_witness(found);
+    assert(
+        triple.matches * row_leaves[place::<R>(row)] == found,
+        "matching triple missing from disclosed rows",
+    );
+    found
+}
+
+unconstrained fn find_row<let M: u32>(found: [Field; M], leaf: Field) -> Field {
+    let mut index = 0;
+    for i in 0..M {
+        if found[i] == leaf {
+            index = i as Field;
+        }
+    }
+    index
+}
+
+/// If the row is in use, `found` has its hash at `index`. A row out of use has the hash -1.
+fn check_row<let M: u32>(found: [Field; M], used: Field, leaf: Field, index: Field) {
+    assert(
+        used * found[place::<M>(index)] == leaf + 1 - used,
+        "disclosed row not in any committed graph",
+    );
 }
 
 /// The generic scan relation; each `scan_k{K}_n{N}_r{R}` bin package is one
@@ -86,98 +181,161 @@ pub fn scan_check<let K: u32, let N: u32, let R: u32>(
     commitments: [Field; K],
     pattern: PatternSpec,
     rows: [[Field; 3]; R],
-    row_count: u32,
+    row_count: Field,
     attribution: [bool; K],
-    counts: [u32; K],
+    counts: [Field; K],
     enc: [[[Field; 3]; N]; K],
 ) {
-    assert(row_count <= R, "row_count exceeds circuit bucket");
+    let asked = Asked::new(pattern);
 
-    // 1. Commitment recompute (binds every active slot's encodings).
-    for g in 0..K {
-        assert(counts[g] <= N, "graph size exceeds circuit bucket");
-        let mut leaves: [Field; N] = [0; N];
-        for i in 0..N {
-            leaves[i] = h3(enc[g][i][0], enc[g][i][1], enc[g][i][2]);
-        }
-        assert_eq(
-            commit_fold(leaves, counts[g]),
-            commitments[g],
-            "graph commitment mismatch",
-        );
-    }
-
-    // 1b. Distinct-graph strict ordering (plan S2.5, [OPUS-4.8]): each successive
-    // per-graph commitment representative must be STRICTLY GREATER than the
-    // previous, `C(G_{g-1}) < C(G_g)`. Strictness (not `<=`) makes the K graphs
-    // pairwise DISTINCT, closing the duplicate-inclusion / COUNT-forgery class
-    // (the same credential committed twice would repeat a commitment, which the
-    // `<` rejects). `Field::lt` is the full-width BN254 comparison (commitments
-    // are full field elements, not small typed values), so this is a real
-    // ordering over the whole representative; ~one comparison per adjacent pair
-    // (none for K=1 -- the loop body is empty).
-    for g in 1..K {
-        assert(
-            commitments[g - 1].lt(commitments[g]),
-            "per-graph commitments not strictly increasing (duplicate-inclusion / COUNT forgery)",
-        );
-    }
-
-    // 2. Row soundness.
+    // 2a. Every row in use matches the pattern. From here on a row is its hash, and a row out
+    // of use is -1, which is the hash of no known triple.
+    let row_used = places_in_use::<R>(row_count);
+    let mut row_leaves = [0; R];
     for j in 0..R {
-        let row_active = j < row_count;
-        // A disclosed row must itself match the pattern's constant slots
-        // (otherwise a prover could disclose graph triples the pattern never
-        // selects and skew the verifier's re-join).
+        let difference = asked.difference(rows[j]);
         for s in 0..3 {
-            assert(
-                !row_active | !pattern.is_const[s] | (rows[j][s] == pattern.const_enc[s]),
-                "disclosed row does not match the pattern",
-            );
+            assert(row_used[j] * difference[s] == 0, "disclosed row does not match the pattern");
         }
-        // ... and be present in some active slot of some committed graph.
-        let mut present = false;
-        for g in 0..K {
-            for i in 0..N {
-                let slot_active = i < counts[g];
-                let eq = (enc[g][i][0] == rows[j][0])
-                    & (enc[g][i][1] == rows[j][1])
-                    & (enc[g][i][2] == rows[j][2]);
-                present |= slot_active & eq;
-            }
-        }
-        assert(!row_active | present, "disclosed row not in any committed graph");
+        row_leaves[j] = row_used[j] * (h3(rows[j][0], rows[j][1], rows[j][2]) + 1) - 1;
     }
 
-    // 3. Scan completeness: matching slots must all be disclosed.
-    // 4. Per-graph source attribution (audit #8): accumulate, per graph,
-    //    whether ANY active slot matches the pattern -- the exact set of graphs
-    //    that contribute a matched triple to this pattern. Folded into the same
-    //    sweep that already computes `matches` (no extra equality work; one OR
-    //    accumulator + one bool-equality assert per graph).
+    // The hash of each triple that matches, and zero for the others.
+    let mut found: [Field; K * N] = [0; K * N];
     for g in 0..K {
-        let mut graph_matches = false;
+        // 1. Commitment recompute (binds every active slot's encodings).
+        let used = places_in_use::<N>(counts[g]);
+        let leaves = enc[g].map(|t| h3(t[0], t[1], t[2]));
+        assert(commitment(leaves, used, counts[g]) == commitments[g], "graph commitment mismatch");
+
+        // 3. Scan completeness.
+        let mut matches = 0;
         for i in 0..N {
-            let slot_active = i < counts[g];
-            let mut matches = slot_active;
-            for s in 0..3 {
-                matches &= !pattern.is_const[s] | (enc[g][i][s] == pattern.const_enc[s]);
-            }
-            graph_matches |= matches;
-            let mut disclosed = false;
-            for j in 0..R {
-                let row_active = j < row_count;
-                let eq = (enc[g][i][0] == rows[j][0])
-                    & (enc[g][i][1] == rows[j][1])
-                    & (enc[g][i][2] == rows[j][2]);
-                disclosed |= row_active & eq;
-            }
-            assert(!matches | disclosed, "matching triple missing from disclosed rows");
+            let difference = asked.difference(enc[g][i]);
+            // Safety: `check_triple` accepts the right answer only.
+            let hint = unsafe { find_triple(difference, used[i]) };
+            // Safety: and so does it for the row.
+            let row = unsafe { find_row(row_leaves, leaves[i]) };
+            found[g * N + i] = check_triple(difference, used[i], leaves[i], row_leaves, hint, row);
+            matches += hint.matches;
         }
-        // The disclosed public attribution bit MUST equal the true matched-graph
-        // bit. A prover cannot declare `attribution[g] = false` for a graph that
-        // genuinely contributes (the [[0],[0]] collapse-two-graphs lie of audit
-        // #8), nor claim a contribution that did not happen.
-        assert(attribution[g] == graph_matches, "attribution does not match the proved source graphs");
+
+        // 4. Per-graph source attribution (audit #8). The public bit says whether any triple of
+        // this graph matches. A prover can't declare `false` for a graph that contributes (the
+        // [[0],[0]] collapse-two-graphs lie of audit #8), nor claim a contribution that did not
+        // happen.
+        assert(
+            attribution[g] == (matches != 0),
+            "attribution does not match the proved source graphs",
+        );
     }
+
+    // 1b. Distinct-graph strict ordering (plan S2.5, [OPUS-4.8]).
+    for g in 1..K {
+        assert_increasing(commitments[g - 1], commitments[g]);
+    }
+
+    // 2b. Every row in use is a triple of a graph.
+    for j in 0..R {
+        // Safety: `check_row` accepts only a place that holds the row.
+        let index = unsafe { find_row(found, row_leaves[j]) };
+        check_row(found, row_used[j], row_leaves[j], index);
+    }
+}
+
+fn is_p() -> Asked {
+    Asked::new(
+        PatternSpec { is_const: [false, true, false], const_enc: [77, 5, 77] },
+    )
+}
+
+#[test]
+fn only_constants_make_a_difference() {
+    assert(is_p().difference([1, 5, 2]) == [0; 3]);
+    assert(is_p().difference([1, 6, 2]) == [0, 1, 0]);
+}
+
+/// Four rows of which two are in use, as `scan_check` sees them.
+global ROWS: [Field; 4] = [100, 200, -1, -1];
+
+fn check(difference: [Field; 3], used: Field, leaf: Field, triple: Triple, row: Field) -> Field {
+    check_triple(difference, used, leaf, ROWS, triple, row)
+}
+
+#[test]
+fn a_triple_with_its_row_is_found() {
+    let triple = Triple { matches: 1, factors: [0; 3] };
+    assert(check([0; 3], 1, 200, triple, 1) == 200);
+}
+
+#[test]
+fn a_triple_that_differs_needs_no_row() {
+    for difference in [[2, 0, 0], [0, 4, 0], [0, 0, 8], [2, 4, 8]] {
+        // Safety: a test.
+        let triple = unsafe { find_triple(difference, 1) };
+        assert(check(difference, 1, 300, triple, 0) == 0);
+    }
+}
+
+#[test]
+fn a_place_out_of_use_needs_no_row() {
+    assert(check([0; 3], 0, 300, Triple { matches: 0, factors: [0; 3] }, 0) == 0);
+}
+
+#[test(should_fail_with = "a triple that matches the pattern is left out")]
+fn a_match_that_the_prover_denies_is_refused() {
+    let _ = check([0; 3], 1, 200, Triple { matches: 0, factors: [3, 4, 5] }, 1);
+}
+
+#[test(should_fail_with = "matching triple missing from disclosed rows")]
+fn a_match_with_the_row_of_another_is_refused() {
+    let _ = check([0; 3], 1, 200, Triple { matches: 1, factors: [0; 3] }, 0);
+}
+
+#[test(should_fail_with = "matching triple missing from disclosed rows")]
+fn a_match_with_a_row_out_of_use_is_refused() {
+    let _ = check([0; 3], 1, 200, Triple { matches: 1, factors: [0; 3] }, 2);
+}
+
+// Its row would have to match the pattern, and the prover has none.
+#[test(should_fail_with = "matching triple missing from disclosed rows")]
+fn a_triple_that_differs_is_no_match() {
+    let _ = check([2, 0, 0], 1, 300, Triple { matches: 1, factors: [0; 3] }, 0);
+}
+
+#[test(should_fail_with = "matching triple missing from disclosed rows")]
+fn a_place_out_of_use_is_no_match() {
+    let _ = check(
+        [2, 0, 0],
+        0,
+        300,
+        Triple { matches: 1, factors: [-1 / 2, 0, 0] },
+        0,
+    );
+}
+
+// Half a match would count for the attribution.
+#[test(should_fail_with = "a triple that matches the pattern is left out")]
+fn a_part_of_a_match_is_refused() {
+    let _ = check([0; 3], 1, 0, Triple { matches: 1 / 2, factors: [0; 3] }, 0);
+}
+
+#[test]
+fn a_row_in_use_is_found() {
+    check_row([0, 100, 0, 200], 1, 200, 3);
+}
+
+#[test]
+fn a_row_out_of_use_is_nowhere() {
+    check_row([0, 100, 0, 200], 0, -1, 3);
+}
+
+#[test(should_fail_with = "disclosed row not in any committed graph")]
+fn a_row_at_another_place_is_refused() {
+    check_row([0, 100, 0, 200], 1, 200, 1);
+}
+
+#[test(should_fail_with = "disclosed row not in any committed graph")]
+fn a_row_of_no_match_is_refused() {
+    check_row([0, 100, 0, 200], 1, 300, 0);
 }

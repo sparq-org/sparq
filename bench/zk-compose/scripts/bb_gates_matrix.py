@@ -7,8 +7,8 @@
 # proved and verified end to end today; see the caveat below), and — for
 # the circuit — what is its ultra_honk bb-gates
 # `circuit_size`. So the maintainer can compare, e.g., the string-canonical
-# blake3-token FILTER lane (filter_int = 17,416 gates) against the dual-leaf
-# value lane (filter_value_dl_int = 3,033 gates) it unlocks, and see exactly which
+# blake3-token FILTER lane (filter_int) against the dual-leaf value lane
+# (filter_value_dl_int) it unlocks, and see exactly which
 # configs each method admits.
 #
 # TWO axes, joined from two regression-gated sources of truth — NOTHING is
@@ -183,6 +183,10 @@ RESULT_PREFIXES = ("result_v1_", "result_v2_", "result_v3_", "result_v4_", "resu
 # `CircuitId::JoinEqV2Dl` name them, and `resolve_circuit` applies the same rule.
 V2_DUAL_LEAF_PREFIXES = ("scan_v2dl_", "join_eq_v2dl_")
 
+# Members that recompute the commitment of a whole graph from opaque term encodings. The
+# leaves of a V2 dual-leaf graph have another form, so these members don't fit it.
+WHOLE_GRAPH_PREFIXES = ("scan_k", "join_eq_na", "derivation_k", "sameas_k", "n3_k")
+
 
 def lane_of(member: str) -> str:
     return "value" if member.startswith(VALUE_LANE_PREFIX) else "string"
@@ -201,7 +205,7 @@ def legality(method_key: str, lane: str, member: str = "") -> dict:
         )
     elif member.startswith(V2_DUAL_LEAF_PREFIXES):
         legal = method_key == "dual-leaf-v2"
-    elif member.startswith(("scan_k", "join_eq_na")):
+    elif member.startswith(WHOLE_GRAPH_PREFIXES):
         legal = method_key in ("string-canonical", "dual-leaf")
     elif lane == "value":
         # The V1 string-lane compatibility policy never admits value members.

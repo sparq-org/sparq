@@ -1,7 +1,7 @@
 # sparq-engine-serialize
 
 The RDF **writer matrix** for [`sparq-engine`] — Turtle, TriG, N-Quads, and JSON-LD 1.1
-(expanded / flattened / compacted / framed, buffered **and** streaming).
+(expanded / flattened / compacted / framed). Turtle and TriG also support streaming.
 
 > **Internal, unstable crate.** This is seam 1 of the staged `sparq-engine` facade split
 > (RFC `research/engine-split-rfc.md` §4 Option A / §7 Phase A1, bead `sq-6vshe.4`). It is
@@ -23,7 +23,7 @@ use sparq_engine::serialize::{graph_to_turtle, graph_to_nquads, graph_to_jsonld,
 let g = Graph::load_str("<http://ex/s> <http://ex/p> \"o\" .", "turtle").unwrap();
 
 let ttl = graph_to_turtle(&g);          // Turtle with @prefix compaction
-let nq = graph_to_nquads(&g);           // N-Triples + the 4th graph column
+let nq = graph_to_nquads(&g);           // default graph, so no fourth term
 let jsonld = graph_to_jsonld(&g, JsonLdForm::Expanded);  // JSON-LD 1.1
 
 assert!(ttl.contains("<http://ex/s>"));
@@ -34,33 +34,33 @@ assert!(jsonld.starts_with('['));
 ## ✨ Features
 
 - **Turtle / TriG** — `write_turtle` / `write_trig` with `@prefix` compaction,
-  predicate-object lists, `a` for `rdf:type`, RDF collections, and correct literal /
+  predicate-object lists, `a` for `rdf:type`, and correct literal /
   IRI / blank-node escaping; plus emission-order-independent `*_pretty` variants.
 - **N-Quads** — `write_nquads`, N-Triples term syntax (oxrdf `Display`, byte-stable) with
-  the graph column.
-- **JSON-LD 1.1** — a native, dependency-free writer (`graph_to_jsonld` / `write_jsonld`)
+  a fourth term for named graphs.
+- **JSON-LD 1.1** — a native writer (`graph_to_jsonld` / `write_jsonld`)
   emitting the **expanded**, **flattened**, or prefix-only **compacted** document form
   (`JsonLdForm`) straight from the triples, plus indented `*_pretty` output. Full W3C **Compaction**
-  (`write_jsonld_compact`) and **Framing** (`write_jsonld_framed`) are thin `from_rdf ∘ compact`
-  / `from_rdf ∘ frame` adapters over the zero-dependency `sparq-jsonld` crate's document-level
+  (`write_jsonld_compact`) and **Framing** (`write_jsonld_framed`) run `from_rdf` followed
+  by compaction or framing in the `sparq-jsonld` crate's document-level
   pipeline — the same algorithms its W3C `compact` / `frame` conformance lanes measure — under
-  the deny-by-default `NoopLoader`, so a remote `@context` IRI is never fetched. Both stay
-  total: a `@context` or frame the processor rejects yields the lossless expanded document.
+  the deny-by-default `NoopLoader`, so a remote `@context` IRI is never fetched. Both
+  return the expanded document if the processor rejects the context or frame.
   The `Json` AST is single-sourced in `sparq-jsonld` too.
 - **`serialize-rdf`** *(feature, off by default)* — gates the whole matrix. When off, the
-  crate compiles **empty** and pulls in **zero** dependencies, so the default and wasm
-  builds of `sparq-engine` are byte-identical to before the split.
+  crate exports no writers. Its dependencies on `sparq-core` and `oxrdf` remain.
 - **`streaming-serialization`** *(feature, implies `serialize-rdf`)* — adds
   `write_turtle_streaming` / `write_trig_streaming` that render one subject block at a
   time into a `std::io::Write` without materialising the whole rendered string (what
-  `sparq-cli dump … turtle|trig` uses under its `streaming-serialization` feature). Byte-identical to the buffered output.
+  `sparq-cli dump … turtle|trig` uses under its `streaming-serialization` feature).
+  Output matches the buffered bytes when each subject's triples are contiguous within
+  each graph, as they are in the `graph_to_*` wrappers.
 
 ### Opt-in by construction
 
-Nothing in sparq's default native build or the wasm artifact compiles this crate:
-`sparq-engine` pulls it in only behind its off-by-default `serialize-rdf` feature, as an
-optional dependency. The crate is `#![forbid(unsafe_code)]` and adds no default dependency
-anywhere.
+`sparq-engine` and `sparq-wasm` leave `serialize-rdf` off by default. Both `sparq-cli`
+and `sparq-server` enable it through their default `jsonld` feature. The crate is
+`#![forbid(unsafe_code)]`.
 
 ## 📚 Learn more
 

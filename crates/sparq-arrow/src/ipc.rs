@@ -21,7 +21,8 @@ fn decode_error(error: ArrowLibraryError) -> ArrowError {
 ///
 /// The stream contains the exact batch produced by [`to_record_batch`]: one nullable
 /// five-field RDF-term struct per variable. No IPC-specific term encoding is introduced,
-/// so [`from_ipc_bytes`] is a row-for-row inverse.
+/// so [`from_ipc_bytes`] restores the projected rows. Missing cells become unbound
+/// and extra cells are ignored.
 ///
 /// # Errors
 ///

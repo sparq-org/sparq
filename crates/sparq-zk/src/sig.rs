@@ -115,6 +115,8 @@ const SIG_DOMAIN_COMMITMENT_STATUS_SCHEME: u64 = 0x5a4b_5349_475f_4d33; // "ZKSI
 const SIG_DOMAIN_COMMITMENT_HOLDER_SCHEME: u64 = 0x5a4b_5349_475f_4d34; // "ZKSIG_M4"
 const SIG_DOMAIN_PRESENTATION_STATUS_SCHEME: u64 = 0x5a4b_5349_475f_4d35; // "ZKSIG_M5"
 const SIG_DOMAIN_HOLDER_POP: u64 = 0x5a4b_5349_475f_4850; // "ZKSIG_HP"
+const SIG_DOMAIN_RULES: u64 = 0x5a4b_5349_475f_524c; // "ZKSIG_RL"
+const SIG_DOMAIN_CHALLENGE: u64 = 0x5a4b_5349_475f_4348; // "ZKSIG_CH"
 
 /// Which signature scheme an issuer key/signature uses. v1 ships Schnorr over
 /// Baby-JubJub only; the enum is the modularity swap-point (BBS+, SD-JWT-VC,
@@ -1479,6 +1481,40 @@ impl SecretKey {
         let sig = sign_deterministic(self, &holder_pop_message(challenge));
         signature_to_hex(&sig)
     }
+}
+
+/// The signed message for the commitment of a set of rules: `Poseidon2([ZKSIG_RL, rules])`.
+///
+/// `rules` is the public input `rules_root` of the circuits `n3_*`. The tag keeps the author
+/// of rules apart from the issuer of a graph: neither signature stands for the other.
+pub fn rules_message(rules: &Fr) -> Fr {
+    poseidon2::hash(&[Fr::from(SIG_DOMAIN_RULES), *rules])
+}
+
+impl SecretKey {
+    /// Sign the commitment of a set of rules, for proofs of what follows by them. Returns the
+    /// signature of [`rules_message`] in hexadecimal digits.
+    pub fn sign_rules(&self, rules: &Fr) -> String {
+        signature_to_hex(&sign_deterministic(self, &rules_message(rules)))
+    }
+}
+
+/// The public input `challenge` for one verifier and one question.
+///
+/// `verifier` is what names the verifier to its users, such as the origin of its website, and
+/// `nonce` a fresh random number. Whoever makes a proof computes the challenge from the name of
+/// the verifier they talk to. So a verifier can't take the question of another one, ask it
+/// again and pass the proof on as its own answer.
+pub fn challenge_for(verifier: &str, nonce: &Fr) -> Fr {
+    // The length first, so that no byte can move from the name to the number.
+    let mut input = vec![
+        Fr::from(SIG_DOMAIN_CHALLENGE),
+        Fr::from(verifier.len() as u64),
+    ];
+    let bytes = verifier.as_bytes().chunks(31);
+    input.extend(bytes.map(Fr::from_be_bytes_mod_order));
+    input.push(*nonce);
+    poseidon2::hash(&input)
 }
 
 /// Sign a message field element `m` with `sk`, drawing the nonce `k` from `rng`.
@@ -3199,10 +3235,10 @@ mod tests {
         );
     }
 
-    /// Every `ZKSIG_*` domain tag in this module, with the ASCII label its value
+    /// Every `ZKSIG_*` domain tag in this crate, with the ASCII label its value
     /// spells. `sig_domain_tags_are_pinned_and_pairwise_distinct` checks the
-    /// table; a tag added to the module belongs here too.
-    const ALL_SIG_DOMAIN_TAGS: [(&str, u64, &[u8; 8]); 20] = [
+    /// table; a tag added to the crate belongs here too.
+    const ALL_SIG_DOMAIN_TAGS: [(&str, u64, &[u8; 8]); 27] = [
         ("COMMITMENT", SIG_DOMAIN_COMMITMENT, b"ZKSIG_C1"),
         ("COMMITMENT_SALT", SIG_DOMAIN_COMMITMENT_SALT, b"ZKSIG_C2"),
         ("COMMITMENT_STATUS", SIG_DOMAIN_COMMITMENT_STATUS, b"ZKSIG_C3"),
@@ -3223,6 +3259,13 @@ mod tests {
         ("SCHEME_IRI", SIG_DOMAIN_SCHEME_IRI, b"ZKSIG_SI"),
         ("HOLDER_KEY", SIG_DOMAIN_HOLDER_KEY, b"ZKSIG_HK"),
         ("HOLDER_POP", SIG_DOMAIN_HOLDER_POP, b"ZKSIG_HP"),
+        ("RULES", SIG_DOMAIN_RULES, b"ZKSIG_RL"),
+        ("CHALLENGE", SIG_DOMAIN_CHALLENGE, b"ZKSIG_CH"),
+        ("NULLIFIER", crate::nullifier::DOMAIN_NULLIFIER, b"ZKSIG_NF"),
+        ("EPOCH", crate::nullifier::DOMAIN_EPOCH, b"ZKSIG_NE"),
+        ("CREDENTIAL", crate::nullifier::DOMAIN_CREDENTIAL, b"ZKSIG_NC"),
+        ("DELEGATION", crate::delegation::DOMAIN_DELEGATION, b"ZKSIG_DG"),
+        ("VERIFIER", crate::delegation::DOMAIN_VERIFIER, b"ZKSIG_VN"),
     ];
 
     /// Every domain tag is pairwise distinct, and each one's exact value is
@@ -3244,6 +3287,49 @@ mod tests {
                 String::from_utf8_lossy(label)
             );
         }
+    }
+
+    /// The author of rules signs their commitment, and nothing else stands for it.
+    #[test]
+    fn rules_are_signed_under_a_tag_of_their_own() {
+        let author = SecretKey::from_seed(1);
+        let rules = Fr::from(7u64);
+        let signature = signature_from_hex(&author.sign_rules(&rules)).unwrap();
+        let key = author.public_key();
+        assert!(verify(&key, &rules_message(&rules), &signature));
+        assert!(!verify(&key, &rules_message(&Fr::from(8u64)), &signature));
+        assert!(!verify(&key, &commitment_message(&rules), &signature));
+        assert!(!verify(&key, &holder_pop_message(&rules), &signature));
+        assert!(!verify(&key, &rules, &signature));
+    }
+
+    /// Another name, another number, and every way to cut a name into blocks give another
+    /// challenge. The number can't stand for a part of the name.
+    #[test]
+    fn a_challenge_belongs_to_one_verifier_and_one_number() {
+        let long = "https://cars.example/a/rather/long/address/of/a/website";
+        let names = ["", "\0", "a", "\0a", "a\0", &long[..31], &long[..32], long];
+        let mut seen = std::collections::HashSet::new();
+        for name in names {
+            for nonce in [0u64, 1, 97] {
+                assert!(
+                    seen.insert(challenge_for(name, &Fr::from(nonce))),
+                    "{name} {nonce}"
+                );
+            }
+        }
+        // The exact value is what holders and verifiers in other languages compute.
+        let input = [
+            Fr::from(SIG_DOMAIN_CHALLENGE),
+            Fr::from(32u64),
+            Fr::from_be_bytes_mod_order(&long.as_bytes()[..31]),
+            Fr::from(u64::from(long.as_bytes()[31])),
+            Fr::from(5u64),
+        ];
+        assert_eq!(
+            challenge_for(&long[..32], &Fr::from(5u64)),
+            poseidon2::hash(&input)
+        );
     }
 
     /// Known-answer digests for the six signed commitment messages: the

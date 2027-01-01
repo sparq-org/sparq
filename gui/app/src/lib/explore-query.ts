@@ -143,6 +143,7 @@ export function chooseLabels(
   language: string | null = "en",
   predicates: readonly string[] = LABEL_PREDICATES,
 ): ReadonlyMap<string, string> {
+  const preferred = language?.toLowerCase();
   const best = new Map<string, { rank: number; text: string }>();
   for (const row of rows) {
     const iri = iriOf(row, "s");
@@ -151,10 +152,12 @@ export function chooseLabels(
     if (iri === null || predicate === null || label?.type !== "literal") continue;
     const text = label.value.trim();
     if (text === "") continue;
+    const priority = predicates.indexOf(predicate);
+    if (priority < 0) continue;
     const tag = label["xml:lang"]?.toLowerCase();
     const languageRank =
-      language === null || tag === undefined || tag === language || tag.startsWith(`${language}-`) ? 0 : 1;
-    const rank = predicates.indexOf(predicate) * 2 + languageRank;
+      preferred === undefined || tag === undefined || tag === preferred || tag.startsWith(`${preferred}-`) ? 0 : 1;
+    const rank = priority * 2 + languageRank;
     const current = best.get(iri);
     if (!current || rank < current.rank || (language !== null && rank === current.rank && text < current.text)) {
       best.set(iri, { rank, text });

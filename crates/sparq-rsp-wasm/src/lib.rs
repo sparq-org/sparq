@@ -3,8 +3,8 @@
 //!
 //! This is a SEPARATE, lazy-loaded bundle from the lean `sparq-wasm` triplestore bundle.
 //! It exposes `sparq-rsp`'s deterministic windowed continuous SPARQL — sliding/tumbling
-//! time windows with RSTREAM / ISTREAM / DSTREAM output — for in-tab LIVE streaming on the
-//! showcase site's `/surface/streaming-rsp` page.
+//! time windows with RSTREAM / ISTREAM / DSTREAM output — for the streaming demo in
+//! the site's `/capabilities` gallery.
 //!
 //! The crate `sparq-rsp` is "wasm-safe" by construction: it reads no wall clock and runs no
 //! async runtime — **time only advances through application-supplied timestamps**. So the
@@ -97,8 +97,8 @@ fn parse_r2s(r2s: &str) -> Result<R2S, String> {
 }
 
 /// Reconstructs a `[Term; 3]` from three **Turtle**-syntax term strings by reusing
-/// `sparq-engine`'s exhaustively-tested Turtle parser: the three terms are assembled into one
-/// statement, parsed, and decoded back to terms. This bundle therefore owns NO term-parsing
+/// `sparq-engine`'s exhaustively-tested Turtle parser: each argument occupies its own
+/// statement in the same document. This bundle therefore owns NO term-parsing
 /// code of its own — the JS side hands the same lexical syntax the rest of sparq round-trips.
 ///
 /// Turtle (a superset of N-Triples) is chosen over N-Triples deliberately: it accepts the
@@ -108,20 +108,16 @@ fn parse_r2s(r2s: &str) -> Result<R2S, String> {
 /// streams sensor readings. (Turtle `@prefix`/`a` shorthands also work, but the JS side
 /// supplies absolute terms.)
 fn parse_triple(s: &str, p: &str, o: &str) -> Result<[Term; 3], String> {
-    // Assemble exactly one Turtle statement. A blank node / IRI / literal subject & object
-    // and an IRI predicate are all valid here; the parser rejects anything else.
-    let line = format!("{s} {p} {o} .\n");
-    let (dict, triples) = Graph::parse_to_triples(&line, "turtle")
+    // Give each term its own position. A comment cannot hide the next argument.
+    // One document keeps prefix declarations and blank node labels in scope.
+    let data = format!("{s}\n<urn:p> 0 .\n<urn:s> {p}\n0 .\n<urn:s> <urn:p> {o}\n.\n");
+    let (dict, triples) = Graph::parse_to_triples(&data, "turtle")
         .map_err(|e| format!("could not parse triple as Turtle ({s} {p} {o}): {e}"))?;
     match triples.as_slice() {
-        [[sid, pid, oid]] => Ok([dict.term(*sid), dict.term(*pid), dict.term(*oid)]),
-        // parse_to_triples succeeds only on a well-formed document; a single statement
-        // yields exactly one triple. Anything else (multiple statements smuggled in, or a
-        // predicate-object list) is a misuse of the per-element push API.
-        other => Err(format!(
-            "expected exactly one triple per push, got {} (do not pass multiple statements or predicate-object lists)",
-            other.len()
-        )),
+        [[sid, _, _], [_, pid, _], [_, _, oid]] => {
+            Ok([dict.term(*sid), dict.term(*pid), dict.term(*oid)])
+        }
+        _ => Err("expected exactly one Turtle term per argument".into()),
     }
 }
 
@@ -134,7 +130,12 @@ fn window_result_json(out: &mut String, w: &WindowResult) {
     out.push_str("{\"start\":");
     out.push_str(&w.start.to_string());
     out.push_str(",\"end\":");
-    out.push_str(&w.end.to_string());
+    // The start cannot exceed the latest timestamp. Adding the range can.
+    if w.end > 9_007_199_254_740_991 {
+        sparq_core::json::push_string(out, &w.end.to_string());
+    } else {
+        out.push_str(&w.end.to_string());
+    }
     out.push_str(",\"results\":");
     out.push_str(&sparq_engine::json::to_sparql_json_rows(&w.vars, &w.rows));
     out.push('}');
@@ -175,14 +176,14 @@ impl Rsp {
     /// first push). `range` / `step` are the RSP-QL window parameters in the same logical
     /// time unit the pushes use: `step == range` is tumbling, `step < range` sliding.
     /// `max_delay` is the out-of-order tolerance (the watermark lags the newest timestamp by
-    /// this much; 0 = no tolerance). `r2s` is `"rstream"` (full result per window — the
-    /// default), `"istream"` (rows added vs. the previous window) or `"dstream"` (rows
-    /// removed).
+    /// this much, down to zero). `r2s` is required and case-insensitive. Use `"rstream"`
+    /// (`"r"`) for full results, `"istream"` (`"i"`) for additions in current row order,
+    /// or `"dstream"` (`"d"`) for removals in previous row order. Differences count
+    /// duplicate rows. The initial comparison is against an empty result.
     ///
-    /// `range` / `step` / `max_delay` are plain JS `Number`s (sq-734a). They are
-    /// the integer logical-time unit the pushes use; each must be a whole number in
-    /// `[0, 2^53-1]` (negative / fractional / NaN / too-large is a clean error). See
-    /// `u64_arg` for why the boundary is `f64` and not `u64`.
+    /// `range` and `step` must be positive safe JS integers. `max_delay` must be a
+    /// non-negative safe integer. When `step` exceeds `range`, events in the gaps
+    /// advance time but belong to no window.
     ///
     /// Errors if the SPARQL is malformed / not a SELECT, the R2S name is unknown,
     /// `range`/`step` is zero (a zero-width or non-advancing window is meaningless), or a
@@ -215,13 +216,14 @@ impl Rsp {
     /// Turtle-syntax strings: `<iri>`, the numeric shorthand `10` / `10.5`, `"str"`,
     /// `"hi"@en`, `"v"^^<…#decimal>`, `_:b`. Returns the windows this push CLOSED — a JSON
     /// ARRAY of `{"start","end","results"}` objects, oldest first, possibly empty (`[]`).
+    /// An `end` beyond the safe integer range is a decimal string.
     ///
-    /// `ts` is a plain JS `Number` (sq-734a) — a whole logical timestamp in
-    /// `[0, 2^53-1]` (see `u64_arg`); a fractional / negative / too-large `ts` is a clean
-    /// error.
+    /// `ts` must be a non-negative safe JS integer. Window starts are multiples of
+    /// `step`. The end is exclusive. Duplicate triples count once within a window.
     ///
-    /// Errors if a term fails to parse as Turtle, `ts` is out of range, or the engine errors
-    /// evaluating a closed window (the query itself was validated at registration).
+    /// Throws if the Turtle input does not produce exactly one triple, `ts` is out
+    /// of range or window evaluation fails. On evaluation failure the call returns
+    /// no results and the closed windows are discarded.
     pub fn push(&mut self, s: &str, p: &str, o: &str, ts: f64) -> Result<String, JsError> {
         let ts = u64_arg("ts", ts).map_err(|e| JsError::new(&e))?;
         let triple = parse_triple(s, p, o).map_err(|e| JsError::new(&e))?;
@@ -232,8 +234,9 @@ impl Rsp {
         Ok(windows_json(&closed))
     }
 
-    /// End-of-stream: closes every window up to the last timestamp seen (ignoring
-    /// `max_delay`) and returns them as the same JSON array [`push`](Self::push) returns.
+    /// Closes remaining windows whose start is at or before the greatest timestamp
+    /// seen, ignoring `max_delay`. Returns the same JSON array as [`push`](Self::push)
+    /// with the same behaviour on evaluation failure.
     /// Idempotent once drained (a second `flush` with no new pushes closes nothing and
     /// returns `[]`).
     pub fn flush(&mut self) -> Result<String, JsError> {
@@ -244,9 +247,8 @@ impl Rsp {
         Ok(windows_json(&closed))
     }
 
-    /// The number of arrivals dropped as TOO LATE (every covering window had already
-    /// closed) — the observability counter the page surfaces so a late push that lands in no
-    /// window is visible rather than silently swallowed.
+    /// The number of arrivals dropped because every covering window had already
+    /// closed. Events in gaps between windows do not count.
     ///
     /// Returned as a JS `Number` (sq-734a) — symmetric with the `f64` inputs, so
     /// the page reads it without a `BigInt`. The count is bounded by the number of pushes, so
@@ -278,6 +280,22 @@ mod tests {
         assert_eq!(parse_r2s("ISTREAM").unwrap(), R2S::IStream);
         assert_eq!(parse_r2s("d").unwrap(), R2S::DStream);
         assert!(parse_r2s("nope").is_err());
+    }
+
+    #[test]
+    fn turtle_arguments_stay_separate() {
+        assert!(parse_triple(SENSOR, "<urn:p> 1 . #", "2").is_err());
+        assert!(parse_triple(SENSOR, "", "<urn:p> 2").is_err());
+        let [s, _, o] = parse_triple("_:a", READING, r#""a # b"@en"#).unwrap();
+        assert_eq!(s.to_string(), "_:a");
+        let [s, p, same] = parse_triple("@prefix ex: <urn:> . _:a", "ex:p", "_:a").unwrap();
+        assert_eq!(s, same);
+        assert_eq!(p.to_string(), "<urn:p>");
+        assert_eq!(o.to_string(), r#""a # b"@en"#);
+        // The same terms as the helper statements.
+        let [s, p, o] = parse_triple("<urn:s>", "<urn:p>", "0").unwrap();
+        assert_eq!((s.to_string(), p.to_string()), ("<urn:s>".into(), "<urn:p>".into()));
+        assert!(o.to_string().starts_with("\"0\""));
     }
 
     /// A single Turtle statement round-trips to a `[Term; 3]` whose object is the reading

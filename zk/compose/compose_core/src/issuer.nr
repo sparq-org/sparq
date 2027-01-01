@@ -40,7 +40,8 @@
 //! the Grumpkin black box would verify a signature on the wrong curve -- a silent
 //! soundness break. So the twisted-Edwards point arithmetic here is implemented
 //! in explicit `Field` constraints, with the Baby-JubJub parameters (a = 1,
-//! d = D below) embedded as constants. (Cost: see the module footer.)
+//! d = D below) embedded as constants. (Cost: see the module footer, and `curve.nr` for
+//! the same arithmetic with fewer gates.)
 //!
 //! # Scalar reduction -- the soundness-critical binding (cf. noir-optimisation S3.4)
 //! `sig::challenge` reduces the base-field Poseidon2 digest `e_base` (a `Field`,
@@ -63,12 +64,13 @@
 //! reduction always lands below that window, so this never rejects a valid witness.
 
 use crate::hashes::h2;
+use crate::signature::verify;
 use poseidon::poseidon2::Poseidon2;
 
 // --- Baby-JubJub twisted-Edwards parameters (ark-ed-on-bn254 0.5.0) -----------
 // Twisted Edwards: a*x^2 + y^2 = 1 + d*x^2*y^2, with a = 1.
 // COEFF_D = 168696/168700 mod q (ark-ed-on-bn254 curves/mod.rs COEFF_D).
-global BJJ_D: Field =
+pub(crate) global BJJ_D: Field =
     9706598848417545097372247223557719406784115219466060233080913168975159366771;
 // Generator G = (GENERATOR_X, GENERATOR_Y) (ark-ed-on-bn254 curves/mod.rs).
 // `pub` so the holder-PoK member (`holder.nr`) reuses the SAME generator verbatim
@@ -78,13 +80,13 @@ pub global BJJ_GX: Field =
 pub global BJJ_GY: Field =
     19298250018296453272277890825869354524455968081175474282777126169995084727839;
 // Scalar-field order L (ark-ed-on-bn254 fields/fr.rs modulus). ~2^251.
-global BJJ_L: Field =
+pub(crate) global BJJ_L: Field =
     2736030358979909402780800718157159386076813972158567259200215660948447373041;
 // Number of bits to decompose a scalar into for double-and-add. `L < 2^251`, so
 // 251 bits cover every canonical scalar `s, e in [0, L)`.
 global SCALAR_BITS: u32 = 251;
 // Reduction-quotient bound: q_base / L < 8, so `e_base = e + k*L` has `k in 0..7`.
-global REDUCTION_K_BITS: u32 = 3;
+pub(crate) global REDUCTION_K_BITS: u32 = 3;
 // [OPUS-4.8] sq-ru0yx (internal re-audit finding M-1): the LARGEST honest
 // reduction quotient is `k_max = floor((q_base - 1) / L) = 7` (`7*L < q_base <
 // 8*L`). When `e_k == 7` the honest reduced scalar `e = e_base - 7*L` lies in
@@ -94,13 +96,13 @@ global REDUCTION_K_BITS: u32 = 3;
 // witness the wrap alternative `(e', e_k') = (e_base + q_base - 7*L, 7)` -- which
 // also satisfies the field identity, has `e' < L`, yet `e' != e_base mod L`. The
 // no-wrap bound below closes it. `REDUCTION_TOP_BOUND = q_base - 7*L`.
-global REDUCTION_K_MAX: u32 = 7;
-global REDUCTION_TOP_BOUND: Field =
+pub(crate) global REDUCTION_K_MAX: u32 = 7;
+pub(crate) global REDUCTION_TOP_BOUND: Field =
     2736030358979909402780800718157159386010666595306063529296694559936676884330;
 
 // Domain separator for the commitment message challenge -- MUST equal
 // `sig::SIG_DOMAIN_COMMITMENT` ("ZKSIG_C1" = 0x5a4b5349475f4331).
-global SIG_DOMAIN_COMMITMENT: Field = 0x5a4b5349475f4331;
+pub(crate) global SIG_DOMAIN_COMMITMENT: Field = 0x5a4b5349475f4331;
 
 /// An affine twisted-Edwards point. The neutral element is `(0, 1)`.
 pub struct Point {
@@ -134,7 +136,7 @@ fn point_add(p: Point, q: Point) -> Point {
 /// constrains every bit beyond the width to zero). Starts from the neutral
 /// `(0, 1)` and, processing bits MSB-first, doubles then conditionally adds the
 /// base -- the standard left-to-right double-and-add.
-// `pub` so the holder-PoK member reuses this scalar-mul verbatim (design S3.4).
+// `pub` so that tests compare other implementations with this one.
 pub fn scalar_mul(scalar: Field, base: Point) -> Point {
     // to_le_bits constrains the decomposition to be canonical AND bounds the
     // scalar to < 2^SCALAR_BITS (bits beyond the width are forced to zero).
@@ -376,18 +378,14 @@ pub fn hidden_issuer_attestation<let D: u32>(
     index: Field,
     siblings: [Field; D],
 ) {
-    schnorr_verify(pk, r, s, e, e_k, m);
+    verify(pk, r, s, e, e_k, m);
     key_set_membership::<D>(pk, key_set_root, index, siblings);
 }
 
-// Cost note (noir-optimisation): the dominant cost is the ~251-bit double-and-add
-// scalar muls in schnorr_verify. The verification equation needs two (`s*G` and
-// `e*pk`); the sq-l15mi prime-order-subgroup guards add two more (`[L]*pk` and
-// `[L]*r`), so schnorr_verify now does FOUR scalar muls. Each bit does one double +
-// one conditional add = two complete twisted-Edwards adds, each ~3 Field inversions
-// + a handful of mults. ~251 * 4 * 2 ~= ~2000 point adds. The extra pair is the
-// unavoidable price of torsion-key soundness (`is_in_correct_subgroup` on the host
-// is one `[L]*P` per point too); the Merkle membership (one h2 per level) is tiny
-// next to it. Measured `bb gates` for revoke_issuer_d10 is in the crate STATUS /
-// the verifier docs. A follow-up MAY fold `[L]*pk` into `e*pk` via a shared ladder,
-// but only after `bb gates` confirms the saving (noir-optimisation discipline).
+// Cost note (noir-optimisation): the dominant cost of `schnorr_verify` is its four
+// multiplications of a point by a number of 251 bits, each with one doubling and one
+// conditional addition per bit: `s*G`, `e*pk`, and the two prime-order-subgroup guards
+// (sq-l15mi). `signature.nr` states the same with one joint multiplication and a guard of
+// three doublings. `hidden_issuer_attestation` uses that one. `schnorr_verify` stays as it is
+// for the `result_*` programs, whose compiled form is pinned, and as an independent second
+// implementation that the tests of `curve.nr` compare with.

@@ -3,9 +3,8 @@
 //!
 //! This is a SEPARATE, lazy-loaded bundle from the lean `sparq-wasm` triplestore bundle.
 //! It exposes the owned BM25 inverted index + the `text:` magic predicates of
-//! [`sparq_text`] over an RDF document, for in-tab live full-text search on the showcase
-//! site's `/surface/full-text` page (the "quick brown fox" example: keyword →
-//! BM25-ranked literals; `text:matches` / `text:score` SELECT).
+//! [`sparq_text`] over an RDF document. The site's `/capabilities` gallery shows
+//! BM25-ranked literals with `text:matches` and `text:score`.
 //!
 //! It also exposes [`TermCompletion`], which completes IRIs and labels for an editor.
 //!
@@ -19,9 +18,9 @@
 //! accepts (`"turtle"` | `"ntriples"` | `"nquads"` | `"trig"`; named graphs are folded
 //! into the default graph, so the index is over every string literal in the document).
 //!
-//! Like the lean bundle it carries no serde: SELECT bindings are serialised through
+//! Like the lean bundle it carries no serde: SELECT and ASK results are serialised through
 //! sparq-engine's canonical SPARQL-1.1-JSON serialiser
-//! ([`to_sparql_json`](sparq_engine::json::to_sparql_json)), and the index summary via a
+//! ([`sparq_engine::query_json_prepared`]), and the index summary via a
 //! hand-built JSON object (the same approach as `sparq-reason-wasm`).
 //!
 //! ```js
@@ -47,7 +46,7 @@ use std::ops::ControlFlow;
 use sparq_core::dict::{split_lang_dir, TermParts};
 use sparq_core::{json::push_string, Graph};
 use sparq_text::{
-    query_text, CompletionConfig, CompletionIndex, CompletionQuery, CompletionScores, TextIndex,
+    prepare_text, CompletionConfig, CompletionIndex, CompletionQuery, CompletionScores, TextIndex,
 };
 use wasm_bindgen::prelude::*;
 
@@ -66,8 +65,8 @@ impl TextSearch {
     /// `"nquads"` | `"trig"`), builds a positions-enabled BM25 [`TextIndex`] over its
     /// string literals, rewrites the `text:` magic predicates in `sparql` into plain
     /// SPARQL ([`sparq_text::rewrite_query`]), and evaluates it through the standard
-    /// engine — returning a SPARQL 1.1 JSON results document
-    /// (`application/sparql-results+json`).
+    /// engine. SELECT returns SPARQL Results JSON. ASK uses the same bindings format
+    /// with one empty binding for true and none for false. Other query forms throw.
     ///
     /// The `text:` vocabulary ([`sparq_text::vocab`], `http://sparq.dev/text#`):
     /// `?lit text:matches "q"` (AND of tokens, `*`-suffix = prefix),
@@ -83,14 +82,14 @@ impl TextSearch {
         // Positions ON so text:phrase / text:near are answerable too; the BM25 path
         // (text:matches / matchesAny / score) is identical either way.
         let index = TextIndex::build_with_positions(&graph);
-        let result = query_text(&graph, sparql, &index).map_err(|e| JsError::new(&e))?;
-        Ok(sparq_engine::json::to_sparql_json(&result))
+        let prepared = prepare_text(&graph, sparql, &index).map_err(|e| JsError::new(&e))?;
+        sparq_engine::query_json_prepared(&graph, &prepared).map_err(|e| JsError::new(&e))
     }
 
     /// Parses the RDF `data` document and reports the footprint of the BM25 index built
     /// over it as a small JSON object
     /// `{"docs":N,"tokens":M,"heapBytes":B,"hasPositions":true}` — the
-    /// indexed-literal count, the distinct-token count, the index's estimated in-memory
+    /// distinct indexed string literal count, the distinct-token count, the index's estimated
     /// size in bytes, and whether positions are recorded. This is the bundle's
     /// index-build-memory surface (the risk the bead flags): the page can show it before
     /// (or instead of) running a query. Errors if the document fails to parse.
@@ -159,8 +158,11 @@ impl TermCompletion {
     /// The best `limit` entities for the text typed so far, as a JSON array of
     /// `{"iri","kind","label"?,"lang"?,"edits"}` with `kind` one of `"iri"`, `"localName"` and
     /// `"label"`, for what matched. `label` is the matching label, or else the entity's
-    /// best one. Each entity appears once. `languages` and `max_edits` are
-    /// [`CompletionQuery`]'s: preferred label languages, and typos to tolerate (0 to 2).
+    /// best one. Each entity appears once. An empty prefix matches everything. A zero
+    /// limit returns `[]`. Results favour fewer edits, more term occurrences, then
+    /// preferred languages. Nonempty `languages` excludes unmatched tagged labels.
+    /// `max_edits` allows up to one typo per three characters after the last `/`, `#`
+    /// or `:`, capped at two.
     pub fn complete(
         &self,
         prefix: &str,
@@ -217,8 +219,12 @@ impl TermCompletion {
         let index = CompletionIndex::build_with(&graph, CompletionConfig { label_predicates });
         let mut uses = CompletionScores::default();
         let _ = graph.store().scan_batches(&[None; 3], None, |scan| {
-            for id in scan.rows.iter().flatten() {
-                *uses.entry(*id).or_insert(0.0) += 1.0;
+            for row in scan.rows.iter() {
+                for (i, id) in row.iter().enumerate() {
+                    if !row[..i].contains(id) {
+                        *uses.entry(*id).or_insert(0.0) += 1.0;
+                    }
+                }
             }
             ControlFlow::Continue(())
         });
@@ -229,6 +235,7 @@ impl TermCompletion {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sparq_text::query_text;
 
     /// One row per entity, the most used first, with text escaped for JSON.
     #[test]

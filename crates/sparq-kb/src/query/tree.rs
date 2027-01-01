@@ -41,7 +41,7 @@ pub fn repository_root(start: &Path) -> PathBuf {
 pub enum TreeGraph {
     /// There is no such file.
     Absent,
-    /// The Turtle, and the inputs that are no longer what they were. None: it is current.
+    /// The Turtle and the changed input paths. An empty list means the graph is current.
     Built {
         /// The document.
         turtle: String,
@@ -83,7 +83,12 @@ impl TreeGraph {
     }
 }
 
-/// Read the graph at `file` and compare its inputs with the files below `root`.
+/// Read the graph at `file` and compare its listed inputs with the files below `root`.
+/// Returns [`TreeGraph::Absent`] if the file is missing.
+///
+/// # Errors
+///
+/// Returns an error for other read failures or if the header lists no inputs.
 pub fn load(root: &Path, file: &Path) -> Result<TreeGraph, String> {
     let turtle = match std::fs::read_to_string(file) {
         Ok(text) => text,
@@ -154,13 +159,15 @@ pub(super) fn without_superseded(committed: &str, tree: &str) -> Result<String, 
         "http://www.w3.org/2000/01/rdf-schema#comment",
     ];
     let base = "https://sparq.dev/ns/pkg/kb";
-    let described: HashSet<_> = crate::validate::parse_turtle(tree, base)?
-        .into_iter()
-        .map(|t| t.subject)
+    let current = crate::validate::parse_turtle(tree, base)?;
+    let described: HashSet<_> = current
+        .iter()
+        .filter(|t| WORDS.contains(&t.predicate.as_str()))
+        .map(|t| (&t.subject, &t.predicate))
         .collect();
     Ok(crate::validate::parse_turtle(committed, base)?
         .into_iter()
-        .filter(|t| !(WORDS.contains(&t.predicate.as_str()) && described.contains(&t.subject)))
+        .filter(|t| !described.contains(&(&t.subject, &t.predicate)))
         .map(|t| format!("{t} .\n"))
         .collect())
 }

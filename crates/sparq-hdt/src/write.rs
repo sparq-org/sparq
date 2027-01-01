@@ -36,10 +36,9 @@ use std::path::Path;
 /// Front Coding + BitmapTriples in SPO order) — the same layout [`crate::load`]
 /// reads, and the one hdt-cpp / hdt-java emit, so the result is interoperable. The
 /// sections are encoded DIRECTLY from sparq's in-memory dictionary + triples (no
-/// temporary N-Triples file, no text re-parse — see `crate::encode`). If `path`
-/// ends in `.gz` / `.zst` / `.bz2` the archive bytes are wrapped in that container
-/// (matching the reader's magic-byte sniffing); any other extension writes a bare
-/// `.hdt`.
+/// temporary N-Triples file, no text re-parse). The extensions `.gz`, `.bz2`,
+/// `.zst` and `.zstd` select compression regardless of case. Other extensions
+/// write a bare archive.
 ///
 /// HDT carries a SINGLE default graph, so only the default graph's triples are
 /// written; any named graphs on `graph` are ignored (HDT has no place for them).
