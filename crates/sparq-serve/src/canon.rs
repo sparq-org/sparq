@@ -42,12 +42,9 @@
 //! order, or expanding prefixed names) is the named next rung; it needs lexical
 //! awareness this cheap pass deliberately avoids, and §6.3 says measure first.
 
-/// Canonicalizes query text for cache keying: whitespace collapse only.
-///
-/// **Label-safe**: the projection variable names are preserved, so the cached
-/// result document's `head.vars` matches the requesting query exactly. Two queries
-/// that differ only in whitespace/line-breaks produce the same string. This is the
-/// cache's default canonical form.
+/// The default cache key preserves variable names. It trims and collapses runs of
+/// ASCII whitespace and skips text from `#` to the next newline outside strings.
+/// The scanner does not distinguish `#` in an IRI from a comment marker.
 ///
 /// Whitespace *inside* a quoted string literal (`"..."`, `'...'`, `"""..."""`,
 /// `'''...'''`) is preserved verbatim — only whitespace in the query's structural
@@ -58,11 +55,10 @@ pub fn canonicalize(query: &str) -> String {
 
 /// Canonicalizes with whitespace collapse **and** positional variable renaming
 /// (alpha-renaming): `?x`/`$x` become `?v0`, `?v1`, ... in first-occurrence order.
-///
-/// **Higher hit-rate, but label-unsafe** — see the module-level caveat. Use only
-/// when the consumer re-labels the cached bytes to the requesting query's
-/// projection, or when the result format carries no column labels. The cache only
-/// applies this when explicitly configured to.
+/// Shares the comment and IRI handling of [`canonicalize`]. Renaming changes
+/// projection labels. Use it only if the result has no labels or the consumer
+/// restores the requesting query's labels.
+/// The cache uses this only when `CacheConfig::rename_variables` is enabled.
 pub fn canonicalize_renamed(query: &str) -> String {
     rewrite(query, true)
 }

@@ -3,8 +3,8 @@
 //!
 //! This is a SEPARATE, lazy-loaded bundle from the lean `sparq-wasm` triplestore bundle.
 //! It exposes `sparq-rsp`'s deterministic windowed continuous SPARQL — sliding/tumbling
-//! time windows with RSTREAM / ISTREAM / DSTREAM output — for in-tab LIVE streaming on the
-//! showcase site's `/surface/streaming-rsp` page.
+//! time windows with RSTREAM / ISTREAM / DSTREAM output — for the streaming demo in
+//! the site's `/capabilities` gallery.
 //!
 //! The crate `sparq-rsp` is "wasm-safe" by construction: it reads no wall clock and runs no
 //! async runtime — **time only advances through application-supplied timestamps**. So the
@@ -176,14 +176,14 @@ impl Rsp {
     /// first push). `range` / `step` are the RSP-QL window parameters in the same logical
     /// time unit the pushes use: `step == range` is tumbling, `step < range` sliding.
     /// `max_delay` is the out-of-order tolerance (the watermark lags the newest timestamp by
-    /// this much; 0 = no tolerance). `r2s` is `"rstream"` (full result per window — the
-    /// default), `"istream"` (rows added vs. the previous window) or `"dstream"` (rows
-    /// removed).
+    /// this much, down to zero). `r2s` is required and case-insensitive. Use `"rstream"`
+    /// (`"r"`) for full results, `"istream"` (`"i"`) for additions in current row order,
+    /// or `"dstream"` (`"d"`) for removals in previous row order. Differences count
+    /// duplicate rows. The initial comparison is against an empty result.
     ///
-    /// `range` / `step` / `max_delay` are plain JS `Number`s (sq-734a). They are
-    /// the integer logical-time unit the pushes use; each must be a whole number in
-    /// `[0, 2^53-1]` (negative / fractional / NaN / too-large is a clean error). See
-    /// `u64_arg` for why the boundary is `f64` and not `u64`.
+    /// `range` and `step` must be positive safe JS integers. `max_delay` must be a
+    /// non-negative safe integer. When `step` exceeds `range`, events in the gaps
+    /// advance time but belong to no window.
     ///
     /// Errors if the SPARQL is malformed / not a SELECT, the R2S name is unknown,
     /// `range`/`step` is zero (a zero-width or non-advancing window is meaningless), or a
@@ -218,12 +218,12 @@ impl Rsp {
     /// ARRAY of `{"start","end","results"}` objects, oldest first, possibly empty (`[]`).
     /// An `end` beyond the safe integer range is a decimal string.
     ///
-    /// `ts` is a plain JS `Number` (sq-734a) — a whole logical timestamp in
-    /// `[0, 2^53-1]` (see `u64_arg`); a fractional / negative / too-large `ts` is a clean
-    /// error.
+    /// `ts` must be a non-negative safe JS integer. Window starts are multiples of
+    /// `step`. The end is exclusive. Duplicate triples count once within a window.
     ///
-    /// Errors if a term fails to parse as Turtle, `ts` is out of range, or the engine errors
-    /// evaluating a closed window (the query itself was validated at registration).
+    /// Throws if the Turtle input does not produce exactly one triple, `ts` is out
+    /// of range or window evaluation fails. On evaluation failure the call returns
+    /// no results and the closed windows are discarded.
     pub fn push(&mut self, s: &str, p: &str, o: &str, ts: f64) -> Result<String, JsError> {
         let ts = u64_arg("ts", ts).map_err(|e| JsError::new(&e))?;
         let triple = parse_triple(s, p, o).map_err(|e| JsError::new(&e))?;
@@ -234,8 +234,9 @@ impl Rsp {
         Ok(windows_json(&closed))
     }
 
-    /// End-of-stream: closes every window up to the last timestamp seen (ignoring
-    /// `max_delay`) and returns them as the same JSON array [`push`](Self::push) returns.
+    /// Closes remaining windows whose start is at or before the greatest timestamp
+    /// seen, ignoring `max_delay`. Returns the same JSON array as [`push`](Self::push)
+    /// with the same behaviour on evaluation failure.
     /// Idempotent once drained (a second `flush` with no new pushes closes nothing and
     /// returns `[]`).
     pub fn flush(&mut self) -> Result<String, JsError> {
@@ -246,9 +247,8 @@ impl Rsp {
         Ok(windows_json(&closed))
     }
 
-    /// The number of arrivals dropped as TOO LATE (every covering window had already
-    /// closed) — the observability counter the page surfaces so a late push that lands in no
-    /// window is visible rather than silently swallowed.
+    /// The number of arrivals dropped because every covering window had already
+    /// closed. Events in gaps between windows do not count.
     ///
     /// Returned as a JS `Number` (sq-734a) — symmetric with the `f64` inputs, so
     /// the page reads it without a `BigInt`. The count is bounded by the number of pushes, so

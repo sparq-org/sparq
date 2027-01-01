@@ -378,10 +378,7 @@ pub(super) fn eval_scalar(
             }
             #[cfg(feature = "id-filter-fastpath")]
             Op::IdEq(col, other) => equal_idfast(row, col, other),
-            Op::Binary(op) => as_numeric(&values[dst])
-                .zip(as_numeric(&values[dst + 1]))
-                .and_then(|(a, b)| numeric_capacity::binop(a, b, op))
-                .map_or(Value::Error, Value::Num),
+            Op::Binary(op) => binary(&values[dst], &values[dst + 1], op)?,
             Op::Plus => unary_plus(std::mem::replace(&mut values[dst], Value::Unbound)),
             Op::Minus => as_numeric(&values[dst])
                 .and_then(|n| numeric_capacity::unary(n, Num::neg))

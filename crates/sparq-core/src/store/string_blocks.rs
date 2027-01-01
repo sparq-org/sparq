@@ -144,10 +144,14 @@ mod tests {
     use crate::dict::Dict;
 
     fn string_graph<const N: usize>() -> (Graph, [Id; N]) {
+        string_graph_of(BLOCK * 2 + 1)
+    }
+
+    fn string_graph_of<const N: usize>(rows: usize) -> (Graph, [Id; N]) {
         let mut dict = Dict::new();
         let predicates = std::array::from_fn(|i| dict.intern_iri(&format!("urn:p{i}")));
         let mut triples = Vec::new();
-        for i in 0..BLOCK * 2 + 1 {
+        for i in 0..rows {
             let value = match i / BLOCK {
                 0 => "a",
                 1 => "m",
@@ -158,6 +162,19 @@ mod tests {
             triples.extend(predicates.iter().map(|&p| [s, p, o]));
         }
         (Graph::from_parts(dict, triples), predicates)
+    }
+
+    #[test]
+    fn a_range_of_one_whole_block_is_enough() {
+        for (rows, eligible) in [(BLOCK - 1, false), (BLOCK, true)] {
+            let (g, [p]) = string_graph_of(rows);
+            let mut seen = 0;
+            let scanned =
+                g.scan_string_objects(p, &mut seen, |_, _| Ok::<_, ()>(false), |n, _, _| *n += 1);
+            let eligible = eligible && g.store().has_perm(Perm::Pso);
+            assert_eq!(scanned, Ok(eligible));
+            assert_eq!(seen, if eligible { rows } else { 0 });
+        }
     }
 
     #[test]

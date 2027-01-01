@@ -27,9 +27,8 @@
 //! | `language`   | the BCP-47 language tag for a **language-tagged** literal (null otherwise)                 |
 //! | `direction`  | the RDF 1.2 base direction (`"ltr"` / `"rtl"`) for a directional literal (null otherwise)  |
 //!
-//! An **unbound** cell is a `null` struct (the whole row's struct slot is invalid), which
-//! is exactly how a missing binding should read in a dataframe — distinct from a bound
-//! empty-string literal (`kind="literal", value=""`).
+//! An **unbound** cell is a null struct with five null children. A bound term requires
+//! non-null `kind` and `value` fields, even for an empty string.
 //!
 //! ## Honest boundary / caveats
 //!
@@ -58,7 +57,8 @@
 //!   the Arrow IPC streaming format, including preservation of an empty result's schema;
 //!   `ipc_variables_from_bytes` reads that schema without decoding record batches.
 //! * With the opt-in `csv` feature, `to_csv_bytes` / `from_csv_bytes` serialize the same
-//!   projection as CSV, and `csv_variables_from_bytes` reads only the header row. CSV has
+//!   projection as CSV. `csv_variables_from_bytes` checks UTF-8 throughout and parses
+//!   only the header row. CSV has
 //!   no nested types, so each variable's term struct is **flattened** to the five columns
 //!   `var.kind` / `var.value` / `var.datatype` / `var.language` / `var.direction`; and CSV
 //!   has no value-level null, so an unbound cell is five empty fields with boundness
@@ -66,8 +66,8 @@
 //!   (`kind=literal` + explicit `xsd:string`). Every term the struct can express
 //!   round-trips losslessly; the one shape CSV cannot carry is a **zero-variable** result
 //!   (no columns), which `to_csv_bytes` rejects with an error rather than corrupting.
-//!   The RFC-4180 serializer/parser is hand-rolled over `std` (the schema is fixed, so
-//!   the feature adds **zero** dependencies); the reader decodes bound terms through the
+//!   The CSV reader and writer use `std`. The feature enables `arrow` and adds no CSV
+//!   dependency. The reader decodes bound terms through the
 //!   same term decoder as `from_record_batch`, so the two readers cannot drift.
 
 /// Struct field name: the term kind — `"uri"`, `"bnode"`, `"literal"`, or `"triple"`.

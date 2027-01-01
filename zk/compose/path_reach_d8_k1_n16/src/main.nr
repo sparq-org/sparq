@@ -18,12 +18,12 @@ fn main(
     src_enc: pub Field,                // term encoding of the chain source
     dst_enc: pub Field,                // term encoding of the chain destination
     allow_zero: pub bool,              // operator admits the zero-length path (p*/p?)
-    depth_bound: pub u32,              // MUST equal D (constant-constrained)
+    depth_bound: pub Field,            // MUST equal D (constant-constrained)
     attribution: pub [bool; 1],       // per-graph source attribution (chain-relative)
     // -- private --
-    path_len: u32,                     // actual chain length l <= D (hidden)
+    path_len: Field,                   // actual chain length l <= D (hidden)
     nodes: [Field; 8],                // chain nodes after each step
-    counts: [u32; 1],                 // triples per graph (<= N)
+    counts: [Field; 1],               // triples per graph (<= N)
     enc: [[[Field; 3]; 16]; 1],       // per-slot term encodings
 ) {
     // challenge is bound by the proof's public inputs; no relation constraint.

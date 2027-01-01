@@ -69,7 +69,7 @@ pub enum WindowSpec {
     /// `RANGE range STEP step` — sliding (or, when `step == range`, tumbling)
     /// time window. `max_delay` is the out-of-order tolerance: the watermark
     /// lags the maximum seen timestamp by this much, holding windows open for
-    /// late arrivals (0 = closed at the first sight of a newer-window triple).
+    /// late arrivals. With zero delay, reaching the exclusive end closes the window.
     /// `t0` is the RSP-QL window origin: window `k` covers
     /// `[t0 + k·step, t0 + k·step + range)`.
     Time { range: u64, step: u64, max_delay: u64, t0: u64 },
@@ -121,8 +121,7 @@ impl WindowSpec {
     /// Sets the out-of-order tolerance of a time window.
     ///
     /// # Panics
-    /// On a count window (count windows are arrival-ordered; lateness does
-    /// not apply).
+    /// On a count or session window.
     pub fn with_max_delay(self, max_delay: u64) -> Self {
         match self {
             WindowSpec::Time { range, step, t0, .. } => {
@@ -140,7 +139,7 @@ impl WindowSpec {
     /// window (and are not counted late) but still advance the watermark.
     ///
     /// # Panics
-    /// On a count window (count windows have no time axis).
+    /// On a count or session window.
     pub fn with_t0(self, t0: u64) -> Self {
         match self {
             WindowSpec::Time { range, step, max_delay, .. } => {
@@ -156,7 +155,7 @@ impl WindowSpec {
     /// arrivals instead of every arrival).
     ///
     /// # Panics
-    /// On a time window, or if `slide == 0`.
+    /// On a time or session window, or if `slide == 0`.
     pub fn with_slide(self, slide: usize) -> Self {
         assert!(slide > 0, "window SLIDE must be > 0");
         match self {
@@ -409,9 +408,8 @@ impl<T: Clone> WindowedStream<T> {
     /// Advances event time to `ts` WITHOUT inserting a triple — a
     /// watermark heartbeat. Closes every time/session window the new watermark
     /// has reached, exactly as a gap arrival at `ts` would, but buffers nothing.
-    /// Time windows empty-report skipped intervals; session windows have no
-    /// empty intervals to report. A no-op for count windows (no watermark) and
-    /// when `ts` does not advance `max_ts`.
+    /// After the first heartbeat or push, time windows report empty intervals too.
+    /// Session windows report only nonempty sessions. Count windows ignore heartbeats.
     ///
     /// Used by [`ContinuousMultiQuery`](crate::ContinuousMultiQuery) to drive
     /// every window off a SHARED event-time clock: a triple on one stream
@@ -475,11 +473,11 @@ impl<T: Clone> WindowedStream<T> {
         }
     }
 
-    /// End-of-stream: closes every time window up to and including the last
-    /// one covering `max_ts` regardless of `max_delay`, or the final open
-    /// session, and returns ALL pending windows (the flushed ones plus any not
-    /// yet taken). No-op for count windows beyond draining. After a flush,
-    /// further pushes at or below the flushed horizon count as late.
+    /// Closes pending time windows starting at or before the largest timestamp seen,
+    /// regardless of `max_delay`, or closes open sessions. Drains all pending results.
+    /// Count windows only drain. Later time events count as late only if all covering
+    /// windows have closed. Gaps and times before `t0` still do not count. Flushing
+    /// sessions after accepting an event marks timestamps through `max_ts` as late.
     pub fn flush(&mut self) -> Vec<Window<T>> {
         #[cfg(feature = "session_windows")]
         if let WindowSpec::Session { gap } = self.spec {

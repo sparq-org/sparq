@@ -385,6 +385,12 @@ answering them IS the audit (`sq-qhy4`).**
 3. **Issuer Schnorr-over-Baby-JubJub scheme.** Audit the signature scheme (nonce derivation,
    challenge reduction, on-curve / `<L` / identity guards) both host-side (`sig.rs`) and
    in-circuit (`issuer.nr`, `holder.nr`). Is the in-circuit Schnorr verify sound and complete?
+   It exists twice. The `result_*` programs use `issuer.nr::schnorr_verify`; every other member
+   uses `signature.nr` with the arithmetic of `curve.nr`, which costs about a sixth. Three
+   arguments there need a second pair of eyes: that the checked products leave one answer for
+   each sum of points on the curve, that a point which is eight times a point of the curve has
+   a prime order or none, and that `R` needs no check of its own because it equals
+   `s·G − e·pk`.
 4. **Fiat–Shamir / nonce discipline.** The `challenge` is a verifier-supplied public tag,
    unconstrained in-circuit by design, byte-bound by the host reconstruction. Confirm this design
    is sound: is there any path where the nonce is NOT byte-bound into `bb`'s public inputs (the

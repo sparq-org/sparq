@@ -116,7 +116,7 @@ fn kway_merge_to<S: FnMut([Id; 3]) -> io::Result<()>>(runs: &[PathBuf], mut sink
     // `Advice::Sequential` alone does NOT shrink residency on macOS, measured: the
     // sibling-merge phase peaked at 5.7 GiB on a 100M-triple build without this.
     #[cfg(unix)]
-    const DROP_STRIDE: usize = 32 << 20;
+    const DROP_STRIDE: usize = if cfg!(test) { 1 << 20 } else { 32 << 20 };
     #[cfg(unix)]
     let mut dropped = vec![0usize; runs.len()];
 
@@ -298,6 +298,44 @@ mod tests {
             .collect()
     }
 
+    /// The bytes that this process holds in memory of its mappings of `path`.
+    #[cfg(target_os = "linux")]
+    fn resident(path: &Path) -> usize {
+        let maps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let mut lines = maps.lines();
+        let mut kilobytes = 0;
+        while let Some(line) = lines.next() {
+            if line.ends_with(path.to_str().unwrap()) {
+                let rss = lines.find_map(|line| line.strip_prefix("Rss:")).unwrap();
+                kilobytes += rss.trim().strip_suffix(" kB").unwrap().parse::<usize>().unwrap();
+            }
+        }
+        kilobytes << 10
+    }
+
+    /// The run is much longer than what the kernel maps at once around one read (2 MiB).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_merge_lets_go_of_what_it_has_read() {
+        const ROWS: u32 = 1_400_000;
+        let tmp = Scratch::new("drop_behind");
+        let (mut buf, mut runs) = ((0..ROWS).map(|i| [i, 0, 0]).collect(), Vec::new());
+        spill_run(&mut buf, &mut runs, tmp.path()).unwrap();
+        let (mut next, mut most) = (0, 0);
+        kway_merge_to(&runs, |row| {
+            assert_eq!(row, [next, 0, 0]);
+            next += 1;
+            if next % 50_000 == 0 {
+                most = resident(&runs[0]).max(most);
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(next, ROWS);
+        let size = ROWS as usize * TRIPLE_BYTES;
+        assert!((1..size / 2).contains(&most), "{most} of {size} bytes");
+    }
+
     #[test]
     fn spill_run_on_empty_buffer_is_a_noop() {
         let tmp = Scratch::new("spill_empty");
@@ -362,6 +400,22 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with("run"))
             .collect();
         assert!(leftover_runs.is_empty(), "run files were not removed");
+    }
+
+    #[test]
+    fn an_external_sort_writes_a_run_for_every_full_chunk() {
+        let tmp = Scratch::new("ext_chunks");
+        let out = tmp.path().join("perm.bin");
+        let runs = || std::fs::read_dir(tmp.path()).unwrap().count();
+        for sort in [external_sort, external_sort_compressed] {
+            let rows = (0..10u32).map(|i| {
+                assert_eq!(runs(), i as usize / 4, "before row {i}");
+                [i, 0, 0]
+            });
+            sort(rows, [0, 1, 2], &out, tmp.path(), 4).unwrap();
+            std::fs::remove_file(&out).unwrap();
+            assert_eq!(runs(), 0);
+        }
     }
 
     #[test]

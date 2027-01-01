@@ -56,6 +56,15 @@ impl ToolSpec {
             "inputSchema": (self.input_schema)(),
         })
     }
+
+    /// The entry of this tool in the answer to `tools/list`. `reads_only` promises that no call
+    /// changes data. A client takes a tool without that hint for one that may destroy data, and
+    /// asks its user before each call.
+    pub(crate) fn listing(&self, reads_only: bool) -> Value {
+        let mut entry = self.to_json();
+        entry["annotations"] = json!({ "readOnlyHint": reads_only });
+        entry
+    }
 }
 
 /// The arguments of a `tools/call`, checked against the schema that the tool of that name in
@@ -736,6 +745,11 @@ pub(crate) const WRITE: &[&ToolSpec] = &[
     #[cfg(feature = "shacl")]
     &APPLY_FORM_EDIT,
 ];
+
+/// Whether the tool called `name` can change the graph of a server that allows updates.
+pub(crate) fn can_write(name: &str) -> bool {
+    name == "template_invoke" || WRITE.iter().any(|tool| tool.name == name)
+}
 
 /// The read-only tool set, always advertised in the default build. `ask` / `nl_query`
 /// (feature `nlq`) are appended by [`advertised`] only when a model backend is configured.
