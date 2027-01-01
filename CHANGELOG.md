@@ -9,11 +9,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **HTTP and HTTPS `LOAD`** in updates is available with the opt-in `load-http` feature of
+  `sparq-engine` and `sparq-server`. The server (`--load-allow`) and Rust's strict policy
+  (`LoadHttp::new(true, hosts)`) allow only listed hosts. In Rust, `LoadHttp::new(false, hosts)`
+  also allows other hosts with public addresses. Both modes use the address checks of
+  `SERVICE` and limit download size and time (#8083).
+
 - **sparq-server, sparq-cli:** the feature `terse-vectors` resolves `V("phrase")` in a terse
   query to the entity with that label. If no label matches, it takes the entity nearest to a
   vector that the client sends, from the store in `--terse-vectors` (#3231).
 
+- **sparq-engine, sparq-cli, sparq-server, sparq-py:** dates, times and durations as the SPARQL
+  community group proposes them in SEP-0002. `+`, `-`, `*` and `/` work with them, by the rules
+  of XPath: `?end - ?start` is an `xsd:dayTimeDuration`. `YEAR`, `MONTH`, `DAY`, `TIMEZONE` and
+  `TZ` take an `xsd:date`, and `HOURS`, `MINUTES`, `SECONDS`, `TIMEZONE` and `TZ` an `xsd:time`.
+  New are `ADJUST`, which changes the time zone, and casts to `xsd:time`, `xsd:duration`,
+  `xsd:dayTimeDuration` and `xsd:yearMonthDuration`. In the library this is the opt-in feature
+  `sep-0002`. Before, all of this was an error.
+
+- **sparq-cli:** `ask` (opt-in feature `ask`) answers a question in plain language over a data
+  file or an index directory. A model behind the endpoint in `SPARQ_NLQ_ENDPOINT_URL` writes
+  the SPARQL query, and the answer is printed with it (#2488).
+- **sparq-nlq:** `Nlq::translate` returns the checked query without running it. The error for
+  an endpoint whose reply is not JSON has the HTTP status.
+
+- **sparq-lws-crypt:** `StreamSealer` and `StreamOpener` seal and open bytes of any length in
+  constant memory, for objects that are too large for one envelope (format `s1`).
+
+### Changed
+
+- **sparq-introspect:** `facets`, and with it `POST /facets` and the MCP tool, counts a whole
+  graph from the POS index, and builds the text only of values that can be among the most
+  frequent. The benchmark now compares it with the same counts in SPARQL (#2708).
+
 ### Fixed
+
+- **sparq-engine:** `=` and `<` compare `xsd:hexBinary` and `xsd:base64Binary` values by their bytes. They compared the
+  text, so `"FF"^^xsd:hexBinary` was not equal to `"ff"^^xsd:hexBinary`.
 
 - **sparq-server:** requests that the SPARQL Protocol and the Graph Store HTTP Protocol describe
   and the server got wrong. The W3C's protocol tests now run against it. (#2874)
@@ -30,13 +62,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - XML results keep carriage returns, and a `405` says what is wrong.
   - Over HTTP/2 and HTTP/3, the name of a graph under `/graphs/` keeps the host of the request.
 
-- HDT files (`sparq-hdt`): `header()` failed for the whole header as soon as one text in it
-  contained a quotation mark, a backslash or a line break; it now reads them. `save` wrote
-  the classes of the dataset and the formats of its parts as text, so that a search for
-  `void:Dataset` in the header found nothing; they are IRIs now, as hdt-cpp writes them.
-  `save` also emptied an existing file before it refused a graph that HDT can't hold; the
-  file now stays as it was.
-
 - **sparq-server:** the data file of the command line keeps its named graphs (N-Quads, TriG,
   JSON-LD). They were merged into the default graph, so `GRAPH` found nothing. A query that
   relied on the merged graph now needs `GRAPH ?g { … }`.
@@ -46,16 +71,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so. A start, a restore and a record that could not be written now leave an entry with
   `"op": "REBASE"`, and every commit after it is recorded.
 
+- HDT files (`sparq-hdt`): `header()` failed for the whole header as soon as one text in it
+  contained a quotation mark, a backslash or a line break; it now reads them. `save` wrote
+  the classes of the dataset and the formats of its parts as text, so that a search for
+  `void:Dataset` in the header found nothing; they are IRIs now, as hdt-cpp writes them.
+  `save` also emptied an existing file before it refused a graph that HDT can't hold; the
+  file now stays as it was.
+
+- **sparq-mcp:** `tools/list` says which tools only read (`readOnlyHint`). Without this hint,
+  clients take every tool for one that may delete data, and ask before each call. (#2874)
+
 - **sparq-prov:** with a clock, `prov_from_proof` puts `prov:generatedAtTime` on each fact that a
   rule generated. Before, it stood on the rule's activity, which made that activity a
   `prov:Entity` as well, and PROV allows nothing to be both.
+- **Datalog rules** (`sparq-reason`, feature `datalog`): a string or an IRI in a rule now
+  decodes its escapes as Turtle does, so `"a\nb"` or `"say \"hi\""` matches the data. A lone
+  `-` or `+`, a relative IRI, and an `AGGREGATE` output that is also an `ON` variable are now
+  errors. Before, such a rule loaded and matched nothing, or joined on the computed value.
+
 - **sparq-terse:** a `V("phrase")` that is the label of two entities, or a part of two labels,
   is an error that names both. It used to take one of them.
+
+- **sparq-server:** an event stream (`GET /subscriptions/sse`) reports an update that commits
+  while the stream opens. It stayed unknown to the client until the next update.
+- **sparq-server:** the server does not start with a `--service-allow` or `--cors-allow-origin` entry
+  whose port is not a number, such as `[::1]:80x`. It ignored such a port, or the whole entry.
+
+- **sparq-wasm, @sparq-org/sparq:** when a document uses a prefix that it does not declare,
+  the error of `Store.parseShaclCompact` gives the line and column of that name, not of
+  what follows it.
+
+- **sparq-engine:** `xsd:string` writes a double or float of a million or more, or below
+  0.000001, as XPath defines it (`1.0E7`, before `10000000`), and `xsd:dateTime` of an
+  `xsd:date` gives its midnight instead of an error.
+
+- **sparq-crdt:** on Unix, opening a journal by bare file name now syncs the current
+  directory. When comparing replicas, `missing_intervals` now scans only the dots of
+  each replica in turn instead of scanning every dot for every replica.
 
 - **sparq-fedplan:** two `StreamJoin`s that run at the same time no longer use the same
   temporary files, so none reads or deletes rows of the other. Values with line breaks or
   control characters come back from such a file as they were, and never make two different
   join keys equal.
+
+- **sparq-lws-core:** with encryption at rest or `SOLID_SERVER_RECONCILE_INTERVAL_SECS` set, a write
+  that puts a document into its folder over an older one deletes the bytes of the older one. They
+  stayed on disk until the search for orphans found them.
+
+- **sparq-lws-core (LWS):** after a change that could not be put back at once, a container listing no longer stays without
+  `Last-Modified` until the next change to the container.
 
 ## [0.2.1] - 2026-12-31
 
@@ -73,6 +137,9 @@ is not on npm or PyPI. 0.2.1 is the first complete release with the changes list
   works when the index directory is a mount point. In Rust, `Graph::compact_named_slot`
   (sparq-core) and `EmbeddedSparqClient::compact_graph` (sparq-lws-core) fold the log of one
   named graph and leave the other graphs alone. (#7189)
+- **sparq-core:** `Graph::compact` and `Graph::vacuum` open the named graphs of a store on
+  several threads. A store opens each graph on first use, so a whole compaction has to open
+  all that were not used yet.
 
 - **sparq-jsonld:** documents that name the same context by URL share the parsed and processed
   context, as long as the loader returns the same text. The loader is still asked for each
@@ -247,6 +314,10 @@ Only container images were published. Use 0.2.1.
   target, assignee or constraint stated for the whole policy, and an inherited policy that is
   not in the document. State these on each rule.
 
+- **sparq-core** keeps less in memory for each term. The cached values of numbers and dates
+  now take one bit and a running count for a term without such a value, where at most a
+  quarter of the terms have one. Until now every term had room for a number (#3189).
+
 - **Workspace Rust callers** now use `p256` 0.14. The JOSE, SAML and SSI helpers
   in `sparq-lws-authn` and its suites use `p256::PublicKey`. The ECDSA helpers in
   `sparq-vc` and `sparq-zk-answers` use `p256::ecdsa::VerifyingKey` and
@@ -254,6 +325,8 @@ Only container images were published. Use 0.2.1.
   keys, signatures and proofs keep their byte formats.
   `sparq_lws_authn::jose::sign_es256` takes a `p256::ecdsa::SigningKey` and
   produces the same deterministic signature as `EcKey::sign`.
+- **sparq-core** takes much less memory for a named graph that a store has on disk and that
+  nobody has read yet. A Solid server has such a graph for every resource after a start.
 - **sparq-reason** now shares one id-level rules kernel across the opt-in
   `compiled-rules`, `datalog` and `rif-core` features. RIF-Core evaluates ordinary
   rules directly and reuses N3's fast path for transitive rules. Newly derived
@@ -454,6 +527,10 @@ Only container images were published. Use 0.2.1.
   variable, binding or literal with an unreadable attribute, which used to be ignored. A
   self-closing `<result/>` counts as a solution.
 
+- **sparq-lws-core (LWS):** a `Link` header with an `anchor` for another resource gives the resource
+  being written no type and no link, and doesn't make it a container. Types stated in Turtle are read
+  however the client writes `text/turtle`, except types in the LWS namespace, which only the server
+  gives. An `&` in a `Slug` no longer cuts the name off.
 - **sparq-lws-core:** on the Solid surface, `DELETE` removes the access rules of a document or
   container together with it, so they no longer apply to a resource created later at the same
   name. With trash enabled they are kept, inactive, and come back with a restore. Rules left by
@@ -513,6 +590,9 @@ Only container images were published. Use 0.2.1.
 - **sparq-lws-core:** with the embedded index, the server looks up the record and the access rules of
   a resource directly instead of through SPARQL queries. Reads, writes and pod queries take less time.
 
+- **sparq-lws-core:** in LWS mode, a request for the last bytes of an empty file
+  (`Range: bytes=-500`) gets the empty file instead of `416`.
+
 - **sparq-solid:** a very long list of triple patterns in a pod query is answered instead of
   overflowing the stack.
 
@@ -528,11 +608,18 @@ Only container images were published. Use 0.2.1.
   pod did not start again. Snapshots that an earlier version wrote are restored too.
 - **Desktop app:** the preview of the Policy tool refuses `SERVICE`, so a pasted query cannot send data to another server.
 
+- **sparq-reason:** OWL 2 RL in WebAssembly no longer stops with "unreachable" for an ontology with
+  a list, such as `owl:intersectionOf`, or another rule that needs more than one round. A leftover
+  time measurement asked for a clock that WebAssembly does not have.
 - **sparq-policy:** a request that says nothing about party collections leaves membership in a collection the policy declares
   undecided: a prohibition on that collection applies, and a permission for it does not. `Request::with_party_memberships` with
   no pairs says that the requester is in none. A node of class `odrl:Duty` linked as a rule is refused.
 
 - **sparq-engine:** `MIN` and `MAX` over very long values stop at the query's deadline.
+
+- **sparq-engine:** durations, `xsd:time` and the Gregorian datatypes such as `xsd:gYear` compare by value in filters, joins,
+  `ORDER BY`, `MIN` and `MAX`. They compared by their text, so `"PT60M"^^xsd:duration` was not equal to `"PT1H"^^xsd:duration`
+  and came after it. Two values without an order, such as `P1M` and `P30D`, are now an error in `<`.
 
 - **sparq-lws-core (`odrl-authz`):** an attached policy that prohibits reading a document also closes its old versions and its
   trashed copy.

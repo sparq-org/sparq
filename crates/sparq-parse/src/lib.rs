@@ -90,8 +90,8 @@ impl PreparedDict {
 }
 
 /// Trains a zstd dictionary from sample messages (wraps `zstd::dict::from_samples`).
-/// `max_size` is the dictionary size cap in bytes (the addendum's vocabulary
-/// dictionaries are small: 16–112 KiB).
+/// `max_size` is the dictionary size cap in bytes. Returns an error if zstd cannot
+/// train a dictionary from the samples within that cap.
 pub fn train_dictionary<S: AsRef<[u8]>>(samples: &[S], max_size: usize) -> io::Result<Vec<u8>> {
     zstd::dict::from_samples(samples, max_size)
 }
@@ -121,7 +121,11 @@ impl Codec {
     }
 }
 
-/// Compresses one chunk into one self-contained gzip member / zstd frame.
+/// Compresses one chunk into one gzip member or zstd frame. Decoding a
+/// [`Codec::ZstdDict`] frame requires the matching dictionary.
+///
+/// # Panics
+/// A gzip level outside 0–9 can panic depending on the backend.
 pub fn compress_member(codec: &Codec, chunk: &[u8]) -> io::Result<Vec<u8>> {
     match codec {
         Codec::Gzip { level } => {
@@ -141,7 +145,9 @@ pub fn compress_member(codec: &Codec, chunk: &[u8]) -> io::Result<Vec<u8>> {
 }
 
 /// Serial (compress on `push`, caller's thread) or parallel (compress on the
-/// rayon pool, members still emitted in push order).
+/// rayon pool, members still emitted in push order). Both streaming sinks
+/// compress on the caller's thread when pushed from a rayon worker or when
+/// the pool has only one thread.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
     Serial,
@@ -165,11 +171,12 @@ fn parallel_would_starve() -> bool {
 
 /// Feed serialized chunks in, drain compressed members/frames out **in order**.
 ///
-/// Each `push` becomes exactly one gzip member / zstd frame; the concatenation
+/// With no pushes the sink emits no bytes. Each push, even of an empty chunk,
+/// produces one gzip member or zstd frame. The concatenation
 /// of the drained members (in emission order) is a valid gzip/zstd stream whose
 /// decompression is byte-identical to the concatenation of the pushed chunks.
 ///
-/// In [`Mode::Parallel`] the chunks compress concurrently on the rayon pool;
+/// In [`Mode::Parallel`] chunks can compress concurrently on the rayon pool.
 /// [`try_drain`](CompressedSink::try_drain) hands back the contiguous prefix
 /// that is ready (so the caller can put early members on the wire while later
 /// ones are still compressing) and [`finish`](CompressedSink::finish) waits for
@@ -231,8 +238,8 @@ impl CompressedSink {
     }
 
     /// Non-blocking: removes and returns the contiguous run of finished members
-    /// starting at the emission cursor. An `Err` is a compression failure of the
-    /// member at the cursor (the stream is unusable past that point).
+    /// starting at the emission cursor. On error the cursor passes the failed member
+    /// and earlier members from this call are lost. Discard the stream.
     pub fn try_drain(&mut self) -> io::Result<Vec<Vec<u8>>> {
         let mut ready = self.shared.ready.lock().unwrap();
         let mut out = Vec::new();
@@ -243,7 +250,8 @@ impl CompressedSink {
         Ok(out)
     }
 
-    /// Waits for every outstanding member and returns the remainder, in order.
+    /// Returns remaining members in order, waiting as needed. Stops at the first
+    /// compression error and returns no partial output.
     pub fn finish(mut self) -> io::Result<Vec<Vec<u8>>> {
         let total = self.next_in;
         let mut out = Vec::with_capacity(total - self.next_out);
@@ -344,24 +352,18 @@ fn deflate_segment(level: u32, chunk: &[u8], finish: bool) -> io::Result<Vec<u8>
 
 const GZIP_HEADER: [u8; 10] = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff]; // deflate, no flags, no mtime, OS=unknown
 
-/// Parallel gzip that every gzip consumer decodes — including the ones that
-/// stop at the first member.
+/// Single-member gzip for consumers that stop at the first member.
 ///
-/// Measured reality (see the D4 research note): Chromium, Firefox, WebKit and
-/// curl all silently TRUNCATE a multi-member `Content-Encoding: gzip` body to
-/// its first member, so [`Codec::Gzip`] member-per-chunk streams are wrong for
-/// browser-facing responses. This sink instead emits ONE gzip member (pigz's
-/// technique): each pushed chunk becomes an independent raw-deflate segment
-/// ended by a full flush (byte-aligned, dictionary reset, not the final block),
-/// compressed in parallel; the drained pieces are the gzip header, then the
-/// segments in order, then a final empty `Finish` segment + the trailer with
-/// the combined CRC32 (`flate2::Crc::combine`) and total length.
+/// In `research/custom-parsers-D4-compressed-serialization.md`, the tested browsers
+/// and curl returned only the first member of a multi-member gzip HTTP response.
+/// This sink compresses each chunk as a raw deflate segment ending in a full flush.
+/// The first piece starts with the gzip header. Segments follow in push order.
+/// The last piece closes the deflate stream and carries the combined CRC32 and length.
 ///
 /// Same contract as [`CompressedSink`]: push chunks, drain wire pieces in
 /// order, concatenation decodes (with plain single-member decoders) to the
-/// concatenation of the chunks. The per-chunk dictionary reset costs the same
-/// ratio loss as multi-member framing (measured negligible at the engine's
-/// chunk sizes).
+/// concatenation of the chunks. Use gzip levels 0–9. Other levels can panic
+/// depending on the backend.
 pub struct SingleMemberGzipSink {
     level: u32,
     mode: Mode,
@@ -463,7 +465,8 @@ impl SingleMemberGzipSink {
     }
 
     /// Non-blocking: the contiguous run of finished wire pieces (the first one
-    /// carries the gzip header).
+    /// carries the gzip header). An error consumes the failed segment and discards
+    /// any earlier pieces from this call. Discard the stream.
     pub fn try_drain(&mut self) -> io::Result<Vec<Vec<u8>>> {
         let shared = Arc::clone(&self.shared);
         let mut ready = shared.ready.lock().unwrap();
@@ -476,6 +479,8 @@ impl SingleMemberGzipSink {
 
     /// Waits for the outstanding segments, then emits the final piece: an empty
     /// `Finish` segment closing the deflate stream + the 8-byte gzip trailer.
+    /// With no pushes, that piece also carries the header and encodes an empty stream.
+    /// A compression error stops the call without returning partial output.
     pub fn finish(mut self) -> io::Result<Vec<Vec<u8>>> {
         let total = self.next_in;
         let shared = Arc::clone(&self.shared);
@@ -526,12 +531,12 @@ pub fn gzip_single_member<S: AsRef<[u8]>>(
     sink.finish()
 }
 
-/// Decodes a concatenation of gzip members as one stream (what `gzip -d`,
-/// Python `gzip` and Node `zlib.gunzip` do). Note: flate2's plain `GzDecoder` —
-/// like browsers, curl and `DecompressionStream('gzip')` — stops after the
-/// FIRST member; multi-member streams need `MultiGzDecoder` (see the D4
-/// research note's consumer matrix; for browser-facing gzip use
-/// [`SingleMemberGzipSink`] instead).
+/// Decodes concatenated gzip members with `MultiGzDecoder`. Empty input returns
+/// an empty vector. Invalid or truncated members return an error.
+/// The plain `GzDecoder` stops at the first member. The browser tests in
+/// `research/custom-parsers-D4-compressed-serialization.md` found that
+/// `DecompressionStream('gzip')` rejected the second member. For browser responses
+/// use [`SingleMemberGzipSink`].
 pub fn decode_gzip_concat(data: &[u8]) -> io::Result<Vec<u8>> {
     // The zero-chunk encoder emits no gzip member.
     if data.is_empty() {
@@ -544,6 +549,7 @@ pub fn decode_gzip_concat(data: &[u8]) -> io::Result<Vec<u8>> {
 
 /// Decodes a concatenation of zstd frames as one stream (the zstd stream decoder
 /// continues across frame boundaries by default, like the `zstd` CLI).
+/// Empty input, invalid data and incomplete frames return an error.
 pub fn decode_zstd_concat(data: &[u8]) -> io::Result<Vec<u8>> {
     zstd::stream::decode_all(data)
 }

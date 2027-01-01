@@ -47,17 +47,17 @@ export const MAX_COMPLETIONS = 20;
 const MAX_DETAIL = 200;
 
 // A variable name has no hyphen: `?a-1` is a subtraction.
-const VARNAME = "[\\p{L}\\p{N}_\\u00B7\\u0300-\\u036F\\u203F-\\u2040]";
+const VARNAME = "[\\p{L}\\p{N}_\\u00B7\\u0300-\\u036F\\u203F-\\u2040\\u{10000}-\\u{EFFFF}]";
 const NAME = `(?:${VARNAME}|-)`;
-const IRI_BEFORE = /<([^\s<>"{}|\\^`]*)$/;
+const LOCAL = String.raw`(?:${NAME}|[:%]|\\[_~.\-!$&'()*+,;=/?#@%])`;
+const IRI_BEFORE = /<([^\x00-\x20<>"{}|\\^`]*)$/;
 const VARIABLE_BEFORE = new RegExp(`(?<![\\p{L}\\p{N}_)>?$])[?$](${VARNAME}*)$`, "u");
-const PREFIXED_BEFORE = new RegExp(`(?<![\\p{L}\\p{N}_:?$@-])((?:${NAME}|\\.)*:(?:${NAME}|[.:%])*)$`, "u");
+const PREFIXED_BEFORE = new RegExp(`(?<![\\p{L}\\p{N}_:?$@-])((?:${NAME}|\\.)*:(?:${LOCAL}|\\.)*)$`, "u");
 const WORD_BEFORE = new RegExp(`(?<![\\p{L}\\p{N}_:?$@%-])((?:\\p{L}${NAME}*)?)$`, "u");
 const DECLARATION_BEFORE = /(?:^|\s)PREFIX\s+$/i;
 const VARIABLE_AFTER = new RegExp(`^${VARNAME}+`, "u");
-const NAME_AFTER = new RegExp(`^${NAME}+`, "u");
-const PREFIXED_AFTER = new RegExp(`^(?:${NAME}|[:%]|\\.(?=${NAME}))+`, "u");
-const IRI_AFTER = /^[^\s<>"{}|\\^`]*>?/;
+const PREFIXED_AFTER = new RegExp(`^(?:${LOCAL}|\\.+(?=${LOCAL}))+`, "u");
+const IRI_AFTER = /^[^\x00-\x20<>"{}|\\^`]*>?/;
 // A PN_LOCAL that needs no escaping. Narrower than the grammar, which is always safe.
 const PLAIN_LOCAL =
   /^(?:[A-Za-z0-9_\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u02FF\u0370-\u037D\u037F-\u1FFF\u3001-\uD7FF]|%[0-9A-Fa-f]{2})(?:[A-Za-z0-9_\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u02FF\u0370-\u037D\u037F-\u1FFF\u3001-\uD7FF-]|%[0-9A-Fa-f]{2})*$/;
@@ -92,7 +92,10 @@ export function completionContext(text: string, caret: number): CompletionContex
   match = VARIABLE_BEFORE.exec(before);
   if (match) return context("variable", match, VARIABLE_AFTER);
   match = PREFIXED_BEFORE.exec(before);
-  if (match) return match[1].startsWith("_:") ? null : context("prefixed", match, PREFIXED_AFTER);
+  // An unescaped final dot ends the statement, unless the name continues after the caret.
+  if (match && (!/(?<!\\)\.$/.test(match[1]) || PREFIXED_AFTER.test(after))) {
+    return match[1].startsWith("_:") ? null : context("prefixed", match, PREFIXED_AFTER);
+  }
   match = WORD_BEFORE.exec(before);
   if (!match) return null;
   const declaration = DECLARATION_BEFORE.test(before.slice(0, match.index));
@@ -115,7 +118,10 @@ export function opensWhileTyping(context: CompletionContext, text: string, caret
 
 /** The prefixes usable in `query`: its own declarations, then common ones it could declare. */
 function knownPrefixes(query: string): PrefixBinding[] {
-  const declared = declaredPrefixBindings(query);
+  const code = tokenizeSparql(query)
+    .map((t) => t.type === "comment" || t.type === "string" ? " " : t.text)
+    .join("");
+  const declared = declaredPrefixBindings(code);
   const labels = new Set(declared.map((b) => b.prefix));
   return [...declared, ...COMMON_PREFIXES.filter((b) => !labels.has(b.prefix))];
 }
@@ -140,7 +146,7 @@ export function localCompletions(query: string, context: CompletionContext): Com
   const declaring = context.kind === "prefix-declaration";
   if (context.kind === "word" || declaring) {
     for (const { prefix, iri } of declaring ? COMMON_PREFIXES : knownPrefixes(query)) {
-      if (!prefix.startsWith(typed)) continue;
+      if (!prefix.toLowerCase().startsWith(typed)) continue;
       items.push(
         declaring
           ? { kind: "prefix", insert: `${prefix}: <${iri}>` }
@@ -161,7 +167,7 @@ export function datasetPrefix(query: string, context: CompletionContext): string
       const colon = context.typed.indexOf(":");
       const label = context.typed.slice(0, colon);
       const binding = knownPrefixes(query).find((b) => b.prefix === label);
-      return binding ? binding.iri + context.typed.slice(colon + 1) : null;
+      return binding ? binding.iri + context.typed.slice(colon + 1).replace(/\\(.)/g, "$1") : null;
     }
     default:
       return context.typed;
@@ -170,9 +176,13 @@ export function datasetPrefix(query: string, context: CompletionContext): string
 
 /** `iri` as the query would write it: a prefixed name when a known prefix fits, else `<iri>`. */
 export function writeIri(query: string, iri: string, preferredPrefix?: string): string | null {
+  return shortenIri(knownPrefixes(query), iri, preferredPrefix);
+}
+
+function shortenIri(prefixes: PrefixBinding[], iri: string, preferredPrefix?: string): string | null {
   let best: string | null = null;
   let length = -1;
-  for (const { prefix, iri: namespace } of knownPrefixes(query)) {
+  for (const { prefix, iri: namespace } of prefixes) {
     const local = iri.slice(namespace.length);
     if (!iri.startsWith(namespace) || !PLAIN_LOCAL.test(local)) continue;
     if (prefix === preferredPrefix) return `${prefix}:${local}`;
@@ -190,19 +200,20 @@ export function termCompletions(
   context: CompletionContext,
   terms: readonly DatasetTerm[],
 ): CompletionItem[] {
-  const label = context.typed.slice(0, context.typed.indexOf(":"));
+  const label = context.kind === "prefixed" ? context.typed.slice(0, context.typed.indexOf(":")) : undefined;
+  const prefixes = context.kind === "iri" ? [] : knownPrefixes(query);
   const items: CompletionItem[] = [];
   for (const term of terms) {
     let insert: string | null;
     if (context.kind === "iri") {
       insert = isWritableIri(term.iri) ? `<${term.iri}>` : null;
-    } else if (context.kind === "prefixed") {
-      insert = writeIri(query, term.iri, label);
     } else {
-      insert = writeIri(query, term.iri);
+      insert = shortenIri(prefixes, term.iri, label);
     }
     if (insert === null || insert === query.slice(context.start, context.end)) continue;
-    items.push({ kind: "term", insert, detail: term.label?.slice(0, MAX_DETAIL) });
+    const detail = term.label === undefined ? undefined
+      : [...term.label.slice(0, 2 * MAX_DETAIL)].slice(0, MAX_DETAIL).join("");
+    items.push({ kind: "term", insert, detail });
   }
   return items;
 }

@@ -36,7 +36,7 @@ operator's**. It deliberately maps *what the code can touch*, not an idealised d
 | **RDF file / stdin / HTTP body** | parse → in-memory graph | `sparq_core::Graph::load_str` / `load_dataset` / `load_reader` (`crates/sparq-core/src/lib.rs:632,767,994`); CLI `open_reader` (`crates/sparq-cli/src/main.rs:775`) | The dataset is whatever the operator ingests — **may be entirely personal data** | **Operator** chooses; engine parses |
 | **Compressed RDF (gzip/zstd/bzip2)** | fused decompress → parse | `sparq-core` fused-decompress ingest | Same as above (just compressed on the wire/disk) | **Operator** |
 | **SPARQL query text** | HTTP `/sparql` (GET/POST), CLI, WASM | `sparq-server` `http.rs`; `spargebra` parse | Query *predicates/filters* can embed personal data (e.g. an email literal in a `FILTER`) | Caller supplies; engine evaluates |
-| **SPARQL UPDATE (`INSERT`/`DELETE`/`LOAD`)** | HTTP `/sparql` write, CLI | `sparq-engine/src/update.rs` | Writes personal data into the store; `LOAD <url>` pulls a remote document | **Operator** gates writes (auth/solid) |
+| **SPARQL UPDATE (`INSERT`/`DELETE`/`LOAD`)** | HTTP `/sparql` write, CLI | `sparq-engine/src/update.rs` | Writes personal data into the store; `LOAD <url>` pulls a remote document (feature `load-http` + allowlisted) | **Operator** gates writes (auth/solid) |
 | **`SERVICE` federation fetch** | outbound to a remote endpoint | `sparq-engine-service/src/service.rs` (feature-gated) | Could *exfiltrate* a sub-query / pull remote personal data — **deny-all by default** (SSRF/exfil guard) | **Operator** sets the allowlist |
 | **On-disk index (mmap)** | load a persisted store | `sparq-core` mmap loader (boundary B5) | The persisted dataset re-enters memory; a *tampered* file is a memory-safety risk (covered by `compliance/memsafety/`) | **Operator** controls the file |
 
@@ -83,7 +83,7 @@ per-request content and **no** personal data; metrics are aggregate-only; errors
 |---|---|---|---|
 | **Query results** | every read | the operator's auth/solid authz decides who receives them | operator |
 | **`SERVICE` outbound** | feature on + allowlisted | **deny-all default** allowlist (SSRF/exfil) | operator |
-| **`LOAD <url>`** | UPDATE write | a remote fetch — operator gates writes | operator |
+| **`LOAD <url>`** | feature on + allowlisted | **deny-all default** allowlist (SSRF/exfil); operator gates writes | operator |
 | **Telemetry / analytics** | **never** | the engine has **no** phone-home / analytics egress | — |
 
 ## 6 — ZK/MPC privacy story (explicitly NOT a guarantee)

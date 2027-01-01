@@ -107,7 +107,15 @@ pub fn scan_v2_dual_leaf_check<let K: u32, let N: u32, let R: u32>(
             identities[g],
         );
     }
-    scan_check::<K, N, R>(commitments, pattern, rows, row_count, attribution, counts, enc);
+    scan_check::<K, N, R>(
+        commitments,
+        pattern,
+        rows,
+        row_count as Field,
+        attribution,
+        counts.map(|c| c as Field),
+        enc,
+    );
 }
 
 /// The V2 component-witnessed HIDDEN-JOIN relation: recompute both graphs'
@@ -163,12 +171,12 @@ pub fn join_eq_v2_dual_leaf_check<let N_A: u32, let N_B: u32>(
         commit_a,
         commit_b,
         join_commitment,
-        slot_a,
-        slot_b,
+        slot_a as Field,
+        slot_b as Field,
         enc_a,
-        counts_a,
+        counts_a as Field,
         enc_b,
-        counts_b,
+        counts_b as Field,
         row_a,
         row_b,
         blinding,
@@ -176,8 +184,9 @@ pub fn join_eq_v2_dual_leaf_check<let N_A: u32, let N_B: u32>(
 }
 
 mod tests {
-    use super::{recompute_graph, scan_v2_dual_leaf_check};
+    use super::{join_eq_v2_dual_leaf_check, recompute_graph, scan_v2_dual_leaf_check};
     use crate::hashes::{commit_fold, h3, TYPE_CODE_IRI, TYPE_CODE_LITERAL};
+    use crate::join::join_value_commitment;
     use crate::scan::PatternSpec;
     use sparq_dual_leaf_v2::{INTEGER_LANE_CONST, LANG_NONE, VALUE_NONE_V2};
 
@@ -222,23 +231,25 @@ mod tests {
         assert_eq(enc[1], [0, 0, 0]);
     }
 
-    /// END TO END: the V2 scan statement accepts the honest component witnesses
-    /// against the commitment folded from the recomputed leaves, and the
-    /// disclosed row is the recomputed encoding triple.
-    #[test]
-    fn the_v2_scan_relation_accepts_honest_component_witnesses() {
+    /// The commitment of the graph of `fixture`, and the encoding of its triple.
+    fn committed() -> (Field, [Field; 3]) {
         let (tc, hv, hl, vs, dc, lc, id) = fixture();
         let enc = recompute_graph::<N>(1, tc, hv, hl, vs, dc, lc, id);
         let mut leaves: [Field; N] = [0; N];
         for i in 0..N {
             leaves[i] = h3(enc[i][0], enc[i][1], enc[i][2]);
         }
-        let commitment = commit_fold(leaves, 1);
+        (commit_fold(leaves, 1), enc[0])
+    }
+
+    /// Scans that graph for the predicate-constant pattern `(?s, <p>, ?o)`.
+    fn scan(commitment: Field, row: [Field; 3]) {
+        let (tc, hv, hl, vs, dc, lc, id) = fixture();
+        let (_, triple) = committed();
         scan_v2_dual_leaf_check::<1, N, 1>(
             [commitment],
-            // Predicate-constant pattern `(?s, <p>, ?o)`.
-            PatternSpec { is_const: [false, true, false], const_enc: [0, enc[0][1], 0] },
-            [enc[0]],
+            PatternSpec { is_const: [false, true, false], const_enc: [0, triple[1], 0] },
+            [row],
             1,
             [true],
             [1],
@@ -250,6 +261,71 @@ mod tests {
             [lc],
             [id],
         );
+    }
+
+    /// END TO END: the V2 scan statement accepts the honest component witnesses
+    /// against the commitment folded from the recomputed leaves, and the
+    /// disclosed row is the recomputed encoding triple.
+    #[test]
+    fn the_v2_scan_relation_accepts_honest_component_witnesses() {
+        let (commitment, triple) = committed();
+        scan(commitment, triple);
+    }
+
+    #[test(should_fail_with = "graph commitment mismatch")]
+    fn the_v2_scan_relation_refuses_another_graph() {
+        let (commitment, triple) = committed();
+        scan(commitment + 1, triple);
+    }
+
+    #[test(should_fail_with = "matching triple missing from disclosed rows")]
+    fn the_v2_scan_relation_refuses_another_row() {
+        let (commitment, triple) = committed();
+        scan(commitment, [triple[0], triple[1], triple[2] + 1]);
+    }
+
+    /// Joins the graph with itself, slot `slot_a` with slot `slot_b`.
+    fn join(slot_a: u32, slot_b: u32, value: Field) {
+        let (tc, hv, hl, vs, dc, lc, id) = fixture();
+        let (commitment, triple) = committed();
+        join_eq_v2_dual_leaf_check::<N, N>(
+            commitment,
+            commitment,
+            join_value_commitment(value, 0xb1),
+            slot_a,
+            slot_b,
+            1,
+            tc,
+            hv,
+            hl,
+            vs,
+            dc,
+            lc,
+            id,
+            1,
+            tc,
+            hv,
+            hl,
+            vs,
+            dc,
+            lc,
+            id,
+            triple,
+            triple,
+            0xb1,
+        );
+    }
+
+    #[test]
+    fn the_v2_join_relation_accepts_the_same_value() {
+        let (_, triple) = committed();
+        join(2, 2, triple[2]);
+    }
+
+    #[test(should_fail_with = "join slots are not equal")]
+    fn the_v2_join_relation_refuses_different_values() {
+        let (_, triple) = committed();
+        join(0, 2, triple[0]);
     }
 
     /// THE BAND CHECK REACHES THROUGH THE RELATION. Swapping the literal's

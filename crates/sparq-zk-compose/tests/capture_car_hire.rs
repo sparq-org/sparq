@@ -4,10 +4,8 @@
 // ## NOT a soundness claim (load-bearing honesty)
 // This exercises the PACKAGING of a native per-circuit proof into the
 // browser-shippable captured shape; it makes NO claim the composition verifier is
-// sound (NOT-yet-sound, sq-qhy4). The full-family fixture regeneration (all of
-// scan / join_eq / hidden_issuer / revoke_unset / holder_pok, in the browser
-// `evm`/keccak flavour) + the site-side multi-sub-proof verify + honest rendering
-// are follow-ups that need the nargo/bb toolchain and the `site/` scope.
+// sound (NOT-yet-sound, sq-qhy4). `examples/site_car_hire_capture.rs` writes the
+// presentation that the page checks, and the last test below checks those files.
 //
 // The real prove -> capture round-trip is `#[ignore]`-free but LIVE, mirroring
 // `e2e.rs::full_prove_verify_filter_int_d1`. A runtime early return is NOT coverage of
@@ -20,6 +18,7 @@ use sparq_zk_compose::capture::{CapturedCarHireManifest, CapturedSubProof};
 use sparq_zk_compose::driver::CircuitProver;
 use sparq_zk_compose::manifest::{CircuitId, FieldHex, FilterOp};
 use sparq_zk_compose::toml::prover_toml_for;
+use std::collections::{BTreeMap, BTreeSet};
 
 mod support;
 
@@ -73,5 +72,79 @@ fn native_filter_proof_captures_into_manifest() {
     assert!(json.contains("filter_int_d1"));
     // The honest caveat travels with the fixture.
     assert!(manifest.note.contains("sq-qhy4"));
+    support::complete(live);
+}
+
+/// The proofs, the keys and the circuit that the website ships fit the circuits as they are now.
+///
+/// The browser checks each proof with the key next to it, so it can't notice that a circuit
+/// has changed since. This test does.
+#[test]
+fn the_proofs_on_the_website_fit_the_circuits() {
+    let Some(live) =
+        support::gate("the_proofs_on_the_website_fit_the_circuits", &["nargo", "bb"])
+    else {
+        return;
+    };
+    // One literal path in each statement: scripts/ci_audit_inputs.py reads them to check that
+    // ci/path-ownership.toml runs this test when the files change.
+    let keys = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../site/public/zk/car-hire-keys.json");
+    let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../site/public/zk/car-hire-manifest.json");
+    let circuit = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../site/public/zk/filter_int_d2.json");
+    let read = |path| std::fs::read_to_string(path).expect("read a file of the website");
+    let keys: BTreeMap<String, String> =
+        serde_json::from_str(&read(keys)).expect("an object from circuit to key");
+    let manifest: serde_json::Value = serde_json::from_str(&read(manifest)).expect("JSON");
+    let hint = "run `cargo run --release -p sparq-zk-compose --example site_car_hire_capture -- \
+                <date>`";
+
+    let prover = CircuitProver::from_crate_root();
+    let out = scratch("site");
+    let circuits = [
+        CircuitId::Scan { k: 1, n: 16, r: 4 },
+        CircuitId::FilterInt { d: 2 },
+        CircuitId::JoinEq { n_a: 16, n_b: 16 },
+        CircuitId::HiddenIssuer { depth: 4 },
+        CircuitId::RevokeUnset { depth: 10 },
+        CircuitId::HolderPok,
+    ];
+    let shipped: serde_json::Value = serde_json::from_str(&read(circuit)).expect("JSON");
+    let compiled = prover.compile(&CircuitId::FilterInt { d: 2 }).expect("compiles");
+    let compiled: serde_json::Value = serde_json::from_str(&read(compiled)).expect("JSON");
+    for part in ["abi", "bytecode"] {
+        assert_eq!(shipped[part], compiled[part], "the {part} of the circuit is old: {hint}");
+    }
+
+    let current: BTreeMap<String, Vec<u8>> = circuits
+        .iter()
+        .map(|id| (id.package().unwrap(), prover.canonical_vk(id, &out).expect("a key")))
+        .collect();
+    for (circuit, key) in &current {
+        let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(keys.get(circuit), Some(&hex), "the key of {circuit} is out of date: {hint}");
+    }
+
+    let mut proved = BTreeSet::new();
+    for proof in manifest["subProofs"].as_array().expect("a list of proofs") {
+        let circuit = proof["member"].as_str().expect("the name of a circuit");
+        let bytes: Vec<u8> = serde_json::from_value(proof["proof"].clone()).expect("bytes");
+        let inputs: Vec<String> =
+            serde_json::from_value(proof["publicInputs"].clone()).expect("field elements");
+        let inputs: Vec<u8> = inputs
+            .iter()
+            .flat_map(|x| (2..x.len()).step_by(2).map(|i| u8::from_str_radix(&x[i..i + 2], 16)))
+            .collect::<Result<_, _>>()
+            .expect("hexadecimal digits");
+        assert!(
+            prover.verify_with(&bytes, &inputs, &current[circuit], &out).expect("bb runs"),
+            "{circuit}, {}: {hint}",
+            proof["relation"]
+        );
+        proved.insert(circuit);
+    }
+    assert!(proved.into_iter().eq(current.keys()), "every circuit has a proof: {hint}");
     support::complete(live);
 }

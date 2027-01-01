@@ -37,9 +37,11 @@ live tests/audit_forge_map.rs::finding_02_canonical_vk_used_not_prover_vk
 live tests/audit_forge_map.rs::finding_07_operand_substitution_bb_rejected
 live tests/audit_forge_map.rs::finding_11_n_relabel_bb_rejected
 live tests/capture_car_hire.rs::native_filter_proof_captures_into_manifest
+live tests/capture_car_hire.rs::the_proofs_on_the_website_fit_the_circuits
 live tests/differential_fuzz.rs::differential_fuzz_full_prove
 live tests/differential_fuzz.rs::differential_fuzz_witness_path
 live tests/differential_fuzz.rs::sq_wto_three_digit_operand_proves_not_silently_unprovable
+live tests/double_literal.rs::filters_on_doubles_in_any_spelling_have_proofs
 live tests/dual_leaf_boolean_lane.rs::in_circuit_boolean_lane_accepts_honest_and_rejects_lies
 live tests/dual_leaf_boolean_lane.rs::in_circuit_opaque_datatype_leaf_is_rejected
 live tests/dual_leaf_boolean_lane.rs::in_circuit_string_lane_boolean_leaf_is_rejected
@@ -73,6 +75,7 @@ live tests/e2e.rs::fully_hidden_revocation_linkage_reuse_rejected
 live tests/e2e.rs::fully_hidden_revocation_revoked_credential_unprovable
 live tests/e2e.rs::hidden_issuer_forged_root_rejected
 live tests/e2e.rs::hidden_issuer_forged_signature_is_unprovable
+live tests/e2e.rs::hidden_issuer_in_a_set_of_more_than_sixteen_keys_verifies
 live tests/e2e.rs::hidden_issuer_in_set_verifies_and_key_is_private
 live tests/e2e.rs::hidden_issuer_only_message_is_held_to_the_method_policy
 live tests/e2e.rs::hidden_issuer_only_verifies_with_clear_key_absent
@@ -125,6 +128,7 @@ live tests/forge_gates.rs::forge_pubinput_verdict_substitution_rejected
 live tests/forge_gates.rs::forge_scan_duplicate_commitment_circuit_rejected
 live tests/forge_gates.rs::honest_k2_distinct_scan_proves_and_verifies
 live tests/gate_count.rs::gate_count_regression
+live tests/holder_once.rs::a_holder_is_admitted_once_per_period
 live tests/holder_pok_binding.rs::holder_pok_required_but_absent_rejected
 live tests/holder_pok_binding.rs::holder_pok_tampered_proof_rejected
 live tests/holder_pok_binding.rs::holder_pok_valid_binding_verifies_end_to_end
@@ -132,6 +136,10 @@ live tests/holder_pok_binding.rs::holder_pok_wrong_holder_rejected_digest_mismat
 live tests/holder_set_binding.rs::hidden_holder_set_forged_set_root_rejected_end_to_end
 live tests/holder_set_binding.rs::hidden_holder_set_in_set_verifies_end_to_end
 live tests/holder_set_binding.rs::hidden_holder_set_out_of_set_holder_is_unprovable_end_to_end
+live tests/inference_circuits.rs::n3_conclusions_have_proofs
+live tests/inference_circuits.rs::proofs_of_the_reasoner_have_proofs
+live tests/inference_circuits.rs::rdfs_conclusions_have_proofs
+live tests/inference_circuits.rs::same_as_conclusions_have_proofs
 live tests/join_forge.rs::bb_forge_join_commitment_not_binding_value_unsatisfiable
 live tests/join_forge.rs::bb_forge_tampered_join_proof_rejected
 live tests/join_forge.rs::bb_forge_unequal_values_witness_unsatisfiable
@@ -143,8 +151,11 @@ live tests/method_auth_binding.rs::live_additive_clear_m5_attestation_plus_a_hid
 live tests/method_auth_binding.rs::live_hidden_issuer_proof_over_the_m5_message
 live tests/method_auth_binding.rs::live_verify_manifest_with_an_m5_attestation
 live tests/method_auth_binding.rs::live_verify_manifest_with_an_m5_attestation_over_a_v2_commitment
+live tests/signed_conclusions.rs::a_conclusion_by_signed_rules_is_accepted
 live tests/toolchain_gate.rs::a_tool_on_path_passes_the_gate
 live tests/toolchain_gate.rs::gate_child_probe
+live tests/unlinkable_claims.rs::two_presentations_have_only_the_claims_in_common
+live tests/unlinkable_delegated.rs::a_program_shows_a_claim_for_a_hidden_holder
 structural src/driver.rs::concurrent_verification_workspaces_never_share_artifact_paths
 structural src/driver.rs::content_addressed_compile_cache_never_rewrites_returned_snapshots
 structural src/driver.rs::display_renders_each_variant_distinctly

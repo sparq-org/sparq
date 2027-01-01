@@ -1,15 +1,13 @@
-//! Notation3 (N3) rule reasoning — a forward-chaining engine with EYE/cwm parity
-//! across the W3C N3 community-group test suite (reasoner manifest: 98.8% of run).
+//! Notation3 (N3) rule reasoning with forward chaining and goal-directed backward rules.
 //!
 //! N3 adds rules (`{ premise } => { conclusion }`), variables (`?x` and
 //! `@forAll`/`@forSome` quantifiers), first-class lists (`( … )` is a TERM, not
 //! rdf:first/rest structure), quoted formulae (`{ … }`; the empty formula `{}`
 //! IS the literal `true`) and **builtins** (`math:`, `string:`, `log:`, …) on
-//! top of Turtle. RDF-star / RDF 1.2 **quoted-triple terms** (`<< s p o >>` /
-//! `<<( s p o )>>`, GH #2012) are first-class [`Term::Triple`] values: rule
-//! premises match them structurally (variables inside the quotation bind,
-//! nesting included), rule heads derive them, and ground quoted triples intern
-//! into the dictionary through the content-addressed RDF 1.2 triple-term path. The engine: a parser (`parser`, with a STRICT Turtle mode),
+//! top of Turtle. The N3 parser accepts `<<( s p o )>>` and `<< s p o >>` as
+//! [`Term::Triple`]. Premises bind variables inside nested triple terms, and rule
+//! heads can derive them. Dictionary interning requires RDF-compatible components.
+//! The engine has a parser (`parser`, with a strict Turtle mode),
 //! a term model (`model`), and a semi-naive forward chainer that applies rules
 //! to a fixpoint. Premises are reordered so each builtin runs only after the
 //! atoms that can produce its inputs (cwm evaluates builtins "when ready").
@@ -85,17 +83,10 @@
 //!
 //! POLICY — import cycles: N3 is Turing-complete, so a `log:semantics` document
 //! whose closure re-imports a document active up the resolution stack — directly
-//! (A→A), indirectly (A→B→A), or via a re-used node in a diamond — would drive
-//! the closure recursion forever under a LIVE resolver. The engine tracks the
+//! (A→A) or indirectly (A→B→A) — can trigger recursive imports. The engine tracks the
 //! formulae whose closure is in progress and, on re-entering one already in
-//! progress, returns it UNCLOSED rather than recursing — cwm's "a document
-//! already being loaded is not re-loaded" behaviour — so reasoning always
-//! TERMINATES. A diamond that re-uses a shared document across SIBLING branches
-//! is NOT a cycle and still resolves on every branch.
-//!
-//! Next increments: full `log:conclusion` parity on deep multi-document
-//! closures (cwm_includes conclusion.n3 is the one remaining honest
-//! reasoner-suite fail).
+//! progress, returns it unclosed. Sibling branches can resolve the same document
+//! independently. A cut can cause negation or aggregation to fail (see [`reason_n3`]).
 
 // [FABLE-5] sq-zgbso.3 (epic sq-zgbso, issue #1582): OPT-IN id-level compiled-rule
 // evaluation for the scoped access-control N3 subset — see the module's own docs for the
@@ -1916,7 +1907,9 @@ pub struct ProofStep {
 }
 
 /// Parse N3 `src`, run the rule closure, and return the entailed GROUND triples interned into
-/// `dict`. The rules/formulae/variables are consumed by reasoning; only ground facts remain.
+/// `dict`, including asserted facts. Deduplication precedes interning, so distinct
+/// N3 facts can yield identical ID triples. List values share `rdf:first` and
+/// `rdf:rest` chains whose triples follow the facts.
 ///
 /// Store-scoped negation-as-failure (`log:notIncludes`, `log:collectAllIn`, `log:forAllIn`
 /// over the current store) is STRATIFIED automatically: a rule that negates or aggregates
@@ -1942,9 +1935,9 @@ pub struct ProofStep {
 ///
 /// # Errors
 ///
-/// Returns an error for unsupported quantifier placements, parse failures,
-/// negation cycles, incomplete negation reads or terms without a dictionary
-/// representation. Use [`reason_n3_terms`] for a closure with universal facts.
+/// Returns an error for unsupported quantifier placements, parse failures, closure
+/// limits, negation cycles, incomplete negation reads or terms without a dictionary
+/// representation. Use [`reason_n3_terms`] for universal or formula-valued facts.
 pub fn reason_n3(dict: &mut Dict, src: &str) -> Result<Vec<[Id; 3]>, String> {
     reason_n3_in(dict, src, NegationCycles::Reject, &Truncation::top_level())
 }
@@ -2692,8 +2685,8 @@ pub fn reason_n3_proof_run(dict: &mut Dict, src: &str) -> Result<N3ProofRun, Str
 ///
 /// Output shape (**not** byte-compatible with EYE's own writer, which reconstructs
 /// `@prefix` declarations and has its own statement order): full `<…>` IRIs, one statement
-/// per line, closure statements SORTED (so the document is deterministic — the closure
-/// itself is an unordered set), then rules in document order.
+/// per line. By default, facts sorted by text precede forward rules and then backward
+/// rules in source order within each group. `@forAll` scoping can reorder them.
 ///
 /// Re-running this over its own output is a FIXPOINT for a monotone rule set whose
 /// conclusions mint no fresh existentials and whose output retains no unbound backward
@@ -2715,7 +2708,7 @@ pub fn reason_n3_proof_run(dict: &mut Dict, src: &str) -> Result<N3ProofRun, Str
 ///
 /// # Errors
 ///
-/// A parse error, or a closure fact or rule that has no lossless N3 form under the
+/// A parse or closure error, or a closure fact or rule that has no lossless N3 form under the
 /// document-wide variable bijection ([`serialize::NotRepresentable`]): a unit mixing a
 /// plain mention of an `@forAll` IRI with its universal (the one document-level declaration
 /// would capture it), units whose plain mentions and universals need each other first (a
@@ -2937,9 +2930,10 @@ fn query_terms_in(data: &str, query: &str, cuts: Truncation) -> Result<Vec<[Term
 /// DISTINCT node from any blank the answers already carry — cell labels are minted under a
 /// prefix proven fresh against them, so a projected `_:_l1` cannot merge with a list cell.
 ///
-/// Errors — additionally to [`reason_n3_query_terms`] — when an answer carries a quoted `{ … }`
-/// formula, which has no dictionary representation; use the term-level entry point for a query
-/// whose conclusion is formula-valued.
+/// # Errors
+///
+/// In addition to the errors of [`reason_n3_query_terms`], interning fails for terms
+/// without a dictionary representation, such as formulas and unbound variables.
 pub fn reason_n3_query(dict: &mut Dict, data: &str, query: &str) -> Result<Vec<[Id; 3]>, String> {
     let answers = query_terms_in(data, query, Truncation::top_level())?;
     ListExpander::new(&answers).intern_rows(dict, answers.iter())
@@ -3193,8 +3187,8 @@ pub struct StratifiedN3Closure {
 /// Run the rule closure STRATUM BY STRATUM: each `strata[i]` is a complete N3
 /// document (facts + rules), and the full term-level closure of the strata
 /// before it is carried forward IN MEMORY as additional input facts — no
-/// serialize/re-parse round-trip between strata (formula-valued facts, which
-/// a text round-trip cannot represent, carry over intact).
+/// serialize/re-parse round-trip between strata. Formula-valued facts carry over intact
+/// but cause an error if the final closure contains them when it is interned.
 ///
 /// Each document is itself stratified automatically (see [`reason_n3`]) and refuses a
 /// negation cycle of its own, even when an earlier stratum completes the negated
@@ -3426,7 +3420,7 @@ pub(crate) fn reason_n3_terms_proof(
 /// [`reason_n3`], nothing is interned: facts may contain `{ … }` formula terms
 /// (which have no dictionary representation) and survive here untouched.
 pub struct N3Closure {
-    /// The full ground closure: original facts plus every derivation (a set).
+    /// Distinct asserted and derived facts. These may include universals or formulas.
     pub facts: Vec<[Term; 3]>,
     /// Only the newly-derived triples, in derivation order.
     pub derived: Vec<[Term; 3]>,
@@ -3473,8 +3467,8 @@ pub fn reason_n3_terms_with_resolver(
 }
 
 /// As [`reason_n3_terms_with_resolver`], choosing what happens to rules that negate
-/// through a dependency cycle ([`NegationCycles`]). Every other N3 entry point REJECTS
-/// such a document; [`NegationCycles::FailClosed`] skips the affected rules and
+/// through a dependency cycle ([`NegationCycles`]). The default is to reject the
+/// document. [`NegationCycles::FailClosed`] skips the affected rules and
 /// [`NegationCycles::SinglePass`] (legacy, may fail open) runs them single-pass after the
 /// stratifiable rules. Both report the cycle in [`N3Closure::warnings`].
 pub fn reason_n3_terms_with_cycles(

@@ -64,6 +64,7 @@ pub mod commit;
 // claim signing is constant-time (arkworks field ops remain unasserted — see the
 // module docs and `compliance/cryptoreview/side-channel-analysis.md`).
 mod ct;
+pub mod delegation;
 // sq-xojl: DUAL-LEAF value-lane host encoding (VALUE_HOOK + lexical
 // leaf). OPT-IN behind the `dual-leaf` cargo feature (OFF by default): the
 // default string-canonical pipeline is byte-unchanged. Carries the documented
@@ -94,6 +95,7 @@ pub mod dual_leaf_datetime;
 // obligation as `dual_leaf`, whose V1 surface is unchanged.
 #[cfg(feature = "dual-leaf")]
 pub mod dual_leaf_v2;
+pub mod nullifier;
 pub mod poseidon2;
 mod poseidon2_constants;
 pub mod registry;

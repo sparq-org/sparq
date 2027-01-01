@@ -1313,6 +1313,23 @@ fn algebra_rewrite_pass_is_lit_and_fires_on_iri_equality() {
     );
 }
 
+/// The binary is built with the engine's `sep-0002`.
+#[test]
+fn query_subtracts_dates() {
+    let dir = scratch("sep-0002");
+    let data = write(&dir, "data.nt", "");
+    let (code, stdout, stderr) = run3(&[
+        "query",
+        s(&data),
+        "ntriples",
+        "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> \
+         SELECT (\"2024-03-01\"^^xsd:date - \"2024-02-28\"^^xsd:date AS ?d) {}",
+    ]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(stdout.contains("\"P2D\"^^<http://www.w3.org/2001/XMLSchema#dayTimeDuration>"), "{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// (sq-7d3dj.30.13) End-to-end through the BUILT binary: the q03-shape query
 /// (`FILTER(?v = <iri>)`) returns exactly the correct rows — i.e. the rewritten plan the
 /// shipped CLI now executes is result-correct on the shape that motivated lighting it.

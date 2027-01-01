@@ -283,6 +283,8 @@ export interface ImportRequest {
   text?: string;
   /** For `kind: "url"` — the source URL, recorded so the workspace source is re-fetchable. */
   url?: string;
+  /** The address that `text` came from in the end: the base of its relative IRIs. */
+  base?: string;
 }
 
 /**
@@ -1245,9 +1247,12 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
         bytes = new Blob([incomingNQuads]).size;
       } else {
         // paste / url — a document body in `req.text`.
-        const text = req.text ?? "";
         report("parse");
         await nextPaint();
+        const given = req.text ?? "";
+        const text = req.base
+          ? (await import("./document-base")).withDocumentBase(given, req.format, req.base)
+          : given;
         const doc: LoadedDocument | null = native
           ? await nativeLoadText(text, req.format, req.preserveGraphs)
           : null;

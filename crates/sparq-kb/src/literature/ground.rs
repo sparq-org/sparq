@@ -49,11 +49,7 @@ impl GroundingFailure {
     }
 }
 
-/// Normalise text for the substring-span check: lower-case, collapse all runs of ASCII
-/// whitespace to a single space, and trim. This makes the "is the justification a span of
-/// the abstract" check robust to the cosmetic whitespace/case differences a model
-/// introduces while still requiring the *content* to come from the text (it cannot let a
-/// fabricated claim through — the words must actually be present, in order).
+/// Trim and collapse Unicode whitespace to single spaces, then lowercase ASCII letters.
 pub fn normalise_span(text: &str) -> String {
     text.split_whitespace()
         .collect::<Vec<_>>()
@@ -62,8 +58,8 @@ pub fn normalise_span(text: &str) -> String {
 }
 
 /// Verify ONE candidate against the batch. Returns `Ok(())` if it is grounded (its
-/// justification is a span of its source's abstract AND every cited DOI is an in-batch
-/// Source), else the first [`GroundingFailure`]. Pure + deterministic — no I/O.
+/// justification is a non-empty normalised substring of the abstract and every cited DOI
+/// is in the batch), else the first [`GroundingFailure`].
 pub fn verify(
     candidate: &CandidateFinding,
     abstract_by_doi: &std::collections::HashMap<String, String>,
@@ -88,7 +84,7 @@ pub fn verify(
 }
 
 /// Build the `(abstract-by-DOI, source-DOI-set)` lookups the [`verify`] resolver needs from
-/// the batch of source stubs. Convenience for the pipeline.
+/// from the batch of source stubs. For repeated DOIs the last abstract wins.
 pub fn index(stubs: &[SourceStub]) -> (std::collections::HashMap<String, String>, HashSet<String>) {
     let mut abstracts = std::collections::HashMap::new();
     let mut dois = HashSet::new();

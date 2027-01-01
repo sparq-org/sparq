@@ -963,7 +963,8 @@ impl SolidMcpServer {
             "notifications/initialized" | "initialized" => Ok(Value::Null),
             "ping" => Ok(json!({})),
             "tools/list" => {
-                let tools: Vec<Value> = self.advertised().iter().map(|t| t.to_json()).collect();
+                let listing = |t: &&ToolSpec| t.listing(!MUTATING.contains(&t.name));
+                let tools: Vec<Value> = self.advertised().iter().map(listing).collect();
                 Ok(json!({ "tools": tools }))
             }
             "tools/call" => self.tools_call(&req.params),

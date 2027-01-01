@@ -221,6 +221,58 @@ mod tests {
         assert!(refuse_marker_operands(&[Some(ordinary), None]).is_ok());
     }
 
+    /// The host of a marker is a registered name or a bracketed IPv6 address, and its port, if
+    /// there is one, is made of digits.
+    #[test]
+    fn a_marker_has_an_origin_of_the_right_shape() {
+        for (origin, marker) in [
+            ("https://pod.example", true),
+            ("http://pod.example:3000", true),
+            ("https://127.0.0.1", true),
+            ("https://a-b.c_d~e", true),
+            ("https://!$&'()*+,;=", true),
+            ("https://caf%C3%A9.example", true),
+            ("https://%c3%A9", true),
+            ("https://[::1]", true),
+            ("https://[2001:db8::1]:8443", true),
+            ("ftp://pod.example", false),
+            ("https:/pod.example", false),
+            ("https://", false),
+            ("https://:3000", false),
+            ("https://pod.example:", false),
+            ("https://pod.example:30x", false),
+            ("https://pod.example:30:00", false),
+            ("https://user@pod.example", false),
+            ("https://pod example", false),
+            ("https://caf\u{e9}.example", false),
+            ("https://caf%C3%A", false),
+            ("https://caf%", false),
+            ("https://caf%G3.example", false),
+            ("https://caf%3G.example", false),
+            ("https://[]", false),
+            ("https://[::1", false),
+            ("https://[::1]3000", false),
+            ("https://[::1]:", false),
+            ("https://[::1]:x", false),
+            ("https://[pod.example]", false),
+        ] {
+            let iri = format!("{origin}/.lws/subscriptions/#high-water");
+            assert_eq!(is_service_marker(&iri), marker, "{iri}");
+        }
+        for (path, marker) in [
+            ("/pods/alice/.lws/subscriptions/#high-water", true),
+            ("/.lws/subscriptions/", false),
+            ("/.lws/subscriptions/#high", false),
+            ("/.lws/subscriptions#high-water", false),
+            ("/?a=/.lws/subscriptions/#high-water", false),
+            ("/#/.lws/subscriptions/#high-water", false),
+            ("", false),
+        ] {
+            let iri = format!("https://pod.example{path}");
+            assert_eq!(is_service_marker(&iri), marker, "{iri}");
+        }
+    }
+
     /// Naming a pool leaves the content ceilings alone, and the other way round.
     #[test]
     fn a_named_pool_leaves_the_content_ceilings_alone() {

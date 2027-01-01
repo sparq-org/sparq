@@ -394,6 +394,40 @@ mod tests {
         assert!(IteratorType::parse(Some("nonsense"), None, None).is_err());
     }
 
+    /// An empty parameter counts as absent, and each refusal says which parameter is wrong.
+    #[test]
+    fn an_empty_parameter_is_an_absent_one() {
+        let parse = IteratorType::parse;
+        for blank in ["", " "] {
+            assert_eq!(
+                parse(Some(blank), Some(blank), Some(blank)),
+                Ok(IteratorType::TrimHorizon)
+            );
+            assert_eq!(
+                parse(Some(blank), Some(" 2 "), Some(blank)),
+                Ok(IteratorType::AtSequenceNumber(2))
+            );
+        }
+        let refusal = |iterator_type, at, after| {
+            parse(Some(iterator_type), at, after)
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(
+            refusal("at_sequence_number", Some(" "), Some("7")),
+            "`at` requires a sequence number"
+        );
+        assert_eq!(
+            refusal("after_sequence_number", Some("7"), Some("-1")),
+            "`after` must be a non-negative integer sequence number"
+        );
+        assert_eq!(
+            refusal("newest", None, None),
+            "unknown iteratorType \"NEWEST\" (expected TRIM_HORIZON, LATEST, AT_SEQUENCE_NUMBER \
+             or AFTER_SEQUENCE_NUMBER)"
+        );
+    }
+
     #[test]
     fn from_seq_maps_each_iterator_type() {
         // An untrimmed log: the horizon is 0 and every offset resolves as before.

@@ -94,18 +94,23 @@ enum Decoder<R: Read> {
     Zstd(zstd::stream::read::Decoder<'static, BufReader<Source<R>>>),
 }
 
-/// A stream decompressed on the fly when its content is gzip, bzip2 or zstd, and passed
-/// through unchanged otherwise.
+/// A stream decoded on the fly when its prefix identifies gzip, bzip2 or zstd.
+/// Unrecognised input passes through unless [`open`] selects a codec by name.
 ///
-/// Concatenated gzip members, bzip2 streams and zstd frames read as one stream. The
-/// decompressed bytes are never all held at once.
+/// Concatenated gzip members, bzip2 streams and zstd frames read as one stream.
+/// Use incremental reads to avoid collecting the whole output in memory.
 pub struct Reader<R: Read> {
     decoder: Decoder<R>,
 }
 
 impl<R: Read> Reader<R> {
-    /// Detects the codec from the first bytes of `inner`, which may arrive in reads of any
-    /// size. A zstd frame may use a window of up to 128 MiB, the library's default limit.
+    /// Reads up to ten bytes from `inner` for detection, across short reads. An empty
+    /// stream or incomplete signature passes through unchanged. The zstd window limit
+    /// is 128 MiB.
+    ///
+    /// # Errors
+    /// Returns an error if reading the prefix or setting up the decoder fails.
+    /// Invalid compressed data can cause an error on a later read.
     pub fn new(inner: R) -> io::Result<Self> {
         Self::detect(inner, None)
     }
@@ -164,9 +169,15 @@ impl<R: Read> Read for Reader<R> {
 
 /// Opens a file as a [`Reader`].
 ///
-/// Content decides, so a misnamed file still loads. An empty or cut-off file whose name says
-/// it is compressed is read with that codec, which reports the truncation. Frames written
-/// with `zstd --long` (windows of up to 2 GiB) are accepted.
+/// A recognised signature takes precedence over the name. Otherwise the extension
+/// selects gzip, bzip2 or zstd for inputs shorter than two, three or four bytes,
+/// respectively. A `.bz2` file starting with `BZh` also selects bzip2.
+///
+/// # Errors
+/// Opening the file, reading the prefix or configuring the decoder can fail.
+/// The 2 GiB zstd window limit requires a 64-bit target. On 32-bit targets
+/// setting this limit fails even for small zstd files. Truncation can surface
+/// when reading from the returned reader.
 pub fn open(path: impl AsRef<Path>) -> io::Result<Reader<File>> {
     let path = path.as_ref();
     read_file(File::open(path)?, Codec::from_path(path))
@@ -218,7 +229,8 @@ impl<W: Write> Writer<W> {
         Ok(Writer { encoder })
     }
 
-    /// Writes the trailer and returns the inner writer, which is not flushed.
+    /// Finishes compressed output and returns the inner writer without flushing it.
+    /// Plain output returns the writer directly. Trailer write errors are propagated.
     pub fn finish(self) -> io::Result<W> {
         match self.encoder {
             Encoder::Plain(w) => Ok(w),

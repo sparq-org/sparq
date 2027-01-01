@@ -340,6 +340,16 @@ mod tests {
         assert!(error(5, &unlimited, 5 * ROWS).starts_with(CONFLICT_PREFIX));
     }
 
+    fn store<'a>(graph: Option<&'a Graph>, budget: &'a QueryBudget) -> Store<'a> {
+        Store {
+            graph,
+            budget,
+            reads: Cell::new(0),
+            may_copy: Cell::new(usize::MAX),
+            held: Cell::new(0),
+        }
+    }
+
     #[test]
     fn a_closed_scan_is_no_longer_held() {
         let graph = graph();
@@ -347,13 +357,7 @@ mod tests {
             max_rows: Some(ROWS),
             ..QueryBudget::unlimited()
         };
-        let store = Store {
-            graph: Some(&graph),
-            budget: &budget,
-            reads: Cell::new(0),
-            may_copy: Cell::new(usize::MAX),
-            held: Cell::new(0),
-        };
+        let store = store(Some(&graph), &budget);
         for _ in 0..3 {
             assert!(store.matches([None; 3]).all(|row| row.is_ok()));
         }
@@ -373,5 +377,60 @@ mod tests {
             error(1, &cancelled, usize::MAX),
             "query budget exceeded (cancelled)"
         );
+    }
+
+    #[test]
+    fn a_patch_past_its_deadline_stops() {
+        let budget = |deadline| QueryBudget {
+            deadline: Some(deadline),
+            ..QueryBudget::unlimited()
+        };
+        let now = std::time::Instant::now();
+        let late = error(1, &budget(now), usize::MAX);
+        assert_eq!(late, "query budget exceeded (timeout)");
+        let in_time = budget(now + std::time::Duration::from_secs(3600));
+        assert!(error(1, &in_time, usize::MAX).starts_with(CONFLICT_PREFIX));
+    }
+
+    /// The time is checked while a scan is read, not only when it starts.
+    #[test]
+    fn a_scan_stops_when_its_patch_is_cancelled() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let budget = QueryBudget {
+            cancel: Some(Arc::clone(&cancel)),
+            ..QueryBudget::unlimited()
+        };
+        let graph = graph();
+        let store = store(Some(&graph), &budget);
+        let mut rows = store.matches([None; 3]);
+        assert!(rows.next().unwrap().is_ok());
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        let read = rows.take_while(Result::is_ok).count();
+        assert!(read < ROWS - 1, "{read} more rows were read");
+    }
+
+    #[test]
+    fn a_patch_knows_the_graph_it_is_for() {
+        let document = "_:p a <http://www.w3.org/ns/solid/terms#InsertDeletePatch>;
+            <http://www.w3.org/ns/solid/terms#inserts> { <http://ex/a> <http://ex/q> 1 }.";
+        let graph = NamedNode::new_unchecked("http://ex/graph");
+        for target in [None, Some(graph)] {
+            let patch = GraphPatch::parse(document.as_bytes(), target.clone(), false);
+            assert_eq!(patch.expect("a valid patch").target(), target.as_ref());
+        }
+    }
+
+    #[test]
+    fn estimates_follow_the_graph() {
+        let graph = graph();
+        let budget = QueryBudget::unlimited();
+        let some = store(Some(&graph), &budget);
+        assert_eq!(some.estimate([None; 3]), ROWS);
+        let first = NamedNode::new_unchecked("http://ex/o0").into();
+        assert_eq!(some.estimate([None, None, some.id(&first)]), 1);
+        // A named graph that does not exist is an empty one.
+        let none = store(None, &budget);
+        assert_eq!(none.estimate([None; 3]), 0);
+        assert!(none.id(&first).is_none() && none.matches([None; 3]).next().is_none());
     }
 }

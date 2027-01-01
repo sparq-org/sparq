@@ -5936,6 +5936,7 @@ dependencies = [
  "sparq-engine",
  "sparq-engine-service",
  "sparq-hdt",
+ "sparq-nlq",
  "sparq-reason",
  "sparq-reason-el",
  "sparq-reason-ql",
@@ -7355,6 +7356,8 @@ dependencies = [
  "sha2 0.10.9",
  "sparq-spargebra",
  "sparq-zk",
+ "sparq-zk-inference",
+ "sparq-zk-unlinkable",
 ]
 
 [[package]]
@@ -7411,6 +7414,18 @@ dependencies = [
  "wasm-bindgen-futures",
  "wasm-bindgen-test",
  "zeroize",
+]
+
+[[package]]
+name = "sparq-zk-inference"
+version = "0.2.1"
+dependencies = [
+ "oxrdf 0.3.3",
+ "serde_json",
+ "sparq-core",
+ "sparq-reason",
+ "sparq-zk",
+ "sparq-zk-compose",
 ]
 
 [[package]]
@@ -7480,6 +7495,15 @@ dependencies = [
  "sparq-zk",
  "sparq-zk-compose",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "sparq-zk-unlinkable"
+version = "0.2.1"
+dependencies = [
+ "oxrdf 0.3.3",
+ "sparq-zk",
+ "sparq-zk-compose",
 ]
 
 [[package]]

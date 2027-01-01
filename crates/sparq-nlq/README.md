@@ -7,7 +7,7 @@
 
 **Natural-language questions → SPARQL** over a sparq graph — an **opt-in** crate (GenAI
 phase 3) built as a deliberately **lean loop** (retrieve + repair beats sprawling agents).
-Only opt-in `sparq-mcp` / `sparq-terse` features depend on it, the default build omits it, and the engine carries zero GenAI code.
+Only opt-in `sparq-cli` / `sparq-mcp` / `sparq-terse` features depend on it, the default build omits it, and the engine carries zero GenAI code.
 
 The loop: **GROUND** (`sparq_introspect` schema summary + few-shot examples + question)
 → **GENERATE** (`Llm::complete`) → **VALIDATE** (extract the ` ```sparql ` block,
@@ -48,6 +48,7 @@ fixtures; `--features nlq-endpoint` points `EndpointLlm` at **your own** base UR
   guessing lexical forms the store does not have. <!-- sq-uw40 · sq-na0q -->
 - **Validate before execute** — parses with `spargebra` *before* the engine sees the
   query; execution failures (unsupported forms, budget trips) are repair signals too.
+  `Nlq::translate` stops there: it returns the checked query and runs nothing.
 - **Dictionary-grounded repair** ([`constrain`](src/constrain.rs), opt-in via
   `NlqConfig::check_dictionary`) — once a query parses, every predicate / `rdf:type` class
   IRI is checked against the **live dictionary** (`Graph::id_of`); an ungrounded IRI becomes

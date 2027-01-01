@@ -12,10 +12,10 @@ fn main(
     pattern_is_const: pub [bool; 3],   // BGP slot constancy (s, p, o)
     pattern_const_enc: pub [Field; 3], // term encodings of constant slots (0 = var)
     rows: pub [[Field; 3]; 8],        // disclosed matched rows (term encodings)
-    row_count: pub u32,
+    row_count: pub Field,
     attribution: pub [bool; 2],       // per-graph source attribution (audit #8)
     // -- private --
-    counts: [u32; 2],                 // triples per graph (<= N)
+    counts: [Field; 2],               // triples per graph (<= N)
     enc: [[[Field; 3]; 16]; 2],       // per-slot term encodings
 ) {
     // challenge is bound by the proof's public inputs; no relation constraint.
