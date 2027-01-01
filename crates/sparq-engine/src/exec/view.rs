@@ -91,6 +91,7 @@ pub(crate) fn allows(name: &Term) -> bool {
     ACTIVE.with(|a| a.borrow().allows(name))
 }
 
+#[cfg(feature = "stream-joins")]
 pub(super) fn active() -> bool {
     ACTIVE.with(|a| a.borrow().named.is_some())
 }

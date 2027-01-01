@@ -80,7 +80,7 @@ methods documented in [data formats](../data-formats/named-accessors.md).
 ```toml
 [dependencies]
 sparq-core = "0.1"
-sparq-engine = "0.1"   # default features: parallel, regex, digest, canonical-answers, spatial-join
+sparq-engine = "0.1"   # default features: parallel, regex, digest, canonical-answers, spatial-join, stream-joins
 oxrdf = { version = "0.3", features = ["rdf-12"] }   # only if you build Terms yourself
 ```
 
@@ -308,7 +308,8 @@ SELECT/ASK entry points (each has `_prepared`, `_with_budget`, and `_view` varia
   `query_json_stream_prepared_with_budget` no-re-parse variant over a `PreparedQuery`) —
   passes each JSON chunk to `sink` as it becomes available. A bare export such as
   `SELECT ?s ?p ?o WHERE { ?s ?p ?o }` emits complete rows in index order. A large
-  SELECT can emit solutions while its last hash, merge or index probe join runs.
+  SELECT can emit solutions while its last hash, merge or index probe join runs
+  (default feature `stream-joins`; without it, only a scan emits early).
   Projection, row filters, DISTINCT, REDUCED, OFFSET and LIMIT can run across blocks
   and UNION branches. The native engine preserves the chosen plan's solution order.
   Use `ORDER BY` to specify the order across plans. Sorting and grouping stay buffered.
@@ -317,7 +318,8 @@ SELECT/ASK entry points (each has `_prepared`, `_with_budget`, and `_view` varia
   that might be retried under a cap finishes evaluation before it sends a chunk.
 - `query_json_part_prepared_with_budget(&Graph, &PreparedQuery, &QueryBudget, after: Position,
   max_rows: Option<usize>, close, sink) -> Result<AnswerPart, String>` — one part of a SELECT
-  answer. A budget that runs out after the first row ends the part with `PartEnd::Stopped { reason,
+  answer. Without `stream-joins`, a join must fit the working-set limits before it can send
+  even a small part. A budget that runs out after the first row ends the part with `PartEnd::Stopped { reason,
   next }` instead of an error. Pass `next` as `after` for the next part, and `Position::default()`
   for the first. `PartEnd::Moved` means that the earlier rows are not the same any more. `close`
   returns the text after the last row, at least `]}}`. This is the engine side of the server's
@@ -1854,9 +1856,11 @@ SPARQL Update `USING` identity behavior.
   });
   # Ok::<(), String>(())
   ```
-- **Default cargo features** (`parallel`, `regex`, `digest`, `canonical-answers`, `spatial-join`):
-  `canonical-answers` adds [canonical answers](#canonical-answers); `spatial-join` joins geometries
-  through an installed spatial index; `regex` powers REGEX/REPLACE; `digest`
+- **Default cargo features** (`parallel`, `regex`, `digest`, `canonical-answers`, `spatial-join`,
+  `stream-joins`): `canonical-answers` adds [canonical answers](#canonical-answers); `spatial-join`
+  joins geometries through an installed spatial index; `stream-joins` lets
+  `query_json_stream_with_budget` send solutions while the last join runs; `regex` powers
+  REGEX/REPLACE; `digest`
   powers MD5/SHA*; `parallel` enables rayon scan/join/sort/aggregate. The **wasm** crate
   (`sparq-wasm`) disables defaults, so on `wasm32-unknown-unknown` REGEX/hash builtins and
   `QueryBudget::deadline` are absent (`max_rows` still works) unless `sparq-wasm` forwards its

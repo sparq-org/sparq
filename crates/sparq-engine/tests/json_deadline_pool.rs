@@ -325,6 +325,7 @@ fn duplicate_heavy_distinct_needs_no_pool_even_without_a_budget() {
 }
 
 /// The joined blocks of a stream may use the pool, but must not depend on it.
+#[cfg(feature = "stream-joins")]
 #[test]
 fn a_streamed_join_finishes_while_the_pool_is_busy() {
     use sparq_engine::stream_pipeline_testing as streaming;

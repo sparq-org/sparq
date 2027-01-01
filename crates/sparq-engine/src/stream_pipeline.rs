@@ -3,8 +3,14 @@
 use super::answer_part::Part;
 use super::*;
 use crate::{AnswerPart, PartEnd};
-use std::hash::{DefaultHasher, Hasher};
+use std::hash::DefaultHasher;
+#[cfg(feature = "stream-joins")]
+use std::hash::Hasher;
 use std::ops::Range;
+
+// Scans and buffered answers also use Document when joins cannot stream.
+#[cfg(not(feature = "stream-joins"))]
+pub(super) use super::stream_pipeline_off::{Blocks, Join, JoinSink, Sink};
 
 /// Rows of the first block. Small, as the first solutions wait for it.
 const BLOCK_FIRST: usize = 1024;
@@ -12,6 +18,7 @@ const BLOCK_FIRST: usize = 1024;
 /// up before their solutions are joined.
 const BLOCK_MAX: usize = 262_144;
 /// Estimated solutions below which streaming cannot gain anything.
+#[cfg(any(feature = "stream-joins", not(target_arch = "wasm32")))]
 const MIN_ROWS: usize = 16_384;
 #[cfg(feature = "parallel")]
 const PAR_ROWS: usize = PAR_THRESHOLD;
@@ -28,9 +35,11 @@ pub(crate) mod testing {
 
     #[derive(Clone, Copy)]
     pub(crate) struct Config {
+        #[cfg(any(feature = "stream-joins", not(target_arch = "wasm32")))]
         pub(crate) enabled: bool,
         pub(crate) block_first: usize,
         pub(crate) block_max: usize,
+        #[cfg(any(feature = "stream-joins", not(target_arch = "wasm32")))]
         pub(crate) min_rows: usize,
         #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
         pub(crate) parallel_rows: usize,
@@ -38,9 +47,12 @@ pub(crate) mod testing {
 
     #[derive(Clone, Copy, Default)]
     pub(crate) struct Stats {
+        #[cfg(any(feature = "stream-joins", not(target_arch = "wasm32")))]
         pub(crate) streamed: usize,
         pub(crate) blocks: usize,
+        #[cfg(any(feature = "stream-joins", not(target_arch = "wasm32")))]
         pub(crate) joined: usize,
+        #[cfg(any(feature = "stream-joins", not(target_arch = "wasm32")))]
         pub(crate) joins: [usize; 3],
         #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
         pub(crate) parallel: usize,
@@ -48,16 +60,21 @@ pub(crate) mod testing {
 
     thread_local! {
         pub(crate) static CONFIG: Cell<Config> = const { Cell::new(Config {
+            #[cfg(any(feature = "stream-joins", not(target_arch = "wasm32")))]
             enabled: true,
             block_first: super::BLOCK_FIRST,
             block_max: super::BLOCK_MAX,
+            #[cfg(any(feature = "stream-joins", not(target_arch = "wasm32")))]
             min_rows: super::MIN_ROWS,
             parallel_rows: super::PAR_ROWS,
         }) };
         pub(crate) static STATS: Cell<Stats> = const { Cell::new(Stats {
+            #[cfg(any(feature = "stream-joins", not(target_arch = "wasm32")))]
             streamed: 0,
             blocks: 0,
+            #[cfg(any(feature = "stream-joins", not(target_arch = "wasm32")))]
             joined: 0,
+            #[cfg(any(feature = "stream-joins", not(target_arch = "wasm32")))]
             joins: [0; 3],
             parallel: 0,
         }) };
@@ -92,6 +109,7 @@ impl From<String> for Stop {
 }
 
 /// The shape and consumer are borrowed. Create the document only once a join accepts it.
+#[cfg(feature = "stream-joins")]
 pub(super) struct Sink<'s> {
     vars: &'s [Variable],
     emit: &'s mut dyn FnMut(String) -> ControlFlow<()>,
@@ -208,22 +226,22 @@ impl Document {
         close: &mut dyn FnMut(&AnswerPart) -> String,
         emit: &mut dyn FnMut(String) -> ControlFlow<()>,
     ) -> Result<AnswerPart, String> {
-        let end = match self.stop.take() {
-            Some(Stop::Gone) => {
+        let end = match self.stop.take().unwrap_or(Stop::Full) {
+            Stop::Gone => {
                 return Ok(AnswerPart {
                     rows: self.written,
                     end: PartEnd::Abandoned,
                 })
             }
-            Some(Stop::Moved) => {
+            Stop::Moved => {
                 return Ok(AnswerPart {
                     rows: 0,
                     end: PartEnd::Moved,
                 })
             }
-            Some(Stop::PartFull) => part.full(self.written)?,
-            Some(Stop::Failed(e)) => part.end(self.written, self.seen.is_some(), Some(e))?,
-            Some(Stop::Full) | None => {
+            Stop::PartFull => part.full(self.written)?,
+            Stop::Failed(e) => part.end(self.written, self.seen.is_some(), Some(e))?,
+            Stop::Full => {
                 let error = error.or_else(|| budget::check(self.written).err());
                 part.end(self.written, self.seen.is_some(), error)?
             }
@@ -236,6 +254,7 @@ impl Document {
     }
 }
 
+#[cfg(feature = "stream-joins")]
 impl<'s> Sink<'s> {
     pub(super) fn new(
         pattern: &'s GraphPattern,
@@ -452,6 +471,7 @@ impl<'s> Sink<'s> {
     }
 }
 
+#[cfg(feature = "stream-joins")]
 fn supported(p: &GraphPattern, union: bool) -> bool {
     use GraphPattern as P;
     match p {
@@ -463,11 +483,13 @@ fn supported(p: &GraphPattern, union: bool) -> bool {
     }
 }
 
+#[cfg(feature = "stream-joins")]
 struct Layout {
     cols: Vec<(String, usize)>,
     project: Vec<Option<usize>>,
 }
 
+#[cfg(feature = "stream-joins")]
 impl Layout {
     fn new(vars: &[Variable], input: &[Variable]) -> Self {
         let col = |v: &Variable| input.iter().position(|i| i == v);
@@ -479,6 +501,7 @@ impl Layout {
 }
 
 #[derive(Clone, Copy)]
+#[cfg(feature = "stream-joins")]
 pub(super) enum Join {
     Hash,
     Merge,
@@ -486,6 +509,7 @@ pub(super) enum Join {
 }
 
 /// Only the root of the chosen binary tree receives this output.
+#[cfg(feature = "stream-joins")]
 pub(super) struct JoinSink<'a, 's> {
     sink: &'a mut Sink<'s>,
     graph: &'a Graph,
@@ -499,6 +523,7 @@ pub(super) struct JoinSink<'a, 's> {
     streamed: bool,
 }
 
+#[cfg(feature = "stream-joins")]
 impl<'a, 's> JoinSink<'a, 's> {
     pub(super) fn new(
         sink: &'a mut Sink<'s>,
@@ -575,6 +600,7 @@ impl<'a, 's> JoinSink<'a, 's> {
     }
 }
 
+#[cfg(feature = "stream-joins")]
 pub(super) struct Blocks<'a, 's> {
     graph: &'a Graph,
     local: &'a LocalVocab<'a>,
@@ -592,6 +618,7 @@ pub(super) struct Blocks<'a, 's> {
     max: usize,
 }
 
+#[cfg(feature = "stream-joins")]
 impl Blocks<'_, '_> {
     #[inline]
     pub(super) fn full(&mut self, rows: &mut Vec<Row>) -> bool {
@@ -718,6 +745,7 @@ impl Blocks<'_, '_> {
 }
 
 // Only row-local expressions. A positive regex often leaves just a few rows.
+#[cfg(feature = "stream-joins")]
 fn plain_test(e: &Expression) -> bool {
     use spargebra::algebra::Function as F;
     use Expression as E;
@@ -858,10 +886,13 @@ impl Pool {
 /// First-seen solutions. Most DISTINCT projections have two columns.
 #[derive(Default)]
 struct Seen {
+    #[cfg(feature = "stream-joins")]
     pairs: FxHashSet<(Id, Id)>,
+    #[cfg(feature = "stream-joins")]
     wide: FxHashSet<Row>,
 }
 
+#[cfg(feature = "stream-joins")]
 impl Seen {
     fn retain(&mut self, rows: &mut Vec<Row>, project: &[Option<usize>]) {
         match project {
@@ -883,7 +914,7 @@ impl Seen {
     }
 }
 
-#[cfg(all(test, feature = "parallel"))]
+#[cfg(all(test, feature = "parallel", feature = "stream-joins"))]
 mod tests {
     use super::*;
 

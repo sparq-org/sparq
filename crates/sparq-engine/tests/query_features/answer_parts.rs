@@ -129,6 +129,14 @@ struct Joined {
     stuck: Option<String>,
 }
 
+fn assert_row_cap_before_output(got: &Joined) {
+    assert_eq!(
+        got.stuck.as_deref(),
+        Some("query budget exceeded (max-rows)")
+    );
+    assert_eq!((got.parts, got.text.len()), (0, 0));
+}
+
 fn joined(
     g: &Graph,
     q: &PreparedQuery,
@@ -294,7 +302,8 @@ fn random_answers_in_parts() {
         let mut rng = Rng(0x5eed_2709);
         // Answers that were split: scans, streamed joins, others.
         let mut split = [0; 3];
-        // Parts that ended at a working-set limit: rows, bytes.
+        // At each row and byte limit count resumptions with streaming, and
+        // refusals before output when joins must fit in memory.
         let mut capped = [0; 2];
         for round in 0..1500 {
             let size = [40, 150, 400][rng.below(3)];
@@ -344,7 +353,12 @@ fn random_answers_in_parts() {
                     budget.max_rows = Some(cap);
                 }
                 let got = joined(&g, &q, &budget, || None);
-                capped[usize::from(bytes)] += usize::from(got.parts > 1);
+                let hit_limit = if cfg!(feature = "stream-joins") {
+                    got.parts > 1
+                } else {
+                    got.parts == 0 && got.stuck.is_some()
+                };
+                capped[usize::from(bytes)] += usize::from(hit_limit);
                 let mut have = rows(&got.text);
                 if let Some(e) = &got.stuck {
                     assert!(
@@ -363,7 +377,12 @@ fn random_answers_in_parts() {
                 }
             }
         }
-        assert!(split.iter().all(|&n| n > 10), "{split:?}");
+        if cfg!(feature = "stream-joins") {
+            assert!(split.iter().all(|&n| n > 10), "{split:?}");
+        } else {
+            assert_eq!(split[1], 0, "{split:?}");
+            assert!(split[0] > 10 && split[2] > 10, "{split:?}");
+        }
         assert!(capped.iter().all(|&n| n > 10), "{capped:?}");
     });
 }
@@ -662,23 +681,36 @@ fn no_next_part_where_it_could_differ_or_stop_again() {
             .end
     };
     let distinct = "SELECT DISTINCT ?a ?b WHERE { ?a :p0 ?m . ?b :p0 ?m }";
-    assert_eq!(end(distinct, &budget, None), stopped(None));
-    assert!(matches!(
-        end(distinct, &budget, Some(10)),
-        PartEnd::Stopped { next: Some(_), .. }
-    ));
-    let some = joined(&g, &prepared(distinct), &budget, || Some(300));
-    assert!(some.stuck.is_some() && some.parts > 1);
-    assert!(
-        (500..=1_000).contains(&count(&some.text)),
-        "{}",
-        count(&some.text)
-    );
-    // The join goes on after a LIMIT below the cap, but the answer is complete.
-    assert_eq!(
-        end(&format!("{distinct} LIMIT 500"), &budget, None),
-        PartEnd::Complete
-    );
+    if !cfg!(feature = "stream-joins") {
+        // A buffered join must fit before it can deliver even a small part.
+        for limit in [None, Some(10), Some(300)] {
+            let got = joined(&g, &prepared(distinct), &budget, || limit);
+            assert_row_cap_before_output(&got);
+        }
+        let got = joined(&g, &prepared(distinct), &QueryBudget::unlimited(), || {
+            Some(5000)
+        });
+        assert_eq!(got.stuck, None);
+        assert_eq!((got.parts, count(&got.text)), (8, 36_000));
+    } else {
+        assert_eq!(end(distinct, &budget, None), stopped(None));
+        assert!(matches!(
+            end(distinct, &budget, Some(10)),
+            PartEnd::Stopped { next: Some(_), .. }
+        ));
+        let some = joined(&g, &prepared(distinct), &budget, || Some(300));
+        assert!(some.stuck.is_some() && some.parts > 1);
+        assert!(
+            (500..=1_000).contains(&count(&some.text)),
+            "{}",
+            count(&some.text)
+        );
+        // The join goes on after a LIMIT below the cap, but the answer is complete.
+        assert_eq!(
+            end(&format!("{distinct} LIMIT 500"), &budget, None),
+            PartEnd::Complete
+        );
+    }
     let all = distinct.replace("DISTINCT", "");
     // A LIMIT above the cap.
     let few = QueryBudget {
@@ -691,13 +723,21 @@ fn no_next_part_where_it_could_differ_or_stop_again() {
     ] {
         let q = prepared(&format!("{text} LIMIT {limit} OFFSET 20"));
         let some = joined(&g, &q, budget, || None);
+        if !cfg!(feature = "stream-joins") && text == all {
+            assert_row_cap_before_output(&some);
+            continue;
+        }
         assert_eq!((count(&some.text), some.stuck), (limit, None), "{text}");
         assert!(some.parts > 4 && whole(&g, &q).ends_with(&format!("[{}]}}}}", some.text)));
     }
     let all = prepared(&all);
     let all = joined(&g, &all, &budget, || None);
-    assert_eq!((count(&all.text), all.stuck), (36_000, None));
-    assert!(all.parts > 30);
+    if cfg!(feature = "stream-joins") {
+        assert_eq!((count(&all.text), all.stuck), (36_000, None));
+        assert!(all.parts > 30);
+    } else {
+        assert_row_cap_before_output(&all);
+    }
 }
 
 #[test]
@@ -813,7 +853,14 @@ fn an_index_join_reads_a_large_key_in_parts() {
     };
     streaming::reset_stats();
     let all = joined(&g, &q, &budget, || Some(5_000));
-    assert!(streaming::stats().0 > 0);
+    let all = if cfg!(feature = "stream-joins") {
+        assert!(streaming::stats().0 > 0);
+        all
+    } else {
+        assert_eq!(streaming::stats().0, 0);
+        assert_row_cap_before_output(&all);
+        joined(&g, &q, &QueryBudget::unlimited(), || Some(5_000))
+    };
     assert!(all.stuck.is_none());
     assert_eq!(count(&all.text), 12_000);
 }

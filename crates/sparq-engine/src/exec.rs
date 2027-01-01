@@ -634,6 +634,9 @@ pub use self::entry::*;
 pub(crate) mod answer_part;
 #[path = "stream_pipeline.rs"]
 pub(crate) mod stream_pipeline;
+#[cfg(not(feature = "stream-joins"))]
+#[path = "stream_pipeline_off.rs"]
+mod stream_pipeline_off;
 use self::stream_pipeline::{JoinSink, Sink};
 
 mod dispatch;

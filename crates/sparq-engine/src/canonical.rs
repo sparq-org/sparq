@@ -289,7 +289,8 @@ pub(crate) fn key_order(
 /// paired with a descending flag. Missing keys are unbound. With no keys
 /// or after a tie, compare all cells by ascending [term_order], then labels.
 ///
-/// ```
+#[cfg_attr(feature = "canonical-answers", doc = "```")]
+#[cfg_attr(not(feature = "canonical-answers"), doc = "```ignore")]
 /// use sparq_engine::canonical::row_order;
 /// use oxrdf::{Literal, Term};
 /// let mut rows = [vec![None], vec![Some(Term::Literal(Literal::from(1)))]];

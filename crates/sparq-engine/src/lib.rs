@@ -1619,8 +1619,8 @@ pub fn query_json_chunks_with_budget(graph: &Graph, sparql: &str, budget: &Query
 /// Passes each chunk of a SELECT or ASK result in SPARQL JSON to `sink`.
 /// Use [`query_json_chunks_with_budget`] to collect the chunks instead.
 ///
-/// A scan or a large final hash, merge or index probe join can emit solutions
-/// during evaluation. The native engine can apply row filters, projection,
+/// A scan or, with the default feature `stream-joins`, a large final hash, merge or index
+/// probe join can emit solutions during evaluation. The native engine can apply row filters, projection,
 /// DISTINCT, REDUCED, OFFSET and LIMIT across blocks and UNION branches.
 /// For a deterministic query, concatenating the chunks gives the bytes of
 /// [`query_json_with_budget`] with the same plan. Use `ORDER BY` to specify
