@@ -9,7 +9,7 @@
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #8346, which is before it: they conflict",
+ "note": "NOT MERGED #8403: ci-main is red on main, merge only the fix",
  "side_check_ok": "",
  "state": "waiting"
 }
