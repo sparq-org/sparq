@@ -91,6 +91,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   control characters come back from such a file as they were, and never make two different
   join keys equal.
 
+- **sparq-lws-core:** with encryption at rest or `SOLID_SERVER_RECONCILE_INTERVAL_SECS` set, a write
+  that puts a document into its folder over an older one deletes the bytes of the older one. They
+  stayed on disk until the search for orphans found them.
+
 - **sparq-lws-core (LWS):** after a change that could not be put back at once, a container listing no longer stays without
   `Last-Modified` until the next change to the container.
 
