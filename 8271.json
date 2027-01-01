@@ -9,6 +9,7 @@
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "",
- "side_check_ok": ""
+ "note": "NOT MERGED #8271: #8435 has the release:landing label",
+ "side_check_ok": "",
+ "state": "waiting"
 }
