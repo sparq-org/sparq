@@ -221,7 +221,8 @@ flag table (`crates/sparq-server`, `ServerConfig`):
   process with no built-in HA or per-client rate limit.
 - **SERVICE (federation) egress allow-listing**, if the `service` feature is compiled in:
   `--service-allow` (`SPARQ_SERVICE_ALLOW`) defaults to **deny ALL** SERVICE egress; the
-  operator must explicitly allow-list each outbound host (SSRF control).
+  operator must explicitly allow-list each outbound host (SSRF control). The same holds for `LOAD <http://…>`, if the
+  `load-http` feature is compiled in: `--load-allow` (`SPARQ_LOAD_ALLOW`).
 
 ---
 

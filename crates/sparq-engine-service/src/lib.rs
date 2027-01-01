@@ -36,3 +36,6 @@
 // etc., so every existing public path is preserved.
 #[cfg(feature = "service")]
 pub mod service;
+
+#[cfg(all(feature = "service", not(target_arch = "wasm32")))]
+pub mod document;
