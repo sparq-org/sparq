@@ -142,6 +142,7 @@ pub fn prepare_with_dataset(
 /// classification needs the syntax outcome before dataset selection.
 pub(crate) struct ParsedQuery<'a> {
     pub(crate) text: &'a str,
+    base: Option<&'a str>,
     result: Result<(Query, Vec<String>), sparq_engine::VersionedParseError>,
 }
 
@@ -153,11 +154,25 @@ thread_local! {
 
 impl<'a> ParsedQuery<'a> {
     pub(crate) fn parse(text: &'a str) -> Self {
+        Self::parse_with(SparqlParser::new(), text, None)
+    }
+
+    /// Like [`parse`](Self::parse). A query without a BASE of its own gets `base`.
+    #[cfg(feature = "server")]
+    pub(crate) fn parse_at(text: &'a str, base: &'a str) -> Self {
+        match SparqlParser::new().with_base_iri(base) {
+            Ok(parser) => Self::parse_with(parser, text, Some(base)),
+            Err(_) => Self::parse(text),
+        }
+    }
+
+    fn parse_with(parser: SparqlParser, text: &'a str, base: Option<&'a str>) -> Self {
         #[cfg(all(test, feature = "server"))]
         QUERY_PARSES.set(QUERY_PARSES.get() + 1);
         Self {
             text,
-            result: sparq_engine::parse_versioned_query(SparqlParser::new(), text),
+            base,
+            result: sparq_engine::parse_versioned_query(parser, text),
         }
     }
 
@@ -172,6 +187,7 @@ pub(crate) struct PreparedRequest<'a> {
     pub(crate) form: QueryForm,
     pub(crate) query: sparq_engine::PreparedQuery,
     original: Option<&'a str>,
+    base: Option<&'a str>,
 }
 
 impl PreparedRequest<'_> {
@@ -179,7 +195,10 @@ impl PreparedRequest<'_> {
         #[cfg(all(test, feature = "server"))]
         RUNNABLE_BUILDS.set(RUNNABLE_BUILDS.get() + 1);
         if let Some(text) = self.original {
-            return text.to_owned();
+            return match self.base {
+                Some(base) => format!("BASE <{base}> {text}"),
+                None => text.to_owned(),
+            };
         }
 
         // Display includes the rewritten dataset. VERSION labels live separately.
@@ -218,6 +237,7 @@ pub(crate) fn prepare_parsed<'a>(
         form,
         query,
         original,
+        base: input.base,
     })
 }
 

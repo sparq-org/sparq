@@ -227,6 +227,7 @@ fn render_text(answers: &[CitedAnswer]) -> String {
 fn local_name(iri: &str) -> &str {
     iri.rfind(['#', '/'])
         .map(|i| &iri[i + 1..])
+        .filter(|s| !s.is_empty())
         .unwrap_or(iri)
 }
 

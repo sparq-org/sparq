@@ -1,13 +1,13 @@
 ---
 name: cli
-description: Use when you need to drive the sparq RDF/SPARQL engine from the command line — load a Turtle/N-Triples/N-Quads/TriG/JSON-LD/RDF/XML (or HDT) file and run a SPARQL query, compare RDF triple sets, build/query memory-mapped on-disk indexes for datasets larger than RAM, materialize RDFS/OWL-RL/N3 reasoning closures, classify an OWL 2 EL ontology into its subsumption lattice, rewrite OWL 2 QL queries, stream-ingest huge gzip/bzip2/zstd dumps, import CSV as RDF (direct mapping or R2RML), or benchmark query suites. Covers the actual `sparq-cli` subcommands, positional argument order, and cargo feature flags.
+description: Use when you need to drive the sparq RDF/SPARQL engine from the command line — load a Turtle/N-Triples/N-Quads/TriG/JSON-LD/RDF/XML (or HDT) file and run a SPARQL query, compare RDF triple sets, build/query memory-mapped on-disk indexes for datasets larger than RAM, materialize RDFS/OWL-RL/N3 reasoning closures, classify an OWL 2 EL ontology into its subsumption lattice, rewrite OWL 2 QL queries, stream-ingest huge gzip/bzip2/zstd dumps, import CSV as RDF (direct mapping or R2RML), answer a question in plain language with a query that a model writes, or benchmark query suites. Covers the actual `sparq-cli` subcommands, positional argument order, and cargo feature flags.
 ---
 
 # sparq-cli
 
 `sparq-cli` is the command-line front-end to the `sparq` RDF triplestore + SPARQL engine. It loads RDF files (with transparent gzip/bzip2/zstd decompression), runs SPARQL, builds and queries out-of-core memory-mapped indexes, and materializes reasoning closures (RDFS / OWL-RL / N3).
 
-**Argument style (important):** the CLI uses a hand-rolled positional parser — there is *no* clap, no `--help`, and **no GNU-style flags except `--reason`/`--proof`, `query`'s `--format`/`--count`/`--shapes`, `bench`'s `--json`, `dump`'s JSON-LD options, `save`/`recompress`'s `--format-v2`/`--v2`, `diff`'s `--exact`, and `tabular`'s own flags**. The first token is the subcommand; the rest are positional and order matters. An unknown/missing subcommand prints a short usage block and exits with code 2.
+**Argument style (important):** the CLI uses a hand-rolled positional parser — there is *no* clap, no `--help`, and **no GNU-style flags except `--reason`/`--proof`, `query`'s `--format`/`--count`/`--shapes`, `bench`'s `--json`, `dump`'s JSON-LD options, `save`/`recompress`'s `--format-v2`/`--v2`, `diff`'s `--exact`, and the flags of `tabular` and `ask`**. The first token is the subcommand; the rest are positional and order matters. An unknown/missing subcommand prints a short usage block and exits with code 2.
 
 ## Quickstart
 
@@ -25,6 +25,16 @@ cargo run --release -p sparq-cli -- \
 
 `format` is one of `turtle | ntriples | nquads | trig` (aliases: `n-triples`, `n-quads`, `application/trig`). `nquads`/`trig` are loaded as a dataset so `GRAPH {}` works. gzip, bzip2 and zstd inputs are detected by content, whatever the file is called, and streamed; a pipe (`/dev/stdin`) works too. An empty or cut-off file named `.gz`, `.bz2`, `.zst` or `.zstd` is an error, not an empty graph (`ingest` only reports where the stream ended, and exits 0); plain content under such a name loads with a warning on stderr. `reason`, `classify` and `query --reason` read uncompressed text only.
 
+On Unix with `mmap` and `parallel`, `query` tries chunks for regular uncompressed
+`ntriples` or `n-triples` files of at least 8 MiB with several Rayon threads. If the
+attempt declines, the streaming reader reports any error. One thread, compressed files,
+pipes and `/dev/stdin` use the reader directly. Redirected input starts at the current offset.
+Plain Turtle files of the same size can load in chunks on one thread with `native-ttl` off.
+After any directives, each statement must fit on a line and the first must finish within
+the first 2 MiB. If the loader cannot verify the cuts or scope, it buffers the whole file.
+A line can fill an entire chunk or file. Two batches of partial dictionaries and rows can
+coexist with the graph. If the row reservation fails, the vector grows as needed.
+
 ## Key APIs (subcommands)
 
 All invoked as `sparq-cli <subcommand> <args...>`:
@@ -37,6 +47,14 @@ All invoked as `sparq-cli <subcommand> <args...>`:
   - With `--reason ql` the query must be a conjunctive SELECT or ASK, or a union of them. The opt-in workspace feature `ql` enables this profile. SELECT gives distinct certain answers. The standard formats and `--count` still apply. `--shapes` does not combine with it (exit 2).
   - An unknown `--format` value is a usage error (exit 2); a query/runtime error exits 1.
   - *(opt-in `shacl` feature; sq-lsp7k.2.3)* `SERVICE <urn:sparq:shacl:validate> { ?v sh:focusNode ?f … }` returns the SHACL validation results of the loaded default graph as rows. The shapes come from `--shapes <shapes-file>` (format by file extension, else Turtle) or from a named graph of the data with `?v sh:shapesGraph <graph>`. `query-mmap` accepts the same. `--shapes` in a build without the feature is a usage error (exit 2). See the `shacl-validation` skill for the patterns.
+- `ask <data-file> <format> <question> [flags]` or `ask <index-dir> <question> [flags]` *(opt-in `ask` feature)* — answer a question in plain language. A model behind your own chat-completions endpoint writes a SELECT or ASK query; the CLI checks it, runs it and prints it with its result. No text of the answer comes from the model: read the query to see whether it asks what you meant. The quality depends on the model.
+  - **Endpoint:** only from the environment. `SPARQ_NLQ_ENDPOINT_URL` (base URL, such as `http://localhost:11434/v1`) and `SPARQ_NLQ_ENDPOINT_MODEL` are required, `SPARQ_NLQ_ENDPOINT_KEY` is for an endpoint that needs a key. A missing one exits 2 before the data is loaded. **The endpoint receives** the question, a summary of the schema with example values, and the names and values of the data that match words of the question. The key goes nowhere else and is hidden in errors.
+  - **Output:** `--format table` (default) prints the query, an empty line and the table. `tsv`, `csv` and `xml` print only the result on stdout, as in `query`, and the query on stderr. `json` prints one object `{ "question", "sparql", "repairs", "result" }`, where `result` is the SPARQL Results JSON document and `repairs` counts the refused queries. A failure exits 1, and the object then has `error` and the last query.
+  - **Checks:** a query that is not valid SPARQL, fails, has a `SERVICE`, or uses a class or predicate that the data does not contain is not accepted. The model gets the reason and two more tries. The text formats note each refusal on stderr. So a question about a class that the data does not have is an error, not an empty answer. A query may run for 10 seconds and hold 1,000,000 rows.
+  - `--no-run` prints the checked query and does not run it. Use it for a query that needs more than these limits: run it with `query` or `query-mmap`, which have none.
+  - `--transcript` shows every prompt, reply and outcome (on stderr, or as `transcript` in the JSON object).
+  - `--record <file>` saves the replies of the model, and `--replay <file>` uses them without an endpoint. A replay needs the same question over the same data.
+  - The model is told about the default graph only. With named graphs in the data, a note says so and the check of classes and predicates is off.
 - `diff <file-a> <file-b> [--exact]` *(opt-in `diff` feature; sq-lsp7k.28)* — auto-detect each RDF format from `.nt`, `.ttl`, `.nq`, `.trig`, or `.jsonld` (before an optional compression extension), compare the documents as triple sets, and emit a deterministic N-Triples patch. Lines prefixed by `-` form the first lexicographically sorted block; lines prefixed by `+` form the second. Exit 0 means identical sets and empty stdout; exit 1 means different sets. Named-graph names are discarded, duplicate triples collapse, and blank-node labels compare exactly as loaded. `--exact` is currently a compatibility alias for that same behavior.
 - `reason <data-file> <format> <rdfs|owl|n3|el|datalog:<rules.dlog>> [out.nt] [--profile[=N]]` — materialize the entailed closure; print the `<n> triples after <profile> reasoning` summary — on stdout when it is the only result, on **stderr** when `out.nt` is given (the closure is then the data product, written as N-Triples, and may itself be `/dev/stdout`; #6641). The output path is checked before reasoning starts: a store directory, a path inside one, or a name a store reserves (its lock files, in any letter case) is refused (exit 2). A regular file is written under a fresh sibling name and renamed over the path; a symbolic link is followed to the file it names, which is the one replaced; a device, pipe or descriptor (`/dev/stdout`, `/dev/fd/N`) is written in place. Add `--proof` (N3 only) to print each derivation step. Add `--profile[=N]` (`rdfs` and `owl` only; opt-in `reason-profile` feature) to find the rule that blows up a closure: progress per round and then, for the N rules that derived most (default 10), the derived triples, the conclusions reached and the time, on stderr. The closure is the same but the run is slower. `el` needs the opt-in `el` feature (see `classify` below); `datalog:<rules.dlog>` needs the opt-in `datalog` feature (see the stratified-Datalog example below).
 - `classify <data-file> <format> [out.nt]` *(opt-in `el` feature; sq-2ch27)* — run the **OWL 2 EL** consequence-based classifier (`sparq-reason-el`) and materialize the class-subsumption lattice as `rdfs:subClassOf` triples (plus the role-inclusion closure as `rdfs:subPropertyOf`, since the CLI's `el` feature also turns on the crate's `rbox` role automaton). **Scope: complete for the E1+E2 fragment, not for OWL 2 EL as a whole** — the CLI does not enable the crate's `cdomain` feature, so concrete-domain axioms (see the `skipped_axioms` note below) are deferred. Prints the classification **report** as `name<TAB>value` lines on stdout — `triples`, `named_classes`, `emitted_subclassof`, `emitted_subpropertyof`, `skipped_axioms`, `unsatisfiable_classes`, `thing_unsatisfiable`, `rbox_non_regular` — and with `out.nt` writes the lattice-augmented graph as N-Triples. **Honest incompleteness is reported, never swallowed:** a non-zero `skipped_axioms` means class axioms used a construct this build does not reason over, or a class uses a property with an axiom that is left out, and they were **not applied** — either outside EL entirely (union / complement / allValuesFrom / cardinality / multi-individual `oneOf` / functional, symmetric, inverse or disjoint object properties), **or in OWL 2 EL but deferred here because the CLI omits `cdomain`**: every concrete-domain axiom (faceted `owl:onDatatype`/`owl:withRestrictions`, literal `owl:hasValue`/`owl:oneOf`) is skipped, so a valid EL ontology using datatype restrictions can classify to an **incomplete** hierarchy; `rbox_non_regular` means the told RBox has a property-chain cycle, so derivations stay sound but the completeness argument does not hold. Both also print an explanatory NOTE on stderr.
@@ -202,6 +220,15 @@ cargo run --release -p sparq-cli --features shacl -- query data.ttl turtle \
    SELECT ?team (COUNT(?v) AS ?n) WHERE {
      SERVICE <urn:sparq:shacl:validate> { ?v sh:focusNode ?f ; sh:resultSeverity sh:Violation }
      ?f <http://ex/team> ?team } GROUP BY ?team' --shapes shapes.ttl
+```
+
+**Ask a question in plain language (requires the `ask` feature):**
+```bash
+export SPARQ_NLQ_ENDPOINT_URL=http://localhost:11434/v1 SPARQ_NLQ_ENDPOINT_MODEL=my-model
+cargo run --release -p sparq-cli --features ask -- ask data.ttl turtle 'Who works at Acme?'
+# Over an index directory: review the query, then run it without the limits of `ask`
+query=$(cargo run --release -p sparq-cli --features ask -- ask ./idx 'Who works at Acme?' --no-run)
+cargo run --release -p sparq-cli -- query-mmap ./idx "$query"
 ```
 
 **Compare two RDF files as triple sets (requires the `diff` feature):**

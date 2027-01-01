@@ -393,6 +393,26 @@ mod tests {
         assert_generation(query(&state, app).await).await;
     }
 
+    /// Not a document of the storage's own, even if the index lists it as a member.
+    #[tokio::test]
+    async fn records_and_service_documents_are_no_graphs() {
+        let (state, app) = fixture(Duration::from_secs(4)).await;
+        for name in ["c.meta", ".lws/d", ".well-known/e"] {
+            let uri = format!("{BASE}/{name}");
+            state
+                .store
+                .create_in_container(
+                    &state.cfg.storage(),
+                    &uri,
+                    Bytes::from_static(b"<urn:s> <urn:x> 0; <urn:y> 0 ."),
+                    "text/turtle",
+                )
+                .await
+                .unwrap();
+        }
+        assert_generation(query(&state, app).await).await;
+    }
+
     /// Access checks deny on metadata that does not parse; a retry would never help.
     #[tokio::test]
     async fn malformed_metadata_denies_its_resource_and_fails_no_query() {
