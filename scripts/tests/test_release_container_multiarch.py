@@ -25,6 +25,9 @@
 # path cannot emit a deployment-followed tag whatever the developer types.
 # `test_unnamespaced_dispatch_tag_fails_contract` proves THAT assertion is non-vacuous.
 #
+# #7767: the LWS workflow also runs after merges, so it must say which runs publish. A condition
+# on the event name published `:latest` from every trigger that anyone added later.
+#
 # Run: python3 scripts/tests/test_release_container_multiarch.py
 
 from __future__ import annotations
@@ -45,6 +48,10 @@ yaml = yaml_or_local_skip()
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "release.yml"
 LWS_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "lws-container.yml"
+# The steps that sign in to the registry, choose the tags and push.
+LWS_REGISTRY_STEPS = (
+    "Log in to ghcr.io", "Generate stable release tags and OCI labels",
+    "Publish amd64 + arm64 image index")
 
 VERSION_EXPR = "${{ needs.setup.outputs.version }}"
 METADATA_STEP = "Image metadata (tags + OCI labels from the resolved release version)"
@@ -234,6 +241,41 @@ def assert_release_container_contract(workflow_text: str) -> None:
     assert push_with.get("sbom") is True
 
 
+def lws_run_publishes(job: dict, ref: str, publish: bool | None = None) -> set[str]:
+    """The registry steps of the LWS job that a run on `ref` executes; `publish` is its input."""
+    expression = job["env"]["PUBLISHES"].removeprefix("${{").removesuffix("}}")
+    for term, value in {
+            "startsWith(github.ref, 'refs/tags/v')": ref.startswith("refs/tags/v"),
+            "github.ref == 'refs/heads/main'": ref == "refs/heads/main",
+            "inputs.publish": bool(publish)}.items():
+        expression = expression.replace(term, str(value))
+    expression = expression.replace("&&", "and").replace("||", "or").strip()
+    assert re.fullmatch(r"(True|False|and|or|[() ])+", expression), (
+        f"PUBLISHES asks something this test does not know: {expression}")
+    decided = eval(expression)  # noqa: S307 -- the line above allows only these words
+    conditions = {step["name"]: step.get("if") for step in job["steps"]}
+    unknown = set(conditions.values()) - {None, "env.PUBLISHES == 'true'"}
+    assert not unknown, f"a second place decides what is published: {unknown}"
+    return {name for name, condition in conditions.items()
+            if name in LWS_REGISTRY_STEPS and (decided or condition is None)}
+
+
+def assert_lws_publishes_only_on_purpose(workflow_text: str) -> None:
+    """A version tag publishes, and so does a person who says so on main. Nothing else does."""
+    job = yaml.safe_load(workflow_text)["jobs"]["publish"]
+    everything = set(LWS_REGISTRY_STEPS)
+    assert lws_run_publishes(job, "refs/tags/v1.2.3") == everything
+    assert lws_run_publishes(job, "refs/heads/main", publish=True) == everything
+    for ref, publish in (
+            ("refs/heads/main", None),  # a push, a schedule, or post-merge.yml, which sets no input
+            ("refs/heads/main", False),
+            ("refs/heads/claude/v1", True),
+            ("refs/pull/1/merge", None),
+            ("refs/tags/other", True)):
+        found = lws_run_publishes(job, ref, publish)
+        assert not found, f"a run on {ref} with publish={publish} reaches the registry: {found}"
+
+
 def assert_lws_container_contract(workflow_text: str) -> None:
     """Assert the Solid/LWS release emits the same assured multi-platform image shape."""
     workflow = yaml.safe_load(workflow_text)
@@ -334,6 +376,26 @@ class ReleaseContainerMultiarch(unittest.TestCase):
         steps.insert(push_index, trivy)
         with self.assertRaises(AssertionError):
             assert_lws_container_contract(yaml.safe_dump(workflow, sort_keys=False))
+
+    def test_lws_image_is_published_only_from_a_version_tag_or_on_purpose(self):
+        original = LWS_WORKFLOW.read_text(encoding="utf-8")
+        assert_lws_publishes_only_on_purpose(original)
+        job = yaml.safe_load(original)["jobs"]["publish"]
+        self.assertLessEqual(set(LWS_REGISTRY_STEPS), {step["name"] for step in job["steps"]})
+        purpose = yaml.safe_load(original)[True]["workflow_dispatch"]["inputs"]["publish"]
+        self.assertEqual((purpose["type"], purpose["default"]), ("boolean", False))
+        for before, after in (
+                # What it was until #7767: every event but a pull request.
+                ("if: env.PUBLISHES == 'true'", "if: github.event_name != 'pull_request'"),
+                ("if: env.PUBLISHES == 'true'", ""),
+                ("(inputs.publish && github.ref == 'refs/heads/main')",
+                 "github.ref == 'refs/heads/main'"),
+                ("inputs.publish && github.ref == 'refs/heads/main'", "inputs.publish")):
+            with self.subTest(after=after):
+                mutated = original.replace(before, after)
+                self.assertNotEqual(mutated, original)
+                with self.assertRaises(AssertionError):
+                    assert_lws_publishes_only_on_purpose(mutated)
 
     def test_live_dispatch_tags_never_collide_with_canonical_tags(self):
         """a hostile/careless `inputs.tag` must not reach a deployment-followed tag."""

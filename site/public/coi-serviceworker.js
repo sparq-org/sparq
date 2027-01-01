@@ -6,18 +6,18 @@
 // Without cross-origin isolation, `@aztec/bb.js` cannot spin worker threads, so the
 // in-tab UltraHonk prover runs single-threaded (see src/lib/zk-prover.ts:maxThreads).
 //
-// This self-registering service worker re-serves every same-origin response with the
-// isolation headers synthesised, so `crossOriginIsolated` becomes true on plain static
-// hosting and bb.js can multithread (~4x faster proving on a multicore client).
+// This self-registering service worker re-serves the same-origin responses of the pages in
+// its scopes with the isolation headers synthesised, so `crossOriginIsolated` becomes true
+// there and bb.js can multithread.
+//
+// ONLY THE PROVER PAGE LOADS IT, and `data-scopes` on its <script> tag limits the worker to
+// that page and to the scripts of its threads (src/lib/prover-page.ts). A page that is not
+// isolated yet has to load a second time to become so, and every request of a controlled page
+// passes through this worker, so no other page should pay for it.
 //
 // We use COEP `credentialless` (not `require-corp`) so cross-origin subresources that
-// lack a CORP/CORS header still load — this keeps the rest of the static site working
-// under isolation. The first load registers the SW and reloads once; thereafter the
-// page is isolated. This changes NOTHING about what the ZK proof proves or its
-// zero-knowledge property — it only unlocks the worker threads bb.js already supports.
-//
-// Served from /public, so under the `/sparq` basePath it lives at
-// `/sparq/coi-serviceworker.js` with scope `/sparq/`, covering every app route.
+// lack a CORP/CORS header still load. This changes NOTHING about what the ZK proof proves or
+// its zero-knowledge property — it only unlocks the worker threads bb.js already supports.
 
 let coepCredentialless = false;
 if (typeof window === 'undefined') {
@@ -141,49 +141,42 @@ if (typeof window === 'undefined') {
             return;
         }
 
-        // Register the service worker from its own location so the scope matches the
-        // basePath (e.g. /sparq/coi-serviceworker.js → scope /sparq/). [OPUS-4.8]
-        // `document.currentScript.src` is the upstream path and resolves to the
-        // basePath-prefixed URL when the browser runs this external script. Next.js
-        // loads `beforeInteractive` scripts via its own bootstrap (`__next_s`); should
-        // `currentScript` ever be null there, fall back to the basePath-prefixed
-        // absolute path so the scope is still `/sparq/` (mirrors next.config basePath).
-        const swPath =
-            (document.currentScript && document.currentScript.src) ||
-            (window.coiServiceWorkerPath || "/sparq/coi-serviceworker.js");
-        n.serviceWorker.register(swPath).then(
-            (registration) => {
+        // `document.currentScript` is this script's own <script> tag, async or not.
+        const { src: swPath, dataset } = document.currentScript;
+        const scopes = dataset.scopes.split(" ");
+
+        // Reload once, and only when the worker is active for all scopes: a document that is
+        // fetched earlier is not controlled, so it would not be isolated either. The flag goes up
+        // at once, so that it means "a reload is coming" (e2e/support/app-ready.ts reads it).
+        const activated = (worker) => new Promise((resolve) => {
+            const look = () => {
+                if (worker.state === "activated") resolve();
+            };
+            worker.addEventListener("statechange", look);
+            look();
+        });
+        Promise.all(scopes.map((scope) => n.serviceWorker.register(swPath, { scope }))).then(
+            (registrations) => {
                 // [FABLE-5] sq-bx1zv — Firefox can FULFIL register() with `registration === undefined`
                 // when service-worker registration is disallowed for the context (e.g. the Playwright
-                // `serviceWorkers: "block"` setting, some private-browsing / policy configs). Chromium
-                // rejects that case and takes the (err) branch below, but Firefox lands here with no
-                // registration object, so the original `registration.scope` read threw
-                // `TypeError: can't access property "scope", registration is undefined` — a real console
-                // error surfaced in the nightly cross-browser (firefox) lane. Treat a missing
-                // registration as a benign no-op: isolation headers simply are not applied (the same
-                // graceful-degradation posture as the (err) reject branch), and the page keeps working
-                // single-threaded. No `?.` — this vendored file must parse in the oldest SW-capable
-                // engines, so an explicit guard is used.
-                if (!registration) {
+                // `serviceWorkers: "block"` setting, some private-browsing / policy configs), where
+                // Chromium rejects and takes the (err) branch below. Treat a missing registration as a
+                // benign no-op: isolation headers simply are not applied, and the page keeps working
+                // single-threaded.
+                if (registrations.some((registration) => !registration)) {
                     !coi.quiet && console.log(
                         "COOP/COEP Service Worker registration unavailable in this context; continuing without cross-origin isolation."
                     );
                     return;
                 }
-                !coi.quiet && console.log("COOP/COEP Service Worker registered", registration.scope);
-
-                registration.addEventListener("updatefound", () => {
-                    !coi.quiet && console.log("Reloading page to make use of updated COOP/COEP Service Worker.");
-                    window.sessionStorage.setItem("coiReloadedBySelf", "updatefound");
+                !coi.quiet && console.log("COOP/COEP Service Worker registered", scopes.join(" "));
+                window.sessionStorage.setItem("coiReloadedBySelf", "registered");
+                return Promise.all(
+                    registrations.map((r) => activated(r.installing || r.waiting || r.active)),
+                ).then(() => {
+                    !coi.quiet && console.log("Reloading page to make use of COOP/COEP Service Worker.");
                     coi.doReload();
                 });
-
-                // If the registration is active, but it's not controlling the page
-                if (registration.active && !n.serviceWorker.controller) {
-                    !coi.quiet && console.log("Reloading page to make use of COOP/COEP Service Worker.");
-                    window.sessionStorage.setItem("coiReloadedBySelf", "notcontrolling");
-                    coi.doReload();
-                }
             },
             (err) => {
                 !coi.quiet && console.error("COOP/COEP Service Worker failed to register:", err);

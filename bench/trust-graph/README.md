@@ -12,21 +12,21 @@ Standalone cargo project (own `[workspace]` table, same isolation pattern as `be
 + `bench/parse` + `bench/dict`): the `trust-graph-bench` driver path-depends on
 `sparq-trust` with `cert-graph` ON — in this detached project only, so the root
 workspace's default build stays byte-identical (feature-OFF safety is structural).
-The driver's only direct dependencies are `sparq-trust` + `sparq-zk` (fixture
-signing); `sparq-engine` does enter the *link* transitively via `sparq-shacl`'s
+The driver's direct dependencies are `sparq-trust`, `sparq-zk` (fixture
+signing) and `oxrdf`. `sparq-engine` does enter the *link* transitively via `sparq-shacl`'s
 SHACL-SPARQL path (the same linkage every production `cert-graph` consumer carries),
 but the driver never invokes engine code, and the closure under test is a pure
 function over in-process fixtures — so the measurement cannot perturb the system
-under test. `Cargo.lock` is committed for reproducible `--locked` builds; `target/`
-is gitignored.
+under test. `run.sh` tries the committed lockfile with `--locked` and retries without that
+flag if the build fails. `target/` is gitignored.
 
 ## Run
 
 ```sh
-# per-commit smoke tier (fixed sizes; the CI lane) — builds the driver, runs the lanes:
+# Standalone smoke run at fixed sizes
 bench/trust-graph/run.sh --smoke
 
-# a larger deterministic tier (nightly / EC2):
+# Scale the largest certification count in the full grid
 bench/trust-graph/run.sh --sf 10
 ```
 

@@ -32,6 +32,8 @@
 //! a valid query. The two are never conflated — a paper claim about "logic bugs" may
 //! count only the `wrong-result` class.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::verdict::OracleKind;
@@ -110,7 +112,20 @@ pub fn validate_entry(bug: &FoundBug) -> Result<(), LedgerError> {
             return Err(LedgerError(format!("entry {:?}: empty field `{field}`", bug.id)));
         }
     }
-    if !(bug.upstream_issue.trim().starts_with("https://") || bug.upstream_issue.trim().starts_with("http://")) {
+    if bug.summary.contains(['\r', '\n']) {
+        return Err(LedgerError(format!("entry {:?}: summary must be one line", bug.id)));
+    }
+    let url = bug.upstream_issue.trim();
+    let valid = url.split_once("://").is_some_and(|(scheme, rest)| {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        let host_port = authority.rsplit('@').next().unwrap_or_default();
+        (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+            && !host_port.is_empty()
+            && !host_port.starts_with(':')
+            && sparq_difftest::json::parse_term(&serde_json::json!({"type": "uri", "value": url}))
+                .is_ok()
+    });
+    if !valid {
         return Err(LedgerError(format!(
             "entry {:?}: `upstream_issue` must be an http(s) URL to the filed upstream issue, got {:?}",
             bug.id, bug.upstream_issue
@@ -119,12 +134,21 @@ pub fn validate_entry(bug: &FoundBug) -> Result<(), LedgerError> {
     Ok(())
 }
 
+fn validate_record(bug: &FoundBug, ids: &mut HashSet<String>) -> Result<(), LedgerError> {
+    validate_entry(bug)?;
+    if !ids.insert(bug.id.clone()) {
+        return Err(LedgerError(format!("duplicate id {:?}", bug.id)));
+    }
+    Ok(())
+}
+
 /// Serialise a ledger to JSON Lines, validating every entry first (fail-closed: an
 /// invalid entry aborts the write rather than being silently persisted).
 pub fn to_jsonl(entries: &[FoundBug]) -> Result<String, LedgerError> {
     let mut out = String::new();
+    let mut ids = HashSet::new();
     for bug in entries {
-        validate_entry(bug)?;
+        validate_record(bug, &mut ids)?;
         let line = serde_json::to_string(bug).map_err(|e| LedgerError(e.to_string()))?;
         out.push_str(&line);
         out.push('\n');
@@ -136,13 +160,11 @@ pub fn to_jsonl(entries: &[FoundBug]) -> Result<String, LedgerError> {
 /// schema-violating line is an error, never skipped).
 pub fn from_jsonl(text: &str) -> Result<Vec<FoundBug>, LedgerError> {
     let mut entries = Vec::new();
+    let mut ids = HashSet::new();
     for (line_no, line) in text.lines().enumerate() {
-        if line.trim().is_empty() {
-            continue;
-        }
         let bug: FoundBug = serde_json::from_str(line)
             .map_err(|e| LedgerError(format!("line {}: {}", line_no + 1, e)))?;
-        validate_entry(&bug)?;
+        validate_record(&bug, &mut ids)?;
         entries.push(bug);
     }
     Ok(entries)

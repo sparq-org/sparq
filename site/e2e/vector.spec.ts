@@ -1,7 +1,6 @@
 import { capturedDemo, checkPhone } from "./support/dataset-demo";
 import { expect, expectRows, test } from "./support/surface-demo";
 
-test.use({ serviceWorkers: "block" });
 
 const DOUBLE = "^^<http://www.w3.org/2001/XMLSchema#double>";
 
