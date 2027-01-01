@@ -48,6 +48,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **sparq-engine:** `EXISTS` with a `MINUS` gives the answer of SPARQL 1.1 when the group also has
+  `VALUES`, `BIND`, a path, `GRAPH`, `SERVICE`, a triple term or another `EXISTS`. Before, the
+  terms of the tested solution were compared only after the `MINUS`, so it removed too much.
+
 - **sparq-engine:** `=` and `<` compare `xsd:hexBinary` and `xsd:base64Binary` values by their bytes. They compared the
   text, so `"FF"^^xsd:hexBinary` was not equal to `"ff"^^xsd:hexBinary`.
 
