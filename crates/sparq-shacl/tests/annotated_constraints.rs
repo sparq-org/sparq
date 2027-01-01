@@ -67,11 +67,13 @@ fn follows_its_annotation(shape: &str, component: &str) {
 
     // Each of the two alone leaves the other as the shape says.
     let one = report(&shape.replace('@', "{| sh:severity sh:Info |}"));
+    assert_eq!(one.results.len(), plain.results.len(), "{shape}");
     for (result, plain) in one.results.iter().zip(&plain.results) {
         assert_eq!(name(&result.severity), "Info", "{shape}");
         assert_eq!(result.messages, plain.messages, "{shape}");
     }
     let one = report(&shape.replace('@', "{| sh:message 'one' |}"));
+    assert_eq!(one.results.len(), plain.results.len(), "{shape}");
     for result in &one.results {
         assert_eq!(name(&result.severity), "Violation", "{shape}");
         assert_eq!(result.messages.len(), 1, "{shape}");
