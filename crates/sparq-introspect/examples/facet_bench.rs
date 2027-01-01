@@ -9,6 +9,7 @@ use oxrdf::Term;
 use sparq_core::Graph;
 use sparq_engine::query;
 use sparq_introspect::{facets, Counted, FacetRequest, FacetResponse, PredicateValues};
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::time::{Duration, Instant};
@@ -250,15 +251,22 @@ const WAYS: [(&str, Facets); 3] = [
     ("grouped", |graph, req| sparql_facets(graph, req, true)),
 ];
 
-fn check(graph: &Graph, name: &str, request: &FacetRequest) {
-    let [direct, mut queries, grouped] = WAYS.map(|(_, run)| run(graph, request));
+fn check(
+    graph: &Graph,
+    name: &str,
+    request: &FacetRequest,
+    complete: &OnceCell<FacetResponse>,
+    [direct, mut queries, grouped]: [FacetResponse; WAYS.len()],
+) -> FacetResponse {
     assert_eq!(direct, grouped, "{name}");
     if direct != queries {
         // A predicate has at most one distinct value per triple. Fetch the full
-        // ranking only on disagreement, outside the timed loop.
-        let mut full = request.clone();
-        full.top_k = graph.len();
-        let all = sparql_facets(graph, &full, true);
+        // ranking once per scenario on disagreement, outside the timer.
+        let all = complete.get_or_init(|| {
+            let mut full = request.clone();
+            full.top_k = graph.len();
+            sparql_facets(graph, &full, true)
+        });
         for ((actual, expected), complete) in queries
             .values
             .iter_mut()
@@ -277,6 +285,7 @@ fn check(graph: &Graph, name: &str, request: &FacetRequest) {
         }
     }
     assert_eq!(direct, queries, "{name}");
+    direct
 }
 
 fn main() {
@@ -291,17 +300,24 @@ fn main() {
     println!("# {} triples", graph.len());
     println!("# scenario\timplementation\tsubjects\tmedian us");
     for (name, request) in scenarios() {
-        check(&graph, name, &request);
+        let complete = OnceCell::new();
+        let validate = |responses| check(&graph, name, &request, &complete, responses);
+        let reference = validate(WAYS.map(|(_, run)| run(&graph, &request)));
         let mut times = [const { Vec::new() }; WAYS.len()];
-        let mut found = 0;
+        let mut candidates = [0; WAYS.len()];
         for _ in 0..if smoke { 1 } else { 9 } {
-            for ((_, run), times) in WAYS.iter().zip(&mut times) {
+            let responses = std::array::from_fn(|i| {
+                let (_, run) = WAYS[i];
                 let start = Instant::now();
-                found = run(&graph, &request).candidates;
-                times.push(start.elapsed());
-            }
+                let response = run(&graph, &request);
+                let elapsed = start.elapsed();
+                times[i].push(elapsed);
+                candidates[i] = response.candidates;
+                response
+            });
+            assert_eq!(validate(responses), reference, "{name}");
         }
-        for ((way, _), mut times) in WAYS.iter().zip(times) {
+        for (((way, _), mut times), found) in WAYS.iter().zip(times).zip(candidates) {
             times.sort_unstable();
             let median: Duration = times[times.len() / 2];
             println!("{name}\t{way}\t{found}\t{}", median.as_micros());
@@ -332,6 +348,11 @@ fn only_distinct_members_of_a_cutoff_tie_can_replace_values() {
     assert!(!pick(&[0, 1, 1], 3));
     assert!(!pick(&[0, 1, 4], 3));
     assert!(!pick(&[0, 1], 3));
+    assert!(!valid_selection(
+        &all,
+        &[value("other", 4), all[2].clone()],
+        2
+    ));
     assert!(!valid_selection(&all, &[value("other", 4)], 1));
     assert!(!valid_selection(&all[..1], &[value("other", 4)], 3));
     assert!(!valid_selection(
