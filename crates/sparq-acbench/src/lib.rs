@@ -11,7 +11,7 @@
 //!
 //! ## Invariants
 //!
-//! - **Determinism** (tested in `tests/determinism.rs`): identical [`GenParams`]
+//! - **Determinism** (tested in `tests/corpus.rs`): identical [`GenParams`]
 //!   produces byte-identical N-Quads, intent tables, decisions, and W2 expected results
 //!   on every run. No wall-clock, thread ID, OS random, or `HashMap` randomisation may
 //!   enter the output path.
@@ -43,6 +43,7 @@ pub mod financial;
 pub mod consortium;
 pub mod workload;
 pub mod oracle;
+mod rng;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -58,15 +59,29 @@ pub use oracle::{BENCH_EVAL_INSTANT, BENCH_GRANTED_PURPOSE};
 ///
 /// **Determinism**: same [`GenParams`] → byte-identical output. The seed drives a
 /// `SplitMix64` PRNG (no OS entropy). All knobs have bounded, language-stable types.
+///
+/// Not every use case has a place for every knob. These change its corpus:
+///
+/// | Knob | U1 | U2 | U3 | U4 |
+/// |---|---|---|---|---|
+/// | `seed` | yes | yes | | yes |
+/// | `sf` | yes | yes | yes | yes |
+/// | `container_depth` | yes | | | |
+/// | `acl_coverage` | yes | | | |
+/// | `group_nesting_depth` | yes | | | |
+/// | `members_per_group` | yes | yes | | yes |
+/// | `mix` | yes | yes | | |
+/// | `policies_per_resource` | | yes | yes | |
+/// | `constraint_complexity` | | | yes | |
+/// | `n_agents` | yes | yes | | |
 #[derive(Debug, Clone, PartialEq)]
 pub struct GenParams {
     /// **Models:** "same seed ⇒ byte-identical corpus" guarantee. `SplitMix64`
     /// throughout; identical across runs, platforms, and rustc versions.
     pub seed: u64,
 
-    /// **Models:** real-world dataset size. SF=1 sizes each use case at roughly
-    /// the repo's per-commit tier (~10⁴ resources / ~10⁵ triples, comparable to
-    /// `watdiv` SF=1 / `bsbm` per-commit). SF∈{10, 100} are the EC2/nightly tiers.
+    /// **Models:** real-world dataset size. SF=1 gives each use case a few dozen
+    /// resources, for the tests of every commit. SF∈{10, 100} are the EC2/nightly tiers.
     /// Resource, agent, and policy counts scale linearly; shape knobs do not.
     pub sf: u32,
 
@@ -75,9 +90,9 @@ pub struct GenParams {
     /// Range: 0–6.
     pub container_depth: u8,
 
-    /// **Models:** "most resources inherit" reality. Fraction of resources carrying
-    /// their OWN `.acl`/`.acr` vs inheriting from an ancestor. Drives effective-ACL
-    /// discovery cost. Must be in [0.0, 1.0].
+    /// **Models:** "most resources inherit" reality. Fraction of the private resources
+    /// carrying their OWN `.acl`/`.acr` vs inheriting from an ancestor (a public or shared
+    /// one needs its own). Drives effective-ACL discovery cost. Must be in [0.0, 1.0].
     pub acl_coverage: f32,
 
     /// **Models:** org/team group chain depth. Drives group-closure cost and the
@@ -101,7 +116,8 @@ pub struct GenParams {
     /// window); 2 = purpose or count; 3 = compound `and`-of.
     pub constraint_complexity: ConstraintComplexity,
 
-    /// **Models:** request-population size; how many distinct agents submit requests.
+    /// **Models:** agent-population size: the pool that the group members of U1 come
+    /// from, and the most orgs of U2 whose agents submit requests.
     pub n_agents: u32,
 }
 
@@ -166,7 +182,28 @@ pub struct AudienceMix {
     pub shared: f32,
 }
 
+/// Which audience a resource got from an [`AudienceMix`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MixedAudience {
+    Public,
+    Private,
+    Shared,
+}
+
 impl AudienceMix {
+    /// The audience of the next resource. What rounding leaves over is private.
+    fn draw(&self, rng: &mut rng::SplitMix64) -> MixedAudience {
+        let roll = rng.fraction();
+        let public = f64::from(self.public);
+        if roll < public {
+            MixedAudience::Public
+        } else if roll < public + f64::from(self.shared) {
+            MixedAudience::Shared
+        } else {
+            MixedAudience::Private
+        }
+    }
+
     /// Check that the fractions sum to 1.0 within tolerance.
     ///
     /// # Errors
@@ -1049,26 +1086,129 @@ pub struct ExpectedDecision {
 /// Shared by all four use-case generators. Each fixture bundles the query, the
 /// agent under whose authorization it runs, the model, and the closed-form expected
 /// result set.
+///
+/// The query runs over the generated data, in which each statement is in the graph of its
+/// subject. The agent sees only the graphs of resources that it may read. The union of these
+/// is the default graph.
+///
+/// A row is written as the values of the selected variables in their order, as N-Triples
+/// terms with a space between them.
 #[derive(Debug, Clone)]
 pub struct QueryFixture {
     /// The W2 query class.
     pub class: QueryClass,
     /// SPARQL query string.
     pub sparql: String,
-    /// Expected result rows as sorted N-Quads strings (one per solution).
+    /// Every solution over all the data, whoever asks. For [`QueryClass::Aggregate`] these
+    /// are the solutions that the query counts.
+    pub solutions: Vec<QuerySolution>,
+    /// The rows that the agent gets, sorted.
     pub expected_rows: Vec<String>,
-    /// The requesting agent this query is evaluated under.
+    /// The requesting agent this query is evaluated under. Empty: nobody is signed in.
     pub agent: String,
     /// The access-control model to use for evaluation.
     pub model: AcModel,
 }
+
+/// One solution of a query, before anybody asks who may see it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuerySolution {
+    /// The solution as a row.
+    pub row: String,
+    /// The resources whose graphs it is found in. Who can't read one of them must not get it.
+    pub resources: Vec<String>,
+}
+
+impl QuerySolution {
+    /// A solution with these values, found in the graphs of these resources.
+    pub(crate) fn new<const N: usize, const M: usize>(
+        values: [&str; N],
+        resources: [&str; M],
+    ) -> Self {
+        QuerySolution {
+            row: values.join(" "),
+            resources: resources.map(str::to_owned).to_vec(),
+        }
+    }
+}
+
+impl QueryFixture {
+    /// Fixtures for `queries`, each a class, the query, the agent who asks and all solutions:
+    /// one for each of the three models, with the rows that it lets the agent see.
+    pub(crate) fn for_all_models(
+        queries: [(QueryClass, String, &str, Vec<QuerySolution>); 4],
+        intents: &[IntentRow],
+        groups: &GroupMemberships,
+    ) -> Vec<Self> {
+        let mut fixtures = Vec::new();
+        for (class, sparql, agent, solutions) in queries {
+            for model in [AcModel::Wac, AcModel::Acp, AcModel::Odrl] {
+                let mut fixture = QueryFixture {
+                    class: class.clone(),
+                    sparql: sparql.clone(),
+                    solutions: solutions.clone(),
+                    expected_rows: Vec::new(),
+                    agent: agent.to_owned(),
+                    model,
+                };
+                let check = fixture.check(intents, groups, Vec::new());
+                fixture.expected_rows = check.expected_rows();
+                fixtures.push(fixture);
+            }
+        }
+        fixtures
+    }
+
+    /// The check of `produced_rows`, an engine's answer to this query, against the rows that
+    /// the oracle lets the agent see.
+    #[must_use]
+    pub fn check(
+        &self,
+        intents: &[IntentRow],
+        groups: &GroupMemberships,
+        produced_rows: Vec<String>,
+    ) -> workload::W2QueryCheck {
+        let mut readable: BTreeMap<&str, bool> = BTreeMap::new();
+        let mut may_read = |resource| {
+            *readable.entry(resource).or_insert_with(|| {
+                let request = Request {
+                    agent: self.agent.clone(),
+                    client: None,
+                    resource: resource.to_owned(),
+                    mode: AccessMode::read_only(),
+                };
+                oracle::evaluate(&self.model, &request, intents, groups) == Decision::Allow
+            })
+        };
+        let authorized = self
+            .solutions
+            .iter()
+            .filter(|s| s.resources.iter().all(|r| may_read(r)));
+        workload::W2QueryCheck {
+            class: self.class.clone(),
+            model: self.model.clone(),
+            authorized_rows: authorized.map(|s| s.row.clone()).collect(),
+            candidate_rows: self.solutions.iter().map(|s| s.row.clone()).collect(),
+            produced_rows,
+        }
+    }
+}
+
+/// One statement of the data as a line of N-Quads. It is in the graph of its subject, so that
+/// who may read a resource decides who sees what is said about it.
+pub(crate) fn statement(subject: &str, predicate: &str, object: &str) -> String {
+    format!("<{subject}> <{predicate}> {object} <{subject}> .")
+}
+
+pub(crate) const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+pub(crate) const LDP_CONTAINS: &str = "http://www.w3.org/ns/ldp#contains";
 
 /// W2 query class (§2.1 workload W2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueryClass {
     /// Q-point: explicit `GRAPH` lookup for a known resource.
     Point,
-    /// Q-scan: container listing via `FROM <…#union-default-graph>`.
+    /// Q-scan: a listing over the graphs of many resources.
     Scan,
     /// Q-join: cross-pod / cross-container join.
     Join,

@@ -206,6 +206,35 @@ let yes = sparq_engine::ask_prepared(&g, &prepared)?;
 sparq-text = { path = "../sparq-text", default-features = false }   # or default-features = false, features = ["parallel"]
 ```
 
+### One ranking over many collections
+
+BM25 rates a word by how rare it is among all documents. Scores of two indexes are therefore not
+comparable, and mixing two lists by rank gives poor results. `Collection` searches many small
+collections, such as one for each user or data store, with the scores of one common index:
+
+```rust
+use sparq_text::{merge_ranked, Collection};
+
+let mut ann = Collection::new(); // or with_analyzer(Analyzer::CjkNgram)
+ann.insert("ann/1", ["The cat and the dog", "A walk in the rain"]); // any key that is Ord + Clone
+let mut ben = Collection::new();
+ben.insert("ben/1", ["Rain again"]);
+
+let mut counts = ann.count("rain dog");  // round 1: how many documents have each word
+counts.add(&ben.count("rain dog"))?;
+let found = [ann.search_any(&counts, 10)?, ben.search_any(&counts, 10)?]; // round 2
+let best = merge_ranked(found, 10);      // Vec<Ranked { key, score }>, best first
+```
+
+- The caller decides what a document is and gives it a key. `insert` with a known key replaces the
+  document, and `remove` deletes it with all its words. Nothing of it stays in the counts.
+- `search` wants all words, `search_any` at least one. A `*` behind a word works as in `TextIndex`.
+- Each part has to give its best `limit` only: the merged list is still complete. If a key is in
+  several lists, its best score counts. Equal scores are ordered by the key.
+- `count` and `search` run where the documents are. The counts tell something about the
+  documents, and the sum tells each part something about the others.
+- Counts for other words or another analyzer are the error `OtherWords`.
+
 ## Gotchas / feature flags / prerequisites
 
 - **Feature flags.** `engine` (default on) brings in the `rewrite` module + `sparq-engine`/`spargebra` (with NO engine default features) — needed for `query_text`/`prepare_text`/`rewrite_query` and all `text:` magic predicates. `engine-builtins` (default on) turns the engine's `regex` (SPARQL REGEX/REPLACE) + `digest` (hash builtins) back on, so a `text:` rewrite over a query that ALSO uses those builtins works. `parallel` (default on) rayon-shards `TextIndex::build` and forwards the engine's parallel execution. `fuzzy` is default-OFF and adds only the bounded deletion-neighbour index/API plus the `text:fuzzy`/`text:maxDistance` rewrite arms. `highlight` is default-OFF and adds only literal snippet extraction; it has no index, engine, or dependency edge. `rank` is default-OFF and adds `importance` over `sparq-algos`. Disable defaults for the bare index (tokenizer + `TextIndex` + BM25) with no engine in the graph; take `features = ["engine"]` ONLY for the lean wasm shape (engine present, but no rayon/regex/digest/fuzzy/highlight — what the `sparq-text-wasm` bundle does). sq-lsp7k.14 sq-lsp7k.19

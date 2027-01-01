@@ -24,20 +24,17 @@
 //! **Only bead `sq-i6du2.3` edits this file.**
 //!
 //! # Implementation notes
-//! Counts (orgs, projects-per-org, sites-per-project, docs-per-site) all scale linearly
-//! with `sf`. The PRNG is seeded once from `params.seed` and advanced in a fixed order so
-//! the same [`GenParams`] always produces the same corpus.
+//! The number of orgs scales linearly with `sf`, and each org has the same number of
+//! projects, sites, and documents. The PRNG is seeded once from `params.seed` and advanced
+//! in a fixed order so the same [`GenParams`] always produces the same corpus.
 
-use rand::RngCore;
-use rand::SeedableRng;
-use rand::rngs::SmallRng;
-
+use crate::rng::SplitMix64;
 use crate::workload::AclWrite;
 use crate::{
-    compile_acp, compile_odrl, compile_wac, oracle_acp, oracle_odrl, oracle_wac, AcModel,
-    AccessMode, Audience, CompiledPolicy, Condition, Decision, Effect, ExpectedDecision,
-    ExpressibilityEntry, GenParams, GroupMemberships, IntentRow, QueryClass, QueryFixture, Request,
-    Scope,
+    compile_acp, compile_odrl, compile_wac, oracle_acp, oracle_odrl, oracle_wac, statement,
+    AcModel, AccessMode, Audience, CompiledPolicy, Condition, Effect, ExpectedDecision,
+    ExpressibilityEntry, GenParams, GroupMemberships, IntentRow, MixedAudience, QueryClass,
+    QueryFixture, QuerySolution, Request, Scope, LDP_CONTAINS, RDF_TYPE,
 };
 
 /// Output of the U2 commercial-project-management generator.
@@ -88,27 +85,18 @@ pub struct ChurnStep {
 const BASE: &str = "https://bench.sparq.dev/pm";
 const PM_VOCAB: &str = "https://bench.sparq.dev/pm/vocab#";
 
-const RDF_TYPE: &str = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>";
-const RDFS_LABEL: &str = "<http://www.w3.org/2000/01/rdf-schema#label>";
-const LDP_CONTAINS: &str = "<http://www.w3.org/ns/ldp#contains>";
+const RDFS_LABEL: &str = "http://www.w3.org/2000/01/rdf-schema#label";
 const LDP_BASIC_CONTAINER: &str = "http://www.w3.org/ns/ldp#BasicContainer";
 const FOAF_DOCUMENT: &str = "http://xmlns.com/foaf/0.1/Document";
 const VCARD_GROUP: &str = "http://www.w3.org/2006/vcard/ns#Group";
-const VCARD_HAS_MEMBER: &str = "<http://www.w3.org/2006/vcard/ns#hasMember>";
+const VCARD_HAS_MEMBER: &str = "http://www.w3.org/2006/vcard/ns#hasMember";
 const PM_ORG_TYPE: &str = "Organization";
 const PM_PROJECT_TYPE: &str = "Project";
 const PM_SITE_TYPE: &str = "Site";
 
-fn iri(uri: &str) -> String {
-    format!("<{uri}>")
-}
-
-fn triple(s: &str, p: &str, o: &str) -> String {
-    format!("<{s}> {p} <{o}> .")
-}
-
-fn triple_lit(s: &str, p: &str, literal: &str) -> String {
-    format!("<{s}> {p} {literal} .")
+/// A [`statement`] whose object is an IRI.
+fn link(subject: &str, predicate: &str, object: &str) -> String {
+    statement(subject, predicate, &format!("<{object}>"))
 }
 
 fn org_uri(oi: u32) -> String {
@@ -148,26 +136,10 @@ fn subcontractor_group_uri(oi: u32, oi2: u32) -> String {
 // ── Scale-factor mapping ─────────────────────────────────────────────────────────────────
 
 fn n_orgs(sf: u32) -> u32 { (2 * sf).max(1) }
-fn projects_per_org(sf: u32) -> u32 { (2 * sf).max(1) }
-fn sites_per_project(sf: u32) -> u32 { (2 * sf).max(1) }
-fn docs_per_site(sf: u32) -> u32 { (5 * sf).max(5) }
+const PROJECTS_PER_ORG: u32 = 2;
+const SITES_PER_PROJECT: u32 = 2;
+const DOCS_PER_SITE: u32 = 5;
 fn members_per_role(params: &GenParams) -> u32 { params.members_per_group.clamp(1, 8) }
-
-// ── PRNG helpers ─────────────────────────────────────────────────────────────────────────
-
-fn rand_bool(rng: &mut SmallRng, probability: f32) -> bool {
-    // u32 in [0, 10^6) divided by 10^6.0 gives a uniform float in [0, 1).
-    // The cast is intentional: 10^6 < 2^23 mantissa bits so values in [0, 10^6) are
-    // represented exactly as f32; the division is an acceptable approximation.
-    #[allow(clippy::cast_precision_loss)]
-    let v = (rng.next_u32() % 1_000_000) as f32 / 1_000_000.0_f32;
-    v < probability
-}
-
-fn next_u32_bounded(rng: &mut SmallRng, bound: u32) -> u32 {
-    if bound == 0 { return 0; }
-    rng.next_u32() % bound
-}
 
 // ── Main generator ───────────────────────────────────────────────────────────────────────
 
@@ -186,31 +158,29 @@ fn next_u32_bounded(rng: &mut SmallRng, bound: u32) -> u32 {
 pub fn generate(params: &GenParams) -> ProjectMgmtDataset {
     params.validate().expect("GenParams must be valid");
 
-    let mut rng = SmallRng::seed_from_u64(params.seed);
+    let mut rng = SplitMix64::new(params.seed);
 
     let mut data_nquads: Vec<String> = Vec::new();
     let mut group_memberships = GroupMemberships::new();
     let mut intents: Vec<IntentRow> = Vec::new();
 
     let no = n_orgs(params.sf);
-    let np = projects_per_org(params.sf);
-    let ns = sites_per_project(params.sf);
-    let nd = docs_per_site(params.sf);
+    let (np, ns, nd) = (PROJECTS_PER_ORG, SITES_PER_PROJECT, DOCS_PER_SITE);
     let nm = members_per_role(params);
 
     // ── 1. Orgs and their role groups ──────────────────────────────────────────────────
 
     for oi in 0..no {
         let org = org_uri(oi);
-        data_nquads.push(triple(&org, RDF_TYPE, LDP_BASIC_CONTAINER));
-        data_nquads.push(triple(&org, RDF_TYPE, &format!("{PM_VOCAB}{PM_ORG_TYPE}")));
-        data_nquads.push(triple_lit(&org, RDFS_LABEL, &format!("\"Org {oi}\"")));
+        data_nquads.push(link(&org, RDF_TYPE, LDP_BASIC_CONTAINER));
+        data_nquads.push(link(&org, RDF_TYPE, &format!("{PM_VOCAB}{PM_ORG_TYPE}")));
+        data_nquads.push(statement(&org, RDFS_LABEL, &format!("\"Org {oi}\"")));
 
         // Three role groups per org: owner, member, guest.
         for role in ["owner", "member", "guest"] {
             let group = role_group_uri(oi, role);
-            data_nquads.push(triple(&group, RDF_TYPE, VCARD_GROUP));
-            data_nquads.push(triple_lit(
+            data_nquads.push(link(&group, RDF_TYPE, VCARD_GROUP));
+            data_nquads.push(statement(
                 &group,
                 RDFS_LABEL,
                 &format!("\"Org {oi} {role} group\""),
@@ -222,12 +192,7 @@ pub fn generate(params: &GenParams) -> ProjectMgmtDataset {
                     agent_uri(oi, mi)
                 };
                 group_memberships.entry(group.clone()).or_default().insert(member.clone());
-                data_nquads.push(format!(
-                    "{} {} {} .",
-                    iri(&group),
-                    VCARD_HAS_MEMBER,
-                    iri(&member)
-                ));
+                data_nquads.push(link(&group, VCARD_HAS_MEMBER, &member));
             }
         }
     }
@@ -239,8 +204,8 @@ pub fn generate(params: &GenParams) -> ProjectMgmtDataset {
     for oi in 0..no.saturating_sub(1) {
         let oi2 = oi + 1;
         let sub_group = subcontractor_group_uri(oi, oi2);
-        data_nquads.push(triple(&sub_group, RDF_TYPE, VCARD_GROUP));
-        data_nquads.push(triple_lit(
+        data_nquads.push(link(&sub_group, RDF_TYPE, VCARD_GROUP));
+        data_nquads.push(statement(
             &sub_group,
             RDFS_LABEL,
             &format!("\"Subcontractor group org {oi}↔{oi2}\""),
@@ -249,18 +214,9 @@ pub fn generate(params: &GenParams) -> ProjectMgmtDataset {
         for mi in 0..2_u32 {
             group_memberships.entry(sub_group.clone()).or_default()
                 .extend([agent_uri(oi, mi), agent_uri(oi2, mi)]);
-            data_nquads.push(format!(
-                "{} {} {} .",
-                iri(&sub_group),
-                VCARD_HAS_MEMBER,
-                iri(&agent_uri(oi, mi))
-            ));
-            data_nquads.push(format!(
-                "{} {} {} .",
-                iri(&sub_group),
-                VCARD_HAS_MEMBER,
-                iri(&agent_uri(oi2, mi))
-            ));
+            for member in [agent_uri(oi, mi), agent_uri(oi2, mi)] {
+                data_nquads.push(link(&sub_group, VCARD_HAS_MEMBER, &member));
+            }
         }
     }
 
@@ -273,9 +229,13 @@ pub fn generate(params: &GenParams) -> ProjectMgmtDataset {
 
         for pi in 0..np {
             let project = project_uri(oi, pi);
-            data_nquads.push(triple(&project, RDF_TYPE, LDP_BASIC_CONTAINER));
-            data_nquads.push(triple(&project, RDF_TYPE, &format!("{PM_VOCAB}{PM_PROJECT_TYPE}")));
-            data_nquads.push(triple(&org_uri(oi), LDP_CONTAINS, &project));
+            data_nquads.push(link(&project, RDF_TYPE, LDP_BASIC_CONTAINER));
+            data_nquads.push(link(
+                &project,
+                RDF_TYPE,
+                &format!("{PM_VOCAB}{PM_PROJECT_TYPE}"),
+            ));
+            data_nquads.push(link(&org_uri(oi), LDP_CONTAINS, &project));
 
             // Owner: full control on the project subtree.
             intents.push(IntentRow {
@@ -350,34 +310,26 @@ pub fn generate(params: &GenParams) -> ProjectMgmtDataset {
 
             for si in 0..ns {
                 let site = site_uri(oi, pi, si);
-                data_nquads.push(triple(&site, RDF_TYPE, LDP_BASIC_CONTAINER));
-                data_nquads.push(triple(&site, RDF_TYPE, &format!("{PM_VOCAB}{PM_SITE_TYPE}")));
-                data_nquads.push(triple(&project, LDP_CONTAINS, &site));
+                data_nquads.push(link(&site, RDF_TYPE, LDP_BASIC_CONTAINER));
+                data_nquads.push(link(&site, RDF_TYPE, &format!("{PM_VOCAB}{PM_SITE_TYPE}")));
+                data_nquads.push(link(&project, LDP_CONTAINS, &site));
 
                 for di in 0..nd {
                     let doc = doc_uri(oi, pi, si, di);
-                    data_nquads.push(triple(&doc, RDF_TYPE, FOAF_DOCUMENT));
-                    data_nquads.push(triple(&site, LDP_CONTAINS, &doc));
+                    data_nquads.push(link(&doc, RDF_TYPE, FOAF_DOCUMENT));
+                    data_nquads.push(link(&site, LDP_CONTAINS, &doc));
 
                     // Audience mix for this document (deterministic via PRNG).
-                    let is_public = rand_bool(&mut rng, params.mix.public);
-                    let is_shared = !is_public && rand_bool(&mut rng, params.mix.shared);
-
-                    if is_public {
-                        // Public read: any agent.
-                        intents.push(IntentRow {
-                            audience: Audience::Public,
-                            scope: Scope::Resource,
-                            mode: AccessMode::read_only(),
-                            condition: Condition::None,
-                            effect: Effect::Allow,
-                            resource_uri: doc.clone(),
-                        });
-                    } else if is_shared {
-                        // Shared: member group read on this specific document.
+                    let audience = match params.mix.draw(&mut rng) {
+                        MixedAudience::Public => Some(Audience::Public),
                         // ACP: must expand group to per-member matchers (no group-matcher).
+                        MixedAudience::Shared => Some(Audience::Group(member_group.clone())),
+                        // No additional per-doc intent; project-level subtree covers owner.
+                        MixedAudience::Private => None,
+                    };
+                    if let Some(audience) = audience {
                         intents.push(IntentRow {
-                            audience: Audience::Group(member_group.clone()),
+                            audience,
                             scope: Scope::Resource,
                             mode: AccessMode::read_only(),
                             condition: Condition::None,
@@ -385,11 +337,10 @@ pub fn generate(params: &GenParams) -> ProjectMgmtDataset {
                             resource_uri: doc.clone(),
                         });
                     }
-                    // Private: no additional per-doc intent; project-level subtree covers owner.
 
                     // policies_per_resource: accrete additional read intents (XACBench dimension).
                     for _extra in 1..u32::from(params.policies_per_resource) {
-                        let mi = next_u32_bounded(&mut rng, nm);
+                        let mi = rng.below(nm);
                         intents.push(IntentRow {
                             audience: Audience::Agent(agent_uri(oi, mi)),
                             scope: Scope::Resource,
@@ -568,139 +519,99 @@ fn build_request_tuples(
 
 // ── W2 query fixtures ────────────────────────────────────────────────────────────────────
 
-/// Build W2 query fixtures (Q-point, Q-scan, Q-join, Q-agg).
+/// Build W2 query fixtures, four queries for each of the three models.
+///
+/// - Q-point: explicit `GRAPH` lookup of the first project, by the owner of its org.
+/// - Q-scan: the documents that the first site lists, by a member of the org.
+/// - Q-join: the projects of all orgs with their sites, by a subcontractor from the next org.
+/// - Q-agg: COUNT of the documents that the first site lists, by the member.
 ///
 /// All expected result sets are derived from the intent table by the same
 /// by-construction oracle used for decisions — no sparq evaluator is consulted.
-#[allow(clippy::too_many_lines)]
 fn build_query_fixtures(
     no: u32,
     np: u32,
-    _ns: u32,
+    ns: u32,
     nd: u32,
     intents: &[IntentRow],
     groups: &GroupMemberships,
 ) -> Vec<QueryFixture> {
-    if no == 0 || np == 0 {
-        return vec![];
+    let project = project_uri(0, 0);
+    let project_iri = format!("<{project}>");
+    let describes = |predicate: &str, object: &str| {
+        QuerySolution::new(
+            [
+                &project_iri,
+                &format!("<{predicate}>"),
+                &format!("<{object}>"),
+            ],
+            [&project],
+        )
+    };
+    let mut point = vec![
+        describes(RDF_TYPE, LDP_BASIC_CONTAINER),
+        describes(RDF_TYPE, &format!("{PM_VOCAB}{PM_PROJECT_TYPE}")),
+    ];
+    point.extend((0..ns).map(|si| describes(LDP_CONTAINS, &site_uri(0, 0, si))));
+
+    let site = site_uri(0, 0, 0);
+    let documents: Vec<QuerySolution> = (0..nd)
+        .map(|di| {
+            let doc = doc_uri(0, 0, 0, di);
+            QuerySolution::new([&format!("<{doc}>")], [&site, &doc])
+        })
+        .collect();
+    let lists_document =
+        format!("<{site}> <{LDP_CONTAINS}> ?doc . ?doc <{RDF_TYPE}> <{FOAF_DOCUMENT}>");
+
+    let mut project_sites = Vec::new();
+    for oi in 0..no {
+        for pi in 0..np {
+            let project = project_uri(oi, pi);
+            for si in 0..ns {
+                let site = site_uri(oi, pi, si);
+                project_sites.push(QuerySolution::new(
+                    [&format!("<{project}>"), &format!("<{site}>")],
+                    [&project, &site],
+                ));
+            }
+        }
     }
 
-    let oi = 0u32;
-    let pi = 0u32;
-    let project = project_uri(oi, pi);
-    let site = site_uri(oi, pi, 0);
-    let owner = owner_uri(oi);
-    let member = agent_uri(oi, 1);
-
-    // Q-point: owner looks up a known project container.
-    let owner_req = Request {
-        agent: owner.clone(),
-        client: None,
-        resource: project.clone(),
-        mode: AccessMode::read_only(),
-    };
-    let owner_allowed = oracle_wac(&owner_req, intents, groups) == Decision::Allow;
-    let qpoint = QueryFixture {
-        class: QueryClass::Point,
-        sparql: format!("SELECT ?s ?p ?o WHERE {{ GRAPH <{project}> {{ ?s ?p ?o }} }}"),
-        expected_rows: if owner_allowed {
-            vec![format!("GRAPH <{project}>")]
-        } else {
-            vec![]
-        },
-        agent: owner.clone(),
-        model: AcModel::Wac,
-    };
-
-    // Q-scan: member lists all accessible documents in site 0.
-    let mut scan_rows: Vec<String> = (0..nd)
-        .filter_map(|di| {
-            let doc = doc_uri(oi, pi, 0, di);
-            let req = Request {
-                agent: member.clone(),
-                client: None,
-                resource: doc.clone(),
-                mode: AccessMode::read_only(),
-            };
-            if oracle_wac(&req, intents, groups) == Decision::Allow {
-                Some(format!("<{doc}>"))
-            } else {
-                None
-            }
-        })
-        .collect();
-    scan_rows.sort();
-    let qscan = QueryFixture {
-        class: QueryClass::Scan,
-        sparql: format!(
-            "SELECT ?doc WHERE {{ <{site}> <http://www.w3.org/ns/ldp#contains> ?doc }}"
+    let (owner, member) = (owner_uri(0), agent_uri(0, 1));
+    let subcontractor = agent_uri(1, 0);
+    let queries = [
+        (
+            QueryClass::Point,
+            format!("SELECT ?s ?p ?o WHERE {{ GRAPH {project_iri} {{ ?s ?p ?o }} }}"),
+            owner.as_str(),
+            point,
         ),
-        expected_rows: scan_rows,
-        agent: member.clone(),
-        model: AcModel::Wac,
-    };
-
-    // Q-join: owner retrieves all accessible projects in their org.
-    let mut join_rows: Vec<String> = (0..np)
-        .filter_map(|p2| {
-            let proj = project_uri(oi, p2);
-            let req = Request {
-                agent: owner.clone(),
-                client: None,
-                resource: proj.clone(),
-                mode: AccessMode::read_only(),
-            };
-            if oracle_wac(&req, intents, groups) == Decision::Allow {
-                Some(format!("<{proj}>"))
-            } else {
-                None
-            }
-        })
-        .collect();
-    join_rows.sort();
-    let qjoin = QueryFixture {
-        class: QueryClass::Join,
-        sparql: format!(
-            "SELECT ?proj WHERE {{ \
-             <{org}> <http://www.w3.org/ns/ldp#contains> ?proj . \
-             ?proj <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> \
-             <{PM_VOCAB}Project> \
-             }}",
-            org = org_uri(oi),
+        (
+            QueryClass::Scan,
+            format!("SELECT ?doc WHERE {{ {lists_document} }}"),
+            member.as_str(),
+            documents.clone(),
         ),
-        expected_rows: join_rows,
-        agent: owner.clone(),
-        model: AcModel::Wac,
-    };
-
-    // Q-agg: member counts accessible documents in site 0.
-    let agg_count = (0..nd)
-        .filter(|&di| {
-            let doc = doc_uri(oi, pi, 0, di);
-            let req = Request {
-                agent: member.clone(),
-                client: None,
-                resource: doc,
-                mode: AccessMode::read_only(),
-            };
-            oracle_wac(&req, intents, groups) == Decision::Allow
-        })
-        .count();
-    let qagg = QueryFixture {
-        class: QueryClass::Aggregate,
-        sparql: format!(
-            "SELECT (COUNT(?doc) AS ?n) WHERE {{ \
-             <{site}> <http://www.w3.org/ns/ldp#contains> ?doc \
-             }}"
+        (
+            QueryClass::Join,
+            format!(
+                "SELECT ?proj ?site WHERE {{ \
+                 ?proj <{RDF_TYPE}> <{PM_VOCAB}{PM_PROJECT_TYPE}> . \
+                 ?proj <{LDP_CONTAINS}> ?site . \
+                 ?site <{RDF_TYPE}> <{PM_VOCAB}{PM_SITE_TYPE}> }}"
+            ),
+            subcontractor.as_str(),
+            project_sites,
         ),
-        expected_rows: vec![format!(
-            "\"{agg_count}\"^^<http://www.w3.org/2001/XMLSchema#integer>"
-        )],
-        agent: member.clone(),
-        model: AcModel::Wac,
-    };
-
-    vec![qpoint, qscan, qjoin, qagg]
+        (
+            QueryClass::Aggregate,
+            format!("SELECT (COUNT(?doc) AS ?n) WHERE {{ {lists_document} }}"),
+            member.as_str(),
+            documents,
+        ),
+    ];
+    QueryFixture::for_all_models(queries, intents, groups)
 }
 
 // ── W3 churn steps ───────────────────────────────────────────────────────────────────────

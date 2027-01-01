@@ -190,13 +190,13 @@ impl W1DecisionBatch {
 ///
 /// The by-construction expected result set is
 /// `candidate_rows ∩ authorized_rows` — the query answer restricted to graphs the oracle
-/// admits for the agent. The lane passes iff the engine-produced `produced_rows` equals
-/// that expected set (as a sorted, de-duplicated multiset of N-Quads strings).
+/// admits for the agent — or for [`QueryClass::Aggregate`] how many rows that is. The lane
+/// passes iff `produced_rows` equals that expected set (sorted and de-duplicated).
 ///
-/// In this oracle crate the "engine-produced" rows are the generator's closed-form
-/// `expected_rows` — so the lane validates the generator's result set against the oracle's
-/// authorized subset. A `sparq-solid`-linked driver (`bench/ac/`) later substitutes the
-/// real `query_as` output for `produced_rows` unchanged.
+/// [`crate::QueryFixture::check`] makes these checks. The `sparq-solid`-linked driver
+/// (`bench/ac/live`) gives it the output of `query_as` as `produced_rows`. The driver without
+/// an engine (`bench/ac`) gives it the rows that the generator promised, and
+/// `tests/queries.rs` compares those with the answers of an independent engine.
 #[derive(Debug, Clone)]
 pub struct W2QueryCheck {
     /// The W2 query class this check exercises.
@@ -207,12 +207,13 @@ pub struct W2QueryCheck {
     pub candidate_rows: Vec<String>,
     /// Rows the requesting agent is authorized to observe, sorted N-Quads.
     pub authorized_rows: Vec<String>,
-    /// The rows actually produced (by the generator here; by `query_as` in the driver).
+    /// The rows actually produced (by `query_as` in the live driver).
     pub produced_rows: Vec<String>,
 }
 
 impl W2QueryCheck {
-    /// The by-construction expected result set: authorized ∩ candidate, sorted+deduped.
+    /// The by-construction expected result set: authorized ∩ candidate, sorted+deduped, or
+    /// the number of these rows if the query counts them.
     #[must_use]
     pub fn expected_rows(&self) -> Vec<String> {
         let authorized: std::collections::BTreeSet<&String> = self.authorized_rows.iter().collect();
@@ -224,6 +225,12 @@ impl W2QueryCheck {
             .collect();
         out.sort();
         out.dedup();
+        if self.class == QueryClass::Aggregate {
+            let count = out.len();
+            out = vec![format!(
+                "\"{count}\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+            )];
+        }
         out
     }
 

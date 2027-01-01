@@ -158,7 +158,7 @@ const STATIC_ROUTES: RouteEntry[] = [
       ).toBeVisible();
     },
   },
-  ...["assurance/jsonld-conformance", "capabilities/shacl-forms", "compare", "deploy", "genai-retrieval"].map(
+  ...["assurance/jsonld-conformance", "assurance/packages", "capabilities/shacl-forms", "compare", "deploy", "genai-retrieval"].map(
     (slug): RouteEntry => ({
       path: `${slug}/`,
       name: `/${slug}`,

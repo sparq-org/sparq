@@ -23,8 +23,8 @@ use std::process::ExitCode;
 
 use sparq_acbench::project_mgmt::ChurnStep;
 use sparq_acbench::workload::{
-    ChurnProbe, HarnessReport, RunOutcome, W1DecisionBatch, W2QueryCheck, W2QueryLane,
-    W3ChurnScript, W4_QUERY_SKIP_REASON,
+    ChurnProbe, HarnessReport, RunOutcome, W1DecisionBatch, W2QueryLane, W3ChurnScript,
+    W4_QUERY_SKIP_REASON,
 };
 use sparq_acbench::{
     consortium, financial, personal, project_mgmt, AcModel, ExpectedDecision, GenParams,
@@ -133,31 +133,16 @@ fn w1_batch(model: &AcModel, out: &UseCaseOutput) -> W1DecisionBatch {
     }
 }
 
-/// Build the W2 oracle sub-lane for one `(use case, model)` from the generator's query
-/// fixtures. In this scripts-only driver the "engine-produced" rows are the generator's
-/// closed-form `expected_rows` (so the lane validates the generator's result set against
-/// the authorized subset); the real `query_as` substitution is sq-kvvcl.
+/// Build the W2 oracle sub-lane for one `(use case, model)`: the rows that the generator
+/// promises for each query must be the ones that the oracle finds among all its solutions.
+/// The live driver compares them with the answers of the engine.
 fn w2_lane(model: &AcModel, out: &UseCaseOutput) -> W2QueryLane {
-    let checks = out
-        .queries
-        .iter()
-        .filter(|q| &q.model == model)
-        .map(|q| {
-            // candidate == authorized == produced == the generator's closed-form
-            // expected rows: the oracle sub-lane asserts the generator's own result set is
-            // internally consistent (authorized ∩ candidate == produced). A future
-            // engine-linked driver (sq-kvvcl) substitutes real query_as rows for
-            // `produced_rows` unchanged.
-            W2QueryCheck {
-                class: q.class.clone(),
-                model: q.model.clone(),
-                candidate_rows: q.expected_rows.clone(),
-                authorized_rows: q.expected_rows.clone(),
-                produced_rows: q.expected_rows.clone(),
-            }
-        })
-        .collect();
-    W2QueryLane { checks }
+    let queries = out.queries.iter().filter(|q| &q.model == model);
+    W2QueryLane {
+        checks: queries
+            .map(|q| q.check(&out.intents, &out.groups, q.expected_rows.clone()))
+            .collect(),
+    }
 }
 
 /// Build the W3 replay for one `(use case, model)`: all writes of the generator's churn steps

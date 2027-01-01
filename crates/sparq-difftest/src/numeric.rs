@@ -22,7 +22,7 @@ use bigdecimal::num_traits::ToPrimitive;
 use bigdecimal::BigDecimal;
 use num_bigint::BigInt;
 
-use crate::term::XSD;
+use crate::term::{trim_xsd, XSD};
 
 /// A numeric value parsed from a `(lexical, datatype)` pair, in an engine-independent exact form.
 #[derive(Debug, Clone)]
@@ -78,17 +78,33 @@ pub fn fold_derived_integer(datatype: &str) -> &str {
 /// Rust-only spellings `inf` / `infinity` / `nan`, keeping the parse spec-faithful and independent.
 pub fn parse_numeric(lexical: &str, datatype: &str) -> Option<NumericValue> {
     let kind = classify(datatype)?;
-    let s = lexical.trim();
+    let s = trim_xsd(lexical);
     match kind {
         Kind::Integer => {
-            let s = s.strip_prefix('+').unwrap_or(s);
-            BigInt::from_str(s).ok().map(NumericValue::Integer)
+            if s.contains('_') {
+                return None;
+            }
+            let n = BigInt::from_str(s).ok()?;
+            let valid = match datatype.strip_prefix(XSD)? {
+                "byte" => n.to_i8().is_some(),
+                "short" => n.to_i16().is_some(),
+                "int" => n.to_i32().is_some(),
+                "long" => n.to_i64().is_some(),
+                "unsignedByte" => n.to_u8().is_some(),
+                "unsignedShort" => n.to_u16().is_some(),
+                "unsignedInt" => n.to_u32().is_some(),
+                "unsignedLong" => n.to_u64().is_some(),
+                "positiveInteger" => n.sign() == num_bigint::Sign::Plus,
+                "negativeInteger" => n.sign() == num_bigint::Sign::Minus,
+                "nonPositiveInteger" => n.sign() != num_bigint::Sign::Plus,
+                "nonNegativeInteger" => n.sign() != num_bigint::Sign::Minus,
+                _ => true,
+            };
+            valid.then_some(NumericValue::Integer(n))
         }
         Kind::Decimal => {
-            let s = s.strip_prefix('+').unwrap_or(s);
-            // xsd:decimal has no exponent; reject one so a `double`-shaped lexical mislabelled as
-            // decimal does not silently parse.
-            if s.contains(['e', 'E']) {
+            let unsigned = s.strip_prefix(['+', '-']).unwrap_or(s);
+            if !unsigned.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
                 return None;
             }
             BigDecimal::from_str(s).ok().map(NumericValue::Decimal)
@@ -117,11 +133,8 @@ fn parse_double(s: &str) -> Option<f64> {
     // `f64::from_str` accepts textual `inf`/`infinity`/`nan` (any case) which XSD does not; reject
     // those textual forms. A finite lexical that *overflows* to infinity (e.g. `1e400`) is a
     // legitimate XSD double that rounds to INF, so it is NOT rejected here.
-    let lower = s.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "inf" | "+inf" | "-inf" | "infinity" | "+infinity" | "-infinity" | "nan"
-    ) {
+    let lower = s.strip_prefix(['+', '-']).unwrap_or(s).to_ascii_lowercase();
+    if matches!(lower.as_str(), "inf" | "infinity" | "nan") {
         return None;
     }
     f64::from_str(s).ok()
@@ -160,7 +173,8 @@ fn to_f64(n: &NumericValue) -> Option<f64> {
     match n {
         NumericValue::Double(x) => Some(*x),
         NumericValue::Integer(x) => x.to_f64(),
-        NumericValue::Decimal(x) => x.to_f64(),
+        // Keep every digit until rounding. BigDecimal::to_f64 truncates long inputs.
+        NumericValue::Decimal(x) => x.to_string().parse().ok(),
     }
 }
 

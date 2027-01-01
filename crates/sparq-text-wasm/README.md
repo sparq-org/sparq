@@ -50,21 +50,20 @@ const { docs, tokens, heapBytes, hasPositions } =
   long-lived index handle. `format` is one of `"turtle"`, `"ntriples"`, `"nquads"`,
   `"trig"` (named graphs folded into the default graph, so the index covers every
   string literal in the document).
-- **Full `text:` vocabulary.** The index is **always built with positions**, so all of
-  `http://sparq.dev/text#` works: `text:matches` (AND of tokens, `foo*` is a prefix
+- **Supported `text:` predicates.** The index is **always built with positions**.
+  Use `http://sparq.dev/text#` for `text:matches` (AND of tokens, `foo*` is a prefix
   token), `text:matchesAny` (OR), `text:phrase` (adjacent and in order), `text:near`
   (+ optional `text:slop N`, proximity-ranked), and `text:score` (the relevance score
-  of a scored match). A query with **no** `text:` patterns runs unchanged — the bundle
-  is a superset of plain SPARQL querying.
+  of a scored match). The bundle omits `text:fuzzy` and `text:maxDistance`.
+  `query` accepts SELECT and ASK. A true ASK returns one empty row, a false ASK none.
 - **Reuses the lean engine.** The `text:` rewrite happens entirely inside
   `sparq-text` (it splices index hits into the query as inline `VALUES`); the SPARQL
   engine — planner, executor — is unaware of text search, which is exactly why this
   bundle can reuse the same engine the lean bundle ships. Output for `query` is
-  canonical SPARQL 1.1 JSON via the engine's tested `to_sparql_json` path; this bundle
-  owns no result-serialisation code of its own.
+  SPARQL Results JSON with bindings for SELECT and a boolean for ASK.
 - **Editor completion.** `new TermCompletion(data, format)` indexes a document's IRIs and
   labels and keeps the index; `complete(prefix, limit, languages, maxEdits)` returns the
-  entities the document uses most as JSON
+  entities mentioned in the most triples as JSON
   `[{"iri","kind","label"?,"lang"?,"edits"}]`, one row each. Call `free()` when the
   document changes. The workbench's SPARQL editor uses it.
 - **Single-threaded + pure-Rust.** No `rayon`. The tokenizer's `unicode-segmentation`

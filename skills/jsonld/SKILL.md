@@ -43,6 +43,12 @@ JSON-LD document processing, RDF writing and Graph ingest are distinct surfaces:
 is published to crates.io as part of `sparq-engine`'s dependency closure.
 Its `html` feature is **off by default** and adds HTML/XHTML script extraction using
 html5ever and quick-xml. JSON document processing has no mandatory dependencies.
+
+The hidden `sparq_jsonld::sort` module exports `sort_by` and `sort_by_cached_key`
+for use across sparq crates. Both preserve the order of equal items. On wasm32
+they share a routine that sorts positions to reduce bundle size. These internal
+helpers may change, so use Rust's slice methods in application code.
+
 Enable the default-off `oxrdf` feature to collect checked RDF 1.2 quads.
 Supply an absolute base IRI or `None`. The loader controls all remote access.
 

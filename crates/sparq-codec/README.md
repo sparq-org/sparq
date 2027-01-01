@@ -36,6 +36,7 @@ fn main() -> std::io::Result<()> {
 - **Concatenated streams** (multi-member gzip, bzip2 streams, zstd frames including skippable
   ones) read as one.
 - **Large zstd windows.** `open` accepts frames written with `zstd --long`, up to 2 GiB.
+  So does `from_open_file`, which reads an open file, such as standard input, from its position.
   `Reader::new` keeps the library's 128 MiB limit, for streams of unknown origin.
 - **Writing goes by name.** `Codec::from_path` maps `.gz`, `.bz2`, `.zst` and `.zstd`, in any
   letter case. `Writer::finish` reports a failed trailer.
