@@ -1,15 +1,14 @@
 {
  "pr": 8290,
- "sha": "eb0a0017aafb9378bff1ba94c9105667f8ae91ae",
+ "sha": "5d79ae846c873082f7952221c70cb4b903a71056",
  "title": "test(wrapper): notice planted faults in errors, iterators and graph scopes",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGB137HxFwUprtqttjJHRQ6W",
  "joined": "2026-12-31T03:08:30.997332+00:00",
- "hold_from": "2026-12-31T14:06:20.424447+00:00",
+ "hold_from": "2027-01-01T00:23:18.380587+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "head moved, get the new head reviewed and add it again",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
