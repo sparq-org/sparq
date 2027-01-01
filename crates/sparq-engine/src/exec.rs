@@ -88,6 +88,10 @@ fn filter_reordering_allowed() -> bool {
 
 #[path = "numeric_capacity.rs"]
 mod numeric_capacity;
+#[cfg(feature = "sep-0002")]
+mod date_arithmetic;
+#[cfg(feature = "sep-0002")]
+mod date_functions;
 
 // ---- Cooperative query budget (T15 server hardening) -------------------------
 //
@@ -733,6 +737,10 @@ use self::worker::WorkerState;
 
 mod aggregation;
 pub(crate) use self::aggregation::*;
+#[cfg(not(target_arch = "wasm32"))]
+mod integers;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod integers_tests;
 #[cfg(not(any(target_arch = "wasm32", feature = "vectorized")))]
 mod id_groups;
 /// Whether the differentials of this crate walk every combination of their axes.
@@ -793,6 +801,8 @@ mod computed_tests;
 
 mod compiled;
 pub(crate) use self::compiled::*;
+mod binary_data;
+use self::binary_data::Binary;
 
 /// Whether a unary call to this IRI is an XSD constructor handled by the
 /// engine before consulting the extension function registry.

@@ -141,6 +141,13 @@ fn is_v2_dual_leaf(member: &str) -> bool {
         .any(|prefix| member.starts_with(prefix))
 }
 
+/// Kept in lockstep with `WHOLE_GRAPH_PREFIXES` in `bb_gates_matrix.py`.
+fn is_whole_graph(member: &str) -> bool {
+    ["scan_k", "join_eq_na", "derivation_k", "sameas_k", "n3_k"]
+        .iter()
+        .any(|prefix| member.starts_with(prefix))
+}
+
 fn is_successful_result(member: &str) -> bool {
     [
         "result_v1_",
@@ -165,7 +172,7 @@ fn expect_legal(method_key: &str, member: &str) -> bool {
         // The additive result relation authenticates whole string-canonical
         // graphs; it cannot reuse a dual-leaf graph's lexical handle as its root.
         method_key == "string-canonical"
-    } else if member.starts_with("scan_k") || member.starts_with("join_eq_na") {
+    } else if is_whole_graph(member) {
         matches!(method_key, "string-canonical" | "dual-leaf")
     } else if is_value_lane(member) {
         // The V1 string-lane compatibility policy never admits value members.

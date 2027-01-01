@@ -125,6 +125,18 @@ triple terms and base directions, so Oxigraph alone checks those. The module's t
 lists the calls that are left out because a specification leaves the result open or a
 reference gets it wrong.
 
+Three quarters of the `bgp`, `optional`, `union`, `minus`, `exists`, `subquery` and `graph`
+seeds [nest patterns at random](../crates/sparq-bench/src/fuzz/patterns.rs), with the operator
+of the category in the outermost group. Tests, computed values and inner groups share a
+small set of variables, so they often name one that is bound outside, is left unbound or is
+out of scope. The module's table lists the combinations that are left out, among them
+MINUS inside EXISTS, where the published readings of the standard differ.
+
+The data of a query with GRAPH or FROM is [divided](../crates/sparq-bench/src/fuzz/graphs.rs)
+over a default graph and three named graphs. Most statements are in several of them, so a
+query that reads the wrong graph and a merge that repeats a statement both change the answer.
+Queries also name a fourth graph, which doesn't exist, and graph names are nodes of the data.
+
 SAMPLE and GROUP_CONCAT only see groups whose members are all equal, or a singleton
 group, or project the length, which is independent of member order.
 DESCRIBE is service-defined. A future difference in description policy would
@@ -135,10 +147,12 @@ need review, even if two implementations made the same choice.
 ### 5.1 The Oracle trait and protocol
 
 [`Oracle`](../crates/sparq-bench/src/fuzz/oracle.rs) accepts the original data and
-query. Oxigraph uses a fresh in-memory store. With `--jena`, the
+query. Oxigraph uses a fresh in-memory store and runs without its query optimizer,
+which gives wrong answers for some nested patterns. With `--jena`, the
 [adapter](../crates/sparq-bench/src/fuzz/jena.rs) starts one JVM per invocation
 and probes it with `ASK {}`. The [Java source](../crates/sparq-bench/oracles/JenaOracle.java)
 uses ARQ in strict SPARQL 1.1 mode and a new plain in-memory dataset per case.
+Both references read the data as TriG, of which Turtle is a part.
 The Java runtime and Jena distribution are required only for this option.
 An unusable `JENA_HOME`, missing `java` or failed startup probe stops the command.
 

@@ -88,3 +88,13 @@ pub(super) fn get(pattern: &str, flags: &str, written: bool) -> Option<Rc<regex:
         re
     })
 }
+
+/// Whether a pattern only searches for its own text. The browser build searches
+/// for it directly, because its regex library has no fast way for that.
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(super) fn is_plain_text(pattern: &str, flags: &str) -> bool {
+    flags.is_empty()
+        && !pattern.contains([
+            '\\', '.', '+', '*', '?', '(', ')', '|', '[', ']', '{', '}', '^', '$',
+        ])
+}

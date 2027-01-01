@@ -1,6 +1,6 @@
 // Circuit-family member: hidden xsd:integer FILTER operand with D=2 decimal
-// digits (the digit count is a family parameter because the blake3 blackbox
-// needs a comptime token length; choosing this member leaks ceil(log10(v))
+// digits (the digit count is a family parameter because the token needs a
+// length known at compile time; choosing this member leaks ceil(log10(v))
 // of the hidden operand -- documented envelope leak). Relation:
 // sparq_zk_compose_core::filter_int.
 use sparq_zk_compose_core::filter_int::filter_int_check;

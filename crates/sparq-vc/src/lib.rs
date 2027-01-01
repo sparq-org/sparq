@@ -42,37 +42,32 @@
 //!
 //! ## The canonical unit — single-sourced through `sparq-canon`
 //!
-//! `eddsa-rdfc-2022` signs the SHA-256 hash of the [RDFC-1.0] canonical N-Quads
-//! of the document. This crate reuses [`sparq_canon`]'s single RDFC-1.0 bridge
-//! for that step, so the canonical seam every sparq consumer shares stays in one
-//! place. Two RDF-isomorphic graphs therefore produce the same signature input —
+//! `eddsa-rdfc-2022` signs two concatenated SHA-256 digests. The canonical proof
+//! configuration comes first, followed by the canonical document. Both use
+//! [`sparq_canon`] with Appendix A escaping. For the same configuration,
+//! two RDF-isomorphic graphs therefore produce the same signature input —
 //! blank-node relabelling and triple order do not affect a verify.
 //!
 //! ## Scope of v1 (honest)
 //!
-//! - **Cryptosuite:** `eddsa-rdfc-2022` (Ed25519 + RDFC-1.0 + SHA-256). The
-//!   `bbs-2023` selective-disclosure suite is out of scope (it is the ZK estate's
-//!   selective-disclosure story); a later phase may add it behind its own feature.
-//! - **Inputs are RDF datasets.** This crate operates over the **RDF dataset**
-//!   form of a credential and its proof config — exactly the form RDFC-1.0
-//!   canonicalizes and the proof binds to. Transforming a JSON-LD credential to
-//!   RDF (context expansion) is the caller's responsibility (e.g. via the
-//!   engine's JSON-LD parser); doing it inside this crate would force a JSON-LD
-//!   context processor (and remote-context fetching) onto the lean build. See
-//!   [`ProofConfig`] for how the proof options are supplied.
+//! - The default suite is `eddsa-rdfc-2022`. The crate also verifies `ecdsa-rdfc-2019`
+//!   and supports the research-grade, externally unaudited `mldsa44-rdfc-2024` draft.
+//! - The signature functions take RDF triples and use [`ProofConfig`] for proof options.
+//!   Callers convert JSON-LD to RDF. The optional `jsonld` feature provides offline
+//!   checking and expansion. `vc-api` enables the HTTP test service and includes `jsonld`.
 //! - **Proof-config RDF matches the W3C vectors.** `created` maps to
 //!   `dcterms:created` and `cryptosuite` is typed `sec:cryptosuiteString`, as in
 //!   the published [vc-di-eddsa test vectors]; the published `proofValue` is
 //!   regression-tested. Proofs from earlier releases (`sec:created`, plain
 //!   `cryptosuite` literal) no longer verify — no legacy fallback; re-sign them.
-//! - **Proof options are validated first.** zkp-14.3: [`sign`],
-//!   [`verify`] and the graph wrappers run [`ProofConfig::validate`] before any
+//! - [`sign`], [`verify`] and their graph wrappers validate options before any
 //!   graph materialization, canonicalization, signing or DID resolution, failing
 //!   with [`VcError::InvalidProofOption`]: `verificationMethod` must be an
 //!   absolute IRI, `proofPurpose` one of [`SUPPORTED_PURPOSE_TERMS`] (hashed as
 //!   the `@id` the VC v2 `@context` gives it) or an absolute IRI (hashed
-//!   verbatim), and `created` and `expires` XSD 1.1 `xsd:dateTime` values (hashed exactly as
-//!   given). **Incompatibility:** earlier releases appended *any* purpose to
+//!   verbatim). `created` and `expires` are hashed as supplied. Verification accepts
+//!   XSD 1.1 `dateTime` values. Signing requires a time zone on each supplied time.
+//!   **Incompatibility:** earlier releases appended *any* purpose to
 //!   `sec:`. Only `assertionMethod` (the published vector's purpose) still hashes
 //!   the same, so its signature bytes are unchanged. Proofs they made with
 //!   `authentication`, `capabilityDelegation`, `capabilityInvocation` or

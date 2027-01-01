@@ -31,6 +31,12 @@ for (const [target, Store] of [['wasm', WebStore], ['wasm-node', NodeStore]]) {
     test('REGEX and REPLACE', () => {
       assert.equal(store.ask('ASK { ?s ?p ?o FILTER(REGEX(?o, "^con", "i")) }'), true);
       assert.equal(store.ask('ASK { ?s ?p ?o FILTER(REGEX(?o, "^con")) }'), false);
+      // Without special characters the browser build searches for the text itself.
+      assert.equal(store.ask('ASK { ?s ?p ?o FILTER(REGEX(?o, "cor")) }'), true);
+      assert.equal(store.ask('ASK { ?s ?p ?o FILTER(REGEX(?o, "Cor")) }'), false);
+      assert.equal(store.ask('ASK { ?s ?p ?o FILTER(REGEX(?o, "Cor", "i")) }'), true);
+      assert.equal(store.ask('ASK { ?s ?p ?o FILTER(REGEX(?o, "co.d")) }'), true);
+      assert.equal(store.ask('ASK { ?s ?p ?o FILTER(REGEX(?o, "co.d", "q")) }'), false);
       assert.deepEqual(row('(REPLACE("Concord", "o", "0") AS ?v)').v, { type: 'literal', value: 'C0nc0rd' });
     });
 
