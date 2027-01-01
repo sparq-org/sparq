@@ -753,3 +753,71 @@ fn extended_presence_truth_table_matches_the_dataset() {
         }
     }
 }
+
+fn compare_typed_literal(template: &str, literal: &str, canonical: &str) {
+    let text = template.replace("LITERAL", literal);
+    let dataset = load(&with_merge(&data().concat()));
+    let expected = sparq_engine::query(&dataset, &template.replace("LITERAL", canonical)).unwrap();
+    let actual = sparq_engine::query(&dataset, &text).unwrap();
+    assert_eq!(sorted(&actual), sorted(&expected), "{text}");
+    assert!(SumQuery::parse(&text).is_err(), "{text}");
+    let query = SumQuery::parse_extended(&text).unwrap_or_else(|e| panic!("{text}: {e}"));
+    assert_eq!(query.text, text);
+    compare_query(query, &text, &data(), 61).unwrap();
+}
+
+#[test]
+fn extended_typed_boolean_one() {
+    compare_typed_literal(
+        &sum(&format!(
+            "{FACT} FILTER(EXISTS {{ ?p :stop :yes }} = LITERAL)"
+        )),
+        r#""1"^^<http://www.w3.org/2001/XMLSchema#boolean>"#,
+        "true",
+    );
+}
+
+#[test]
+fn extended_typed_boolean_zero() {
+    compare_typed_literal(
+        &sum(&format!(
+            "{FACT} FILTER(LITERAL = EXISTS {{ ?p :stop :yes }})"
+        )),
+        r#""0"^^<http://www.w3.org/2001/XMLSchema#boolean>"#,
+        "false",
+    );
+}
+
+#[test]
+fn extended_typed_negative_zero() {
+    compare_typed_literal(
+        &format!("{PREFIX}SELECT (SUM(?v) = LITERAL AS ?ok) WHERE {{ {FACT} FILTER(?v > 10 && EXISTS {{ ?p :stop :yes }}) }}"),
+        &format!(r#""-0"^^<{INTEGER}>"#),
+        "0",
+    );
+}
+
+#[test]
+fn extended_typed_comparisons_require_the_right_datatype_and_value() {
+    for literal in [
+        r#""1""#,
+        "1",
+        r#""2"^^<http://www.w3.org/2001/XMLSchema#boolean>"#,
+    ] {
+        let text = sum(&format!(
+            "{FACT} FILTER(EXISTS {{ ?p :stop :yes }} = {literal})"
+        ));
+        assert!(SumQuery::parse_extended(&text).is_err(), "{text}");
+    }
+    for literal in [
+        r#""-0""#.to_owned(),
+        r#""-0"^^<http://www.w3.org/2001/XMLSchema#decimal>"#.to_owned(),
+        format!(r#""-1"^^<{INTEGER}>"#),
+        format!(r#""-"^^<{INTEGER}>"#),
+    ] {
+        let text = format!(
+            "{PREFIX}SELECT (SUM(?v) = {literal} AS ?ok) WHERE {{ {FACT} FILTER EXISTS {{ ?p :stop :yes }} }}"
+        );
+        assert!(SumQuery::parse_extended(&text).is_err(), "{text}");
+    }
+}

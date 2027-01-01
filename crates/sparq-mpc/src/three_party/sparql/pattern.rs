@@ -549,12 +549,13 @@ fn presence_comparison(expr: &Expression) -> Option<(&G, Weight)> {
         (test, E::Literal(l)) | (E::Literal(l), test) => (test, l),
         _ => return None,
     };
-    let positive = if literal == &Literal::from(true) {
-        true
-    } else if literal == &Literal::from(false) {
-        false
-    } else {
+    if literal.datatype() != oxrdf::vocab::xsd::BOOLEAN {
         return None;
+    }
+    let positive = match literal.value() {
+        "true" | "1" => true,
+        "false" | "0" => false,
+        _ => return None,
     };
     let (test, inverted) = match test {
         E::Not(inner) => (&**inner, true),

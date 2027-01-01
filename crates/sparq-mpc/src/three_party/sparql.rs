@@ -146,6 +146,8 @@ impl SumQuery {
     /// Experimental, externally unaudited extensions to [Self::parse].
     /// Accept outer DISTINCT, equality and inequality with integer zero on totals,
     /// and equality or inequality with Boolean literals on EXISTS and NOT EXISTS.
+    /// This includes `"-0"^^xsd:integer` for zero and `"1"^^xsd:boolean` and
+    /// `"0"^^xsd:boolean` for true and false. Untyped strings are not accepted.
     /// The usual HAVING restriction and all input and join checks still apply.
     /// Use this entry point on every holder. The source binds the original text.
     pub fn parse_extended(text: &str) -> Result<SumQuery, MpcError> {
@@ -518,7 +520,9 @@ fn compared(
             for (arg, constant) in [(a, b), (b, a)] {
                 if is_total(arg) {
                     if let Expression::Literal(l) = &**constant {
-                        if integer(Some(&l.clone().into()))? == 0 {
+                        // Signed zero is valid here, but not in the legacy input parser.
+                        let negative_zero = l.datatype().as_str() == INTEGER && l.value() == "-0";
+                        if negative_zero || integer(Some(&l.clone().into()))? == 0 {
                             return Ok((Output::Above(0), !negated));
                         }
                     }
