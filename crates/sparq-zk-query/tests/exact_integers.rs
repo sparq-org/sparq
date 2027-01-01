@@ -47,6 +47,10 @@ fn engine(query: &str, rdf: &str) -> Vec<Vec<Option<Term>>> {
 enum Expected {
     /// A value which the engine rounds, spells otherwise or does not define.
     Exact(&'static str),
+    /// Both implementations must return this exact term.
+    Agree(&'static str),
+    /// The query leaves the binding unbound, but the engine returns this term.
+    EngineOnly(&'static str),
     /// A SPARQL error where the engine has a value.
     Error,
     /// The engine's own answer.
@@ -55,7 +59,7 @@ enum Expected {
     NoValue,
     Refused,
 }
-use Expected::{Engine, Error as Unbound, Exact, NoValue, Refused};
+use Expected::{Agree, Engine, EngineOnly, Error as Unbound, Exact, NoValue, Refused};
 
 fn check(expected: Expected, query: &str, rdf: &str) -> Result<(), String> {
     let actual = run(query, rdf);
@@ -66,6 +70,28 @@ fn check(expected: Expected, query: &str, rdf: &str) -> Result<(), String> {
     };
     match (expected, &actual) {
         (Refused, Err(Error::Capacity(_))) => Ok(()),
+        (Agree(value) | EngineOnly(value), Ok(rows)) => {
+            let term = typed(value).parse::<Term>().unwrap();
+            let binding = matches!(expected, Agree(_)).then_some(term.clone());
+            if *rows != [[binding]] {
+                return fail("expected");
+            }
+            // These casts have the same engine result with or without SEP-0002.
+            let graph = sparq_core::Graph::load_str(rdf, "ntriples").unwrap();
+            let budget = sparq_engine::QueryBudget {
+                canonical_answers: true,
+                ..Default::default()
+            };
+            let canonical = sparq_engine::query_with_budget(&graph, query, &budget).unwrap();
+            let default = sparq_engine::query(&graph, query).unwrap();
+            if canonical.rows != [[Some(term)]] || default.rows != canonical.rows {
+                return fail(&format!(
+                    "engine returned {:?} (canonical {:?}) for",
+                    default.rows, canonical.rows
+                ));
+            }
+            Ok(())
+        }
         (Exact(value), Ok(rows)) => {
             let term = rows[0][0].as_ref().map(ToString::to_string);
             if rows.len() != 1 || term != Some(typed(value)) {
@@ -357,7 +383,7 @@ fn casts_read_the_exact_value() {
         ("xsd:float({x})", "-1e-50^double", "0", Exact("-0.0E0^float")),
         ("xsd:float({x})", "1e39^double", "0", Engine),
         ("xsd:float({x})", "1e39^string", "0", Engine),
-        ("xsd:string({x})", "1000000^double", "0", Exact("1.0E6^string")),
+        ("xsd:string({x})", "1000000^double", "0", Agree("1.0E6^string")),
         ("xsd:string({x})", "999999.5^double", "0", Engine),
         ("xsd:string({x})", "0.000001^double", "0", Engine),
         ("xsd:string({x})", "-0^double", "0", Engine),
@@ -392,7 +418,13 @@ fn casts_have_the_sources_of_sparql() {
             "0",
             Unbound,
         ),
-        ("xsd:dateTime({x})", "2024-01-01^date", "0", Engine),
+        // The engine also accepts xsd:date and supplies midnight (XPath F&O §19.1.6).
+        (
+            "xsd:dateTime({x})",
+            "2024-01-01^date",
+            "0",
+            EngineOnly("2024-01-01T00:00:00^dateTime"),
+        ),
         ("xsd:integer({x})", "1.0^string", "0", Engine),
         ("xsd:boolean({x})", "yes^string", "0", Engine),
         ("xsd:boolean({x})", "x^boolean", "0", Engine),
@@ -675,13 +707,13 @@ fn unordered_families_have_no_order_and_double_spelling_follows_the_engine() {
             "xsd:string({x})",
             "1E10^double",
             "0",
-            Exact("1.0E10^string"),
+            Agree("1.0E10^string"),
         ),
         (
             "xsd:string({x})",
             "10000000000^double",
             "0",
-            Exact("1.0E10^string"),
+            Agree("1.0E10^string"),
         ),
         ("STR({x})", "1E10^double", "0", Engine),
     ]);
