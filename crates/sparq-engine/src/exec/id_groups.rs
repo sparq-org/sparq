@@ -261,6 +261,8 @@ pub(super) enum Acc {
     Avg(Vec<i64>, Vec<u32>),
     /// The chosen member, `NO_ID` before the first.
     Pick(Vec<Id>),
+    /// The least or greatest computed integer.
+    Best(Vec<Option<i64>>),
 }
 
 impl Acc {
@@ -280,6 +282,17 @@ impl Acc {
         })
     }
 
+    /// For an argument that [`integers`] computes.
+    fn computed(plan: &Plan) -> Option<Self> {
+        if matches!(plan.fold, Fold::Min | Fold::Max) {
+            return Some(Acc::Best(Vec::new()));
+        }
+        if plan.distinct || plan.fold == Fold::Sample {
+            return None;
+        }
+        Acc::new(&Plan { arg: None, ..*plan })
+    }
+
     fn bytes_per_group(&self) -> usize {
         match self {
             Acc::Count(_) => size_of::<u32>(),
@@ -287,6 +300,7 @@ impl Acc {
             Acc::Sum(_) => size_of::<i64>(),
             Acc::Avg(..) => size_of::<i64>() + size_of::<u32>(),
             Acc::Pick(_) => size_of::<Id>(),
+            Acc::Best(_) => size_of::<Option<i64>>(),
         }
     }
 
@@ -303,6 +317,7 @@ impl Acc {
                 count.resize(groups, 0);
             }
             Acc::Pick(best) => best.resize(groups, NO_ID),
+            Acc::Best(best) => best.resize(groups, None),
         }
     }
 
@@ -337,6 +352,7 @@ impl Acc {
                 });
                 true
             }
+            Acc::Best(_) => false,
             Acc::Pick(best) => members.all(|(g, id)| {
                 if best[g] == NO_ID || (id < best[g]) == (fold == Fold::Min) {
                     best[g] = id;
@@ -346,12 +362,39 @@ impl Acc {
         }
     }
 
+    /// Folds one computed member. `false` as for [`Acc::fold`].
+    fn add(&mut self, fold: Fold, g: usize, n: i64) -> bool {
+        let sum = match self {
+            Acc::Count(count) => {
+                count[g] += 1;
+                return true;
+            }
+            Acc::Best(best) => {
+                let better = |old: i64| if fold == Fold::Min { old.min(n) } else { old.max(n) };
+                best[g] = Some(best[g].map_or(n, better));
+                return true;
+            }
+            Acc::Sum(sum) => &mut sum[g],
+            Acc::Avg(sum, count) => {
+                count[g] += 1;
+                &mut sum[g]
+            }
+            Acc::Rising { .. } | Acc::Pick(_) => return false,
+        };
+        let next = sum.checked_add(n);
+        next.map(|next| *sum = next).is_some()
+    }
+
     fn finish(&self, g: usize) -> Answer {
         Answer::New(Value::Num(match self {
             Acc::Count(count) | Acc::Rising { count, .. } => Num::Int(count[g].into()),
             Acc::Sum(sum) => Num::Int(sum[g]),
             Acc::Avg(sum, count) => return average(Num::Int(sum[g]), count[g]),
             Acc::Pick(best) => return Answer::Member(best[g]),
+            Acc::Best(best) => match best[g] {
+                Some(n) => Num::Int(n),
+                None => return Answer::Member(NO_ID),
+            },
         }))
     }
 }
@@ -1153,7 +1196,19 @@ fn fold_rows<R: IdRows + ?Sized>(
             })
         })
         .collect();
-    let mut accs: Vec<Option<Acc>> = folds.iter().map(Acc::new).collect();
+    let computed: Vec<Option<(integers::Program, usize)>> = folds
+        .iter()
+        .map(|plan| {
+            let (Some(e), Some(b)) = (plan.arg, bindings) else { return None };
+            let program = integers::numbers(&compile_expr(e, b, local), b.rows.len())?;
+            Some((program, budget::rows_for_expressions([e])))
+        })
+        .collect();
+    let mut accs: Vec<Option<Acc>> = folds
+        .iter()
+        .zip(&computed)
+        .map(|(plan, computed)| if computed.is_some() { Acc::computed(plan) } else { Acc::new(plan) })
+        .collect();
     let mut first: Vec<u32> = Vec::new();
     // Laying out a group's members takes every row's group number.
     let keep = has_arguments
@@ -1195,9 +1250,22 @@ fn fold_rows<R: IdRows + ?Sized>(
         if keep {
             numbers.extend_from_slice(block);
         }
-        for ((plan, slot), arg) in folds.iter().zip(&mut accs).zip(args) {
+        for (((plan, slot), arg), computed) in folds.iter().zip(&mut accs).zip(args).zip(&computed) {
             let Some(acc) = slot else { continue };
             acc.grow(first.len());
+            if let (Some((program, cost)), Some(b)) = (computed, bindings) {
+                let mut groups = block.iter();
+                let mut fits = true;
+                program.run(&b.rows[start..start + len], *cost, |values, undecided| {
+                    for ((&n, &undecided), &g) in values.iter().zip(undecided).zip(groups.by_ref()) {
+                        fits &= !undecided && acc.add(plan.fold, g as usize, n);
+                    }
+                })?;
+                if !fits {
+                    *slot = None;
+                }
+                continue;
+            }
             if let (Fold::Rows, Acc::Count(count)) = (plan.fold, &mut *acc) {
                 block.iter().for_each(|&g| count[g as usize] += 1);
                 continue;
@@ -1223,7 +1291,8 @@ fn fold_rows<R: IdRows + ?Sized>(
     let parallel = rows.len() >= PAR_THRESHOLD && first.len() > 1;
     #[cfg(not(feature = "parallel"))]
     let parallel = false;
-    let results = if has_arguments {
+    let evaluate = folds.iter().zip(&accs).any(|(plan, acc)| plan.arg.is_some() && acc.is_none());
+    let results = if evaluate {
         let b = bindings.expect("a direct scan accepts variables only");
         resolve_arguments(graph, local, b, &folds, &accs, numbers, first.len())?
     } else {

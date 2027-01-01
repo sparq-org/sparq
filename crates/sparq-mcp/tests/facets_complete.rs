@@ -110,7 +110,7 @@ fn facets_reject_arguments_that_would_silently_match_nothing() {
     let too_many: Vec<String> = (0..51).map(|i| format!("http://ex/p{i}")).collect();
     for (arguments, message) in [
         (json!({"class": "ex Person"}), "`class` is not an IRI"),
-        (json!({"class": 1}), "`class` must be an IRI string"),
+        (json!({"class": 1}), "`class` must be a string"),
         (
             constraint("http://ex/status", "http://ex/active"),
             "must be an N-Triples term",

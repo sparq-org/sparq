@@ -101,6 +101,7 @@ members = [
     "filter_f64_d2",
     "filter_f64_d3",
     "filter_f64_d4",
+    "filter_double_n24",
     "revoke_unset_d10",
     # [OPUS-5] sq-kndw (deferred remainder of sq-6qe): the FULLY-HIDDEN revocation
     # member -- hides the status-list IRI + version on top of the index/bit that
@@ -111,11 +112,18 @@ members = [
     # audited (sq-qhy4) -- the verifier remains NOT-yet-sound.
     "revoke_hidden_ref_d10_a4",
     "hidden_issuer_d4",
+    "hidden_issuer_d10",
     "holder_pok",
     # [OPUS-4.8] sq-3c00: hidden-holder-SET anonymity tier (Merkle holder-set
     # membership; the holder analogue of hidden_issuer_d4). Opt-in, NOT-yet-sound
     # (sq-qhy4) -- the verifier remains NOT-yet-sound; this is not a soundness change.
     "holder_set_d4",
+    # The same set, with a number that a holder can show once per period (sq-rsd3v.1, sq-wvne).
+    # Programs with gate counts and tests: no manifest carries their proofs yet.
+    "holder_set_once_d4",
+    "holder_set_once_d10",
+    "unlinkable_claims_n16_c4_i4_d10_a4",
+    "unlinkable_delegated_n16_c4_i4_d10_a4",
     "join_eq_na16_nb16",
     "join_eq_v2dl_na16_nb16",
     # [OPUS-4.8] sq-pzet: remaining hidden-join graph-size members (the N=64
@@ -134,6 +142,17 @@ members = [
     "path_reach_d4_k1_n16",
     "path_reach_d8_k1_n16",
     "path_reach_d4_k2_n16",
+    # Conclusions from committed facts, with the facts hidden: by the RDFS rules, along
+    # owl:sameAs, and by committed N3 rules (with and without calculations). Programs with
+    # gate counts and tests only: no manifest carries their proofs yet, and the verifier
+    # does not accept them. Not externally audited (sq-qhy4).
+    "derivation_k1_n16_m4",
+    "derivation_k1_n16_m8",
+    "sameas_k1_n16_u4",
+    "sameas_k1_n16_u8",
+    "n3_k1_n16_r2_p2_c1_m4_v4",
+    "n3_k1_n16_r2_p3_c1_m4_v4_o4",
+    "n3_k1_n16_r4_p3_c1_m8_v4",
     "result_v3_k1_n16_p3_r4_f0_s0_d10",
     "result_v3_k1_n16_p3_r4_f0_s0_d17",
     "result_v3_k1_n16_p3_r4_f0_s0_d20",

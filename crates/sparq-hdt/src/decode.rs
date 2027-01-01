@@ -600,15 +600,12 @@ fn decode_dict(
     })
 }
 
-/// (sq-q6a1 / sq-7ge0) Per-stage wall-clock split of the direct decode, for
-/// the `bench/parse` HDT bench. This is MEASUREMENT-ONLY metadata: it is populated solely
-/// by [`graph_from_reader_timed`] (the production [`graph_from_reader`] passes `None` and
-/// times nothing), so it cannot change decoder behaviour. The three COARSE stages mirror
-/// the plan's §4 split:
+/// Wall-clock durations recorded by [`graph_from_reader_timed`].
+/// [`graph_from_reader`] does not store timings. The three main stages are
 ///
 ///  * `dict` — control/header read + four-section PFC dictionary decode+intern.
 ///  * `scan` — triples-section read (bitmaps/sequences) + the SPO id-translation
-///    walk that builds the `Vec<[Id; 3]>` (today fused with `build` in the bench).
+///    walk that builds the `Vec<[Id; 3]>`.
 ///  * `build` — `Graph::from_parts` (sort + permutation-index build).
 ///
 /// sq-7ge0 adds a FINER split so the bench can localise where direct-decode
@@ -802,10 +799,13 @@ impl TripleCollector for FilteredStats {
     }
 }
 
-/// Direct HDT -> sparq [`Graph`] decode (H1–H4 + H6). Reads control info + header +
-/// the four-section PFC dictionary (CRC-validated via the upstream reader), then
-/// decodes the triples section's bitmaps/sequences directly and emits SPO
-/// id-triples — never constructing the upstream wavelet matrix / OP-index.
+/// Decodes an uncompressed HDT stream into a [`Graph`]. Use [`crate::load_reader`]
+/// for automatic decompression. The direct decoder reads the four-section PFC
+/// dictionary and SPO BitmapTriples without building upstream query indexes.
+///
+/// # Errors
+/// Read failures, invalid checksums, unsupported triple formats or orders and
+/// term conversion errors propagate.
 pub fn graph_from_reader<R: BufRead>(reader: R) -> Result<Graph, Error> {
     decode_reader_with(reader, None, |_dict, capacity| {
         AllTriples(Vec::with_capacity(capacity))
@@ -834,10 +834,8 @@ pub(crate) fn stats_from_reader_filtered<R: BufRead>(
     })
 }
 
-/// (sq-q6a1) Identical decode to [`graph_from_reader`], but records the
-/// per-stage wall-clock split into `timings`. The decode path is byte-for-byte the
-/// same (the timing only reads `Instant::now()` at the existing stage boundaries);
-/// this exists for `bench/parse`'s 3-way HDT split and is NOT a production path.
+/// Decodes as [`graph_from_reader`] and records wall-clock durations in `timings`.
+/// On error, timings for completed stages may already have been written.
 pub fn graph_from_reader_timed<R: BufRead>(
     reader: R,
     timings: &mut StageTimings,
@@ -1354,6 +1352,121 @@ mod tests {
         buf.extend(enc(300));
         let (val, span) = decode_vbyte_delta(&buf, 2);
         assert_eq!((val, span), (300, buf.len() - 2));
+    }
+
+    #[test]
+    fn a_vbyte_gives_its_value_and_its_bytes_and_leaves_the_rest() {
+        for n in [0, 1, 127, 128, 300, 16_383, 16_384, 1 << 62, usize::MAX] {
+            let bytes = encode_vbyte_off_by_one(n);
+            let mut stream = bytes.clone();
+            stream.push(0xAA);
+            let mut reader = stream.as_slice();
+            assert_eq!(read_vbyte(&mut reader).unwrap(), (n, bytes));
+            assert_eq!(reader, [0xAA], "{n}");
+        }
+    }
+
+    #[test]
+    fn a_vbyte_that_no_usize_can_hold_is_an_error() {
+        let read = |mut bytes: &[u8]| read_vbyte(&mut bytes);
+        // The most bytes that a number can take, here with zeros at the high end.
+        let longest = usize::BITS as usize / 7 + 1;
+        let mut padded = vec![0; longest];
+        padded[0] = 5;
+        padded[longest - 1] = 0x80;
+        assert_eq!(read(&padded).unwrap(), (5, padded.clone()));
+        // One byte more, and as many bytes with too high a value.
+        padded.insert(1, 0);
+        let too_high = [vec![0x7f; longest - 1], vec![0xff]].concat();
+        for bytes in [padded, too_high] {
+            let error = read(&bytes).unwrap_err().to_string();
+            assert!(error.contains("does not fit into usize"), "{error}");
+        }
+        assert!(read(&[1, 2]).is_err(), "the last byte is missing");
+    }
+
+    #[test]
+    fn strlen_counts_to_the_next_zero_or_to_the_end() {
+        let data = b"ab\0\0cde";
+        let lengths: Vec<usize> = (0..=data.len()).map(|at| strlen(data, at)).collect();
+        assert_eq!(lengths, [2, 1, 0, 0, 3, 2, 1, 0]);
+    }
+
+    /// A bitmap section as the format describes it, for bits given one by one.
+    fn bitmap_section(bits: &[bool]) -> Vec<u8> {
+        let mut section = vec![1];
+        section.extend(encode_vbyte_off_by_one(bits.len()));
+        section.push(crc::Crc::<u8>::new(&crc::CRC_8_SMBUS).checksum(&section));
+        let mut body = vec![0u8; bits.len().div_ceil(8)];
+        for (i, _) in bits.iter().enumerate().filter(|(_, bit)| **bit) {
+            body[i / 8] |= 1 << (i % 8);
+        }
+        section.extend(&body);
+        let checksum = crc::Crc::<u32>::new(&crc::CRC_32_ISCSI).checksum(&body);
+        section.extend(checksum.to_le_bytes());
+        section
+    }
+
+    #[test]
+    fn a_bitmap_of_any_length_gives_every_bit_and_leaves_the_rest() {
+        for length in 0..=200 {
+            // No period that a shift by a byte or a word could hide.
+            let bits: Vec<bool> = (0..length).map(|i: usize| i * i % 11 < 5).collect();
+            let mut stream = bitmap_section(&bits);
+            stream.push(0xAA);
+            let mut reader = stream.as_slice();
+            let bitmap = read_bitmap_words(&mut reader).unwrap();
+            assert_eq!(reader, [0xAA], "{length} bits");
+            let read: Vec<bool> = (0..length).map(|i| bitmap.bit(i)).collect();
+            assert_eq!(read, bits, "{length} bits");
+        }
+    }
+
+    #[test]
+    fn a_damaged_bitmap_is_an_error_that_says_what_is_wrong() {
+        let bits: Vec<bool> = (0..100).map(|i| i % 3 == 0).collect();
+        let section = bitmap_section(&bits);
+        let message = |at: usize| {
+            let mut damaged = section.clone();
+            damaged[at] ^= 2;
+            match read_bitmap_words(&mut damaged.as_slice()) {
+                Ok(_) => panic!("byte {at} was changed and nobody noticed"),
+                Err(error) => error.to_string(),
+            }
+        };
+        // Type, length, CRC8, 8 bytes in a whole word, 5 more, CRC32.
+        assert_eq!(section.len(), 1 + 1 + 1 + 8 + 5 + 4);
+        assert!(message(0).contains("unsupported HDT bitmap type 3"));
+        for at in 1..3 {
+            assert!(message(at).contains("bitmap CRC8"), "byte {at}");
+        }
+        for at in 3..section.len() {
+            assert!(message(at).contains("bitmap CRC32"), "byte {at}");
+        }
+    }
+
+    /// Every size of the last block, for several block sizes, against the terms themselves.
+    #[test]
+    fn a_dictionary_section_gives_its_terms_in_order() {
+        // Prefixes of every length up to more than one vbyte, and terms without one.
+        let mut terms: BTreeSet<String> = (0..12)
+            .map(|i| format!("http://example.org/{}", "deep/".repeat(i * 3)))
+            .collect();
+        terms.extend((0..12).map(|i| format!("\"{i}\"@en")));
+        terms.extend((0..12).map(|i| format!("_:b{i}")));
+        let terms: Vec<&str> = terms.iter().map(String::as_str).collect();
+        for block_size in [1, 2, 3, 8, 16, 64] {
+            for count in 0..=terms.len() {
+                let section =
+                    DictSectPFC::compress(&terms[..count].iter().copied().collect(), block_size);
+                let (dict, ids) = decode_section(&section).unwrap();
+                let decoded: Vec<String> =
+                    ids.iter().map(|&id| dict.term(id).to_string()).collect();
+                let expected: Vec<String> =
+                    terms[..count].iter().map(|t| rendered_term(t)).collect();
+                assert_eq!(decoded, expected, "{count} terms in blocks of {block_size}");
+            }
+        }
     }
 
     // ───────────────────── sq-tzwa OOM-DoS hardening oracles ─────────────────────

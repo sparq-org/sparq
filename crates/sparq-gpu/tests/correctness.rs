@@ -216,6 +216,30 @@ fn upload_table_rejects_a_full_table() {
     assert!(r.is_err(), "a full table must be rejected");
 }
 
+/// #2874: every kernel panicked in wgpu, because an empty buffer can't be bound.
+#[test]
+fn empty_columns_match_cpu() {
+    let Some(gpu) = gpu_or_skip("empty_columns") else {
+        return;
+    };
+    let ids = gpu.upload_u32(&[]);
+    assert_eq!(gpu.filter_count_u32(&ids, 0, u32::MAX), Ok(0));
+    assert_eq!(gpu.filter_count_f64_gt(&gpu.upload_f64(&[]), 0.0), Ok(0));
+
+    let slots = cpu::build_hash_table(&[1, 2], &[3, 4]);
+    let table = gpu.upload_table(&slots);
+    assert_eq!(gpu.hash_probe(&table, &ids), Ok((0, 0)));
+    let slots = cpu::build_hash_table(&[], &[]);
+    let table = gpu.upload_table(&slots);
+    let probe = gpu.upload_u32(&[1, EMPTY_KEY]);
+    assert_eq!(gpu.hash_probe(&table, &probe), Ok((0, 0)));
+
+    assert_eq!(
+        gpu.group_aggregate(&ids, &ids, 3),
+        cpu::group_aggregate(&[], &[], 3).map_err(GpuError::from)
+    );
+}
+
 /// sq-goay: randomized differential oracle.
 ///
 /// The tests above pin each kernel against the CPU reference on ONE fixed
@@ -232,10 +256,10 @@ fn differential_sweep_all_kernels() {
     // Sizes deliberately straddle the 256-wide workgroup and the 65535×256
     // 1D-dispatch boundary (so the 2D-tiled dispatch path is exercised too):
     // 1, a sub-workgroup size, an awkward prime, and one just over 65535*256.
-    // The top size's f64 column is ~128 MiB (8 B/elem) — at or below WebGPU's
-    // default 128 MiB max-storage-binding, so it fits the lowest-common device;
+    // The top size's f64 column (8 B/elem) stays below WebGPU's default 128 MiB
+    // max-storage-binding, so it fits the lowest-common device;
     // any size whose largest buffer would overflow this adapter is skipped.
-    let sizes = [1usize, 200, 65_537, 16_777_259];
+    let sizes = [1usize, 200, 65_537, 16_777_001];
     for (round, &n) in sizes.iter().enumerate() {
         // Largest single buffer in a round is the f64 column (8 B/element).
         if (n as u64) * 8 > gpu.max_storage_bytes {

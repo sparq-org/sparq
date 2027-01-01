@@ -22,7 +22,9 @@
 //!
 //! As a lookup directory does, this opens only the rows that the query names.
 //! The signed count is part of the page root. The rows of other predicates
-//! can't change the answer, so nothing checks their form.
+//! can't change the answer, so nothing checks their form. A registry credential
+//! signs no count. Its rows say themselves whether they are used, and only used
+//! rows match.
 use super::*;
 use ark_ff::Field;
 
@@ -31,15 +33,41 @@ pub(in crate::plan) const MOVES: usize = 4;
 // The words of a row beside the predicate, which every output shares.
 const WORDS: [usize; 5] = [0, 1, 3, 4, 5];
 
-/// The signed words of page 0 of one credential.
+/// The six words of a row of page 0. A registry row also has a bit that tells
+/// whether it is used.
+pub(super) struct Row {
+    words: Vec<Wire>,
+    used: Option<Bit>,
+}
+impl Row {
+    pub fn signed(words: Vec<Wire>) -> Self {
+        Self { words, used: None }
+    }
+    pub fn registry(used: &Bit, [s, p, o]: &[Cell; 3]) -> Self {
+        let words = [&s.id, &s.kind, &p.id, &o.id, &o.kind, &o.value];
+        Self {
+            words: words.map(Wire::clone).to_vec(),
+            used: Some(used.clone()),
+        }
+    }
+    fn matches(&self, predicate: &Wire) -> Result<Bit> {
+        let hit = self.words[2].is_eq(predicate)?;
+        Ok(match &self.used {
+            Some(used) => hit & used,
+            None => hit,
+        })
+    }
+}
+
+/// The rows of page 0 of one credential.
 pub(super) struct Source {
     cs: Cs,
     pub slot: usize,
     live: Bit,
-    rows: Vec<Vec<Wire>>,
+    rows: Vec<Row>,
 }
 impl Source {
-    pub fn new(cs: &Cs, slot: usize, live: &Bit, rows: Vec<Vec<Wire>>) -> Self {
+    pub fn new(cs: &Cs, slot: usize, live: &Bit, rows: Vec<Row>) -> Self {
         Self {
             cs: cs.clone(),
             slot,
@@ -111,13 +139,13 @@ fn routed(
     let mut hits = vec![];
     let mut items = vec![];
     for row in rows {
-        let hit = row[2].is_eq(predicate)?;
+        let hit = row.matches(predicate)?;
         let double = weight.double()?;
         let next = hit.select(&weight, &double)?;
         let on = Wire::from(hit.clone());
         // The weight of a matching row, and zero for any other.
         let mut item = vec![double - &next];
-        item.extend(WORDS.map(|j| &on * &row[j]));
+        item.extend(WORDS.map(|j| &on * &row.words[j]));
         items.push(item);
         hits.push(hit.value().unwrap_or(false));
         count += on;
@@ -187,7 +215,10 @@ mod tests {
         table
     }
     fn source(cs: &Cs, table: &Table, live: bool) -> Source {
-        let words = |row: &[u64; 6]| row.map(|x| alloc(cs, x.into()).unwrap()).to_vec();
+        let words = |row: &[u64; 6]| {
+            let words = row.map(|x| alloc(cs, x.into()).unwrap());
+            Row::signed(words.to_vec())
+        };
         let live = bit(cs, live).unwrap();
         Source::new(cs, 0, &live, table.iter().map(words).collect())
     }
@@ -241,6 +272,32 @@ mod tests {
                     let out = compact(&native, &constant(PREDICATE)).unwrap();
                     assert_eq!(values(&out), expected(&table), "{hits:?}");
                 }
+            }
+        }
+    }
+
+    // A registry credential can sign words in a row that it calls unused.
+    #[test]
+    fn unused_rows_do_not_match() {
+        let mut rng = StdRng::seed_from_u64(9);
+        let all: Vec<_> = (0..16).collect();
+        let table = table(&mut rng, 16, &all);
+        for used in [vec![], vec![0], vec![2, 3, 9], all[8..].to_vec(), all] {
+            let cs = ConstraintSystem::new_ref();
+            let mut source = source(&cs, &table, true);
+            let mut expected = vec![];
+            for (i, row) in source.rows.iter_mut().enumerate() {
+                let on = used.contains(&i);
+                row.used = Some(bit(&cs, on).unwrap());
+                if on {
+                    expected.push((table[i].map(Fr::from), true));
+                }
+            }
+            let out = compact(&source, &constant(PREDICATE)).unwrap();
+            assert_eq!(cs.is_satisfied().unwrap(), used.len() <= FEW);
+            if used.len() <= FEW {
+                expected.resize(FEW, ([Fr::from(0); 6], false));
+                assert_eq!(values(&out), expected, "{used:?}");
             }
         }
     }

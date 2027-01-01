@@ -5,6 +5,8 @@ requests about different suites never touch the same file. The guide to running 
 [`bench/CATALOG.md`](../CATALOG.md). What was measured is in
 [`research/BENCHMARKS.md`](../../research/BENCHMARKS.md).
 
+The registry commands use Python 3.11 or later for `tomllib`.
+
 ```sh
 python3 scripts/lib/bench_registry.py list        # every suite, by category
 python3 scripts/lib/bench_registry.py invoke sp2b # the command of one suite
@@ -44,11 +46,11 @@ Check an `invoke` command against the script it calls before you change it.
 | `quiet_box_sensitive` | `true`: wall-clock numbers that need an idle machine. `false`: counts, bytes or correctness, which survive load |
 | `pinning` | the commit, seed or dataset version that must stay fixed |
 | `records_to` | where the results go |
-| `status` | `ok` for a live suite. Only `ok` counts as covering a crate. The others: `active`, `implemented`, `harness-ready`, `diagnostic`, `external-cost`, `planning`, `stale`, `broken` |
+| `status` | `ok` for a live suite. Only `ok` counts as covering a crate. Other entries currently use `active`, `implemented`, `harness-ready`, `diagnostic`, `external-cost` or `planning` |
 | `featured` | optional. `false` marks a suite that has no row on the dashboard on purpose, such as an internal harness |
 
 `scripts/check-new-bench-registered.py` checks that a new `bench/<suite>/` is registered
 here, and that a capability suite has a row in `FEATURED_SUITES` in
 `bench/dashboard/dashboard.js` or `featured = false`. Families that are not capabilities
 (`cli-*`, `hw`, `ci`, `serve`, `memtier`, `parse`, `compress`, `wikidata` and a few more in
-that script) need neither.
+that script) still need registration but can omit the dashboard row.

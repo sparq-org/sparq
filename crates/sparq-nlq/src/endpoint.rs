@@ -19,7 +19,7 @@
 //!   most local servers — Ollama, llama.cpp's `server`, vLLM, LM Studio, OpenRouter,
 //!   and OpenAI itself — expose). It is NOT specific to any vendor.
 //!
-//! Like [`live`](crate::live), no test makes a live network call: the unit + integration
+//! Like `live`, no test makes a live network call: the unit + integration
 //! tests drive [`EndpointLlm`] against a loopback `TcpListener` stub returning a canned
 //! chat-completion response, so the REAL request/response/parse path is exercised
 //! offline.
@@ -184,7 +184,7 @@ impl Llm for EndpointLlm {
         let status = resp.status();
         let v: serde_json::Value = resp
             .json()
-            .map_err(|e| format!("endpoint response was not JSON: {e}"))?;
+            .map_err(|e| format!("endpoint response ({status}) was not JSON: {e}"))?;
         if !status.is_success() {
             // OpenAI-style error envelope is `{"error": {"message": ...}}`; fall back to
             // the raw status when the body is shaped differently.

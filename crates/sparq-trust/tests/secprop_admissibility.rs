@@ -134,3 +134,17 @@ fn assurance_gate_removes_every_unaudited_method() {
     .expect("reasoning failed");
     assert!(a2.admissible, "assurance gteq Claimed is met by a Claimed annotation");
 }
+
+#[test]
+fn unsatisfied_constraints_are_sorted_and_unique() {
+    let unlink = ALICE_STRICT_CONSTRAINTS[0];
+    let assurance = ALICE_STRICT_CONSTRAINTS[2];
+    let result = admissible(
+        M,
+        &[unlink, assurance, unlink],
+        ALICE_STRICT_POLICY,
+        STRING_CANONICAL_ANNOTATIONS,
+    )
+    .unwrap();
+    assert_eq!(result.unsatisfied, [assurance, unlink]);
+}

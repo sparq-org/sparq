@@ -18,6 +18,7 @@ pub const BLOCK: usize = 128;
 #[cfg(test)]
 thread_local! {
     pub(crate) static DECODED_BLOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static KEPT_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Magic prefix of the COMPRESSED on-disk permutation file format (see
@@ -776,6 +777,17 @@ impl CompressedPerm {
     /// Decodes the block starting at byte `off` into `out` (appending).
     #[inline]
     fn decode_block_at(&self, off: usize, out: &mut Vec<[Id; 3]>) {
+        self.decode_block_while(off, out, |_| true);
+    }
+
+    /// Decodes a block up to the first row that `keep` rejects.
+    #[inline(always)]
+    fn decode_block_while(
+        &self,
+        off: usize,
+        out: &mut Vec<[Id; 3]>,
+        keep: impl Fn(&[Id; 3]) -> bool,
+    ) {
         #[cfg(test)]
         DECODED_BLOCKS.with(|count| count.set(count.get() + 1));
 
@@ -785,7 +797,7 @@ impl CompressedPerm {
         // through the frame-of-reference reader.
         #[cfg(feature = "mmap")]
         if self.format == Format::V2 {
-            return self.decode_block_v2_at(off, out);
+            return self.decode_block_v2_while(off, out, keep);
         }
         let buf = self.blocks.bytes();
         let mut pos = off;
@@ -795,6 +807,9 @@ impl CompressedPerm {
             get_varint(buf, &mut pos) as Id,
             get_varint(buf, &mut pos) as Id,
         ];
+        if !keep(&prev) {
+            return;
+        }
         out.push(prev);
         for _ in 1..count {
             let d0 = get_varint(buf, &mut pos) as Id;
@@ -814,6 +829,9 @@ impl CompressedPerm {
             } else {
                 [prev[0].wrapping_add(d0), get_varint(buf, &mut pos) as Id, get_varint(buf, &mut pos) as Id]
             };
+            if !keep(&cur) {
+                return;
+            }
             out.push(cur);
             prev = cur;
         }
@@ -827,7 +845,12 @@ impl CompressedPerm {
     /// wrong-but-safe, never a panic / OOB — the documented trusted-store boundary).
     #[cfg(feature = "mmap")]
     #[inline]
-    fn decode_block_v2_at(&self, off: usize, out: &mut Vec<[Id; 3]>) {
+    fn decode_block_v2_while(
+        &self,
+        off: usize,
+        out: &mut Vec<[Id; 3]>,
+        keep: impl Fn(&[Id; 3]) -> bool,
+    ) {
         let buf = self.blocks.bytes();
         let mut pos = off;
         let count = get_varint(buf, &mut pos) as usize;
@@ -837,6 +860,9 @@ impl CompressedPerm {
             get_varint(buf, &mut pos) as Id,
         ];
         let first_col2 = prev[2] as i64; // the frame origin the encoder used
+        if !keep(&prev) {
+            return;
+        }
         out.push(prev);
         for _ in 1..count {
             let d0 = get_varint(buf, &mut pos) as Id;
@@ -853,6 +879,9 @@ impl CompressedPerm {
             } else {
                 [prev[0].wrapping_add(d0), get_varint(buf, &mut pos) as Id, get_varint(buf, &mut pos) as Id]
             };
+            if !keep(&cur) {
+                return;
+            }
             out.push(cur);
             prev = cur;
         }
@@ -878,22 +907,20 @@ impl CompressedPerm {
         let first = self.dir.partition_point(|&(k, _)| k <= lo).saturating_sub(1);
         let last = self.dir.partition_point(|&(k, _)| k <= hi).saturating_sub(1).max(first);
         let mut buf = Vec::with_capacity(BLOCK);
-        self.decode_block_at(self.dir[first].1 as usize, &mut buf);
+        self.decode_candidate((self.dir[first].1 as usize, first == last), hi, &mut buf);
         if first == last {
-            let s = buf.partition_point(|r| *r < lo);
-            let e = buf.partition_point(|r| *r <= hi);
-            return e - s;
+            return buf.len() - buf.partition_point(|r| *r < lo);
         }
         // First block: rows >= lo. Interior blocks: full (BLOCK each). Last block: rows <= hi.
         let first_count = buf.len() - buf.partition_point(|r| *r < lo);
         buf.clear();
-        self.decode_block_at(self.dir[last].1 as usize, &mut buf);
-        let last_count = buf.partition_point(|r| *r <= hi);
-        first_count + (last - first - 1) * BLOCK + last_count
+        self.decode_candidate((self.dir[last].1 as usize, true), hi, &mut buf);
+        first_count + (last - first - 1) * BLOCK + buf.len()
     }
 
     /// Candidate block offsets in index order, shared by buffered and lazy scans.
-    fn range_blocks(&self, lo: [Id; 3], hi: [Id; 3]) -> impl Iterator<Item = usize> + '_ {
+    /// Only the last block can hold rows after `hi`, and comes with `true`.
+    fn range_blocks(&self, lo: [Id; 3], hi: [Id; 3]) -> impl Iterator<Item = (usize, bool)> + '_ {
         // First block whose first-key could contain `lo`: the last block with first-key
         // <= lo (a key in [lo,hi] could start partway into that block).
         let first = self.dir.partition_point(|&(k, _)| k <= lo).saturating_sub(1);
@@ -920,7 +947,21 @@ impl CompressedPerm {
             (Some(key), Some(bloom)) => bloom.maybe_contains(b, key),
             _ => true,
         });
-        blocks.map(|b| self.dir[b].1 as usize)
+        blocks.map(move |b| (self.dir[b].1 as usize, b == last))
+    }
+
+    /// Appends the rows of one candidate block. Decoding can stop after `hi`.
+    #[inline]
+    fn decode_candidate(&self, (off, last): (usize, bool), hi: [Id; 3], out: &mut Vec<[Id; 3]>) {
+        #[cfg(test)]
+        let before = out.len();
+        if last {
+            self.decode_block_while(off, out, |row| *row <= hi);
+        } else {
+            self.decode_block_at(off, out);
+        }
+        #[cfg(test)]
+        KEPT_ROWS.set(KEPT_ROWS.get() + out.len() - before);
     }
 
     /// Reuse one decode buffer. A break leaves all subsequent blocks untouched.
@@ -931,13 +972,12 @@ impl CompressedPerm {
         mut visit: impl FnMut(&[[Id; 3]]) -> std::ops::ControlFlow<()>,
     ) -> std::ops::ControlFlow<()> {
         let mut rows = Vec::with_capacity(BLOCK);
-        for off in self.range_blocks(lo, hi) {
+        for block in self.range_blocks(lo, hi) {
             rows.clear();
-            self.decode_block_at(off, &mut rows);
+            self.decode_candidate(block, hi, &mut rows);
             let start = rows.partition_point(|r| *r < lo);
-            let end = rows.partition_point(|r| *r <= hi);
-            if start < end {
-                visit(&rows[start..end])?;
+            if start < rows.len() {
+                visit(&rows[start..])?;
             }
         }
         std::ops::ControlFlow::Continue(())
@@ -949,14 +989,12 @@ impl CompressedPerm {
     pub fn range(&self, lo: [Id; 3], hi: [Id; 3]) -> Vec<[Id; 3]> {
         let blocks = self.range_blocks(lo, hi);
         let mut decoded = Vec::with_capacity(blocks.size_hint().1.unwrap_or(0) * BLOCK);
-        for off in blocks {
-            self.decode_block_at(off, &mut decoded);
+        for block in blocks {
+            self.decode_candidate(block, hi, &mut decoded);
         }
         // Trim to the exact inclusive range.
         let s = decoded.partition_point(|r| *r < lo);
-        let e = decoded.partition_point(|r| *r <= hi);
         decoded.drain(..s);
-        decoded.truncate(e - s);
         decoded
     }
 
@@ -1783,6 +1821,64 @@ mod tests {
         ];
         for &(lo, hi) in cases {
             assert_eq!(c.range(lo, hi), raw_range(lo, hi), "range mismatch for {lo:?}..={hi:?}");
+        }
+    }
+
+    /// A range ends in its last block. Rows after it are not decoded, except the
+    /// one that shows the end.
+    #[test]
+    fn ranges_stop_decoding_after_their_last_row() {
+        let rows = sample(if cfg!(miri) { 400 } else { 3000 });
+        let mut state = 0x1234_5678_9abc_def1u64;
+        let mut below = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as usize % n
+        };
+        let mut ranges = vec![([Id::MIN; 3], [Id::MAX; 3]), (rows[9], rows[3])];
+        for _ in 0..if cfg!(miri) { 20 } else { 2000 } {
+            let (a, b) = (rows[below(rows.len())], rows[below(rows.len())]);
+            let free = |mut r: [Id; 3], bound: usize, id| {
+                r[bound..].fill(id);
+                r
+            };
+            let bound = below(4);
+            ranges.push((free(a, bound, Id::MIN), free(a, bound, Id::MAX)));
+            ranges.push((a.min(b), a.max(b)));
+            // Neither end has to exist.
+            ranges.push(([a[0], a[1] + 1, 7], [a[0] + 1, b[1], 8]));
+        }
+        let perms = [
+            CompressedPerm::encode(&rows),
+            #[cfg(feature = "spqcprm2")]
+            CompressedPerm::encode_v2(&rows),
+        ];
+        for perm in perms {
+            for &(lo, hi) in &ranges {
+                let start = rows.partition_point(|r| *r < lo);
+                let end = rows.partition_point(|r| *r <= hi).max(start);
+                let expected = if lo > hi { &[] } else { &rows[start..end] };
+                // The row before `start` can be in the block before.
+                let most = end - start.saturating_sub(1) / BLOCK * BLOCK;
+                let kept = |what: &str| {
+                    let kept = KEPT_ROWS.take();
+                    assert!(kept <= most, "{what} {lo:?} {hi:?}: {kept} rows, not {most}");
+                };
+                KEPT_ROWS.take();
+                assert_eq!(perm.range(lo, hi), expected);
+                kept("range");
+                let mut visited = Vec::new();
+                let flow = perm.visit_range(lo, hi, |rows| {
+                    visited.extend_from_slice(rows);
+                    std::ops::ControlFlow::Continue(())
+                });
+                assert!(flow.is_continue());
+                assert_eq!(visited, expected);
+                kept("visit");
+                assert_eq!(perm.count_range(lo, hi), expected.len());
+                kept("count");
+            }
         }
     }
 

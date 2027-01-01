@@ -355,6 +355,15 @@ weakens soundness (a revoked/forged credential still fails; an untrusted holder 
 **Recommend:** track the issuer-attested holder-binding upgrade and the remaining disclosure
 residuals as privacy beads.
 
+> **Update (2026-12-30), not part of the re-audit.** (a) has closed: `bind_holder_pop` now
+> compares the presented key with the holder digest the issuer signed for that credential,
+> and `crates/sparq-zk-compose/tests/holder_pop_forge.rs` pins the refusal
+> (`HolderKeyMismatch`). A credential issued without a holder binding is still accepted as a
+> bearer credential unless the relying party sets `HolderBindingPolicy::require_binding()`.
+> (b) remains for the clear-index and committed-index paths; an opt-in fully-hidden path
+> exists (`sq-kndw`). The current status is in `compliance/cryptoreview/gap-register.md`
+> (CR-G6). These changes have had no external review (`sq-qhy4`).
+
 ---
 
 ## Recommended beads for the orchestrator to create

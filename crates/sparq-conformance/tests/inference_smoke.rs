@@ -32,3 +32,31 @@ fn inference_runner_produces_a_report_when_data_present() {
         "overall line present"
     );
 }
+
+#[test]
+fn incomplete_inference_reports_name_missing_suites_in_both_modes() {
+    let root = std::env::temp_dir().join(format!("inference-missing-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("rdf-tests")).unwrap();
+    let report = root.join("report.md");
+    for strict in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_sparq-inference-conformance"));
+        if strict {
+            cmd.arg("--strict");
+        }
+        let output = cmd
+            .arg("--root")
+            .arg(&root)
+            .arg("--report")
+            .arg(&report)
+            .output()
+            .unwrap();
+        let text = std::fs::read_to_string(&report).unwrap();
+        std::fs::remove_file(&report).unwrap();
+        assert_eq!(output.status.code(), Some(if strict { 2 } else { 0 }));
+        assert!(
+            text.contains("Suite error") && text.contains("owl2/all.rdf"),
+            "{text}"
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}

@@ -81,7 +81,7 @@ smallstr = { path = "vendor/smallstr-shim" }
 i_overlay = { path = "vendor/i_overlay" }
 
 [workspace.package]
-version = "0.2.0" # release-plz.yml gives the release tag to the last commit that changes this line
+version = "0.2.1" # release-plz.yml gives the release tag to the last commit that changes this line
 edition = "2021"
 license = "MIT"
 # (sq-qmth) MSRV floor 1.88. Upstream-driven: `geo@0.33.1` (a transitive dep
@@ -135,6 +135,10 @@ rayon = "1"
 # tree transitively (via oxttl); promoted to a direct dep behind sparq-core's `parallel`
 # feature so the wasm build (no `parallel`) does not pull it.
 memchr = "2"
+# Everything of the library but `perf-literal`, its search for literal prefixes and its
+# Aho-Corasick automaton. That part only helps with long texts and is a large piece of a
+# browser bundle, so the crates add it for native targets only.
+regex = { version = "1", default-features = false, features = ["std", "unicode", "perf-backtrack", "perf-cache", "perf-dfa", "perf-inline", "perf-onepass"] }
 # Memory-mapped on-disk indexes (out-of-core, native only) — query datasets larger
 # than RAM by letting the OS page in only the working set.
 memmap2 = "0.9"
@@ -260,6 +264,9 @@ opt-level = "z"
 # A form is derived and reviewed once per person's edit, not per row of a query.
 [profile.release-wasm.package.sparq-forms]
 opt-level = "z"
+# As fast as opt-level 3 in the benchmarks of N3.js, and smaller.
+[profile.release-wasm.package.sparq-n3js-wasm]
+opt-level = 2
 
 # A profile for benchmarking that keeps symbols for profiling.
 [profile.bench]

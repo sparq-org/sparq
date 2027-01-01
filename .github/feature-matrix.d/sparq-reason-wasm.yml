@@ -3,7 +3,7 @@
 # scripts/tests/feature-matrix-legnames.golden.txt.
 
 # Executor for the unit tests in src/explain.rs (native; the wasm build has its own lane).
-- name: "sparq-reason-wasm (explain)"
+- name: "sparq-reason-wasm (d-entail, explain)"
   crate: "sparq-reason-wasm"
-  features: "explain"
+  features: "d-entail,explain"
   test: true

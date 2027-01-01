@@ -30,9 +30,9 @@ use crate::Store;
 /// const store = loader.finish();
 /// ```
 ///
-/// A chunk may end anywhere, also inside a token or a UTF-8 character: the store is the one
-/// `Store.load` builds from the whole document. Triple terms may nest 128 deep. `Store.load`
-/// may refuse other nesting in Turtle, such as that of collections, where this does not. This
+/// A chunk may end anywhere, even inside a token or a UTF-8 character. By default
+/// the loader folds named graphs into the default graph. Triple terms may nest
+/// 128 deep. `Store.load` may reject nested Turtle collections that this loader accepts. This
 /// refuses a `"""` or `'''` string inside a triple term, which `Store.load` may accept.
 #[wasm_bindgen]
 pub struct StoreLoader {
@@ -52,8 +52,8 @@ impl StoreLoader {
     /// one of the aliases `Store.load` takes. JSON-LD needs its whole document, so it is
     /// refused here.
     ///
-    /// `base` is the IRI that relative IRIs resolve against, usually the document's URL (see
-    /// `Store.loadWithBase`). With `dataset` true, named graphs are kept as `Store.loadDataset`
+    /// `base` resolves relative IRIs in Turtle and TriG. The other formats ignore it.
+    /// With `dataset` true, named graphs are kept as `Store.loadDataset`
     /// keeps them; otherwise their triples go into the default graph.
     #[wasm_bindgen(constructor)]
     pub fn new(
@@ -66,8 +66,9 @@ impl StoreLoader {
 
     /// Parses the next chunk of the document.
     ///
-    /// Throws on a syntax error or invalid UTF-8. The loader is then spent: every later call
-    /// throws the same error, so a partial document never becomes a store.
+    /// Throws after `finish()` or on a parse, UTF-8 or input limit error. After an
+    /// error every later call throws the same error, so a partial document never
+    /// becomes a store.
     pub fn push(&mut self, chunk: &[u8]) -> Result<(), JsError> {
         self.advance(chunk).map_err(|e| JsError::new(&e))
     }

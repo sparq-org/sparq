@@ -2,8 +2,8 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
-import { parseFormDescription, termKey, type FormDescription, type FormField } from "./form-description.js";
-import { creationKind, dashName, editorKind, emptyTermFor, normalizeBooleanLexical, viewerKind, widgetOptions } from "./form-render-model.js";
+import { languageTag, parseFormDescription, termKey, type FormDescription, type FormField } from "./form-description.js";
+import { creationKind, dashName, dateTimeLexical, editorKind, emptyTermFor, normalizeBooleanLexical, viewerKind, widgetOptions, withDirection, withLanguage } from "./form-render-model.js";
 async function golden(name: string): Promise<FormDescription> {
   const url = new URL(`../../../../crates/sparq-forms/tests/fixtures/${name}.golden.json`, import.meta.url);
   return parseFormDescription(await readFile(url, "utf8"));
@@ -99,4 +99,88 @@ test("class creation respects the node kinds on link and nested editors", async 
   assert.equal(creationKind(pet, "text"), undefined);
   assert.equal(emptyTermFor(withKind("BlankNode")).kind, "bnode");
   assert.equal(emptyTermFor(withKind("BlankNodeOrIRI")).kind, "iri");
+});
+
+test("custom widget IRIs with DASH local names keep the fallback", () => {
+  assert.equal(editorKind("https://example.org/DatePickerEditor"), "text");
+});
+
+test("a foreign viewer with a DASH local name uses the term fallback", () => {
+  assert.equal(viewerKind("urn:other#LabelViewer"), "term");
+});
+
+test("form choices use RDF literal identity", () => {
+  const x = { kind: "literal" as const, value: "x" };
+  assert.equal(termKey(x), termKey({ ...x, datatype: "http://www.w3.org/2001/XMLSchema#string" }));
+});
+
+test("language tag case and base direction in form choices", () => {
+  const x = { kind: "literal" as const, value: "x" };
+  assert.equal(termKey({ ...x, language: "EN" }), termKey({ ...x, language: "en" }));
+  assert.notEqual(termKey({ ...x, language: "en", direction: "rtl" }), termKey({ ...x, language: "en" }));
+});
+
+test("a text flag cannot mark the form incomplete", async () => {
+  const form = await golden("person_groups");
+  Object.assign(form, { sub_forms_cut: "false" });
+  assert.throws(() => parseFormDescription(JSON.stringify(form)), /sub_forms_cut/);
+});
+
+test("a text placeholder flag cannot hide a value", async () => {
+  const form = await golden("person_groups");
+  const field = fields(form)[0];
+  Object.assign(field.values[0], { placeholder: "false" });
+  assert.throws(() => parseFormDescription(JSON.stringify(form)), /placeholder/);
+});
+
+test("form counts must be whole numbers, zero or more", async () => {
+  const form = await golden("person_groups");
+  const field = fields(form)[0];
+  const parse = () => parseFormDescription(JSON.stringify(form));
+  for (const min_count of [-1, 1.5]) {
+    field.constraints.min_count = min_count;
+    assert.throws(parse, /min_count/);
+  }
+});
+
+test("language and direction edits preserve the value and change the datatype together", async () => {
+  const field = fields(await golden("person_groups"))[0];
+  const x = { kind: "literal" as const, value: "hello" };
+  const lang = withLanguage(x, "en", field);
+  assert.equal(lang.datatype, "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString");
+  const rtl = withDirection(lang, "rtl");
+  assert.equal(rtl.datatype, "http://www.w3.org/1999/02/22-rdf-syntax-ns#dirLangString");
+  assert.equal(languageTag(withLanguage(rtl, "ar", field)), "@ar--rtl");
+  assert.deepEqual(withDirection(rtl, undefined), lang);
+  assert.deepEqual(withLanguage(rtl, "", field), x);
+});
+
+test("editing a minute preserves fractional seconds and the original time zone", () => {
+  const previous = "2025-12-30T10:15:07.010-03:30";
+  assert.equal(dateTimeLexical("2025-12-31T10:30", previous), "2025-12-31T10:30:07.010-03:30");
+  assert.equal(dateTimeLexical("2025-12-31T10:30", ""), "2025-12-31T10:30:00");
+  assert.equal(dateTimeLexical("", previous), "");
+});
+
+test("separate allowed IRI and blank node kinds still offer the IRI input", async () => {
+  const pet = fields(await golden("annotated")).find((field) => field.label === "Pet")!;
+  pet.constraints.node_kind = ["http://www.w3.org/ns/shacl#BlankNode", "http://www.w3.org/ns/shacl#IRI"];
+  assert.equal(emptyTermFor(pet).kind, "iri");
+  assert.equal(creationKind(pet, "iri-ref"), "bnode");
+});
+
+test("a resource cannot carry literal language or datatype metadata", async () => {
+  const form = await golden("person_groups");
+  for (const extra of [{ language: "en" }, { datatype: "urn:dt" }]) {
+    const focus = { ...form.focus, ...extra };
+    assert.throws(() => parseFormDescription(JSON.stringify({ ...form, focus })), /focus/);
+  }
+});
+
+test("the language and direction imply the corresponding RDF datatype", () => {
+  const text = { kind: "literal" as const, value: "hi", language: "en" };
+  const rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+  assert.equal(termKey(text), termKey({ ...text, datatype: rdf + "langString" }));
+  const rtl = { ...text, direction: "rtl" as const };
+  assert.equal(termKey(rtl), termKey({ ...rtl, datatype: rdf + "dirLangString" }));
 });

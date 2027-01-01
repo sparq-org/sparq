@@ -51,6 +51,10 @@ pub mod http;
 #[cfg(feature = "jsonld")]
 pub use jsonld::JsonLdDocuments;
 #[cfg(feature = "server")]
+mod multipart;
+#[cfg(feature = "server")]
+mod partial;
+#[cfg(feature = "server")]
 mod small_query;
 
 #[cfg(feature = "server")]
@@ -70,6 +74,11 @@ pub mod status_contract;
 /// feature and served only when [`ServerConfig::complete`] is also set.
 #[cfg(feature = "complete")]
 mod complete;
+
+/// OPT-IN terse queries (`POST /terse/transpile`). Compiled only behind the `terse` feature and
+/// served only when [`ServerConfig::terse`] is also set.
+#[cfg(feature = "terse")]
+mod terse;
 
 /// (sq-0bxp) OPT-IN per-query access audit log (CDMC CD-2 / ISO 27001 A.8.15 /
 /// EU CRA logging). Compiled only behind the `audit-log` feature, and emitted only when
@@ -106,7 +115,7 @@ pub mod descriptors;
 /// paging, the `hydra:search` template). Pure (no async); the async handler is in
 /// [`http`] (`tpf_endpoint`). Compiled only behind the `tpf` feature, and served only when
 /// [`ServerConfig::tpf`] is also set (`--tpf` / `SPARQ_TPF=1`) — the same double-opt-in as
-/// [`descriptors`]. See the module docs.
+/// `descriptors`. See the module docs.
 #[cfg(feature = "tpf")]
 pub mod tpf;
 
@@ -124,6 +133,10 @@ pub mod streams;
 
 #[cfg(feature = "n3-patch")]
 mod n3_patch;
+
+/// Reads the documents of `LOAD <http://…>` before the writer applies the update.
+#[cfg(feature = "load-http")]
+mod load_http;
 
 /// (sq-snopa.6, issue #992 FR-4) OPT-IN Solid **WAC/ACP HTTP authorization** surface —
 /// the `POST /authz/decide`, `POST /authz/wac-allow` and `POST /authz/query` endpoints, a THIN

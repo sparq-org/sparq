@@ -1,7 +1,7 @@
 //! Independent readings of the filters covered by reviewed differential classes.
 
 use crate::term::{
-    effective_datatype, term_equal_rdf, Term, RDF_LANGSTRING, XSD, XSD_BOOLEAN, XSD_STRING,
+    effective_datatype, term_equal_rdf, trim_xsd, Term, RDF_LANGSTRING, XSD, XSD_BOOLEAN, XSD_STRING,
 };
 use crate::{numeric_equal, parse_numeric, NumericValue};
 
@@ -30,7 +30,7 @@ fn operand(t: &Term) -> Option<Operand<'_>> {
     let dt = effective_datatype(datatype, lang);
     match dt {
         XSD_STRING => Some(Operand::String(lexical)),
-        XSD_BOOLEAN => match lexical.trim() {
+        XSD_BOOLEAN => match trim_xsd(lexical) {
             "true" | "1" => Some(Operand::Boolean(true)),
             "false" | "0" => Some(Operand::Boolean(false)),
             _ => None,
