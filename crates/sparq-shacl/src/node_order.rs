@@ -1,6 +1,6 @@
 //! Term observations for the shared SPARQL total-order algorithm.
 use oxrdf::{Literal, NamedNode, NamedOrBlankNode, Term};
-use sparq_core::temporal::ExactTemporal;
+use sparq_core::temporal::{ExactTemporal, OtherTime};
 use sparq_substrate::compare::{compare_terms, CompareTerm, LiteralKind, TermClass};
 use sparq_substrate::numeric::{cmp_plain_decimal, f64_exact_decimal};
 use std::cmp::Ordering;
@@ -50,6 +50,8 @@ impl<'a> Ordered<'a> {
                 LiteralKind::Lang
             } else if literal.datatype().as_str() == "http://www.w3.org/2001/XMLSchema#string" {
                 LiteralKind::String
+            } else if other_time(literal).is_some() {
+                LiteralKind::OtherTime
             } else {
                 LiteralKind::Other
             };
@@ -82,6 +84,10 @@ fn boolean(literal: &Literal) -> Option<bool> {
         "false" | "0" => Some(false),
         _ => None,
     }
+}
+
+fn other_time(literal: &Literal) -> Option<OtherTime<'_>> {
+    OtherTime::of_lit(literal.value(), literal.datatype().as_str())
 }
 
 fn exact_float(lexical: &str, float: f64) -> Option<Ordering> {
@@ -137,6 +143,9 @@ impl CompareTerm for Ordered<'_> {
         let (a, b) = (self.literal()?, other.literal()?);
         if let (Some(a), Some(b)) = (boolean(a), boolean(b)) {
             return Some(a.cmp(&b));
+        }
+        if let (Some(a), Some(b)) = (other_time(a), other_time(b)) {
+            return Some(a.compare_total(b));
         }
         let a = ExactTemporal::of_lit(a.value(), a.datatype().as_str())?;
         let b = ExactTemporal::of_lit(b.value(), b.datatype().as_str())?;
