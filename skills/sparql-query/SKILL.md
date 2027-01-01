@@ -559,7 +559,10 @@ subtype facets, including `xsd:byte` range, separately from arithmetic capacity.
 A huge valid integer can be numeric while an operation exceeds the existing
 `i64`/`i128` value tower. Integer casts use the existing `i64` output range and
 truncate toward zero; out-of-range casts become expression errors (unbound BIND
-or projected cells, excluded FILTER rows). `SUBSTR` requires valid integer or derived
+or projected cells, excluded FILTER rows). `xsd:string` of a double or float has plain
+digits from 0.000001 up to below 1000000 (`xsd:string(1.5e2)` is `"150"`) and the
+canonical form otherwise (`"1.0E7"`); `STR` keeps the form of the literal. `xsd:dateTime`
+of an `xsd:date` is its midnight. `SUBSTR` requires valid integer or derived
 integer start/length operands, rejecting decimal, float, double and invalid facets.
 This follows SPARQL's declared integer argument signature; the linked XPath
 `substring` function has a wider numeric signature, so this is an explicit
