@@ -6,6 +6,8 @@ use sparq_core::dict::{Dict, Id};
 use std::io::Read;
 use std::time::Instant;
 
+#[cfg(feature = "ask")]
+mod ask;
 #[cfg(feature = "reason-profile")]
 mod reason_profile;
 // (sq-lsp7k.8) Materializing tabular→RDF import (CSV direct mapping + the R2RML
@@ -13,6 +15,8 @@ mod reason_profile;
 // opt-in `tabular` feature; the default CLI build carries none of it.
 #[cfg(feature = "tabular")]
 mod tabular;
+#[cfg(feature = "terse-vectors")]
+mod terse_phrases;
 #[cfg(feature = "serialize-rdf")]
 mod jsonld_dump;
 
@@ -336,6 +340,8 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("query") => cmd_query(&args),
+        #[cfg(feature = "ask")]
+        Some("ask") => ask::cmd_ask(&args),
         Some("reason") => cmd_reason(&args),
         // (sq-2ch27, Phase E6) `classify` materializes the OWL 2 EL subsumption lattice
         // (`sparq-reason-el`, `rbox` on / `cdomain` off — complete for the E1+E2 fragment, with
@@ -1482,11 +1488,13 @@ fn el_classify_parts(
     );
     if report.skipped_axioms > 0 {
         eprintln!(
-            "  NOTE: {} class axiom(s) used a construct this build does NOT reason over and were NOT applied\n\
+            "  NOTE: {} axiom(s) used a construct this build does NOT reason over and were NOT applied\n\
              \x20       — either outside EL entirely (union / complement / allValuesFrom / cardinality /\n\
-             \x20         multi-individual oneOf, which need a different calculus), or IN OWL 2 EL but\n\
+             \x20         multi-individual oneOf / functional, symmetric, inverse and disjoint object\n\
+             \x20         properties, which need a different calculus), or IN OWL 2 EL but\n\
              \x20         deferred here: this CLI enables `rbox` and NOT `cdomain`, so every concrete-domain\n\
-             \x20         axiom (faceted owl:onDatatype/owl:withRestrictions, literal owl:hasValue/owl:oneOf)\n\
+             \x20         axiom (faceted owl:onDatatype/owl:withRestrictions, literal owl:hasValue/owl:oneOf,\n\
+             \x20         the range or functionality of a data property that a class uses)\n\
              \x20         is skipped. The lattice may be INCOMPLETE for those axioms.",
             report.skipped_axioms
         );
@@ -1707,6 +1715,14 @@ fn cmd_query_mmap(args: &[String]) {
     let out_fmt = out_format_flag(args);
     let shapes = shapes_flag(args);
 
+    let g = open_index(dir);
+    // The mmap-backed Graph borrows its on-disk permutations for the whole of `g`'s scope;
+    // `emit_query_results` takes `&g` and finishes before `g` drops, so the borrow is sound.
+    with_query_services(g, shapes, |g| emit_query_results(g, sparql, count_only, out_fmt));
+}
+
+/// Opens an index directory memory-mapped and reports its size on stderr.
+fn open_index(dir: &str) -> sparq_core::Graph {
     let t = Instant::now();
     // Read-only (a shared lock): several readers may query one index side by side.
     let g = sparq_core::Graph::open_read_only(std::path::Path::new(dir))
@@ -1722,9 +1738,7 @@ fn cmd_query_mmap(args: &[String]) {
         g.heap_bytes() as f64 / 1e9,
         g.dict().heap_bytes() as f64 / 1e9,
     );
-    // The mmap-backed Graph borrows its on-disk permutations for the whole of `g`'s scope;
-    // `emit_query_results` takes `&g` and finishes before `g` drops, so the borrow is sound.
-    with_query_services(g, shapes, |g| emit_query_results(g, sparql, count_only, out_fmt));
+    g
 }
 
 /// Whether `format` is an RDF serialization this CLI accepts. Kept in lock-step
@@ -1786,6 +1800,25 @@ fn with_named_open(graph: sparq_core::Graph) -> std::io::Result<sparq_core::Grap
     graph.open_all_named().map(|()| graph)
 }
 
+/// Whether `path` names standard input. Opening it can start a new cursor at byte zero, so the
+/// original stream is read: a caller may have consumed a prefix before invoking us.
+#[cfg(unix)]
+fn is_stdin(path: &str) -> bool {
+    matches!(path, "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0")
+}
+
+/// Loads a large uncompressed file of N-Triples in chunks, several at a time. `None`
+/// leaves it to the reader, which also reports any error. With one rayon thread the
+/// reader is better, as it parses beside the reads and the merge.
+fn load_in_chunks(path: &str, format: &str) -> Option<sparq_core::Graph> {
+    // The reader warns about a file whose name promises compression, once.
+    let compressed = || sparq_codec::Codec::from_path(path).is_some();
+    if rayon::current_num_threads() == 1 || compressed() || !is_plain_file(path).ok()? {
+        return None;
+    }
+    sparq_core::Graph::load_file_in_chunks(&std::fs::File::open(path).ok()?, format)
+}
+
 /// Opens a possibly compressed document as a streaming reader. gzip, bzip2 and zstd are
 /// recognised by content and decompressed on the fly: the decompressed bytes are never all held
 /// at once. `Send` lets the loaders run decompression on its own (overlapping) thread.
@@ -1798,6 +1831,12 @@ fn open_reader(path: &str) -> std::io::Result<Box<dyn Read + Send>> {
 /// Opens `path`, with a warning when its name says it is compressed and its content is not:
 /// a saved error page would otherwise pass for a small CSV.
 fn open_noting_plain(path: &str) -> std::io::Result<sparq_codec::Reader<std::fs::File>> {
+    #[cfg(unix)]
+    if is_stdin(path) {
+        use std::os::fd::AsFd;
+        let stdin = std::io::stdin().as_fd().try_clone_to_owned()?;
+        return sparq_codec::from_open_file(stdin.into());
+    }
     let reader = sparq_codec::open(path)?;
     if reader.codec().is_none() && sparq_codec::Codec::from_path(path).is_some() {
         eprintln!("warning: {path} is not compressed, although its name says so");
@@ -1997,6 +2036,9 @@ fn load_quiet_raw(path: &str, format: &str) -> sparq_core::Graph {
     // N-Triples streams block-by-block (parallel parse, no full decompressed copy in RAM); other
     // formats need the whole document buffered for the parallel statement-splitter.
     if matches!(format, "ntriples" | "n-triples") {
+        if let Some(graph) = load_in_chunks(path, format) {
+            return graph;
+        }
         let reader = open_reader(path).unwrap_or_else(|e| die(e.to_string()));
         sparq_core::Graph::load_reader_parallel(reader, format).unwrap_or_else(|e| die(e))
     } else {
@@ -2245,6 +2287,36 @@ mod post_load_tests {
         assert_eq!(events, [], "the streaming reader was used");
         assert_eq!(by_descriptor, [false, false]);
         assert!(!is_plain_file("/dev/null").unwrap());
+    }
+
+    /// Only a large file is worth chunks, and only with several threads. An error
+    /// leaves it to the reader, and so does a compressed file.
+    #[cfg(unix)]
+    #[test]
+    fn large_files_of_lines_bypass_the_reader_on_several_threads() {
+        use std::io::Write;
+        let base = std::env::temp_dir().join(format!("sparq-lines-{}.nt", std::process::id()));
+        let gzip = base.with_extension("nt.gz");
+        let long = "x".repeat(1 << 20);
+        let text: String = (0..10)
+            .map(|i| format!("<urn:s{i}> <urn:p> \"{long}\" .\n<urn:s{i}> <urn:q> _:b{i} .\n"))
+            .collect();
+        std::fs::write(&base, &text).unwrap();
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(text.as_bytes()).unwrap();
+        std::fs::write(&gzip, encoder.finish().unwrap()).unwrap();
+        let expected = diff_triples(&sparq_core::Graph::load_str(&text, "nt").unwrap());
+        for (threads, path, reader) in [(3, &base, false), (1, &base, true), (3, &gzip, true)] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
+            pool.build().unwrap().install(|| {
+                let graph = load_quiet_raw(path.to_str().unwrap(), "ntriples");
+                let read = EVENTS.take().contains(&Event::Reader);
+                assert_eq!(read, reader, "{threads} {path:?}");
+                assert_eq!(diff_triples(&graph), expected);
+            });
+        }
+        std::fs::remove_file(base).unwrap();
+        std::fs::remove_file(gzip).unwrap();
     }
 
     fn scan_bytes(graph: &sparq_core::Graph) -> Vec<u8> {
@@ -2624,8 +2696,7 @@ fn cmd_to_hdt(args: &[String]) {
 /// The terse query is read from the positional argument, or — when that argument is `-` — from
 /// stdin (so a query with shell-hostile characters can be piped). It is the LEAN `sparq-terse`
 /// build: the `K:<name>` keyword layer is fully on; a `V("phrase")` construct loud-FAILS (exit 2)
-/// rather than being guessed (concept resolution is a future `vectors`-gated extension; the V()
-/// ambiguity caveat is tracked by sq-26fdp). It NEVER executes the query — pipe the printed
+/// unless `terse-vectors` is compiled in. It NEVER executes the query — pipe the printed
 /// `canonical_sparql` into `query`/`query-mmap` to run it. Behind the opt-in `terse` cargo feature.
 #[cfg(feature = "terse")]
 fn cmd_terse(args: &[String]) {
@@ -2640,19 +2711,30 @@ fn cmd_terse(args: &[String]) {
         }
         Some(q) => q.to_string(),
         None => {
+            #[cfg(feature = "terse-vectors")]
+            let (data, more) = (
+                " [<data-file> <format> | <index-dir> [--vectors <store.spqv> <vectors.json>]]",
+                terse_phrases::USAGE,
+            );
+            #[cfg(not(feature = "terse-vectors"))]
+            let (data, more) = ("", "");
             eprintln!(
-                "usage: sparq-cli terse <terse-query | ->\n  \
+                "usage: sparq-cli terse <terse-query | ->{data}\n  \
                  Transpiles a terse query (the `K:<name>` keyword layer over canonical SPARQL) and\n  \
                  prints the canonical SPARQL it expands to, as JSON. Pass `-` to read the query from\n  \
-                 stdin. It does NOT execute the query — pipe the canonical_sparql into `query`."
+                 stdin. It does NOT execute the query — pipe the canonical_sparql into `query`.{more}"
             );
             std::process::exit(2);
         }
     };
-    match sparq_terse::terse_to_sparql(&src) {
+    #[cfg(feature = "terse-vectors")]
+    let expansion = terse_phrases::expand(&src, &args[3..]);
+    #[cfg(not(feature = "terse-vectors"))]
+    let expansion = sparq_terse::terse_to_sparql(&src);
+    match expansion {
         Ok(expansion) => println!("{}", terse_expansion_to_json(&expansion)),
         // Every terse failure is a loud, deterministic input error (unknown keyword, `PREFIX K:`
-        // collision, an un-resolvable `V(...)` in this lean build, or the conformance canary): it
+        // collision, an un-resolvable `V(...)`, or the conformance canary): it
         // goes to stderr with the transpiler's own message and a non-zero exit, never a guess.
         Err(e) => {
             eprintln!("terse: {e}");
@@ -2690,8 +2772,6 @@ fn terse_expansion_to_json(expansion: &sparq_terse::Expansion) -> String {
         esc(&mut out, &k.legend_version);
         out.push('}');
     }
-    // `resolutions` is always empty in this lean (no-`vectors`) CLI build, but the field is in the
-    // contract so a future `vectors`-enabled build can populate it without a shape change.
     out.push_str("],\"resolutions\":[");
     for (i, r) in expansion.resolutions.iter().enumerate() {
         if i > 0 {
@@ -2972,12 +3052,7 @@ fn emit_bindings(
             Ok(b) => b,
             Err(e) => die_query(e),
         };
-        match out_fmt {
-            OutFormat::Json => println!("{}", sparq_server::results::ask_to_json(value)),
-            OutFormat::Xml => print!("{}", sparq_server::results::ask_to_xml(value)),
-            _ => println!("{value}"),
-        }
-        return;
+        return print_boolean(value, out_fmt);
     }
 
     // SELECT -> the solution bindings. JSON reuses the engine's fast direct serialiser; the
@@ -2993,15 +3068,27 @@ fn emit_bindings(
         Ok(r) => r,
         Err(e) => die_query(e),
     };
+    print_rows(&r, out_fmt);
+}
+
+fn print_boolean(value: bool, out_fmt: OutFormat) {
     match out_fmt {
-        OutFormat::Table => print!("{}", select_to_table(&r)),
-        OutFormat::Tsv => print!("{}", sparq_server::results::select_to_tsv(&r)),
-        OutFormat::Csv => print!("{}", sparq_server::results::select_to_csv(&r)),
-        OutFormat::Xml => print!("{}", sparq_server::results::select_to_xml(&r)),
+        OutFormat::Json => println!("{}", sparq_server::results::ask_to_json(value)),
+        OutFormat::Xml => print!("{}", sparq_server::results::ask_to_xml(value)),
+        _ => println!("{value}"),
+    }
+}
+
+fn print_rows(r: &sparq_engine::QueryResult, out_fmt: OutFormat) {
+    match out_fmt {
+        OutFormat::Table => print!("{}", select_to_table(r)),
+        OutFormat::Tsv => print!("{}", sparq_server::results::select_to_tsv(r)),
+        OutFormat::Csv => print!("{}", sparq_server::results::select_to_csv(r)),
+        OutFormat::Xml => print!("{}", sparq_server::results::select_to_xml(r)),
         // A SELECT has no graph form, so N-Triples is meaningless for bindings — fall back
         // to TSV (the closest line-oriented bindings format) rather than error.
-        OutFormat::NTriples => print!("{}", sparq_server::results::select_to_tsv(&r)),
-        OutFormat::Json => unreachable!("json handled above"),
+        OutFormat::NTriples => print!("{}", sparq_server::results::select_to_tsv(r)),
+        OutFormat::Json => println!("{}", sparq_engine::json::to_sparql_json(r)),
     }
 }
 

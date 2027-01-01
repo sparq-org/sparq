@@ -110,7 +110,7 @@ pkg:FindingShape a sh:NodeShape ;
       PREFIX cito: <http://purl.org/spar/cito/>
       SELECT $this WHERE {
         $this pkg:derivedBy ?rule .
-        FILTER NOT EXISTS { $this cito:citesAsEvidence ?r }
+        FILTER NOT EXISTS { $this cito:citesAsEvidence ?rule }
       }"""
   ] .
 

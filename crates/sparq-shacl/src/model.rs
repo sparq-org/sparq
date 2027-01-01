@@ -585,6 +585,10 @@ pub struct ShapesModel {
     records: Option<RecordOrder>,
     /// Subjects of the statements that some `rdf:reifies` object names.
     reified: rustc_hash::FxHashSet<oxrdf::NamedOrBlankNode>,
+    /// The SHACL instances of `sh:PropertyShape`.
+    property_shapes: rustc_hash::FxHashSet<Term>,
+    /// The shapes that are also classes, so that the instances of the class are a target.
+    shape_classes: rustc_hash::FxHashSet<Term>,
     /// Nodes [`Self::register_expression_shapes`] has already walked.
     expression_nodes: rustc_hash::FxHashSet<Term>,
     /// Shapes that have at least one target — the validation entry points.
@@ -725,6 +729,8 @@ impl ShapesModel {
             by_node: FxHashMap::default(),
             records: None,
             reified: Default::default(),
+            property_shapes: Default::default(),
+            shape_classes: Default::default(),
             expression_nodes: Default::default(),
             targeted: Vec::new(),
             sparql: Vec::new(),
@@ -794,22 +800,22 @@ impl ShapesModel {
             );
         }
 
-        // Top-level shape discovery: explicitly typed shapes plus anything with a target.
-        // (sq-rnkdh) `sh:ShapeClass` (SHACL 1.2) is "a class that is also a
-        // node shape" — discovered as a root here so its constraints are parsed and
-        // its implicit class target registered (it carries neither `sh:NodeShape` nor
-        // an explicit `sh:target*`).
-        let mut roots: Vec<Term> = Vec::new();
-        for class in ["NodeShape", "PropertyShape", "ShapeClass"] {
-            for t in g.triples(None, Some(RDF_TYPE), Some(&iri(&sh(class)))) {
-                roots.push(t[0].clone());
-            }
-        }
+        // Shape discovery: every node that the definition of a shape in SHACL 1.2 Core names,
+        // except the values of other shapes, which are read with those.
+        let mut roots = g.instances_of(&iri(&sh("NodeShape")));
+        let property_shapes = g.instances_of(&iri(&sh("PropertyShape")));
+        roots.extend(property_shapes.iter().cloned());
+        m.property_shapes = property_shapes.into_iter().collect();
+        let typed_shapes: FxHashSet<Term> = roots.iter().cloned().collect();
+        // `sh:ShapeClass` is a subclass of both `sh:NodeShape` and `rdfs:Class`.
+        let mut shape_classes = g.instances_of(&iri(&sh("ShapeClass")));
+        roots.extend(shape_classes.iter().cloned());
         for pred in [
             "targetNode",
             "targetClass",
             "targetSubjectsOf",
             "targetObjectsOf",
+            "targetWhere",
         ] {
             roots.extend(g.subjects_of(&sh(pred)));
         }
@@ -819,37 +825,33 @@ impl ShapesModel {
                 .into_iter()
                 .filter(|condition| matches!(condition, Term::NamedNode(_) | Term::BlankNode(_))),
         );
-        // Implicit class shapes: a node that is an rdfs:Class with SHACL constraints is
-        // itself a node shape (with an implicit class target) per the SHACL spec. Root discovery
-        // previously only collected explicitly-typed shapes and shapes with sh:target* — so an
-        // implicit class shape with neither was never parsed and its constraints silently ignored.
-        // Include rdfs:Class subjects as root candidates; parse_shape only attaches the implicit
-        // target to nodes actually typed rdfs:Class (and a constraint-free class parses to a
-        // no-op shape, which validates nothing). See review 1616.
-        for t in g.triples(None, Some(RDF_TYPE), Some(&iri(RDFS_CLASS))) {
-            roots.push(t[0].clone());
-        }
-        // Conformance expressions may compute the name of an untyped shape.
-        // Resolve named definitions once, before evaluation needs their ids.
-        if !g
-            .subjects_of("http://www.w3.org/ns/shacl-node-expr#conformsToShape")
-            .is_empty()
-            || !g.subjects_of(&sh("conformsToShape")).is_empty()
-        {
-            let mut parameters: FxHashSet<String> =
-                BUILT_IN_PARAMETERS.iter().map(|name| sh(name)).collect();
-            parameters.extend(
-                m.components
-                    .iter()
-                    .flat_map(|component| component.parameters.iter().map(|p| p.predicate.clone())),
-            );
-            for predicate in parameters {
-                roots.extend(
-                    g.subjects_of(&predicate)
-                        .into_iter()
-                        .filter(|node| matches!(node, Term::NamedNode(_))),
-                );
+        // Implicit class targets: a shape that is also a class. The shapes graph can declare
+        // its type, such as `owl:Class`, to be a subclass of `rdfs:Class`.
+        let (typed, others): (Vec<Term>, Vec<Term>) = g
+            .instances_of(&iri(RDFS_CLASS))
+            .into_iter()
+            .partition(|class| typed_shapes.contains(class));
+        shape_classes.extend(typed);
+        for class in crate::view::dedup(shape_classes.clone()) {
+            if matches!(class, Term::BlankNode(_)) {
+                m.ill_formed.push(IllFormedConstruct {
+                    node: class,
+                    predicate: RDF_TYPE.to_string(),
+                    message: "a shape that is also a class must be an IRI".to_string(),
+                });
             }
+        }
+        // A node with the type `rdfs:Class` itself needs no other type to be read as a shape.
+        shape_classes.extend(others.into_iter().filter(|c| g.has_type(c, RDFS_CLASS)));
+        roots.extend(shape_classes.iter().cloned());
+        m.shape_classes = shape_classes.into_iter().collect();
+        // Whatever has a parameter is a shape. The data can name it with `sh:shape`, and an
+        // expression can compute its name, so nothing in this graph needs to refer to it.
+        let custom = m.components.iter().flat_map(|c| &c.parameters);
+        let parameters = BUILT_IN_PARAMETERS.iter().map(|name| sh(name));
+        for predicate in parameters.chain(custom.map(|p| p.predicate.clone())) {
+            let subjects = g.subjects_of(&predicate).into_iter();
+            roots.extend(subjects.filter(|node| matches!(node, Term::NamedNode(_))));
         }
 
         for root in crate::view::dedup(roots) {
@@ -1767,7 +1769,7 @@ impl ShapesModel {
         // one). Recorded, then parsed as the same degenerate no-path shape as
         // before. The untyped `sh:property [ … ]` spelling is checked at its use
         // site (the `sh:property` loop), which this type guard keeps single-shot.
-        if path_objects.is_empty() && g.has_type(node, &sh("PropertyShape")) {
+        if path_objects.is_empty() && self.property_shapes.contains(node) {
             self.record_ill_formed(
                 node,
                 "path",
@@ -1883,12 +1885,8 @@ impl ShapesModel {
             let inner = self.shape_id(g, &t);
             shape.targets.push(Target::Where(inner));
         }
-        // Implicit class target: the shape node is itself an rdfs:Class, OR (SHACL
-        // 1.2) an `sh:ShapeClass` — "a class that is also a node shape", usable as
-        // `rdf:type` in place of the `rdfs:Class` + `sh:NodeShape` combination.
-        if matches!(node, Term::NamedNode(_))
-            && (g.has_type(node, RDFS_CLASS) || g.has_type(node, &sh("ShapeClass")))
-        {
+        // Implicit class target: the shape node is itself a class.
+        if matches!(node, Term::NamedNode(_)) && self.shape_classes.contains(node) {
             shape.targets.push(Target::ImplicitClass(node.clone()));
         }
 
@@ -2105,7 +2103,7 @@ impl ShapesModel {
             // above; an explicitly-typed `sh:PropertyShape` records once in its
             // own parse instead. The degenerate child is still interned as before.
             if !matches!(o, Term::Literal(_))
-                && !g.has_type(&o, &sh("PropertyShape"))
+                && !self.property_shapes.contains(&o)
                 && g.objects(&o, &sh("path")).is_empty()
             {
                 self.record_ill_formed(

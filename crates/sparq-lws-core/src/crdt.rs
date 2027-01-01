@@ -16,7 +16,8 @@ use serde_json::json;
 use sparq_lws_ysync::{Access, Agent, Authorizer, Fault, Limits, LogFile, Relay, RoomStore};
 
 use crate::auth::VerifiedToken;
-use crate::authz::wac::{Decision, WacAuthorizer};
+use crate::authz::system::Caller;
+use crate::authz::wac::Decision;
 use crate::authz::AccessMode;
 use crate::drain::Drain;
 use crate::error::ServerError;
@@ -85,6 +86,7 @@ fn token(agent: &Agent) -> VerifiedToken {
     VerifiedToken {
         web_id: Some(agent.subject.clone()),
         client_id: agent.client.clone(),
+        issuer: agent.issuer.clone(),
         ..Default::default()
     }
 }
@@ -143,21 +145,21 @@ async fn solid_allows<S: Store>(
     mode: AccessMode,
     agent: &Agent,
 ) -> Result<bool, Fault> {
+    let caller = Caller {
+        web_id: Some(&agent.subject),
+        client: agent.client.as_deref(),
+        issuer: agent.issuer.as_deref(),
+        origin: agent.origin.as_deref(),
+    };
     let allowed = matches!(
-        WacAuthorizer::with_cache(&state.store, state.base_url(), &state.acl_cache)
-            .authorize(target, mode, Some(&agent.subject), agent.origin.as_deref())
+        state
+            .decide(target, mode, &caller)
             .await
             .map_err(|_| Fault::Store)?,
         Decision::Allow(_)
     );
     #[cfg(feature = "odrl-authz")]
-    let allowed = crate::authz::odrl::compose(
-        state.odrl_gate.as_deref(),
-        room,
-        Some(&agent.subject),
-        mode,
-        allowed,
-    );
+    let allowed = state.compose_odrl(room, Some(&agent.subject), mode, allowed);
     Ok(allowed)
 }
 
@@ -540,6 +542,7 @@ pub(crate) async fn solid_ticket<S: Store + 'static>(
         Agent {
             subject,
             client: token.client_id,
+            issuer: token.issuer,
             origin: headers
                 .get(header::ORIGIN)
                 .and_then(|v| v.to_str().ok())
@@ -566,6 +569,8 @@ pub(crate) async fn lws_ticket<S: Store + 'static>(
         Agent {
             subject,
             client: agent.client.clone(),
+            // The LWS surface decides by subject and client alone.
+            issuer: None,
             origin: None,
         },
         &req.body,
@@ -822,4 +827,69 @@ async fn room_read_reports_confirmed_absence() {
     assert_eq!(backend.read(member).await.as_deref(), Ok(body.as_slice()));
     state.store.delete(member, None).await.unwrap();
     assert_eq!(backend.read(member).await, Err(Fault::NotFound));
+}
+
+#[cfg(all(test, feature = "acp"))]
+mod acp_tests {
+    use super::*;
+    use crate::authz::AccessControl;
+    use crate::store::{CompositeStore, InMemoryBlobStore, InMemorySparqClient};
+
+    const ROOM: &str = "https://pod.example/room/";
+    const AGENT: &str = "https://bob.example/#me";
+
+    /// The room's three authorities as (read, write, delete), under ACRs that give the agent
+    /// `on_room` on the room and `on_members` on what is in it.
+    async fn access(on_room: &str, on_members: &str) -> (bool, bool, bool) {
+        let store = CompositeStore::new(InMemorySparqClient::new(), InMemoryBlobStore::new());
+        store
+            .write(ROOM, Bytes::new(), "text/turtle")
+            .await
+            .unwrap();
+        let acr = format!(
+            "@prefix acp: <http://www.w3.org/ns/solid/acp#>.\n\
+             @prefix acl: <http://www.w3.org/ns/auth/acl#>.\n\
+             <> acp:accessControl <#c>; acp:memberAccessControl <#mc>.\n\
+             <#c> acp:apply <#p>. <#mc> acp:apply <#mp>.\n\
+             <#p> acp:allow {on_room}; acp:anyOf <#m>.\n\
+             <#mp> acp:allow {on_members}; acp:anyOf <#m>.\n\
+             <#m> acp:agent <{AGENT}>; acp:client <https://app.example/id>;\n\
+                  acp:issuer <https://idp.example/>.\n"
+        );
+        let iri = format!("{ROOM}.acr");
+        store.write(&iri, acr.into(), "text/turtle").await.unwrap();
+        let mut state = LdpState::new(store, "https://pod.example");
+        state.set_access_control(AccessControl::from_setting("acp", 8, 300).unwrap());
+        let agent = Agent {
+            subject: AGENT.into(),
+            client: Some("https://app.example/id".into()),
+            issuer: Some("https://idp.example/".into()),
+            origin: None,
+        };
+        let access = Backend::Solid(Arc::new(state)).access(ROOM, &agent).await;
+        let access = access.unwrap();
+        (access.read, access.write, access.delete)
+    }
+
+    /// The same three questions the ordinary handlers ask, put to the ACRs.
+    #[tokio::test]
+    async fn room_authority_follows_the_acrs() {
+        assert_eq!(
+            access("acl:Append", "acl:Write").await,
+            (false, false, false)
+        );
+        assert_eq!(access("acl:Read", "acl:Write").await, (true, false, false));
+        assert_eq!(
+            access("acl:Read, acl:Append", "acl:Write").await,
+            (true, true, false)
+        );
+        assert_eq!(
+            access("acl:Read, acl:Write", "acl:Read").await,
+            (true, true, false)
+        );
+        assert_eq!(
+            access("acl:Read, acl:Write", "acl:Write").await,
+            (true, true, true)
+        );
+    }
 }

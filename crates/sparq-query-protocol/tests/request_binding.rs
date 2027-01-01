@@ -471,7 +471,10 @@ fn form_and_contract_must_agree() {
     assert_request_invalid(with(SelectBag, Ask), ErrorCode::FormContractMismatch);
     assert_request_invalid(with(SelectDistinctSet, Construct), ErrorCode::FormContractMismatch);
     assert_request_invalid(with(AskBoolean, Describe), ErrorCode::FormContractMismatch);
-    assert!(with(GraphRdfc10, Describe).is_ok());
+    let request = with(GraphRdfc10, Describe);
+    assert!(request.is_ok());
+    let request = request.unwrap();
+    assert_eq!(request.describe_policy(), Some(&id("urn:t:describe:cbd")));
 }
 
 #[test]
@@ -507,6 +510,7 @@ fn base_iri_is_a_bounded_lexical_shape_only() {
     assert!(Identifier::new("http://example.org/a?b").is_err());
     let base = BaseIri::new("http://example.org/a?b#c").expect("query and fragment");
     assert_eq!(base.as_str(), "http://example.org/a?b#c");
+    assert_eq!(base.to_string(), "http://example.org/a?b#c");
     assert!(BaseIri::new("relative/path").is_ok());
 }
 
@@ -521,10 +525,14 @@ fn getters_return_the_stored_values() {
     assert_eq!(request.query_bytes(), b"SELECT * {}");
     assert_eq!(request.challenge(), &challenge(0x33));
     assert_eq!(request.audience(), &id("v:a"));
+    assert_eq!(request.audience().to_string(), "v:a");
+    assert_eq!((request.not_before(), request.not_after()), (10, 20));
     assert_eq!(request.form(), QueryForm::Select);
     assert_eq!(request.base_iri().map(BaseIri::as_str), Some("http://example.org/"));
     assert_eq!(request.describe_policy(), None);
     let requirements = request.requirements();
+    assert_eq!(requirements.accepted_suites(), &[id("s:1")]);
+    assert_eq!(requirements.accepted_linking(), &[id("l:1"), id("l:2")]);
     assert_eq!(requirements.accepted_mappings(), &[id("m:1"), id("m:2")]);
     assert_eq!(requirements.methods(), &[method_a(), method_b()]);
     assert_eq!(requirements.assembly(), DatasetAssembly::UnionDefaultGraph);
@@ -657,7 +665,11 @@ fn shared_store_accepts_one_original_challenge_once_across_methods() {
 
 #[test]
 fn store_failure_is_infrastructure_not_replay() {
+    assert!(ChallengeStoreError::new("offline").to_string().contains("offline"));
     let error = consume_challenge(&FailingStore, &golden_request()).expect_err("store failure");
+    let message = error.to_string();
+    assert!(message.contains("Infrastructure") && message.contains("Verify"));
+    assert!(message.contains(r#"ChallengeStoreFailure("io")"#));
     assert_eq!(
         (error.class(), error.phase(), error.code()),
         (

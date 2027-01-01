@@ -823,12 +823,22 @@ async fn listing_lock<S: Store + 'static>(
 /// listing shared ([`listing_guard`]): a conditional create there sees no touch between its
 /// check and its create.
 pub(crate) async fn touch_container<S: Store + 'static>(state: &LwsState<S>, container: &str) {
+    // The intents of kept changes waiting on a touch are taken before it starts, so only those
+    // committed before it began are cleared by it.
+    let owed = state.take_owed_touches(container);
+    touch_clearing(state, container, owed).await;
+}
+
+/// [`touch_container`], clearing the intents `owed`, which the caller has taken; they go back
+/// when the touch does not land.
+pub(crate) async fn touch_clearing<S: Store + 'static>(
+    state: &LwsState<S>,
+    container: &str,
+    owed: Vec<String>,
+) {
     // Until a touch lands, the container's listing has no Last-Modified (see
     // [`read_container`]): its own time, and its members', may all be from before the change,
     // and an If-Modified-Since would pass on a listing that changed.
-    // The intents of kept changes waiting on a touch are taken before it starts, so only those
-    // committed before it began are cleared by it; they go back when it does not land.
-    let owed = state.take_owed_touches(container);
     let landed = touch(state, container).await;
     state.touched(container, landed);
     if !landed {
@@ -1209,8 +1219,14 @@ fn parse_range(header: &str, len: u64) -> ByteRange {
         let Some(n) = num(hi) else {
             return ByteRange::Ignore;
         };
-        if n == 0 || len == 0 {
+        if n == 0 {
             return ByteRange::Unsatisfiable;
+        }
+        // RFC 9110 section 14.1.2: a suffix longer than the entity asks for all of it, so an empty
+        // entity satisfies it too. No Content-Range can name zero bytes, so the answer is the
+        // whole (empty) entity.
+        if len == 0 {
+            return ByteRange::Ignore;
         }
         return ByteRange::Single(len.saturating_sub(n), len - 1);
     }
@@ -1605,7 +1621,9 @@ fn description_etag(description: &Value) -> String {
 /// A safe member name from a Slug: letters, digits, `-`, `_` and `.`, never starting with a dot and
 /// never ending with the linkset suffix.
 fn sanitize_slug(slug: Option<&str>) -> Option<String> {
-    let raw = slug?.trim();
+    // Percent-decoded (RFC 5023 section 9.7) by the parser of form data, to which `&` would end
+    // the name.
+    let raw = slug?.trim().replace('&', "-");
     let decoded: String = url::form_urlencoded::parse(format!("x={raw}").as_bytes())
         .next()
         .map(|(_, v)| v.into_owned())
@@ -1662,7 +1680,15 @@ impl Spellings {
     }
 }
 
-/// The types and user-managed links a request declared in its Link headers. What they hold once
+/// Whether `link` is a link of the resource `uri`: one with an `anchor` is a link of the resource
+/// the anchor names (RFC 8288 section 3.2).
+fn link_is_about(link: &super::Link<'_>, uri: &str) -> bool {
+    link.param("anchor")
+        .is_none_or(|anchor| resolve_reference(uri, &anchor).as_deref() == Some(uri))
+}
+
+/// The types and user-managed links a request declared in its Link headers; a link of another
+/// resource ([`link_is_about`]) is ignored. What they hold once
 /// resolved against `uri` is held to [`MAX_DECLARED_LINK_BYTES`](super::MAX_DECLARED_LINK_BYTES)
 /// like the header itself (see [`super::check_headers`]): each target is resolved, and charged
 /// for every relation it would be kept under, before any of it is kept; past it, `431`.
@@ -1678,6 +1704,9 @@ fn link_declared(req: &LwsRequest, uri: &str) -> Result<(Vec<String>, Links), Re
         let Some(rel) = link.param("rel") else {
             continue;
         };
+        if !link_is_about(&link, uri) {
+            continue;
+        }
         let target = link.target.to_string();
         // Every target is a URI reference (RFC 8288 section 3), resolved by the one IRI parser;
         // one that is not refuses the request before anything is written.
@@ -1738,10 +1767,17 @@ fn resolve_reference(base: &str, target: &str) -> Option<String> {
     )
 }
 
-/// The types a representation states for the resource itself: `<> a <T>` in Turtle.
+/// Whether `content_type` is Turtle, in any case and with any parameters.
+fn is_turtle(content_type: &str) -> bool {
+    let essence = content_type.split(';').next().unwrap_or_default();
+    essence.trim().eq_ignore_ascii_case("text/turtle")
+}
+
+/// The types a representation states for the resource itself: `<> a <T>` in Turtle. One in the
+/// LWS namespace is left out, as from a Link header: those say what the server made.
 fn content_types(uri: &str, content_type: &str, body: &[u8]) -> Result<Vec<String>, Response> {
     let mut types = Vec::new();
-    if !content_type.starts_with("text/turtle") {
+    if !is_turtle(content_type) {
         return Ok(types);
     }
     // Repeats are found with a set: a representation may state tens of thousands of types.
@@ -1763,6 +1799,7 @@ fn content_types(uri: &str, content_type: &str, body: &[u8]) -> Result<Vec<Strin
             {
                 if s.as_str() == uri
                     && t.predicate.as_str() == RDF_TYPE
+                    && !o.as_str().starts_with(LWS_NS)
                     && seen.insert(o.as_str().to_string())
                 {
                     types.push(o.as_str().to_string());
@@ -1818,10 +1855,7 @@ fn refuse_up_headers(req: &LwsRequest, uri: &str, storage: &str) -> Option<Respo
         {
             continue;
         }
-        if link
-            .param("anchor")
-            .is_some_and(|anchor| resolve_reference(uri, &anchor).as_deref() != Some(uri))
-        {
+        if !link_is_about(&link, uri) {
             continue;
         }
         if let Some(target) = resolve_reference(uri, link.target) {
@@ -2010,6 +2044,8 @@ async fn create<S: Store + 'static>(
         l.target.strip_prefix(LWS_NS) == Some("Container")
             && l.param("rel")
                 .is_some_and(|r| r.split_whitespace().any(|r| r.eq_ignore_ascii_case("type")))
+            // A link with an anchor is not about the new resource ([`link_is_about`]).
+            && l.param("anchor").is_none_or(|a| a.is_empty())
     });
     // The container's lock is held shared from the choice of a free name through the create and
     // the new member's creator metadata. Shared, because creates in one container do not need to
@@ -2989,7 +3025,7 @@ async fn update<S: Store + 'static>(
         // Metadata from before declared types were kept apart: they are the types less those
         // the old content states. Unreadable old content is a failure, not "states no types":
         // otherwise the types it stated would outlive it.
-        let old_content_types = if meta.content_type.starts_with("text/turtle") {
+        let old_content_types = if is_turtle(&meta.content_type) {
             match state.store.read_at(uri, &meta).await {
                 Ok(b) => match content_types(uri, &meta.content_type, &b) {
                     Ok(t) => t,
@@ -5935,6 +5971,11 @@ mod tests {
         assert_eq!(parse_range("bytes=5-50", 10), Single(5, 9));
         assert_eq!(parse_range("bytes=100-200", 10), Unsatisfiable);
         assert_eq!(parse_range("bytes=-0", 10), Unsatisfiable);
+        assert_eq!(parse_range("bytes=-50", 10), Single(0, 9));
+        // The last bytes of an empty entity are the entity. It has no first byte.
+        assert_eq!(parse_range("bytes=-3", 0), Ignore);
+        assert_eq!(parse_range("bytes=-0", 0), Unsatisfiable);
+        assert_eq!(parse_range("bytes=0-", 0), Unsatisfiable);
         // A multi-range request, another unit or broken syntax is ignored: the whole body is served.
         assert_eq!(parse_range("bytes=0-1,3-4", 10), Ignore);
         assert_eq!(parse_range("bytes=0-1, 100-200", 10), Ignore);
@@ -5954,6 +5995,10 @@ mod tests {
         assert!(!sanitize_slug(Some("x.meta")).unwrap().ends_with(".meta"));
         assert_eq!(sanitize_slug(Some("...")), None);
         assert_eq!(sanitize_slug(None), None);
+        let name = |slug| sanitize_slug(Some(slug)).unwrap();
+        assert_eq!(name("R&D=1.txt"), "R-D-1.txt");
+        assert_eq!(name("R%26D%20caf%C3%A9.txt"), "R-D-caf-.txt");
+        assert_eq!(name("a+b%2Bc.txt"), "a-b-c.txt");
     }
 
     #[test]
@@ -6449,6 +6494,21 @@ mod tests {
         seen.sort();
         want.sort();
         assert_eq!(seen, want);
+        // Each says where its record went or where it was, as for a resource.
+        for event in got.lock().unwrap().iter() {
+            let activity = match &event["activity"] {
+                Value::Array(all) => &all[0],
+                one => one,
+            };
+            let id = activity["object"]["id"].as_str().unwrap();
+            let container = json!(id[..=id.rfind('/').unwrap()]);
+            let (target, origin) = match activity["type"][0].as_str() {
+                Some("Create") => (container, Value::Null),
+                _ => (Value::Null, container),
+            };
+            assert_eq!(activity["target"], target, "{activity}");
+            assert_eq!(activity["origin"], origin, "{activity}");
+        }
     }
 
     #[tokio::test]
@@ -6659,6 +6719,69 @@ mod tests {
             .unwrap();
         assert_eq!(mine["license"][0]["href"], "https://ex.org/l");
         assert!(Resolved::stored(json!({"linkset": [{"anchor": ["x"]}]})).is_none());
+    }
+
+    /// A link with an `anchor` is a link of the resource the anchor names (RFC 8288 section 3.2):
+    /// it gives the resource written neither a type nor a link, and does not make it a container.
+    #[tokio::test]
+    async fn a_link_of_another_resource_is_ignored() {
+        let st = state().await;
+        let elsewhere = format!(
+            "<{LWS_NS}Container>; rel=\"type\"; anchor=\"https://o.example/\", \
+             <https://e.example/Theirs>; rel=\"type\"; anchor=\"#part\", \
+             <https://e.example/theirs>; rel=\"license\"; anchor=\"https://o.example/\""
+        );
+        let link = format!(
+            "{elsewhere}, <https://e.example/Mine>; rel=\"type\"; anchor=\"\", \
+             <https://e.example/mine>; rel=\"license\""
+        );
+        let uri = post(&st, "f.txt", "text/plain", "x", &[("link", &link)]).await;
+        assert!(uri.ends_with("/f.txt"), "{uri}");
+        let mine = ["https://e.example/Mine".to_string()];
+        let meta = st.resource_meta(&uri).await.unwrap();
+        assert_eq!(meta.declared_types.as_deref(), Some(&mine[..]));
+        assert_eq!(meta.links["license"], ["https://e.example/mine"]);
+
+        // A replace that declares only links of other resources declares no type.
+        let headers = [("content-type", "text/plain"), ("link", &*elsewhere)];
+        let r = call(&st, "PUT", path_of(&uri), &headers, "y").await;
+        assert_eq!(r.status(), StatusCode::NO_CONTENT);
+        let meta = st.resource_meta(&uri).await.unwrap();
+        assert_eq!(meta.declared_types.as_deref(), Some(&mine[..]));
+        assert_eq!(meta.links["license"], ["https://e.example/mine"]);
+    }
+
+    /// Only the server says what a resource is in LWS terms: neither a Link header nor the content
+    /// makes a document a container.
+    #[tokio::test]
+    async fn a_document_is_no_container_by_its_own_word() {
+        let st = state().await;
+        let body = format!("<> a <{LWS_NS}Container>, <https://e.example/T> .");
+        let uri = post(&st, "t", "text/turtle", &body, &[]).await;
+        let types = st.resource_meta(&uri).await.unwrap().types;
+        assert_eq!(types, ["https://e.example/T"]);
+        let r = call(&st, "GET", path_of(&uri), &[], "").await;
+        let links = r.headers().get_all(header::LINK).iter();
+        let links: Vec<_> = links.map(|v| v.to_str().unwrap()).collect();
+        assert!(links.contains(&format!("<{LWS_NS}DataResource>; rel=\"type\"").as_str()));
+        assert!(!links.iter().any(|l| l.contains("Container")), "{links:?}");
+    }
+
+    /// Media types are compared without regard to case (RFC 9110 section 8.3.1), and a longer
+    /// name is another type.
+    #[tokio::test]
+    async fn turtle_states_its_types_in_any_case() {
+        let st = state().await;
+        for (content_type, stated) in [
+            ("text/turtle", true),
+            ("Text/Turtle ; charset=utf-8", true),
+            ("text/turtle-star", false),
+        ] {
+            let body = "<> a <https://e.example/T> .";
+            let uri = post(&st, "t", content_type, body, &[]).await;
+            let types = st.resource_meta(&uri).await.unwrap().types;
+            assert_eq!(!types.is_empty(), stated, "{content_type}: {types:?}");
+        }
     }
 
     /// Review note: links a create accepted could make a linkset no PATCH could keep. A Link

@@ -7,6 +7,7 @@
 use super::{AggAtom, AggFunc, Atom, CmpOp, DTerm, Filter, Program, Rule};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::dict::Dict;
+use std::str::FromStr;
 
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
@@ -170,9 +171,27 @@ impl Parser<'_> {
         while self.peek().is_some_and(|c| c != b'>') {
             self.pos += 1;
         }
-        let iri = String::from_utf8_lossy(&self.src[start..self.pos]).into_owned();
         self.expect(b'>')?;
-        Ok(iri)
+        let token = String::from_utf8_lossy(&self.src[start - 1..self.pos]);
+        let iri = oxrdf::NamedNode::from_str(&token)
+            .map_err(|e| self.err(&format!("{token} is no absolute IRI: {e}")))?;
+        Ok(iri.into_string())
+    }
+
+    /// The text of a `"…"` string, its Turtle escapes decoded.
+    fn string(&mut self) -> Result<String, String> {
+        let start = self.pos;
+        self.expect(b'"')?;
+        while self.peek().is_some_and(|c| c != b'"') {
+            // Whatever an escape stands for, its second byte does not end the string.
+            let escape = self.eat(b'\\');
+            self.pos += usize::from(!escape || self.peek().is_some());
+        }
+        self.expect(b'"')?;
+        let token = String::from_utf8_lossy(&self.src[start..self.pos]);
+        let literal = oxrdf::Literal::from_str(&token)
+            .map_err(|e| self.err(&format!("bad string {token}: {e}")))?;
+        Ok(literal.destruct().0)
     }
 
     fn rule(&mut self) -> Result<(), String> {
@@ -458,13 +477,7 @@ impl Parser<'_> {
                 Ok(DTerm::Const(self.dict.intern_iri(&iri)))
             }
             Some(b'"') => {
-                self.pos += 1;
-                let start = self.pos;
-                while self.peek().is_some_and(|c| c != b'"') {
-                    self.pos += 1;
-                }
-                let val = String::from_utf8_lossy(&self.src[start..self.pos]).into_owned();
-                self.expect(b'"')?;
+                let val = self.string()?;
                 let dt = if self.eat(b'^') {
                     self.expect(b'^')?;
                     if self.peek() == Some(b'<') {
@@ -484,6 +497,9 @@ impl Parser<'_> {
                     self.pos += 1;
                 }
                 let lex = String::from_utf8_lossy(&self.src[start..self.pos]).into_owned();
+                if !lex.ends_with(|c: char| c.is_ascii_digit()) {
+                    return Err(self.err(&format!("expected a digit after `{lex}`")));
+                }
                 Ok(DTerm::Const(self.dict.intern_lit(&lex, XSD_INTEGER, None)))
             }
             Some(b'a')
@@ -574,6 +590,14 @@ impl Parser<'_> {
                         )));
                     }
                 }
+            }
+            let groups_by = |a: &AggAtom| a.on.iter().any(|&(_, outer)| outer == agg.out);
+            if rule.aggregates.iter().any(groups_by) {
+                return Err(self.err(&format!(
+                    "AGGREGATE output `?{}` is also an ON variable — the output variable must be \
+                     fresh",
+                    name_of(agg.out)
+                )));
             }
             // Aggregate-local variables (non-ON) must not shadow outer names.
             for n in locals {

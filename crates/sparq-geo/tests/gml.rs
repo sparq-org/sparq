@@ -563,6 +563,114 @@ fn surface_with_arc_ring_densifies_to_polygon() {
     assert_eq!(ring.first().unwrap(), ring.last().unwrap(), "ring must close");
 }
 
+/// A `gml:Surface` with these patches: the outer ring of each, then its holes.
+fn surface(patches: &[&[&str]]) -> String {
+    let ring = |tag: &str, ring: &str| {
+        format!("<{tag}><LinearRing><posList>{ring}</posList></LinearRing></{tag}>")
+    };
+    let patch = |rings: &&[&str]| {
+        let holes: String = rings[1..].iter().map(|hole| ring("interior", hole)).collect();
+        format!("<PolygonPatch>{}{holes}</PolygonPatch>", ring("exterior", rings[0]))
+    };
+    format!("<Surface><patches>{}</patches></Surface>", patches.iter().map(patch).collect::<String>())
+}
+
+#[test]
+fn a_surface_is_the_union_of_its_patches() {
+    use sparq_geo::geof::sf_equals;
+
+    for (patches, expected) in [
+        // Side by side: the shared edge disappears.
+        (
+            surface(&[&["0 0 1 0 1 1 0 1 0 0"], &["1 0 2 0 2 1 1 1 1 0"]]),
+            "POLYGON((0 0,2 0,2 1,0 1,0 0))",
+        ),
+        // The second ring turns the other way, and an edge is shared only in part.
+        (
+            surface(&[&["0 0 1 0 1 1 0 1 0 0"], &["1 0 1 3 2 3 2 0 1 0"]]),
+            "POLYGON((0 0,2 0,2 3,1 3,1 1,0 1,0 0))",
+        ),
+        // Apart, or together in one point only.
+        (
+            surface(&[&["0 0 1 0 1 1 0 1 0 0"], &["5 0 6 0 6 1 5 1 5 0"]]),
+            "MULTIPOLYGON(((0 0,1 0,1 1,0 1,0 0)),((5 0,6 0,6 1,5 1,5 0)))",
+        ),
+        (
+            surface(&[&["0 0 1 0 1 1 0 1 0 0"], &["1 1 2 1 2 2 1 2 1 1"]]),
+            "MULTIPOLYGON(((0 0,1 0,1 1,0 1,0 0)),((1 1,2 1,2 2,1 2,1 1)))",
+        ),
+        // Patches that overlap count once.
+        (
+            surface(&[&["0 0 2 0 2 1 0 1 0 0"], &["1 0 3 0 3 1 1 1 1 0"]]),
+            "POLYGON((0 0,3 0,3 1,0 1,0 0))",
+        ),
+        // A patch fills the hole of another one, but not the second hole.
+        (
+            surface(&[
+                &["0 0 9 0 9 9 0 9 0 0", "1 1 2 1 2 2 1 2 1 1", "5 5 6 5 6 6 5 6 5 5"],
+                &["1 1 2 1 2 2 1 2 1 1"],
+            ]),
+            "POLYGON((0 0,9 0,9 9,0 9,0 0),(5 5,6 5,6 6,5 6,5 5))",
+        ),
+    ] {
+        let parsed = parse_gml_literal(&patches).unwrap();
+        let expected = parse_wkt_literal(expected).unwrap();
+        assert!(sf_equals(&parsed, &expected).unwrap(), "{patches}: {parsed:?}");
+        assert_eq!(
+            std::mem::discriminant(&parsed.geometry),
+            std::mem::discriminant(&expected.geometry),
+            "{patches}: {parsed:?}"
+        );
+    }
+}
+
+#[test]
+fn a_surface_of_many_patches_has_no_seams() {
+    // A leaning wall of bricks, with the joints of every other row in the middle of the bricks
+    // next to it. No coordinate is a short decimal, so the overlay rounds, and the corner of a
+    // brick is not exactly on the edge that it touches.
+    let side = 60;
+    let corner = |x: f64, y: f64| format!("{} {}", (x - y / 3.0) / 3.0, (x / 3.0 + y) / 3.0);
+    let mut patches = String::from("<Surface><patches>");
+    for row in 0..side {
+        let shift = f64::from(row % 2) / 2.0;
+        let (y0, y1) = (f64::from(row), f64::from(row + 1));
+        for column in 0..side + row % 2 {
+            let x = |column: i32| (f64::from(column) - shift).clamp(0.0, f64::from(side));
+            let (x0, x1) = (x(column), x(column + 1));
+            let ring = [(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)];
+            let ring = ring.map(|(x, y)| corner(x, y)).join(" ");
+            patches += &format!(
+                "<PolygonPatch><exterior><LinearRing><posList>{ring}</posList></LinearRing>\
+                 </exterior></PolygonPatch>"
+            );
+        }
+    }
+    patches += "</patches></Surface>";
+    let Geometry::Polygon(whole) = parse_gml_literal(&patches).unwrap().geometry else {
+        panic!("not one polygon")
+    };
+    assert!(whole.interiors().is_empty());
+    let on_border = |c: &Coord<f64>| {
+        let (x, y) = ((c.x + c.y / 3.0) * 2.7, (c.y - c.x / 3.0) * 2.7);
+        [x, y].iter().any(|v| v.abs() < 1e-6 || (v - f64::from(side)).abs() < 1e-6)
+    };
+    assert!(whole.exterior().coords().all(on_border));
+}
+
+#[test]
+fn a_surface_with_a_patch_of_another_kind_is_refused() {
+    let square = surface(&[&["0 0 1 0 1 1 0 1 0 0"]]);
+    let triangle = "<Triangle><exterior><LinearRing><posList>5 0 6 0 6 1 5 0</posList></LinearRing></exterior></Triangle>";
+    for mixed in [
+        square.replace("</patches>", &format!("{triangle}</patches>")),
+        square.replace("<patches>", &format!("<patches>{triangle}")),
+    ] {
+        assert!(matches!(parse_gml_literal(&mixed), Err(GeoError::Unsupported(_))), "{mixed}");
+    }
+    assert!(parse_gml_literal("<Surface><patches/></Surface>").is_err());
+}
+
 #[test]
 fn three_d_srs_dimension_drops_z() {
     // srsDimension="3": XYZ parses (previously rejected as an odd-ordinate error),
@@ -936,16 +1044,17 @@ fn drawing_refuses_a_shape_that_would_lose_a_part() {
     let patch = |x: u8| format!("<PolygonPatch><exterior>{}</exterior></PolygonPatch>", ring(x));
     let surface = |patches: &str| format!("<Surface><patches>{patches}</patches></Surface>");
     let line = "<segments><LineStringSegment><posList>0 0 1 1</posList></LineStringSegment></segments>";
-    let triangle = format!("<Triangle><exterior>{}</exterior></Triangle>", ring(5));
-    for whole in [surface(&patch(0)), format!("<Curve>{line}</Curve>")] {
+    for whole in [
+        surface(&patch(0)),
+        surface(&(patch(0) + &patch(5))),
+        format!("<Curve>{line}</Curve>"),
+    ] {
         assert_eq!(
             parse_gml_for_drawing(&whole).unwrap(),
             parse_gml_literal(&whole).unwrap()
         );
     }
     for cut in [
-        surface(&(patch(0) + &patch(5))),
-        surface(&(patch(0) + &triangle)),
         format!("<Surface><patches>{0}</patches><patches>{0}</patches></Surface>", patch(0)),
         format!("<Polygon><exterior>{}{}</exterior></Polygon>", ring(0), ring(5)),
         format!(
