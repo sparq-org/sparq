@@ -41,7 +41,7 @@ from merge_queue import (
     tooling,
 )
 
-RELEASE_LIMIT = dt.timedelta(hours=3)
+RELEASE_LIMIT = dt.timedelta(minutes=90)
 LABEL = "release:landing"
 
 
@@ -291,10 +291,23 @@ def main_hold(files: dict) -> None:
         raise Refused(f"main is broken, waiting for {hold[:200]}", WAITS)
 
 
-def release_wait(reason: str, start: dt.datetime) -> None:
-    if now() - start <= RELEASE_LIMIT:
+def release_wait(reason: str, held: dt.timedelta) -> None:
+    if held <= RELEASE_LIMIT:
         raise Refused(reason, WAITS)
-    print(f"WARNING: RELEASE HOLD EXCEEDED 3 HOURS. Proceeding despite {reason}.", file=sys.stderr)
+    print(f"WARNING: RELEASE HOLD EXCEEDED 90 MINUTES. Proceeding despite {reason}.", file=sys.stderr)
+
+
+def held_today(changes: list[tuple[dt.datetime, bool]]) -> dt.timedelta:
+    """How long the label was on in the last day. Taking it off and on again restarts nothing."""
+    end = now()
+    day, total, since = end - dt.timedelta(days=1), dt.timedelta(), None
+    for when, on in [*sorted(changes), (end, False)]:
+        if on:
+            since = since or when
+        elif since:
+            total += max(when - max(since, day), dt.timedelta())
+            since = None
+    return total
 
 
 def release_labels(gh: GitHub) -> None:
@@ -305,11 +318,12 @@ def release_labels(gh: GitHub) -> None:
         if issue["state"] != "open" or not isinstance(issue["pull_request"], dict):
             raise Refused("cannot verify the release label listing")
         number = issue["number"]
-        applied = [timestamp(ev["created_at"]) for ev in gh.pages(f"issues/{number}/events")
-                   if ev["event"] == "labeled" and ev["label"]["name"] == LABEL]
-        if not applied:
+        changes = [(timestamp(ev["created_at"]), ev["event"] == "labeled")
+                   for ev in gh.pages(f"issues/{number}/events")
+                   if ev["event"] in ("labeled", "unlabeled") and ev["label"]["name"] == LABEL]
+        if not any(on for _, on in changes):
             raise Refused(f"cannot verify when #{number} got {LABEL}")
-        release_wait(f"#{number} has the {LABEL} label", max(applied))
+        release_wait(f"#{number} has the {LABEL} label", held_today(changes))
 
 
 def suites(gh: GitHub, version_commit: str) -> set[str]:
@@ -346,7 +360,7 @@ def release_version(gh: GitHub, main: str) -> None:
             required.discard(run["path"].split("@")[0].rsplit("/", 1)[-1])
     if required:
         when = timestamp(gh.output("show", "-s", "--format=%cI", commit).strip())
-        release_wait(f"{tag} still needs suites on {commit[:12]}: {', '.join(sorted(required))}", when)
+        release_wait(f"{tag} still needs suites on {commit[:12]}: {', '.join(sorted(required))}", now() - when)
 
 
 def changed_since(gh: GitHub, main: str, mine: set[str], run: dict, check: str = FAST) -> set[str]:
