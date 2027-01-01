@@ -49,6 +49,7 @@ fn main() {
     print!("{md}");
     if let Err(e) = std::fs::write(&report_path, &md) {
         eprintln!("could not write {}: {e}", report_path.display());
+        std::process::exit(1);
     } else {
         eprintln!("\nscoreboard written to {}", report_path.display());
     }

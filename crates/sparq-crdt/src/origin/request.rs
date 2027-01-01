@@ -299,6 +299,12 @@ mod tests {
     }
 
     #[test]
+    fn a_service_is_refused() {
+        let request = "INSERT { ?s ?p ?o } WHERE { SERVICE <http://e/> { ?s ?p ?o } }";
+        assert_eq!(refusal(request).as_deref(), Some(service::REASON));
+    }
+
+    #[test]
     fn names_and_text_that_look_like_refused_forms_are_accepted() {
         for request in [
             "PREFIX add: <http://e/> PREFIX copy: <http://e/> INSERT DATA { add:ADD copy:move \"; ADD\" }",
@@ -306,7 +312,7 @@ mod tests {
             "INSERT { GRAPH <http://e/h> { ?s ?p ?o } } WHERE { GRAPH <http://e/g> { ?s ?p ?o } }",
             "PREFIX : <http://e/> INSERT DATA { :a :b :c ; :d :e } ; DELETE DATA { :a :b :c }",
             "DELETE WHERE { ?s ?p '<<' , '@en--ltr' , '''<<( ''' }",
-            "INSERT DATA { <a:s> <a:p> 'x'@en-gb }",
+            "INSERT DATA { <a:s> <a:p> 'x'@en-gb , <a:o@--> }",
             r"PREFIX : <a:> INSERT DATA { :it\'s :p 1 } ; INSERT DATA { :c :p '} ; ADD ' }",
             "PREFIX : <a:> INSERT DATA { :a :p '''} ; ADD :g TO :h ; '''@en-add } # ; ADD :g TO :h",
             r"PREFIX : <a:%ADD> INSERT DATA { :%ADD <a:\u0ADD> '\u0041DD' , 'move' }",
@@ -319,7 +325,9 @@ mod tests {
 
     #[test]
     fn escaped_letters_do_not_hide_a_keyword() {
-        assert_eq!(plain_letters(r"\u0041D\U00000044 :g"), "ADD :g");
+        for text in [r"\u0041D\U00000044 :g", r"\u0041DD :g", r"A\U00000044D :g"] {
+            assert_eq!(plain_letters(text), "ADD :g");
+        }
         let unchanged = r"'\\u0041DD' \u00e9 \u00";
         assert_eq!(plain_letters(unchanged), unchanged);
         // They spell keywords only if the parser is built that way.
@@ -488,7 +496,8 @@ mod tests {
     #[test]
     fn iris_are_read_from_every_part_of_an_operation() {
         let update = parse(
-            "BASE <http://e/> PREFIX p: <http://e/p/> WITH <w> DELETE { ?s p:d 'x<http://no/>' } \
+            "BASE <http://e/> PREFIX p: <http://e/p/> WITH <w> \
+             DELETE { ?s p:d 'x<http://no/>'@en , 'x\"<http://no/>' , 'abcdefgh\"' } \
              INSERT { ?s p:i '1'^^<dt> } USING <u> USING NAMED <n> \
              WHERE { GRAPH <g> { ?s p:a/^p:b ?o FILTER(?o < 3 && ?o != <c>) } }",
         )
