@@ -643,6 +643,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn public_constant_sums_must_fit_the_signed_range() {
+        use crate::{
+            capacity::Bounds,
+            lower::lower,
+            plan::{Operator, Parameter},
+            plan_closed::ClosedOperator,
+        };
+
+        let bounds = Bounds {
+            credentials: 1,
+            quads_per_credential: 4,
+            rows_per_table: 2,
+        };
+        let mut plan = lower("SELECT ?s WHERE { ?s ?p ?o }", bounds).unwrap();
+        // Insert the sum after lowering so constant folding cannot remove it.
+        let slot = u32::try_from(plan.parameters.len()).unwrap();
+        let term = |n: i128| {
+            Parameter::Term(Literal::new_typed_literal(n.to_string(), xsd::INTEGER).into())
+        };
+        plan.parameters.extend([term(1), term(0)]);
+        let sum = Expr::Call(
+            Op::Add,
+            vec![
+                Expr::Term(Slot::Parameter(slot)),
+                Expr::Term(Slot::Parameter(slot + 1)),
+            ],
+        );
+        for operator in [
+            Operator::Filter(0, sum.clone()),
+            Operator::Closed(ClosedOperator::Compute {
+                input: 0,
+                bindings: vec![(3, sum)],
+            }),
+        ] {
+            plan.nodes.last_mut().unwrap().operator = operator;
+            *plan.parameters.last_mut().unwrap() = term(i128::MAX - 1);
+            assert_eq!(plan.check_public_arithmetic(), Ok(()));
+            *plan.parameters.last_mut().unwrap() = term(i128::MAX);
+            assert_eq!(plan.check_public_arithmetic(), Err(beyond()));
+        }
+    }
+
+    #[test]
     fn a_number_wider_than_the_circuit_can_round_is_refused() {
         let core = include_str!("../../../zk/noir-query/core/src/term_image.nr");
         assert!(core.contains(&format!("global MAX_DIGITS: u32 = {MAX_DIGITS};")));

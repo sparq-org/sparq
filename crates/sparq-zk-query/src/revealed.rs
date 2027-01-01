@@ -207,6 +207,22 @@ mod tests {
     }
 
     #[test]
+    fn a_method_can_repeat_only_with_the_same_issuer_and_identifier() {
+        let issuer = iri("urn:issuer:a");
+        let other = iri("urn:issuer:b");
+        let first = iri("urn:method:one");
+        let second = iri("urn:method:two");
+        let entries = [(&issuer, &first, 1), (&other, &second, 2)];
+        assert_eq!(check_methods(&[entries[0], entries[1], entries[0]]), Ok(()));
+        for conflicting in [(&other, &first, 1), (&issuer, &first, 2)] {
+            assert_eq!(
+                check_methods(&[entries[0], entries[1], conflicting]),
+                Err(Error::Invalid("ambiguous verification method".into()))
+            );
+        }
+    }
+
+    #[test]
     fn check_count_admits_at_most_the_credential_limit() {
         let limit = MAX_CREDENTIALS as usize;
         assert_eq!(check_count(0), Ok(()));

@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import sys
 import tempfile
 import time
@@ -77,7 +78,107 @@ def operator_cases():
         yield f"{module}::{name}"
 
 
+class QueryWorkflowContracts(unittest.TestCase):
+    def setUp(self):
+        yaml = yaml_or_local_skip(whole_file=False)
+        self.doc = yaml.safe_load((ROOT / ".github/workflows/zk-toolchain.yml").read_text())
+        self.jobs = self.doc["jobs"]
+
+    def test_required_steps_are_unique_and_verification_is_last(self):
+        required = {"Run": {"run": "run"}, "Verify": {"run": "verify"}}
+        run, verify = ({"name": name, **fields} for name, fields in required.items())
+        job = {"env": {gate.LEDGER_ENV: gate.query_ledger("hosted")}}
+        for steps, errors in [
+            ([run, verify], []),
+            ([run, run, verify], ["required query step changed: Run"]),
+            ([verify, run], ["query verification must be last"]),
+        ]:
+            with self.subTest(steps=steps):
+                job["steps"] = steps
+                self.assertEqual(
+                    gate.check_query_steps("example", {}, job, "hosted", required),
+                    [gate.Finding("example", "D", error) for error in errors],
+                )
+
+    def test_hosted_job_depends_on_forge(self):
+        job = self.jobs["query-hosted"]
+        self.assertEqual(gate.check_hosted_job(self.doc, job), [])
+        job["needs"] = "query-package"
+        self.assertEqual(gate.check_hosted_job(self.doc, job), [
+            gate.Finding("query-hosted", "D", "query execution condition or dependency changed")
+        ])
+
+    def test_record_verification_uses_the_matching_profile_and_attempt(self):
+        for name, job in [("full", "query-full"), ("representative", "query-agreement")]:
+            with self.subTest(profile=name):
+                command = gate.verify_records(name)
+                ledger = ("${{ github.workspace }}/.zk-query-" + name
+                          + "-${{ github.run_id }}-${{ github.run_attempt }}.txt")
+                self.assertEqual(shlex.split(command), [
+                    "python3", "scripts/check-zk-toolchain-gate.py", "--verify-ledger", ledger,
+                    "--profile", "query-" + name, "--evidence", "${{ github.workspace }}/.zk-query-evidence",
+                ])
+                self.assertEqual(self.jobs[job]["steps"][-1]["run"], command)
+
+    def test_matrix_must_include_the_final_shard(self):
+        job = self.jobs["query-shard"]
+        count = profile.FULL_SHARDS
+        args = ("query-shard", self.doc, job, "full", count, "", gate.QUERY_SWEEP, "zk-query-evidence")
+        self.assertEqual(gate.check_matrix_job(*args), [])
+        job["strategy"]["matrix"]["shard"].pop()
+        self.assertEqual(gate.check_matrix_job(*args), [
+            gate.Finding("query-shard", "D", f"the matrix must run all {count} shards to the end")
+        ])
+
+    def test_aggregate_reads_all_shards(self):
+        job = self.jobs["query-full"]
+        args = ("query-full", self.doc, job, "full", profile.FULL_SHARDS, "query-shard", "", "",
+                "full", f"always() && {gate.QUERY_SWEEP} && inputs.full_query_only == ''", "zk-query-evidence")
+        self.assertEqual(gate.check_aggregate_job(*args), [])
+        download = next(s for s in job["steps"] if s.get("uses", "").startswith("actions/download-artifact@"))
+        download["with"]["pattern"] = "zk-query-evidence-1"
+        self.assertEqual(gate.check_aggregate_job(*args), [
+            gate.Finding("query-full", "D", "the aggregate must read the records of every shard")
+        ])
+
+    def test_sweep_and_subset_labels_describe_their_scope(self):
+        policy = gate.query_policy(ROOT)
+        for check, job, label, message in [
+            (gate.check_full_jobs, "query-full", "Partial results",
+             "only a partial run may, and must, call itself partial"),
+            (gate.check_representative_jobs, "query-agreement", "Agreement",
+             "a representative run must call itself a subset"),
+        ]:
+            with self.subTest(job=job):
+                jobs = copy.deepcopy(self.jobs)
+                self.assertEqual(check(policy, self.doc, jobs), [])
+                jobs[job]["name"] = label
+                self.assertEqual(check(policy, self.doc, jobs), [gate.Finding(job, "D", message)])
+
+
 class QueryProfiles(unittest.TestCase):
+    def test_dependency_revision_and_checkout_match_the_lock(self):
+        spec = importlib.util.spec_from_file_location("aliases", ROOT / "scripts/check-noir-dependency-aliases.py")
+        aliases = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(aliases)
+        checkout = Path("fixture")
+        lock = {"example": {"tag": "v1", "commit": "abc"}}
+        with mock.patch.object(aliases, "git", side_effect=["abc", ""]) as git:
+            self.assertIsNone(aliases.check_lock(lock, "example", "v1", checkout))
+            self.assertEqual(git.call_args_list, [
+                mock.call(checkout, "rev-parse", "HEAD"),
+                mock.call(checkout, "status", "--porcelain", "--untracked-files=all"),
+            ])
+        for tag, replies, message in [
+            ("v2", [], "dependency is not locked: example v2"),
+            ("v1", ["def"], "dependency commit differs from the lock: example v1"),
+            ("v1", ["abc", " M manifest"], "dependency checkout has changed files: fixture"),
+        ]:
+            with self.subTest(message=message), mock.patch.object(aliases, "git", side_effect=replies):
+                with self.assertRaises(ValueError) as error:
+                    aliases.check_lock(lock, "example", tag, checkout)
+                self.assertEqual(str(error.exception), message)
+
     def test_hosted_keeps_authentication_and_native_verification(self):
         required = {
             "tests/execution.rs::indexed_scan_hints_execute_in_each_witness_layout",
@@ -434,6 +535,29 @@ class FullEvidence(unittest.TestCase):
             self.write(tmp, records)
             return profile.check_evidence(ROOT, Path(tmp), "revision", shard, only)[0]
 
+    def test_split_cases_preserve_order_and_report_a_repeated_case(self):
+        units = [profile.Unit(key, "cases", 1, "sample") for key in ("left", "right")]
+        records = {key: {"cases": {"scope": ["a", "b"], "passed": [case]}}
+                   for key, case in [("left", "b"), ("right", "a")]}
+        sizes = {"sample": 2}
+        self.assertEqual(profile.check_parts(units, records, sizes), ([], {"sample": ["b", "a"]}))
+        records["right"]["cases"]["passed"] = ["b"]
+        self.assertEqual(profile.check_parts(units, records, sizes), (
+            ["sample: the parts do not add up to one scope"], {"sample": ["b", "b"]},
+        ))
+
+    def test_inventory_distinguishes_the_two_host_profiles(self):
+        units = profile.full_units(ROOT)
+        self.assertEqual(profile.check_inventory(ROOT, units, self.records), [])
+        for name, message in [
+            ("default", "the host run deferred something other than the live inventory"),
+            ("ordered-json", "the ordered-json run deferred something other than its live tests"),
+        ]:
+            with self.subTest(name=name):
+                key = "host:" + name
+                changed = {**self.records, key: {**self.records[key], "live": ["extra"]}}
+                self.assertEqual(profile.check_inventory(ROOT, units, changed), [message])
+
     def test_complete_records_are_accepted(self):
         self.assertEqual(self.problems(self.records), [])
 
@@ -588,6 +712,14 @@ class RepresentativeEvidence(unittest.TestCase):
                     "unit": unit.id, "shard": f"{index}/{profile.REPRESENTATIVE_SHARDS}", "commit": "revision", "status": "passed",
                     "cases": {"part": f"representative:{first}/{parts}", "scope": scope, "passed": scope[first - 1::parts]},
                     **({"ledger": [f"enter {key}", f"complete {key}"]} if unit.ident else {})}
+
+    def test_representative_inventory_needs_both_drivers(self):
+        self.assertEqual(profile.check_representative(ROOT, self.units, self.records), [])
+        for kind in ("js", "cases"):
+            with self.subTest(kind=kind):
+                units = [unit for unit in self.units if unit.kind == kind]
+                self.assertEqual(profile.check_representative(ROOT, units, self.records),
+                                 ["case evidence is missing for an agreement driver"])
 
     def check(self, records, *arguments):
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
