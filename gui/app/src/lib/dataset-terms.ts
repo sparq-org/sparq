@@ -21,6 +21,7 @@ export interface TermSource {
  */
 export const MAX_INDEXED_QUADS = 100_000;
 
+let requestedEpoch: number;
 let current: { epoch: number; terms: WasmTermCompletion } | null = null;
 
 /**
@@ -33,12 +34,15 @@ export async function findDatasetTerms(
   limit: number,
   load: () => Promise<new (data: string, format: string) => WasmTermCompletion>,
 ): Promise<DatasetTerm[]> {
+  requestedEpoch = source.storeEpoch;
   if (source.storeSize > MAX_INDEXED_QUADS) {
     throw new Error(`Dataset terms are off above ${MAX_INDEXED_QUADS.toLocaleString("en")} quads.`);
   }
   const TermCompletion = await load().catch(() => {
     throw new Error("Dataset terms are unavailable in this build.");
   });
+  // A newer request may have loaded the index while this one waited.
+  if (requestedEpoch !== source.storeEpoch) throw new Error("The dataset changed during lookup.");
   if (current?.epoch !== source.storeEpoch) {
     current?.terms.free();
     current = null;

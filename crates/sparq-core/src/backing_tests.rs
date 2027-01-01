@@ -319,8 +319,8 @@ fn owned_open_miri() {
         }
         with_threshold(65536, || {
             let graph = Graph::open_dir(&dir.0, None, false, crate::Role::Root).unwrap();
-            assert!(matches!(graph.numerics, crate::NumData::Owned(_)));
-            assert!(matches!(graph.temporals, crate::TempData::Owned(_)));
+            assert!(!matches!(graph.numerics, crate::NumData::Mapped(..)), "read into memory");
+            assert!(!matches!(graph.temporals, crate::TempData::Mapped(..)), "read into memory");
             assert_eq!(exercise(&graph), exercise(&source));
             assert!(graph.dict.heap_bytes() > 0);
         });

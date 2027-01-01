@@ -960,10 +960,22 @@ impl<S: Store + 'static> LwsState<S> {
     /// Record that a touch of the container `uri` begun by [`LwsState::touching`] is over, and
     /// whether it landed.
     pub(crate) fn touched(&self, uri: &str, landed: bool) {
+        self.touch_over(uri, Some(landed));
+    }
+
+    /// Record that a touch begun by [`LwsState::touching`] is not made, because another is to
+    /// follow for the same changes: whether the container's date is behind depends on that one.
+    fn touch_not_needed(&self, uri: &str) {
+        self.touch_over(uri, None);
+    }
+
+    fn touch_over(&self, uri: &str, landed: Option<bool>) {
         self.changed(uri);
         let mut map = self.untouched.lock().unwrap_or_else(|e| e.into_inner());
         let entry = map.entry(uri.to_string()).or_default();
-        entry.0 = !landed;
+        if let Some(landed) = landed {
+            entry.0 = !landed;
+        }
         entry.1 = entry.1.saturating_sub(1);
         if *entry == (false, 0) {
             map.remove(uri);
@@ -1125,14 +1137,27 @@ impl<S: Store + 'static> LwsState<S> {
         for container in owed {
             let mut wait = std::time::Duration::from_millis(100);
             while self.visible(&container) && self.owes_touch(&container) {
-                self.touching(&container);
-                resources::touch_container(self, &container).await;
+                self.touch_for_intents(&container).await;
                 if !self.owes_touch(&container) {
                     break;
                 }
                 tokio::time::sleep(wait).await;
                 wait = (wait * 2).min(UNDO_MAX_WAIT);
             }
+        }
+    }
+
+    /// Touch `container` for the intents waiting on it, if any still are. When another task has
+    /// just taken them, that task makes the touch until one lands. One made here as well could
+    /// fail, and be recorded as over after the other had landed: the listing would then stay
+    /// without a date, with nothing left to give it one.
+    async fn touch_for_intents(&self, container: &str) {
+        self.touching(container);
+        let owed = self.take_owed_touches(container);
+        if owed.is_empty() {
+            self.touch_not_needed(container);
+        } else {
+            resources::touch_clearing(self, container, owed).await;
         }
     }
 

@@ -2408,6 +2408,15 @@ pub(super) fn equal_compiled(
             return Ok(Value::Bool(x == y));
         }
     }
+    // Text and nodes come before dates, which take a lookup for each operand.
+    #[cfg(not(target_arch = "wasm32"))]
+    let (skip_left, numeric) = match borrowed::equal(graph, row, a, c) {
+        Ok(eq) => return Ok(Value::Bool(eq)),
+        Err(borrowed::Declined::NonLiteral) => (false, false),
+        Err(reason) => (reason == borrowed::Declined::LeftRead, true),
+    };
+    #[cfg(target_arch = "wasm32")]
+    let (skip_left, numeric) = (false, false);
     if let (Some(ta), Some(tb)) =
         (eval_compiled_temporal(graph, local, row, a), eval_compiled_temporal(graph, local, row, c))
     {
@@ -2420,14 +2429,6 @@ pub(super) fn equal_compiled(
         });
     }
     #[cfg(not(target_arch = "wasm32"))]
-    let (skip_left, numeric) = match borrowed::equal(graph, row, a, c) {
-        Ok(eq) => return Ok(Value::Bool(eq)),
-        Err(borrowed::Declined::NonLiteral) => (false, false),
-        Err(reason) => (reason == borrowed::Declined::LeftRead, true),
-    };
-    #[cfg(target_arch = "wasm32")]
-    let (skip_left, numeric) = (false, false);
-    #[cfg(not(target_arch = "wasm32"))]
     if numeric {
         if let Some(order) = exact_pair(graph, local, row, a, c) {
             return Ok(Value::Bool(order == Ordering::Equal));
@@ -2439,6 +2440,24 @@ pub(super) fn equal_compiled(
         Some(eq) => Value::Bool(eq),
         None => Value::Error,
     })
+}
+
+/// `sameTerm` of two compiled operands.
+pub(super) fn same_term_compiled(
+    graph: &Graph,
+    local: &LocalVocab,
+    b: &Bindings,
+    row: &[Id],
+    a: &CompiledExpr,
+    c: &CompiledExpr,
+) -> Result<Value, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(same) = borrowed::same_node(graph, row, a, c) {
+        return Ok(Value::Bool(same));
+    }
+    let x = eval_compiled(graph, local, b, row, a)?;
+    let y = while_held(local, &x, || eval_compiled(graph, local, b, row, c))?;
+    Ok(same_term_value(&x, &y))
 }
 
 /// The number that a stored term or a constant stands for, read without building the term.
@@ -2678,11 +2697,7 @@ fn eval_compiled_inner(
         Equal(a, c) => equal_compiled(graph, local, b, row, a, c),
         #[cfg(feature = "id-filter-fastpath")]
         IdEqNonLit(a, c) => Ok(equal_idfast(graph, row, a, c)),
-        SameTerm(a, c) => {
-            let x = eval_compiled(graph, local, b, row, a)?;
-            let y = while_held(local, &x, || eval_compiled(graph, local, b, row, c))?;
-            Ok(same_term_value(&x, &y))
-        }
+        SameTerm(a, c) => same_term_compiled(graph, local, b, row, a, c),
         Greater(a, c) => cmp_compiled(graph, local, b, row, a, c, |o| o == Ordering::Greater),
         GreaterOrEqual(a, c) => cmp_compiled(graph, local, b, row, a, c, |o| o != Ordering::Less),
         Less(a, c) => cmp_compiled(graph, local, b, row, a, c, |o| o == Ordering::Less),
@@ -2928,7 +2943,8 @@ fn eval_cast(iri: oxrdf::NamedNodeRef<'_>, v: &Value) -> Option<Value> {
     if target == XsdCast::String {
         // STR semantics with VALUE canonicalisation for typed sources: booleans print
         // true/false, decimals trim trailing zeros ("0.0" -> "0"), float/double print
-        // plain when integral ("0E1" -> "0") — everything else keeps its lexical.
+        // plain digits unless they are large or small ("0E1" -> "0", "1e6" -> "1.0E6") —
+        // everything else keeps its lexical.
         if let Some(b) = as_bool_val(v) {
             return Some(typed(b.to_string(), xsd::STRING));
         }
@@ -2936,11 +2952,11 @@ fn eval_cast(iri: oxrdf::NamedNodeRef<'_>, v: &Value) -> Option<Value> {
             let s = match n {
                 Num::Int(i) => i.to_string(),
                 Num::Dec(d) => dec_trim(d),
-                // plain shortest decimal form, never scientific ("0E1" -> "0",
-                // "1.25"^^xsd:float -> "1.25")
-                Num::Float(f) if f.is_finite() => format!("{f}"),
-                Num::Double(f) if f.is_finite() => format!("{f}"),
-                other => other.lexical(),
+                // XPath F&O §19.1.2.2: plain digits if 0.000001 <= |x| < 1000000 or zero,
+                // else the canonical form.
+                Num::Float(f) if f == 0.0 || (1e-6..1e6).contains(&f.abs()) => format!("{f}"),
+                Num::Double(f) if f == 0.0 || (1e-6..1e6).contains(&f.abs()) => format!("{f}"),
+                other => other.canonical_lexical(),
             };
             return Some(typed(s, xsd::STRING));
         }
@@ -2973,6 +2989,14 @@ fn eval_cast(iri: oxrdf::NamedNodeRef<'_>, v: &Value) -> Option<Value> {
                     && temporal_of_lit(l).is_some() =>
             {
                 typed(l.value().to_string(), xsd::DATE_TIME)
+            }
+            // XPath F&O §19.1.6: a date becomes its midnight, in its timezone.
+            Value::Term(Term::Literal(l)) if l.datatype() == xsd::DATE && temporal_of_lit(l).is_some() => {
+                // `Z` or `+hh:mm`; the date itself has no colon.
+                let date = l.value();
+                let end = if date.ends_with('Z') { 1 } else if date.contains(':') { 6 } else { 0 };
+                let (date, tz) = date.split_at(date.len() - end);
+                typed(format!("{date}T00:00:00{tz}"), xsd::DATE_TIME)
             }
             _ => match src_str() {
                 Some(s) if parse_datetime(&s).is_some() => typed(s, xsd::DATE_TIME),

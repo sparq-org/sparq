@@ -12,7 +12,8 @@ const POOL: &str = r#"
     "+3"^^xsd:integer, "0042"^^xsd:decimal, "-0.0"^^xsd:double, "NaN"^^xsd:float, "INF"^^xsd:double, "300"^^xsd:byte,
     340282366920938463463374607431768211456, 99999999999999999999, 0.1000000000000000000000000000000000000000001, -7, -9223372036854775808,
     "2020-01-01T00:00:00Z"^^xsd:dateTimeStamp, "a𝄞bc", "a\nbc", "42", "4.5", " 7 ",
-    <http://ex.org/a#b>, <http://ex.org/>, <urn:a>, <abc:>, _:b, <<( <urn:a> <urn:b> "abc" )>> .
+    <http://ex.org/a#b>, <http://ex.org/>, <urn:a>, <abc:>, _:b, <<( <urn:a> <urn:b> "abc" )>>,
+    <<( <urn:a> <urn:b> 1 )>>, <<( <urn:a> <urn:b> 1.0 )>> .
 "#;
 
 const UPPERCASE_BEFORE: &str = r#"UCASE(STRBEFORE(UCASE(?x), "B")) = "A""#;
@@ -125,6 +126,20 @@ const EXPRESSIONS: &[&str] = &[
     r#"?x"#,
 ];
 
+/// Expressions that compare a node with any term.
+const NODES: &[&str] = &[
+    "?x = ?y",
+    "?x != ?y",
+    "?x = <urn:a>",
+    "<http://ex.org/> != ?x",
+    "<urn:absent> = ?x",
+    "sameTerm(?x, ?y)",
+    "!sameTerm(<urn:a>, ?x)",
+    "?x IN (<urn:a>, ?y)",
+    "?x NOT IN (<urn:absent>, <urn:a>)",
+    "?x != ?y && ?x != <urn:a> || sameTerm(?y, <urn:a>)",
+];
+
 /// Expressions that read a term's number.
 const NUMERIC: &[&str] = &[
     "?x + 1",
@@ -216,7 +231,7 @@ fn stored_terms_give_the_general_answer() {
     }
     let b = pairs(&ids);
     let out = Variable::new_unchecked("out");
-    for text in EXPRESSIONS.iter().chain(NUMERIC) {
+    for text in EXPRESSIONS.iter().chain(NODES).chain(NUMERIC) {
         let e = expression(text);
         let compiled = compile_expr(&e, &b, &local);
         #[cfg(feature = "scalar-program")]
@@ -261,6 +276,41 @@ fn stored_terms_give_the_general_answer() {
             );
         }
     }
+}
+
+#[test]
+fn nodes_are_compared_without_building_terms() {
+    let graph = graph();
+    let local = LocalVocab::for_dataset(&graph);
+    let is_node = |&id: &Id| !matches!(graph.dict().term_parts(id), dict::TermParts::Lit { .. });
+    let stored = graph.iter_ids().map(|t| t[2]);
+    let stored: Vec<Id> = stored.filter(|&id| !dict::is_inline(id)).collect();
+    let nodes: Vec<Id> = stored.iter().copied().filter(is_node).collect();
+    let triple = |id: Id| matches!(graph.dict().term_parts(id), dict::TermParts::Triple(_));
+    let visits = |e: &str, x: Id, y: Id| {
+        let b = pairs(&[x, y]);
+        let compiled = compile_expr(&expression(e), &b, &local);
+        take_column_visits();
+        eval_compiled(&graph, &local, &b, &[x, y], &compiled).unwrap();
+        #[cfg(feature = "scalar-program")]
+        {
+            let scalar = scalar_program::compile(&graph, &compiled, 2);
+            // A list with a variable is the one that still loads its operands here.
+            assert_eq!(scalar.reads_no_column(), e != "?x IN (<urn:a>, ?y)", "{e}");
+            eval_scalar(&graph, &local, &b, &[x, y], &scalar).unwrap();
+        }
+        take_column_visits()
+    };
+    for &e in NODES {
+        for &x in nodes.iter().filter(|&&x| !triple(x)) {
+            for &y in &stored {
+                assert_eq!(visits(e, x, y), 0, "{e}");
+            }
+        }
+    }
+    // Two triple terms with different objects can be equal.
+    let triples: Vec<Id> = nodes.iter().copied().filter(|&id| triple(id)).collect();
+    assert!(visits("?x = ?y", triples[0], triples[1]) > 0);
 }
 
 #[test]
@@ -322,7 +372,6 @@ fn covered_calls_build_no_terms() {
         r#"STRBEFORE(?x, "bc"@en)"#,
         r#"DATATYPE(?x) = ?y"#,
         r#"?x IN ("a", "abc", 1)"#,
-        r#"?x IN (<urn:a>, <http://ex.org/>)"#,
         r#"?x IN (1, "abc")"#,
         r#"?x IN ()"#,
         // Invalid flags decline after reading STR. Its fallback now builds the term.
@@ -526,6 +575,8 @@ fn evaluation_limits_keep_the_general_path() {
         "DATATYPE(?x)",
         "STRLEN(STR(?x))",
         r#"?x IN ("abc")"#,
+        "?x = <urn:p>",
+        "sameTerm(<urn:p>, ?x)",
     ] {
         let e = expression(text);
         let compiled = compile_expr(&e, &b, &local);
@@ -943,7 +994,7 @@ fn compressed_graphs_give_the_general_answer() {
     let local = LocalVocab::for_dataset(&graph);
     let ids: Vec<Id> = graph.iter_ids().map(|t| t[2]).collect();
     let b = pairs(&ids);
-    for text in EXPRESSIONS.iter().chain(NUMERIC) {
+    for text in EXPRESSIONS.iter().chain(NODES).chain(NUMERIC) {
         let e = expression(text);
         let compiled = compile_expr(&e, &b, &local);
         for (i, &x) in ids.iter().enumerate() {
