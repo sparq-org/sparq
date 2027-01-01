@@ -1948,6 +1948,10 @@ pub(super) fn eval_function_inner<E: Fn(usize) -> Result<Value, String>>(
             if !written_pattern {
                 local.strings.check_pattern(pat.len())?;
             }
+            #[cfg(target_arch = "wasm32")]
+            if regex_cache::is_plain_text(&pat, &flags) {
+                return Ok(Value::Bool(text.contains(pat.as_str())));
+            }
             match regex_cache::get(&pat, &flags, written_pattern) {
                 Some(re) => Value::Bool(re.is_match(&text)),
                 None => Value::Error,

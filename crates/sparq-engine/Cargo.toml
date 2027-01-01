@@ -463,7 +463,7 @@ sha2 = { version = "0.11", optional = true }
 regex = { version = "1", optional = true, default-features = false, features = ["perf", "unicode"] }
 
 [target.'cfg(not(target_os = "zkvm"))'.dependencies]
-regex = { version = "1", optional = true }
+regex = { workspace = true, optional = true }
 
 # UUID()/STRUUID() use the uuid crate's OS RNG on native targets. On wasm32 they are
 # behind the `wasm-volatile-builtins` feature (js-sys clock + getrandom, below).
@@ -474,6 +474,8 @@ regex = { version = "1", optional = true }
 # UUID/RAND. Existing native and WASM dependency graphs are unchanged.
 [target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "zkvm")))'.dependencies]
 uuid = { version = "1", features = ["v4"] }
+# Too large for a browser bundle, see the workspace manifest.
+regex = { workspace = true, optional = true, features = ["perf-literal"] }
 
 # The `wasm-volatile-builtins` clock and entropy sources (see [features]).
 [target.'cfg(target_arch = "wasm32")'.dependencies]

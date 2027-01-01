@@ -1578,7 +1578,7 @@ pub fn write_trig_pretty(
     // Partition: default graph (name `None`) first, then named graphs sorted by their
     // N-Triples spelling.
     let mut named: Vec<&NamedGraph<'_>> = graphs.iter().filter(|(n, _)| n.is_some()).collect();
-    named.sort_by_key(|a| nt_key(a.0.expect("named-graph filter guarantees Some")));
+    named.sort_by_cached_key(|a| nt_key(a.0.expect("named-graph filter guarantees Some")));
 
     let mut sections: Vec<String> = Vec::new();
     if opts.abbreviate {
