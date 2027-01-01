@@ -183,6 +183,12 @@ fn append_cuts_a_list_into_its_parts() {
             ("(?x 1) list:append (1 2)", &[]),
             ("(?x) list:append 1", &[]),
             ("(?x) list:append ?y", &[]),
+            // The list that is cut needs its values first, so that no list is a part of
+            // itself.
+            ("(?x) list:append (?x)", &[]),
+            ("(?x ?y) list:append (?y ?x)", &[]),
+            ("(?x (3)) list:append (1 ?y)", &[]),
+            ("(?x (3)) list:append (1 ?y). ?y log:equalTo 3", &["(1)"]),
             // Atoms that wait for the part may stand before the statement that gives it.
             ("?y list:length 2. (?y ?x) list:append (1 2 3). ?x list:length ?n", &["(3)"]),
             ("?x list:first ?n. (?x (2)) list:append (1 2)", &["(1)"]),
@@ -200,11 +206,27 @@ fn append_and_remove_read_lists_in_the_facts() {
         { (:l 2) list:remove ?x } => { :c1 :is ?x } .\n\
         { (:l 1) list:memberAt ?x } => { :c2 :is ?x } .\n\
         { (?x ?y) list:append :l } => { :c3 :is ?x } .\n\
-        :t :end :m . { :t :end ?m . (?x ?m) list:append :l } => { :c4 :is ?x } .\n";
-    assert_eq!(
-        derived(doc, 5),
-        [vec!["(1)"], vec!["(1)"], vec!["2"], vec!["()", "(1 2)", "(1)"], vec!["(1)"]]
-    );
+        :t :end :m . { :t :end ?m . (?x ?m) list:append :l } => { :c4 :is ?x } .\n\
+        { ?x log:equalTo (1). (?x (2)) list:append :l } => { :c5 :is ?x } .\n\
+        { ?x log:equalTo (1). (?x) list:append :l } => { :c6 :is ?x } .\n\
+        { ?x log:equalTo 3. ((1 3 2) ?x) list:remove :l } => { :c7 :is ?x } .\n\
+        { ?x log:equalTo 2. ((1 3 2) ?x) list:remove :l } => { :c8 :is ?x } .\n\
+        { ?x log:equalTo (). (?x) list:append rdf:nil } => { :c9 :is ?x } .\n\
+        { ?x log:equalTo (). (?x) list:append :t } => { :c10 :is ?x } .\n";
+    let wanted: [&[&str]; 11] = [
+        &["(1)"],
+        &["(1)"],
+        &["2"],
+        &["()", "(1 2)", "(1)"],
+        &["(1)"],
+        &["(1)"],
+        &[],
+        &["3"],
+        &[],
+        &["()"],
+        &[],
+    ];
+    assert_eq!(derived(doc, wanted.len()), wanted);
 }
 
 /// `list:memberAt` counts from 0 and finds the member, the index or both.
@@ -246,6 +268,12 @@ fn remove_takes_out_every_occurrence() {
             ("((1 2)) list:remove ?x", &[]),
             ("((1 2) 1 2) list:remove ?x", &[]),
             ("(1 1) list:remove ?x", &[]),
+            // Without the item's value nobody can say what stays.
+            ("((1 2) ?x) list:remove (?x 2)", &[]),
+            ("((1 2) ?y) list:remove ?x", &[]),
+            ("((1 ?y) 1) list:remove ?x", &[]),
+            ("((1 (?y 2)) (1)) list:remove ?l. ?l list:length ?x", &["2"]),
+            ("((1 2) ?y) list:remove ?x. ?y log:equalTo 2", &["(1)"]),
         ],
     );
 }

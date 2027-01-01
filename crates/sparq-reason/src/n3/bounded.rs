@@ -2265,14 +2265,19 @@ pub(crate) fn exact<T>(step: Option<T>) -> Bounded<Option<T>> {
 /// A numeral the exact tower read as its `f64` image. An integer or decimal numeral
 /// (no exponent, not `INF`/`NaN`) only lands there when its value is past `i128`: a cut.
 pub(crate) fn exact_numeral(lex: &str) -> Bounded<()> {
-    let body = lex.strip_prefix(['+', '-']).unwrap_or(lex);
-    let digits = body.bytes().filter(u8::is_ascii_digit).count();
-    let dots = body.bytes().filter(|&b| b == b'.').count();
-    if digits > 0 && dots <= 1 && digits + dots == body.len() {
+    if is_exact_numeral(lex) {
         Bounded::cut((), "an exact numeral passed the i128 range")
     } else {
         Bounded::complete(())
     }
+}
+
+/// Whether `lex` is written as an integer or a decimal.
+pub(super) fn is_exact_numeral(lex: &str) -> bool {
+    let body = lex.strip_prefix(['+', '-']).unwrap_or(lex);
+    let digits = body.bytes().filter(u8::is_ascii_digit).count();
+    let dots = body.bytes().filter(|&b| b == b'.').count();
+    digits > 0 && dots <= 1 && digits + dots == body.len()
 }
 
 /// A number used as a whole `i64` where only an exact value will do (a `time:inSeconds`

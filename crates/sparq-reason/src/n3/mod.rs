@@ -1626,6 +1626,11 @@ impl BwCtx<'_> {
         self.undecided.get() != before
     }
 
+    /// Counts a row that was dropped without an answer ([`BwCtx::undecided`]).
+    fn left_undecided(&self) {
+        self.undecided.set(self.undecided.get() + 1);
+    }
+
     /// The statements `parse` makes of the document parsed at run time from `text` (under
     /// `base`), with its blanks standardized apart through the run's table
     /// ([`run_shared::RunShared::parsed_formula`]). `None` when the text does not parse,
@@ -5949,7 +5954,7 @@ fn match_premise_admitted(
                     Verdict::Holds => within_depth(b, bw),
                     Verdict::Fails => false,
                     Verdict::Undecided => {
-                        bw.undecided.set(bw.undecided.get() + 1);
+                        bw.left_undecided();
                         false
                     }
                 }
@@ -8318,7 +8323,8 @@ enum StoreRead {
     /// Walks the `rdf:first`/`rdf:rest` cells of one operand in the store, unless that
     /// operand is written as a `( … )` list term.
     ListCells(Operand),
-    /// Walks the `rdf:first`/`rdf:rest` cells of every member of its subject list.
+    /// Walks the `rdf:first`/`rdf:rest` cells of every member of its subject list, and
+    /// those of an object that is a list.
     MemberListCells,
     /// Matched against stored triples AND against list terms bound at its subject
     /// (virtual `rdf:first`/`rdf:rest`); the list-term matches are in no delta.
@@ -8976,8 +8982,10 @@ fn append_parts(pat: &[Term; 3]) -> Option<&[Term]> {
     }
 }
 
-/// `( … ) list:append whole` with variables in the parts that have no value yet: one row in `rows` for each
-/// way to cut the list `whole` into the parts. `false` when the run was refused.
+/// `( … ) list:append whole` with variables in the parts that have no value yet: one row in
+/// `rows` for each way to cut the list `whole` into the parts. `false` when the run was
+/// refused. A variable without a value in `whole` leaves the row undecided: no list is known
+/// that could be cut.
 ///
 /// The parts together grow with the square of the list. They count as one derived term
 /// ([`bounded::ClosureLimits::max_term_bytes`]), so that a long list is refused before the
@@ -8998,6 +9006,11 @@ fn split_list(
         }
     }
     let run = &bw.truncated;
+    let side = EqualitySide::read(whole, &b);
+    if side.free || side.quoted {
+        bw.left_undecided();
+        return true;
+    }
     let Some(whole) = bounded::substitute(whole, &b, run).and_then(|w| members(w, facts, bw)) else {
         return true;
     };
@@ -9044,8 +9057,16 @@ fn split_list(
                     return false;
                 }
                 let mut nb = b;
-                if known.iter().zip(rest).all(|(item, value)| unify_term(item, value, &mut nb, run)) {
-                    open.push((done + 1, used + known.len(), nb));
+                let odd = known.iter().zip(rest).find(|(item, value)| !unify_term(item, value, &mut nb, run));
+                match odd {
+                    None => open.push((done + 1, used + known.len(), nb)),
+                    // They may be one term for some value of a universal.
+                    Some((item, value)) => {
+                        let item = bounded::substitute(item, &nb, run);
+                        if item.is_none_or(|item| could_be_equal(&item, value, run)) {
+                            bw.left_undecided();
+                        }
+                    }
                 }
             }
         }
@@ -9793,7 +9814,7 @@ fn cmp_num(t: &Term, trim_strings: bool) -> Option<CmpNum<'_>> {
     }
     match dt.as_str() {
         parser::XSD_DOUBLE => parse_xsd_f64(collapsed).map(CmpNum::Double), // no-match: ill-typed (not a double)
-        "http://www.w3.org/2001/XMLSchema#float" => parse_xsd_f32(collapsed).map(CmpNum::Float), // no-match: ill-typed (not a float)
+        parser::XSD_FLOAT => parse_xsd_f32(collapsed).map(CmpNum::Float), // no-match: ill-typed (not a float)
         _ => {
             // A string is coerced as written, or trimmed as `numval` trims (bound object).
             let v = if trim_strings { v.trim() } else { v.as_str() };
@@ -9914,8 +9935,24 @@ fn numval_abs(v: NumVal) -> Option<NumVal> {
     }
 }
 
+/// The number that a literal is. An `xsd:double` or `xsd:float` is the IEEE value that its
+/// text names, also when the text has no exponent; every other literal is read by its text
+/// ([`written_number`]).
 fn numval(t: &Term) -> Option<NumVal> {
-    let Term::Lit(v, _, _) = t else { return None };
+    let Term::Lit(v, datatype, _) = t else { return None };
+    match datatype.as_str() {
+        // no-match: ill-typed (not a double or a float)
+        parser::XSD_DOUBLE => sparq_core::parse_xsd_f64(v.trim()).map(NumVal::F64),
+        parser::XSD_FLOAT => {
+            let value = sparq_substrate::numeric::parse_xsd_f32(v.trim())?;
+            Some(NumVal::F64(f64::from(value)))
+        }
+        _ => written_number(v),
+    }
+}
+
+/// The number that the text `v` writes, whatever the literal's datatype.
+fn written_number(v: &str) -> Option<NumVal> {
     let v = v.trim();
     // no-match: ill-typed (not numeric). The XSD spellings only: Rust's own parser also
     // reads words such as `nan` and `infinity`.
@@ -9967,13 +10004,20 @@ fn digits_i128(bytes: impl Iterator<Item = u8>, neg: bool) -> Option<i128> {
     acc
 }
 
+/// Whether a literal is an `xsd:double` or an `xsd:float` by its datatype.
+fn is_ieee(t: &Term) -> bool {
+    matches!(t, Term::Lit(_, datatype, _) if datatype == parser::XSD_DOUBLE || datatype == parser::XSD_FLOAT)
+}
+
 /// [`numval`] inside a builtin: an integer or decimal numeral whose exact value is past
 /// the `i128` tower is read as its `f64` image, which is a cut (the exact value exists
 /// but cannot be represented).
 fn numval_in(t: &Term, pending: &bounded::Pending) -> Option<NumVal> {
     let v = numval(t)?;
     if let (NumVal::F64(_), Term::Lit(lex, _, _)) = (v, t) {
-        settle(pending, bounded::exact_numeral(lex.trim()));
+        if !is_ieee(t) {
+            settle(pending, bounded::exact_numeral(lex.trim()));
+        }
     }
     Some(v)
 }
@@ -10658,20 +10702,25 @@ impl TextOut for TextBytes {
 
 /// Splits the lexical form of a date or a dateTime into what comes before its time zone and
 /// the time zone: `Z`, `±hh:mm`, or nothing. The `-` in a date is followed by more than
-/// `hh:mm` or by less, so that the last six characters decide.
+/// `hh:mm` or by less, so that the last six characters decide. An offset that XSD doesn't
+/// have, such as `+15:00` or `+ab:cd`, is no time zone.
 fn split_time_zone(s: &str) -> (&str, &str) {
-    let b = s.as_bytes();
-    let at = if s.ends_with('Z') {
-        s.len() - 1
-    } else if s.len() >= 6
-        && matches!(b[s.len() - 6], b'+' | b'-')
-        && b[s.len() - 3] == b':'
-    {
-        s.len() - 6
-    } else {
-        s.len()
+    let offset = match s.as_bytes().last_chunk::<6>() {
+        Some(&[b'+' | b'-', h1, h2, b':', m1, m2]) => {
+            matches!((h1, h2, m1, m2), (b'0', b'0'..=b'9', b'0'..=b'5', b'0'..=b'9'))
+                || matches!((h1, h2, m1, m2), (b'1', b'0'..=b'3', b'0'..=b'5', b'0'..=b'9'))
+                || [h1, h2, m1, m2] == *b"1400"
+        }
+        _ => false,
     };
-    s.split_at(at)
+    let zone = if s.ends_with('Z') {
+        1
+    } else if offset {
+        6
+    } else {
+        0
+    };
+    s.split_at(s.len() - zone)
 }
 
 /// `time:timeZone`'s result: the explicit numeric offset of a date or a dateTime (`Z` or no
@@ -10969,7 +11018,7 @@ fn concat_piece(a: &Term) -> Option<std::borrow::Cow<'_, str>> {
     Some(match a {
         Term::Lit(v, dt, _) => match dt.strip_prefix("http://www.w3.org/2001/XMLSchema#") {
             Some("boolean") => Cow::Borrowed(if v == "0" || v == "false" { "false" } else { "true" }),
-            Some("integer" | "decimal" | "float" | "double") => match numval(a) {
+            Some("integer" | "decimal" | "float" | "double") => match written_number(v) {
                 // A numeral past i128: its canonical value string, exactly.
                 Some(NumVal::F64(_)) if big_numeral_canonical(v).is_some() => {
                     Cow::Owned(big_numeral_canonical(v)?)
@@ -11031,7 +11080,7 @@ fn concat_piece_len(a: &Term) -> Option<usize> {
                     4
                 }
             }
-            Some("integer" | "decimal" | "float" | "double") => match numval(a) {
+            Some("integer" | "decimal" | "float" | "double") => match written_number(v) {
                 Some(NumVal::F64(f)) => big_numeral_canonical_len(v).unwrap_or_else(|| number_lex_len(f)),
                 Some(NumVal::Int(i)) => int_lex_len(i),
                 Some(NumVal::Dec(m, sc)) => {
@@ -11167,7 +11216,11 @@ fn eval_functional_inner(
             if let Some(v) = numval_in(&o_applied, pending) {
                 let negated = rep(pending, numval_negate(v))?;
                 // Sized from the value before it is rendered.
-                let t = numeric_result(&bw.truncated, pending, f, Numeral::Num(negated))?;
+                let negated = match negated {
+                    NumVal::F64(v) => Numeral::Double(v),
+                    exact => Numeral::Num(exact),
+                };
+                let t = numeric_result(&bw.truncated, pending, f, negated)?;
                 let mut nb = b;
                 return unify_term(subj, &t, &mut nb, &bw.truncated).then_some(nb);
             }
@@ -11442,6 +11495,11 @@ fn eval_functional_inner(
             // ( list item ) list:remove ?out — the list without that item, wherever it is.
             [list, item] => {
                 let kept = list_without(list, item, facts, (run, pending))?;
+                // A variable without a value could be the item, or the item a variable.
+                if kept.iter().any(|member| could_be_equal(member, item, run)) {
+                    bw.left_undecided();
+                    return None;
+                }
                 Term::List(kept.into_iter().cloned().collect())
             }
             _ => return None,
@@ -11540,12 +11598,13 @@ fn eval_functional_inner(
                         | Func::Logarithm
                         | Func::Atan2
                 );
-                let any_double = nvals.iter().any(|v| matches!(v, NumVal::F64(_)))
-                    || args.iter().any(|a| {
-                        matches!(a, Term::Lit(_, dt, _)
-                            if dt == "http://www.w3.org/2001/XMLSchema#double"
-                                || dt == "http://www.w3.org/2001/XMLSchema#float")
-                    });
+                let any_double = nvals.iter().any(|v| matches!(v, NumVal::F64(_)));
+                // An integer or decimal past `i128` is read as a double too, but it stays a
+                // number that has no infinite result.
+                let ieee = nvals.iter().zip(&args).any(|(v, a)| {
+                    let exact = matches!(a, Term::Lit(text, ..) if bounded::is_exact_numeral(text.trim()));
+                    matches!(v, NumVal::F64(_)) && (is_ieee(a) || !exact)
+                });
                 let two = |n: &[f64]| if n.len() == 2 { Some((n[0], n[1])) } else { None };
                 let v = match f {
                     Func::Sum => nums.iter().sum(),
@@ -11558,7 +11617,7 @@ fn eval_functional_inner(
                     }
                     Func::Quotient => {
                         let (a, b) = two(&nums)?;
-                        if b == 0.0 && !any_double {
+                        if b == 0.0 && !ieee {
                             return None; // exact-arithmetic division by zero fails
                         }
                         a / b // IEEE for doubles: ±INF / NaN (cwm math/inf.n3 test5)
@@ -11619,12 +11678,12 @@ fn eval_functional_inner(
                 };
                 if v.is_nan()
                     && !nums.iter().any(|x| x.is_nan() || x.is_infinite())
-                    && !(matches!(f, Func::Quotient) && any_double)
+                    && !(matches!(f, Func::Quotient) && ieee)
                 {
                     return None; // domain error (asin 2, acosh 0.5, …): the premise fails
                     // (NaN/INF inputs — and IEEE 0/0 — PROPAGATE instead, cwm math/inf.n3)
                 }
-                if v.is_infinite() && !trig_family && !any_double {
+                if v.is_infinite() && !trig_family && !ieee {
                     // No integer or decimal is infinite. 0 has no negative power; any other
                     // power exists and is too large to be held, which is a cut.
                     if nums[0] != 0.0 {
@@ -11647,6 +11706,11 @@ fn eval_functional_inner(
     if obj_applied.is_ground() {
         if let (Some(x), Some(y)) = (cmp_num(&obj_applied, true), cmp_num(&result, true)) {
             return (cmp_promoted(x, y) == Some(std::cmp::Ordering::Equal)).then_some(nb);
+        }
+        // The list that comes out may be one that the facts describe.
+        if matches!(f, Func::Append | Func::Remove) && !matches!(obj_applied, Term::List(_)) {
+            let stored = settle(pending, fact_list(&obj_applied, facts, run))?;
+            return (Term::List(stored) == result).then_some(nb);
         }
     }
     if unify_term(obj, &result, &mut nb, &bw.truncated) {
