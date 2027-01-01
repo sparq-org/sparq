@@ -745,6 +745,8 @@ fn monotone_only(triples: &[[Id; 3]], v: &Vocab, o: &Owl) -> Option<crate::rdfs:
 }
 
 /// Expand `triples` in place with the OWL 2 RL (+ RDFS) closure. Returns NEW triple count.
+/// Duplicate inputs are removed and order can change. With `quoted-triples`, this also
+/// runs both reification bridge rules.
 pub fn materialize_owl_rl(dict: &mut Dict, triples: &mut Vec<[Id; 3]>) -> usize {
     materialize_owl_rl_traced(dict, triples, &mut Trace::off())
 }
@@ -776,9 +778,8 @@ pub(crate) fn materialize_owl_rl_traced(
     pre + added
 }
 
-/// sq-afun3 (second increment of kern/quoted-triple-infer): the OWL 2 RL
-/// (+ RDFS) closure with the quoted-triple reify layer driven in an explicit
-/// [`ReifyMode`](crate::reify::ReifyMode). [`materialize_owl_rl`] is exactly
+/// Compute the OWL 2 RL (+ RDFS) closure with an explicit reification bridge mode
+/// [`ReifyMode`](crate::ReifyMode). [`materialize_owl_rl`] is exactly
 /// `ReifyMode::Bridge`; `ReifyMode::DestructureOnly` is the STRICT-OPACITY variant —
 /// reif-dtr recovers the classic vocabulary from as-written quotations, but reif-ctr
 /// never runs, so inference never mints a triple term (in particular the documented

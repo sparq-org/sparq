@@ -1,13 +1,10 @@
 //! (sq-6vshe.4) Internal RDF-serializer sub-crate of `sparq-engine`.
 //!
-//! **Unstable-internal.** This crate is an implementation detail of `sparq-engine`
-//! (seam 1 of the staged facade split, RFC `research/engine-split-rfc.md` §4 Option A /
-//! §7 Phase A1). It is `publish = false` and carries **no stability guarantee** of its
-//! own: depend on the re-export `sparq_engine::serialize` instead, whose public surface
-//! is unchanged by the split.
+//! This publishable crate is an implementation detail of `sparq-engine` and has no
+//! independent stability guarantee. Use the `sparq_engine::serialize` re-export.
 //!
-//! It holds the RDF writer matrix — Turtle / TriG / N-Quads / JSON-LD (buffered and
-//! streaming) — that used to live in `sparq-engine`'s `serialize` module. `sparq-engine`
+//! It provides buffered Turtle, TriG, N-Quads and JSON-LD writers and optional
+//! streaming Turtle and TriG writers. `sparq-engine`
 //! re-exports it verbatim as `sparq_engine::serialize`, so every existing public path
 //! (`sparq_engine::serialize::write_turtle`, `…::graph_to_jsonld`, `…::JsonLdForm`, …)
 //! and every cargo feature name (`serialize-rdf`, `streaming-serialization`) is preserved.

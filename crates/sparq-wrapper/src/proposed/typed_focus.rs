@@ -67,8 +67,7 @@ pub trait FocusKind: sealed::Sealed {
 ///
 /// Implemented for [`IriFocus`], [`BlankFocus`], and [`TripleFocus`] — never
 /// for [`LiteralFocus`]: RDF literals cannot be triple subjects, so subject
-/// traversal from a literal focus is a compile error instead of the untyped
-/// wrapper's run-time `StoreError::LiteralSubject`.
+/// traversal from a typed literal focus is a compile error.
 pub trait SubjectFocus: FocusKind {}
 
 /// Focus kinds that are legal in the predicate position of a triple.
@@ -141,7 +140,7 @@ impl SubjectFocus for TripleFocus {}
 /// The typed twin of [`Node`]: the wrapped term's kind is a type parameter,
 /// so only position-legal operations exist. [`TypedNode::out`] requires
 /// `K: SubjectFocus` and [`TypedNode::subjects`] requires
-/// `K: PredicateFocus`, while the incoming traversal `TypedNode::in` exists
+/// `K: PredicateFocus`, while the incoming traversal `TypedNode::r#in` exists
 /// for every kind (every RDF term may appear in the object position).
 pub struct TypedNode<'g, K: FocusKind> {
     graph: &'g Graph,

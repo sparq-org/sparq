@@ -167,10 +167,9 @@ pub enum JsonLdDocument<'a> {
 /// caller's processor `options`, fetching remote contexts only through `loader`.
 ///
 /// Of `options`, `rdf_direction` selects how base direction is read back from RDF in every
-/// form; `base` (with `compact_to_relative`), `processing_mode`, `compact_arrays` and the
-/// frame flags apply to [`JsonLdDocument::Compacted`] and [`JsonLdDocument::Framed`], where
-/// output IRIs become relative to `base`. Under the default options a compacted document
-/// re-reads as the same dataset; a framed one holds what the frame selects.
+/// form. Compaction and framing use the supplied processor options, including
+/// `base` and `compact_to_relative`. Framing uses default frame options.
+/// Triple terms become opaque `@id` strings in every form.
 ///
 /// Returns the processor's error for a `@context` or frame it rejects, including a remote
 /// context that `loader` refuses. Pass [`NoopLoader`] to refuse every remote context.
@@ -240,8 +239,8 @@ fn render(doc: &Json) -> String {
 /// document against the caller-supplied `context` (a `@context` value, or a document whose
 /// `@context` member is used), applying the W3C JSON-LD 1.1 Compaction Algorithm.
 ///
-/// Round-tripping the output through a JSON-LD-to-RDF processor reconstructs the same
-/// dataset. A `context` the processor rejects yields the expanded document; use
+/// Triple terms are represented by opaque `@id` strings and cannot round-trip as
+/// triple terms. A rejected context yields the expanded document. Use
 /// [`write_jsonld_document`] to get the error instead.
 pub fn write_jsonld_compact(graphs: &[NamedGraph<'_>], context: &Json) -> String {
     document_or_expanded(graphs, JsonLdDocument::Compacted(context))

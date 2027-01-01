@@ -30,9 +30,8 @@
 //! assert_eq!(r.len(), 1); // only London is within 50 km
 //! ```
 //!
-//! The pushdown is a candidate SUPERSET refined by the exact `geof:` FILTER (which
-//! the engine still applies), so results are IDENTICAL to running without the index
-//! — only fewer geometries are exact-checked.
+//! The engine refines candidates with the `geof:` filter. With `topology_index`,
+//! it can skip that filter for indexed literals on certified containment queries.
 
 use crate::geof::Unit;
 use crate::GeoIndex;
