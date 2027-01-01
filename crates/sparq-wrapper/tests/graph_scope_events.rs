@@ -3,7 +3,7 @@
 
 #![cfg(feature = "proposed-graph-scope-events")]
 
-use oxrdf::{Literal, NamedNode, Term};
+use oxrdf::{Literal, NamedNode, Term, Triple};
 use sparq_core::Graph;
 use sparq_wrapper::proposed::graph_scope::{GraphScope, Projection};
 use sparq_wrapper::proposed::graph_scope_events::ObservableDataset;
@@ -127,7 +127,7 @@ fn default_graph_membership_and_scope_projection_are_explicit() {
 }
 
 #[test]
-fn absent_graphs_are_not_created_and_literal_subjects_are_rejected() {
+fn absent_graphs_are_not_created_and_only_iris_and_blank_nodes_are_subjects() {
     let mut dataset = ObservableDataset::default();
     let seen = record(&mut dataset, Projection::new([graph_term("g1")]));
     let value = Literal::new_simple_literal("v");
@@ -145,6 +145,19 @@ fn absent_graphs_are_not_created_and_literal_subjects_are_rejected() {
         dataset.insert(Some(&graph_term("g1")), value.clone(), iri("tag"), value),
         Err(ObserveError::LiteralSubject)
     );
+    // #2874: a triple term went into the graph as a subject, and the listeners heard of it.
+    let statement = Term::from(Triple::new(iri("s"), iri("p"), iri("o")));
+    for graph in [None, Some(&graph_term("g1"))] {
+        assert_eq!(
+            dataset.insert(graph, statement.clone(), iri("p"), iri("o")),
+            Err(ObserveError::TripleSubject)
+        );
+        assert_eq!(
+            dataset.remove(graph, statement.clone(), iri("p"), iri("o")),
+            Err(ObserveError::TripleSubject)
+        );
+    }
+    assert!(dataset.graph().is_empty());
     assert!(seen.borrow().is_empty());
     assert!(dataset.into_graph().named().is_empty());
 }
@@ -167,4 +180,49 @@ fn literal_graph_names_are_rejected_before_a_graph_is_created() {
     );
     assert!(dataset.graph().named().is_empty());
     assert!(seen.borrow().is_empty());
+}
+
+#[test]
+fn graphs_outside_the_projection_are_silent_whatever_the_projected_ones_hold() {
+    let mut dataset = ObservableDataset::new();
+    let (inside, outside) = (graph_term("g1"), graph_term("g2"));
+    let seen = record(&mut dataset, Projection::new([inside.clone()]));
+    let mut change = |graph: &Term, add: bool| {
+        let (s, p, o) = (iri("alice"), iri("tag"), iri("rdf"));
+        let changed = match add {
+            true => dataset.insert(Some(graph), s, p, o),
+            false => dataset.remove(Some(graph), s, p, o),
+        };
+        assert_eq!(changed, Ok(true));
+        seen.borrow().len()
+    };
+
+    // The projection has no copy when the outer one goes, and one when it comes back.
+    assert_eq!(change(&outside, true), 0);
+    assert_eq!(change(&outside, false), 0);
+    assert_eq!(change(&inside, true), 1);
+    assert_eq!(change(&outside, true), 1);
+    assert_eq!(change(&outside, false), 1);
+    assert_eq!(change(&inside, false), 2);
+}
+
+#[test]
+fn a_dataset_keeps_its_triples_and_forgets_a_removed_listener() {
+    let mut graph = Graph::new();
+    graph.insert_triple(iri("s"), iri("p"), iri("o")).unwrap();
+    let mut dataset = ObservableDataset::from_graph(graph);
+    let calls = Rc::new(RefCell::new(0));
+    let counter = Rc::clone(&calls);
+    let everything = Projection::new([graph_term("g1")]).with_default_graph();
+    let id = dataset.subscribe(everything, move |_, _, _| *counter.borrow_mut() += 1);
+
+    dataset.insert(None, iri("s"), iri("p"), iri("o2")).unwrap();
+    assert_eq!(*calls.borrow(), 1);
+    assert_eq!(dataset.graph().len(), 2);
+
+    assert!(dataset.unsubscribe(id));
+    assert!(!dataset.unsubscribe(id));
+    dataset.insert(None, iri("s"), iri("p"), iri("o3")).unwrap();
+    assert_eq!(*calls.borrow(), 1);
+    assert_eq!(dataset.into_graph().len(), 3);
 }

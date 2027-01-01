@@ -41,7 +41,7 @@ impl<W> PreparedWitness<W> {
         &self.descriptor
     }
 
-    /// Consumes the wrapper, releasing the witness only to `descriptor`'s backend.
+    /// Consumes the wrapper and returns the witness if `descriptor` matches.
     ///
     /// # Errors
     /// Returns `invalid` at [`Phase::Prove`] with

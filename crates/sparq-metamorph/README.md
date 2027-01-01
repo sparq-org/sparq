@@ -14,9 +14,9 @@ campaign runs **off-CI** against live endpoints; CI runs network-free self-tests
 ## 🚀 Quickstart
 
 ```rust
-use sparq_metamorph::{check_tlp, check_norec, generate_case, InProcessSparq};
+use sparq_metamorph::{check_tlp, generate_case, InProcessSparq};
 
-let case = generate_case(42); // seed in, identical case out, forever
+let case = generate_case(42); // same seed and generator version, same case
 let engine = InProcessSparq::from_ntriples("sparq", &case.data_ntriples)?;
 let verdict = check_tlp(&engine, &case.pattern, &case.predicate);
 assert!(verdict.is_pass()); // Pass | Violation (wrong result) | EngineFailure
@@ -28,11 +28,9 @@ External engines via the `protocol-drivers` cargo feature (off by default; pulls
 `blazegraph`, `graphdb`, `qlever`, `millenniumdb`, or `generic` for anything else —
 wrap it in an `HttpSparqlEngine`, and pass it to `check_differential` alongside sparq.
 Each config carries a `PresetEvidence` recording what backs its URL/method/negotiation
-conventions, so a misconfigured endpoint cannot masquerade as a found bug. Presets are
-documentation-derived (`UpstreamDocs`) — building one contacts nothing; only
-`confirmed_live()`, called after a real exchange with that very endpoint, records
-`LiveInstance`, which is what the opt-in, off-CI `tests/preset_live_conformance.rs`
-probe does.
+conventions. Named presets use `UpstreamDocs` and `generic` uses `CallerSupplied`.
+Building a config contacts nothing. Call `confirmed_live()` after a real exchange
+to record `LiveInstance`, as the opt-in `tests/preset_live_conformance.rs` probe does.
 
 ## ✨ Features
 
@@ -69,17 +67,17 @@ probe does.
   conflated; every oracle fails closed on an engine error.
 - **Seeded generator** (`generate`): in-crate SplitMix64, no wall clock or OS
   randomness — a ledger seed reproduces its case bit-for-bit per generator version
-  (entries also carry the reduced query + data inline).
+  (entries also carry the reduced query and either inline data or a repository path).
 - **Found-bug ledger** (`ledger`): JSONL entries **require** an upstream issue URL and
   a developer-confirmation status; unfiled observations are not entries.
 - **Non-vacuity self-tests**: a deliberately-injected wrong-result mutant
   (`FilterDropsRow`) is flagged by every oracle against the *real* sparq engine. Because
   it perturbs cardinality only, each extension carries a mutant aimed at the law it adds
   (an off-by-one aggregate cell, a silently-unbound aggregate, a reversed result order).
-- **Nightly CI driver** (`harness` + the `metamorph-driver` binary): seeded window ->
+- **CI driver** (`harness` + the `metamorph-driver` binary): seeded window ->
   TLP + NoREC verdicts per seed, every verdict counted (fail-closed), deterministic
-  repro on failure. Driven by `.github/workflows/metamorph.yml` (advancing nightly
-  window + fixed smoke window, auto-filed findings). Red path on demand:
+  repro on failure. Driven by `.github/workflows/metamorph.yml` (advancing window
+  and fixed smoke window). `ci/post-merge.toml` sets the schedule. Red path on demand:
   `metamorph-driver <start> <count> --inject-filter-drops-row`.
 
 ## 📚 Learn more

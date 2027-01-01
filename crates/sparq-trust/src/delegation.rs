@@ -215,12 +215,12 @@ impl Capability {
     /// nothing. This is how [`effective_against_current`] composes the chain capability
     /// with the *current* delegator grant.
     pub fn intersect(&self, other: &Capability) -> Option<Capability> {
-        let actions: Vec<NamedNode> = self
-            .actions
-            .iter()
-            .filter(|a| other.actions.iter().any(|o| o.as_str() == a.as_str()))
-            .cloned()
-            .collect();
+        let mut actions = Vec::new();
+        for action in &self.actions {
+            if other.actions.contains(action) && !actions.contains(action) {
+                actions.push(action.clone());
+            }
+        }
         if actions.is_empty() {
             return None;
         }

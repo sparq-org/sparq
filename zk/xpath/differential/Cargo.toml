@@ -35,9 +35,12 @@ name = "sparq-xpath-differential"
 path = "src/main.rs"
 
 [dependencies]
-# THE ORACLE: sparq's own SPARQL 1.1 evaluator (scalar XSD/XPath function semantics).
+# THE ORACLE: sparq's own SPARQL 1.1 evaluator (scalar XSD/XPath function semantics), with the
+# arithmetic of SEP-0002 on dates, times and durations.
 sparq-core = { path = "../../../crates/sparq-core" }
-sparq-engine = { path = "../../../crates/sparq-engine" }
+sparq-engine = { path = "../../../crates/sparq-engine", features = ["sep-0002"] }
+# Reads the test events of `nargo test --format json` in the fault self-test.
+serde_json = "1"
 
 [profile.release]
 opt-level = 3

@@ -25,7 +25,8 @@ strings for the socket path out of access logs.
 The container must exist. Read permits observation; adding members also permits
 sending document changes (WAC Append or Write in Solid, `create` in LWS).
 With `odrl-authz` and an attached gate, Solid room access composes the ODRL
-verdict: Deny overrides every room capability, and Permit extends Read only.
+verdict: Deny overrides every room capability, and Permit extends Read only (and
+nothing under Access Control Policy).
 LWS room access uses its normal grants.
 When a socket upgrade includes `Origin`, it must pass the configured CORS origin
 policy. In Solid it must also equal the ticket request's recorded Origin, when

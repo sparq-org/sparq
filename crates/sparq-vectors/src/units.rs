@@ -155,8 +155,7 @@ fn lookup(unit_iri: &str) -> Option<UnitConv> {
     })
 }
 
-/// Is `unit_iri` a unit the bundled table knows? (`true` ⇒ [`normalise`] succeeds for any finite
-/// value.)
+/// Is `unit_iri` in the table? Conversion of a known unit can still overflow.
 pub fn is_known(unit_iri: &str) -> bool {
     lookup(unit_iri).is_some()
 }
@@ -201,7 +200,8 @@ pub fn normalise(value: f64, unit_iri: &str) -> Option<Normalised> {
 
 /// Parse a numeric `lexical` (via [`crate::encode::numeric_value`]) **and** normalise it by
 /// `unit_iri` in one call — the convenience entry point from a unit-annotated RDF literal's
-/// `(lexical, unit)`. `None` if the lexical is not a finite number or the unit is unknown.
+/// `(lexical, unit)`. Returns `None` for an invalid or non-finite number, an unknown unit
+/// or a non-finite result.
 pub fn normalise_lexical(lexical: &str, unit_iri: &str) -> Option<Normalised> {
     let v = crate::encode::numeric_value(lexical)?;
     normalise(v, unit_iri)

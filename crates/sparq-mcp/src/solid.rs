@@ -156,13 +156,17 @@
 //!   whose size is independent of the SPARQL text. This server never installs an allowlisted
 //!   LOAD base (`sparq_engine::with_load_base`), so a `LOAD` is refused unless the embedder
 //!   wraps the call in one; an embedder that does owes its own file-size limit.
+//! - A resource is a single graph, so a JSON-LD document with named graphs is refused.
 //! - Time-windowed conditional grants fail closed unless [`SolidServerConfig::now`]
 //!   supplies a request clock.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{Hash, Hasher};
 
-use oxrdf::{NamedNode, Term, Triple};
+use oxrdf::{BlankNode, NamedNode, NamedOrBlankNode, Term, Triple};
 use serde_json::{json, Value};
+use sparq_core::dict::{is_inline, Dict, Id, TermParts};
 use sparq_core::Graph;
 use sparq_engine::QueryBudget;
 use sparq_introspect::Introspection;
@@ -172,7 +176,7 @@ use sparq_solid::{
 
 use crate::jsonrpc::{Request, RpcError, INVALID_PARAMS, METHOD_NOT_FOUND, RESOURCE_NOT_FOUND};
 use crate::notifications::{classify, ActivityType, Subscriptions, TopicDigest};
-use crate::server::{arg_str, handle_raw, tool_text_result};
+use crate::server::{arg_count, arg_str, handle_raw, tool_text_result};
 use crate::tools::ToolSpec;
 
 /// `ldp:contains` — the containment predicate a container's own graph stores.
@@ -465,7 +469,12 @@ pub const RESOURCE_PUT: ToolSpec = ToolSpec {
         json!({
             "type": "object",
             "properties": {
-                "url": { "type": "string", "description": "The resource IRI to write." },
+                "url": {
+                    "type": "string",
+                    "description": "The resource IRI to write, without a fragment. A new \
+                                    resource must not differ only in its last slash from \
+                                    an existing one."
+                },
                 "content": { "type": "string", "description": "The full new RDF body." },
                 "content_type": {
                     "type": "string",
@@ -954,7 +963,8 @@ impl SolidMcpServer {
             "notifications/initialized" | "initialized" => Ok(Value::Null),
             "ping" => Ok(json!({})),
             "tools/list" => {
-                let tools: Vec<Value> = self.advertised().iter().map(|t| t.to_json()).collect();
+                let listing = |t: &&ToolSpec| t.listing(!MUTATING.contains(&t.name));
+                let tools: Vec<Value> = self.advertised().iter().map(listing).collect();
                 Ok(json!({ "tools": tools }))
             }
             "tools/call" => self.tools_call(&req.params),
@@ -975,8 +985,6 @@ impl SolidMcpServer {
             .get("name")
             .and_then(Value::as_str)
             .ok_or_else(|| RpcError::new(INVALID_PARAMS, "tools/call requires a string `name`"))?;
-        let args = params.get("arguments").cloned().unwrap_or(json!({}));
-
         let mutating = MUTATING.contains(&name);
 
         // Reject every mutating tool up front when writes are disabled — before any
@@ -990,6 +998,11 @@ impl SolidMcpServer {
                 ),
             ));
         }
+
+        let args = match crate::tools::call_arguments(&self.advertised(), params) {
+            Ok(args) => args,
+            Err(message) => return Ok(tool_text_result(message, true)),
+        };
 
         // sq-cmjmr: snapshot every subscribed topic BEFORE a mutating tool
         // runs, so the change it causes is detected uniformly — including the SPARQL
@@ -1229,14 +1242,7 @@ impl SolidMcpServer {
         let ix = self.introspection()?;
         match format {
             "json" => Ok(ix.to_json()),
-            "text" => {
-                let budget = args
-                    .get("budget_chars")
-                    .and_then(Value::as_u64)
-                    .map(|n| n as usize)
-                    .unwrap_or(4000);
-                Ok(ix.to_text_summary(budget))
-            }
+            "text" => Ok(ix.to_text_summary(arg_count(args, "budget_chars", 4000))),
             other => Err(format!(
                 "unknown format `{}` (expected \"json\" or \"text\")",
                 other
@@ -1248,8 +1254,7 @@ impl SolidMcpServer {
     /// only — the same miner the base server uses, over a session-scoped graph.
     fn tool_shapes(&self, args: &Value) -> Result<String, String> {
         let class_iri = arg_str(args, "class")?;
-        let ix = self.introspection()?;
-        let shape = crate::shapes::class_shape(&ix, class_iri)?;
+        let shape = crate::shapes::class_shape(&self.authorized_projection()?, class_iri)?;
         Ok(pretty(&shape))
     }
 
@@ -1551,6 +1556,47 @@ impl SolidMcpServer {
         Err(not_found_error(url))
     }
 
+    /// Refuse a name that no new resource can have. A URL with a fragment names a part of a
+    /// document, and one with `.` or `..` segments is another spelling of a shorter URL. Two
+    /// URLs that differ only in their last slash cannot both name a resource (Solid Protocol,
+    /// URI Slash Semantics), which also holds for the containers that the creation would add.
+    fn check_new_name(&self, url: &str) -> Result<(), String> {
+        if url.contains('#') {
+            return Err(format!("<{url}> cannot be created: it has a fragment"));
+        }
+        let path = url.split('?').next().unwrap_or(url);
+        let is_dots = |segment: &str| {
+            let segment = segment.to_ascii_lowercase().replace("%2e", ".");
+            segment == "." || segment == ".."
+        };
+        if path.split('/').any(is_dots) {
+            return Err(format!(
+                "<{url}> cannot be created: it has a `.` or `..` segment"
+            ));
+        }
+        let mut name = url.to_string();
+        while !self.store.holds_resource(&name) {
+            let twin = match name.strip_suffix('/') {
+                Some(document) => document.to_string(),
+                None => format!("{name}/"),
+            };
+            if self.store.holds_resource(&twin) {
+                if !self.allowed(&twin, Mode::Read) {
+                    return Err(not_found_error(url));
+                }
+                return Err(format!(
+                    "<{url}> cannot be created: <{twin}> exists, and <{name}> differs from it \
+                     only in the last slash"
+                ));
+            }
+            match parent_iri(&name) {
+                Some(parent) => name = parent,
+                None => break,
+            }
+        }
+        Ok(())
+    }
+
     /// The gate for writing an access-control document: `acl:Control` of the GOVERNED
     /// resource (the WAC/ACP rule — Control gates the control document), anchored the
     /// same way for a not-yet-existing subtree, with the same non-disclosure shape
@@ -1597,6 +1643,7 @@ impl SolidMcpServer {
             // resource, then let sparq-solid swap + re-materialize atomically
             // (fail-closed rollback on an unevaluable policy).
             self.gate_acl_write(&url)?;
+            check_one_graph(&content, fmt, &url)?;
             let out = if self.config.acp {
                 self.store.put_acl_acp(&url, &content, fmt)?
             } else {
@@ -1616,6 +1663,10 @@ impl SolidMcpServer {
             ));
         }
         self.gate_write(&url, Mode::Write)?;
+        if self.find_doc(&url).is_none() {
+            self.check_new_name(&url)?;
+        }
+        check_one_graph(&content, fmt, &url)?;
 
         // PARSE FIRST — a malformed body is rejected before anything mutates.
         let new_graph = if self.store.input_group_docs().contains(&url) {
@@ -1641,6 +1692,7 @@ impl SolidMcpServer {
                 .and_then(|()| Graph::load_str_with_base(&content, fmt, &url).map_err(|e| e.to_string()))
                 .map_err(|e| format!("content for <{url}> did not parse as {fmt}: {e}"))?
         };
+        let new_graph = own_blank_nodes(new_graph, &url);
         let triples = new_graph.len();
 
         // Swap the document slot (capturing the prior content for rollback).
@@ -1793,6 +1845,7 @@ impl SolidMcpServer {
         if self.slot_index(&term).is_some() {
             return Err(format!("container <{url}> already exists"));
         }
+        self.check_new_name(&url)?;
 
         let before = self.store.stored_graphs();
         let container = container_graph(&url)?;
@@ -1921,6 +1974,78 @@ impl SolidMcpServer {
         ];
         let _ = self.store.graph_unchecked_mut().apply_delta_to_named(pos, &[], &[[triple[0].clone(), triple[1].clone(), triple[2].clone()]]);
         Some((pterm, triple))
+    }
+}
+
+/// Refuse a document with named graphs: a resource is one graph, and the parser would add their
+/// triples to it. Of the formats that `resource_put` takes, only JSON-LD has them.
+fn check_one_graph(content: &str, format: &str, url: &str) -> Result<(), String> {
+    if format != "jsonld" {
+        return Ok(());
+    }
+    let refuse = |e: String| format!("content for <{url}> did not parse as {format}: {e}");
+    sparq_core::untrusted::check_untrusted(content.as_bytes(), format, Some(url))
+        .map_err(refuse)?;
+    let dataset = Graph::load_dataset_with_base(content, format, url).map_err(refuse)?;
+    if dataset.named().is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "content for <{url}> has named graphs, and a resource is a single graph"
+    ))
+}
+
+/// Give the blank nodes of a document labels of its own. The same label in two documents means
+/// two nodes, but a query over both would take them for one. The labels depend only on `url`
+/// and the order of the nodes, so writing the same content again changes nothing.
+fn own_blank_nodes(graph: Graph, url: &str) -> Graph {
+    let has_blank = |(_, term)| matches!(term, TermParts::Blank(_) | TermParts::Triple(_));
+    if !graph.dict().iter().any(has_blank) {
+        return graph;
+    }
+    let mut hasher = DefaultHasher::new();
+    url.hash(&mut hasher);
+    let document = hasher.finish();
+    let mut labels: HashMap<String, BlankNode> = HashMap::new();
+    let mut dict = Dict::new();
+    let ids: Vec<Id> = (1..=graph.dict().len() as Id)
+        .map(|id| {
+            dict.intern(&with_own_label(
+                graph.dict().term(id),
+                document,
+                &mut labels,
+            ))
+        })
+        .collect();
+    let own = |id: Id| {
+        if is_inline(id) {
+            id
+        } else {
+            ids[id as usize - 1]
+        }
+    };
+    let triples = graph.iter_ids().map(|triple| triple.map(own)).collect();
+    Graph::from_parts(dict, triples)
+}
+
+/// `term` with the label of each blank node in it replaced, see [`own_blank_nodes`].
+fn with_own_label(term: Term, document: u64, labels: &mut HashMap<String, BlankNode>) -> Term {
+    let mut own = |node: BlankNode| {
+        let next = labels.len();
+        let own = || BlankNode::new_unchecked(format!("b{next}-{document:016x}"));
+        labels.entry(node.into_string()).or_insert_with(own).clone()
+    };
+    match term {
+        Term::BlankNode(node) => Term::BlankNode(own(node)),
+        Term::Triple(triple) => {
+            let subject = match triple.subject {
+                NamedOrBlankNode::BlankNode(node) => NamedOrBlankNode::BlankNode(own(node)),
+                subject => subject,
+            };
+            let object = with_own_label(triple.object, document, labels);
+            Term::Triple(Box::new(Triple::new(subject, triple.predicate, object)))
+        }
+        term => term,
     }
 }
 

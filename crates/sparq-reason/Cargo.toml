@@ -116,6 +116,10 @@ datalog = ["sparq-substrate/rows", "sparq-substrate/join"]
 # `MaterializedOwlGraph` routes any base mentioning the reification vocabulary to its
 # documented Fallback mode (incremental == from-scratch parity preserved).
 quoted-triples = []
+# #3041: a second N3 parser, generated from grammar/n3.shuttle by rdf-shuttle and checked
+# in (`n3::generated`). It is compared with the hand-written one on random documents and
+# on the N3 suites; reasoning uses the hand-written one only. No dependencies.
+n3-shuttle = []
 
 [dependencies]
 # `version` alongside `path`: cargo uses the path locally and the version on crates.io
@@ -152,7 +156,7 @@ smallvec = { workspace = true, optional = true }
 # string:matches N3 builtin (regex). Not in the LEAN sparq-wasm bundle, but pure-Rust and
 # wasm-portable: sparq-reason ships to the browser via the tier-b sparq-reason-wasm bundle
 # (sq-6qw3) — regex compiles to wasm32-unknown-unknown.
-regex = "1"
+regex.workspace = true
 # Runtime-parsed N3 documents are keyed by a SPECIFIED hash (SHA-256 of their text and base,
 # GH #6775): the key reaches exported blank labels and proof keys, so it must not change
 # between builds as a std hasher may. Pure Rust and wasm-portable; already in the workspace
@@ -165,6 +169,10 @@ sha2 = "0.10"
 # sq-pbz04.5.3 fix-3).  If non-UTF-8 RIF/XML support is ever needed, re-enable the
 # feature AND add a cargo-vet exemption per supply-chain/config.toml precedent.
 quick-xml = { version = "0.41", default-features = false, optional = true }
+
+# Too large for a browser bundle, see the workspace manifest.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+regex = { workspace = true, features = ["perf-literal"] }
 
 [dev-dependencies]
 # sq-pbz04.1.2 /: the ordering-parity ORACLE for the

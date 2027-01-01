@@ -3,9 +3,9 @@
 // (sq-txrui) [SONNET-4.6] — SHACL SHAPES SOURCES strip: bulk multi-file upload with per-source
 // enable/disable toggle.
 //
-// Each uploaded .ttl shape file becomes a ShapeSource entry. The parent (shacl-tool.tsx)
-// concatenates the editor doc + every ENABLED source text before passing it to sparqShaclValidate.
-// Prefix redeclaration across Turtle docs is legal and handled by the WASM parser.
+// Each uploaded .ttl shape file becomes a ShapeSource entry. The parent (shacl-tool.tsx) reads the
+// editor doc + every ENABLED source as documents of their own (lib/shape-documents.ts) and
+// validates against all of their shapes.
 //
 // Design note: the strip is intentionally compact — name truncated at 1fr, toggle and remove at
 // fixed right. A disabled source has opacity-50 treatment on the name to signal it contributes
@@ -20,7 +20,7 @@
 // INVARIANTS (bead sq-txrui):
 //   * with zero sources the strip shows only the upload affordance (same validation input as
 //     before — zero uploaded sources → tool behaves exactly as the old textarea);
-//   * a disabled source contributes ZERO text to the concatenated shapes doc;
+//   * a disabled source contributes nothing to the shapes graph;
 //   * every file that comes through the input fires the 'change' event (Playwright's
 //     setInputFiles() path) or the 'drop' event (drag-and-drop path).
 //
@@ -29,6 +29,7 @@
 //   [data-source-name]            — the <span> with the file name (per row)
 //   [data-source-toggle]          — the toggle button (aria-pressed="true/false" per row)
 //   [data-source-remove]          — the remove button (per row)
+//   [data-rejected-files]         — the files of the last upload that were not added, with reasons
 //   [data-sources-file-input]     — the hidden <input type="file" multiple> (setInputFiles target)
 //   button "Browse files…"        — the keyboard-accessible pick trigger (role="button")
 
@@ -37,8 +38,13 @@ import { X, Eye, EyeOff, FileUp, Upload, Loader2 } from "lucide-react";
 
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
-import { useFileDrop } from "@/components/workbench/dropzone";
-import { matchesAccept, type IngestResult } from "@/lib/file-ingest";
+import { RejectedFiles, useFileDrop } from "@/components/workbench/dropzone";
+import {
+  filesFromInput,
+  readFiles,
+  type IngestResult,
+  type RejectedFile,
+} from "@/lib/file-ingest";
 
 /** One uploaded shape source — carries a stable React key, its file name, Turtle text and
  * whether it is currently contributing to validation. */
@@ -51,8 +57,8 @@ export interface ShapeSource {
 
 export interface ShaclSourcesProps {
   sources: ShapeSource[];
-  /** Full replace — the parent owns the list. */
-  onChange: (sources: ShapeSource[]) => void;
+  /** The parent owns the list. */
+  onChange: React.Dispatch<React.SetStateAction<ShapeSource[]>>;
 }
 
 // ── internal helpers ────────────────────────────────────────────────────────────────────────────
@@ -76,59 +82,36 @@ function ingestToSources(result: IngestResult): ShapeSource[] {
  * The SHAPES SOURCES strip: a persistent file input + drag-and-drop surface for bulk .ttl upload,
  * plus a list of accepted sources each with an enable/disable toggle and a remove button.
  *
- * The parent is responsible for concatenating `source.text` for every `source.enabled` entry into
- * the shapes document before calling `sparqShaclValidate`.
+ * The parent is responsible for bringing every `source.enabled` entry into the shapes graph.
  */
 export function ShaclSources({ sources, onChange }: ShaclSourcesProps) {
   // ── persistent file input ref ────────────────────────────────────────────────────────────────
   // A permanent DOM node so Playwright can call setInputFiles() on it at any time.
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   const [busy, setBusy] = React.useState(false);
+  const [rejected, setRejected] = React.useState<RejectedFile[]>([]);
 
   // ── add incoming files ───────────────────────────────────────────────────────────────────────
   const appendSources = React.useCallback(
     (result: IngestResult) => {
       const incoming = ingestToSources(result);
-      if (incoming.length > 0) onChange([...sources, ...incoming]);
+      if (incoming.length > 0) onChange((sources) => [...sources, ...incoming]);
+      setRejected(result.rejected);
     },
-    [sources, onChange],
+    [onChange],
   );
 
   // ── input change handler (covers both manual pick AND Playwright setInputFiles) ──────────────
-  const onInputChange = React.useCallback(
-    async (e: React.ChangeEvent<HTMLInputElement>) => {
-      const files = Array.from(e.target.files ?? []);
-      // Reset the input value so the same file can be re-selected later.
-      e.target.value = "";
-      if (!files.length) return;
-      setBusy(true);
-      try {
-        const accepted: { name: string; text: string; bytes: number }[] = [];
-        const rejected: { name: string; reason: string }[] = [];
-        for (const file of files) {
-          if (!matchesAccept(file.name, ACCEPTED_EXTS)) {
-            rejected.push({
-              name: file.name,
-              reason: `unsupported file type — expected ${ACCEPTED_EXTS.join(" / ")}`,
-            });
-            continue;
-          }
-          try {
-            accepted.push({ name: file.name, text: await file.text(), bytes: file.size });
-          } catch (err) {
-            rejected.push({
-              name: file.name,
-              reason: `could not be read: ${err instanceof Error ? err.message : String(err)}`,
-            });
-          }
-        }
-        appendSources({ accepted, rejected });
-      } finally {
-        setBusy(false);
-      }
-    },
-    [appendSources],
-  );
+  const onInputChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const picked = filesFromInput(e.currentTarget);
+    if (picked.files.length === 0) return;
+    setBusy(true);
+    try {
+      appendSources(await readFiles(picked, { accept: ACCEPTED_EXTS }));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   // ── drag-and-drop ────────────────────────────────────────────────────────────────────────────
   const { dragActive, targetProps } = useFileDrop({
@@ -140,16 +123,16 @@ export function ShaclSources({ sources, onChange }: ShaclSourcesProps) {
   // ── per-source actions ───────────────────────────────────────────────────────────────────────
   const toggleSource = React.useCallback(
     (id: string) => {
-      onChange(sources.map((s) => (s.id === id ? { ...s, enabled: !s.enabled } : s)));
+      onChange((sources) => sources.map((s) => (s.id === id ? { ...s, enabled: !s.enabled } : s)));
     },
-    [sources, onChange],
+    [onChange],
   );
 
   const removeSource = React.useCallback(
     (id: string) => {
-      onChange(sources.filter((s) => s.id !== id));
+      onChange((sources) => sources.filter((s) => s.id !== id));
     },
-    [sources, onChange],
+    [onChange],
   );
 
   const enabledCount = sources.filter((s) => s.enabled).length;
@@ -218,6 +201,12 @@ export function ShaclSources({ sources, onChange }: ShaclSourcesProps) {
             </li>
           ))}
         </ul>
+      ) : null}
+
+      {rejected.length > 0 ? (
+        <div className="px-3 py-1.5">
+          <RejectedFiles files={rejected} />
+        </div>
       ) : null}
 
       {/* upload affordance: drag target + keyboard-accessible pick button.

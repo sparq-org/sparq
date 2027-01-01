@@ -55,10 +55,18 @@ interface TauriFsModule {
 function readGlobalTauriFs(): TauriFsModule | undefined {
   if (typeof window === "undefined") return undefined;
   const fs = (window as unknown as { __TAURI__?: { fs?: unknown } }).__TAURI__?.fs;
-  if (fs && typeof (fs as { writeTextFile?: unknown }).writeTextFile === "function") {
-    return fs as TauriFsModule;
-  }
-  return undefined;
+  return usableFs(fs) ? fs : undefined;
+}
+
+function usableFs(value: unknown): value is TauriFsModule {
+  const fs = value as Partial<TauriFsModule> | undefined;
+  return Number.isInteger(fs?.BaseDirectory?.AppLocalData) &&
+    typeof fs?.readTextFile === "function" &&
+    typeof fs.writeTextFile === "function" &&
+    typeof fs.remove === "function" &&
+    typeof fs.exists === "function" &&
+    typeof fs.mkdir === "function" &&
+    typeof fs.readDir === "function";
 }
 
 /**
@@ -108,8 +116,8 @@ export async function loadTauriFs(): Promise<TauriFsApi | null> {
   // static-export webview and on the hosted web build the specifier is unresolvable, the import
   // rejects, and we return `null`.
   try {
-    const mod = (await importTauriFsPlugin()) as unknown as TauriFsModule;
-    if (typeof mod?.writeTextFile !== "function") return null;
+    const mod = await importTauriFsPlugin();
+    if (!usableFs(mod)) return null;
     return adaptFsModule(mod);
   } catch {
     // No plugin / capability not granted — the web (localStorage) backend takes over.

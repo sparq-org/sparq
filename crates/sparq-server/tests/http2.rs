@@ -105,5 +105,27 @@ async fn tls_alpn_negotiates_h2_and_preserves_h1() -> TestResult {
     assert_eq!(h1_response.version(), reqwest::Version::HTTP_11);
     assert_eq!(h1_response.status(), reqwest::StatusCode::OK);
     assert_eq!(h1_response.text().await?, "ok");
+
+    // HTTP/2 has no Host header. The names that the server derives from it stay the same.
+    let origin = format!("localhost:{}", addr.port());
+    for (client, graph) in [(&h2, "two"), (&h1, "one")] {
+        let put = client
+            .put(format!("https://{origin}/graphs/{graph}"))
+            .header("content-type", "text/turtle")
+            .body("<http://ex/s> <http://ex/p> 1 .");
+        assert_eq!(put.send().await?.status(), reqwest::StatusCode::CREATED);
+        let named = client
+            .get(format!("https://{origin}/sparql"))
+            .query(&[(
+                "query",
+                "SELECT ?g (IRI('x') AS ?x) { GRAPH ?g { ?s ?p ?o } }",
+            )])
+            .query(&[("named-graph-uri", format!("http://{origin}/graphs/{graph}"))])
+            .header("accept", "text/csv");
+        assert_eq!(
+            named.send().await?.text().await?,
+            format!("g,x\r\nhttp://{origin}/graphs/{graph},https://{origin}/x\r\n")
+        );
+    }
     Ok(())
 }

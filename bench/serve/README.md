@@ -16,6 +16,7 @@ Binaries (all `cargo build --release` here, then `./target/release/<bin>`):
 | `snapshot_spike` | `AppState` snapshot cost; update latency with/without a pinned reader generation; RSS per retained generation | d.iii |
 | `update_stream_spike` | sustained one-UPDATE-per-resource-write stream (the Solid/prod-solid-server write profile): latency windows + RSS stability (the QLever #2481 OOM check), optional concurrent readers | d.iv |
 | `stream_spike` | `query_json_chunks_with_budget` time-to-first-chunk vs full evaluation (streams in space, not time) | d.v |
+| `pss_update_throughput` | single-client CRUD or provisioning updates through `AppState`, optional readers and a recorded p99 comparison | [PSS update set](../pss-update-set/README.md) |
 | `writer_spike` | Wave A2 group-commit writer (`sparq-serve`) vs A1 publish-per-update: writer throughput updates/s at `max_batch` 1/16/256, reader p50/p99 latency (open-loop, coordinated-omission-safe) under concurrent writer vs idle | 6.5 |
 
 Headline numbers (Apple M1, 4P+4E, 16 GB, macOS 26.4.1, 2026-06-12) are

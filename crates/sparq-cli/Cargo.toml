@@ -100,11 +100,14 @@ zlib-ng = ["sparq-codec/zlib-ng", "sparq-hdt?/zlib-ng"]
 # server's `POST /terse/transpile` endpoint returns. It never executes the query: the agent runs the
 # printed `canonical_sparql` through `query` (or pipes it to `--query`). Forwards the LEAN
 # `sparq-terse` build (no `vectors`): the keyword layer is fully on; a `V("phrase")` construct
-# loud-FAILS (exit 2) rather than guessing — concept resolution is a future `vectors`-gated
-# extension (the V() ambiguity caveat is tracked by sq-26fdp). OFF by default — a build without
+# loud-FAILS (exit 2) unless `terse-vectors` is on. OFF by default — a build without
 # the feature carries no terse code and the subcommand is absent. Enable with
 # `cargo build -p sparq-cli --features terse`.
 terse = ["dep:sparq-terse"]
+# `V("phrase")` in `terse`: the entity with that label in a data file or an index directory, or
+# the nearest one to a given vector in a `.spqv` store. Default OFF; it pulls sparq-nlq and
+# sparq-vectors, no model and no network access.
+terse-vectors = ["terse", "sparq-terse/vectors", "dep:sparq-vectors", "dep:serde_json"]
 # (sq-lsp7k.2.3) `shacl` (default OFF) answers `SERVICE <urn:sparq:shacl:validate>` in
 # `query` and `query-mmap` with SHACL validation results, and adds `--shapes <file>`.
 shacl = ["dep:sparq-shacl", "sparq-shacl/validate-service", "sparq-engine/service-local"]
@@ -176,6 +179,12 @@ datalog = ["sparq-reason/datalog"]
 # on stderr. OFF by default: without it the reasoner carries no instrumentation and the flag is
 # an exit-2 error naming this feature. No new dependency.
 reason-profile = ["sparq-reason/profile"]
+# `ask <data-file> <format> | <index-dir> <question>`: a language model behind the caller's own
+# chat-completions endpoint writes a SPARQL query, and the answer is printed with that query.
+# OFF by default: it links an HTTP + TLS client. The endpoint comes from the environment
+# (SPARQ_NLQ_ENDPOINT_{URL,MODEL,KEY}); nothing is preset. sparq-nlq is not on crates.io, so
+# scripts/publish-strip.py removes this feature from the published package.
+ask = ["dep:sparq-nlq", "sparq-nlq/nlq-endpoint"]
 
 [dependencies]
 # `version` alongside `path` on the sparq-* deps: cargo uses the path locally and the
@@ -193,7 +202,7 @@ sparq-core = { path = "../sparq-core", version = "0.2.1", features = ["mmap"] }
 # witnesses run in the `sparq-engine (algebra-rewrite)` feature-matrix leg, and
 # `tests/cli_contract.rs::algebra_rewrite_*` is the compile-time + behavioral tripwire
 # that this dep line keeps the pass lit.
-sparq-engine = { path = "../sparq-engine", version = "0.2.1", features = ["dp-planner", "algebra-rewrite"] }
+sparq-engine = { path = "../sparq-engine", version = "0.2.1", features = ["dp-planner", "algebra-rewrite", "sep-0002"] }
 # `remote-contexts` only. The ureq settings mirror sparq-engine-service's own.
 sparq-engine-service = { path = "../sparq-engine-service", version = "0.2.1", features = ["service"], optional = true }
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"], optional = true }
@@ -226,6 +235,8 @@ sparq-reason = { path = "../sparq-reason", version = "0.2.1" }
 sparq-reason-el = { path = "../sparq-reason-el", version = "0.2.1", optional = true }
 # Workspace only. scripts/publish-strip.py removes this unpublished dependency and its feature.
 sparq-reason-ql = { path = "../sparq-reason-ql", optional = true }
+# Workspace only, like sparq-reason-ql. Behind the opt-in `ask` feature.
+sparq-nlq = { path = "../sparq-nlq", version = "0.2.0", optional = true }
 # Opt-in HDT ingestion (the `hdt` feature; see [features] for why it is not default).
 sparq-hdt = { path = "../sparq-hdt", version = "0.2.1", optional = true }
 # (sq-vczh2) Behind the opt-in `terse` feature only: the verifiable LLM-ergonomic
@@ -233,6 +244,10 @@ sparq-hdt = { path = "../sparq-hdt", version = "0.2.1", optional = true }
 # `vectors` feature, so this is the LEAN build (depends only on `spargebra`, already in the CLI's
 # tree). OFF by default — a build without the `terse` feature carries no terse code.
 sparq-terse = { path = "../sparq-terse", version = "0.2.1", optional = true }
+# Behind the opt-in `terse-vectors` feature only: the vector store, and the JSON file with the
+# vectors of the phrases (serde_json is in the tree through sparq-nlq).
+sparq-vectors = { path = "../sparq-vectors", version = "0.2.0", optional = true }
+serde_json = { version = "1", optional = true }
 # (sq-lsp7k.2.3) Behind the opt-in `shacl` feature only.
 sparq-shacl = { path = "../sparq-shacl", version = "0.2.1", optional = true }
 oxttl.workspace = true
