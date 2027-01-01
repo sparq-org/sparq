@@ -5,15 +5,15 @@
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGUgFCYPSuFPKjt5TC4qePxg",
  "joined": "2026-12-31T01:48:42.137594+00:00",
- "hold_from": "2027-01-01T00:35:21.907949+00:00",
- "reruns": 1,
+ "hold_from": "2027-01-01T10:50:27.012611+00:00",
+ "reruns": 2,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #8049, which is before it: both change crates/sparq-engine/",
+ "note": "main changed one of its crates, so ci-fast was started again.",
  "side_check_ok": "",
  "state": "waiting",
  "requested": [
   53061854761,
-  1
+  2
  ]
 }
