@@ -70,6 +70,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   control characters come back from such a file as they were, and never make two different
   join keys equal.
 
+- **sparq-lws-core (LWS):** after a change that could not be put back at once, a container listing no longer stays without
+  `Last-Modified` until the next change to the container.
+
 ## [0.2.1] - 2026-12-31
 
 0.2.0 was tagged, but its release build stopped, because the native Solid server did not
