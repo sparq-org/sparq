@@ -6404,6 +6404,21 @@ mod tests {
         seen.sort();
         want.sort();
         assert_eq!(seen, want);
+        // Each says where its record went or where it was, as for a resource.
+        for event in got.lock().unwrap().iter() {
+            let activity = match &event["activity"] {
+                Value::Array(all) => &all[0],
+                one => one,
+            };
+            let id = activity["object"]["id"].as_str().unwrap();
+            let container = json!(id[..=id.rfind('/').unwrap()]);
+            let (target, origin) = match activity["type"][0].as_str() {
+                Some("Create") => (container, Value::Null),
+                _ => (Value::Null, container),
+            };
+            assert_eq!(activity["target"], target, "{activity}");
+            assert_eq!(activity["origin"], origin, "{activity}");
+        }
     }
 
     #[tokio::test]
