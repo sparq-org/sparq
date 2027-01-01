@@ -16,7 +16,7 @@ Three columns, one honesty split:
 
 **Primary metric — binding overhead.** For sparq the split is measured directly:
 the same queries on the same corpus run through `sparq-cli bench … materialize`
-(engine-internal timing, matched `--profile python-release` codegen), and
+(engine-internal timing, preferably matched `--profile python-release` codegen), and
 `binding overhead = python whole-call − engine-internal`. pyoxigraph has no
 same-process engine-only reference here, so cross-binding comparison uses two
 isolation instruments instead (both in the adapter):
@@ -28,9 +28,9 @@ isolation instruments instead (both in the adapter):
   per-row slope ≈ result-materialisation cost per row (includes the engine's
   per-row scan — stated, not hidden).
 
-**Row-count agreement gate.** No timing row is reported unless every engine
-(and the CLI reference) returns the same solution count per query — the
-adapter's `--compare` stage exits 1 on any disagreement.
+**Row-count agreement gate.** `--compare` omits queries with conflicting counts
+and exits 1 on disagreement or a CLI query error. Discard the whole comparison
+on failure. The runner saves individual JSON files before this check.
 
 ## Run
 
@@ -43,8 +43,10 @@ bash bench/python/run.sh --smoke    # SP2B tiny tier, 3 queries, agreement gate
 bash bench/python/run.sh            # + floor & slope micro-benchmarks
 ```
 
-Knobs (`PYBENCH_PYTHON`, `SP2B_T`, `ITERS`, `QUERIES`, `CLI`) are documented in
-[`run.sh`](./run.sh). Engines absent from the interpreter are skipped gracefully.
+Knobs (`PYBENCH_PYTHON`, `SP2B_T`, `ITERS`, `LOAD_ITERS`, `QUERIES`, `CLI`) are documented in
+[`run.sh`](./run.sh). Smoke mode fixes both iteration counts. Missing Python
+engines are skipped. Without `CLI`, the runner tries `target/python-release/sparq-cli`,
+then `target/release/sparq-cli`. Without either it omits the native comparison.
 Results land in `bench/competitor-results/` (git-ignored, regenerable). Corpus:
 the deterministic SP2Bench generator ([`bench/sp2b/gen.sh`](../sp2b/gen.sh)),
 tiny tier by default so rdflib stays tractable.

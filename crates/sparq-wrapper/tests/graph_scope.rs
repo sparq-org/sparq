@@ -2,7 +2,7 @@
 
 #![cfg(feature = "proposed-graph-scope")]
 
-use oxrdf::{Literal, NamedNode, Term};
+use oxrdf::{Literal, NamedNode, Term, Triple};
 use sparq_core::Graph;
 use sparq_wrapper::proposed::graph_scope::{GraphScope, GraphScopeError};
 use sparq_wrapper::Store;
@@ -197,4 +197,82 @@ fn literal_write_graph_is_rejected_before_a_graph_is_created() {
         );
     }
     assert!(graph.named().is_empty());
+}
+
+// #2874: a triple term went into the write graph as a subject.
+#[test]
+fn literals_and_triple_terms_are_refused_as_subjects_before_a_graph_is_created() {
+    let mut graph = Graph::new();
+    {
+        let mut scope = GraphScope::new(&mut graph, [graph_term("g1")], graph_term("g1"));
+        let statement = Triple::new(iri("s"), iri("p"), iri("o"));
+        for (subject, error, text) in [
+            (
+                Term::from(statement),
+                GraphScopeError::TripleSubject,
+                "RDF triple terms cannot be triple subjects",
+            ),
+            (
+                Literal::new_simple_literal("s").into(),
+                GraphScopeError::LiteralSubject,
+                "RDF literals cannot be triple subjects",
+            ),
+        ] {
+            assert_eq!(error.to_string(), text);
+            let error = Err(error);
+            assert_eq!(scope.insert(subject.clone(), iri("p"), iri("o")), error);
+            assert_eq!(scope.remove(subject.clone(), iri("p"), iri("o")), error);
+            assert_eq!(
+                scope.node(subject.clone()).insert(iri("p"), iri("o")),
+                error
+            );
+            assert_eq!(scope.node(subject).remove(iri("p"), iri("o")), error);
+        }
+    }
+    assert!(graph.named().is_empty());
+}
+
+#[test]
+fn a_scope_says_what_it_reads_and_writes() {
+    let mut graph = Graph::new();
+    let (g1, g2) = (graph_term("g1"), graph_term("g2"));
+
+    let scope = GraphScope::new(&mut graph, [g1.clone(), g2.clone(), g1.clone()], g2.clone());
+    assert_eq!(scope.readable_named_graphs(), [g1.clone(), g2.clone()]);
+    assert_eq!(
+        scope.projection().readable_named_graphs(),
+        [g1.clone(), g2.clone()]
+    );
+    assert!(!scope.reads_default_graph());
+    assert!(!scope.projection().reads_default_graph());
+    assert!(!scope.projection().includes(None));
+    assert!(scope.projection().includes(Some(&g1)));
+    assert!(!scope.projection().includes(Some(&graph_term("g3"))));
+    assert_eq!(scope.write_graph(), &g2);
+    assert!(format!("{scope:?}").contains("http://example.org/g1"));
+    let node = format!("{:?}", scope.node(iri("alice")));
+    assert!(node.contains("http://example.org/alice"), "{node}");
+
+    let scope = scope.with_default_graph();
+    assert!(scope.reads_default_graph());
+    assert!(scope.projection().reads_default_graph());
+    assert!(scope.projection().includes(None));
+}
+
+#[test]
+fn scoped_traversals_know_how_many_items_are_left() {
+    let mut graph = Graph::new();
+    let scope = GraphScope::new(&mut graph, [graph_term("g1")], graph_term("g1"));
+    let alice = scope.node(iri("alice"));
+    for object in ["a", "b", "c"] {
+        alice.insert(iri("p"), iri(object)).unwrap();
+    }
+    let mut nodes = alice.out(&iri("p"));
+    let mut values = alice.out(&iri("p")).values();
+    for left in [3, 2, 1, 0] {
+        assert_eq!(nodes.size_hint(), (left, Some(left)));
+        assert_eq!(values.size_hint(), (left, Some(left)));
+        assert_eq!(nodes.next().is_some(), left > 0);
+        assert_eq!(values.next().is_some(), left > 0);
+    }
 }

@@ -2,13 +2,12 @@
 //!
 //! The classic random-surfer formulation: at each step the surfer follows a uniformly
 //! random out-edge with probability `damping`, and teleports to a uniformly random node
-//! with probability `1 - damping`. The returned vector is the stationary distribution —
-//! it sums to 1.0 (modulo floating-point) and `rank[i]` is the long-run probability of
-//! being at node `i`.
+//! with probability `1 - damping`. For a nonempty graph the last iterate estimates the
+//! stationary distribution. The iteration cap can stop the calculation before convergence.
 //!
 //! **Dangling nodes** (no out-edges) would leak rank mass; the standard fix is applied —
 //! their mass is redistributed uniformly across all nodes each iteration, so the vector
-//! stays a probability distribution and the result is independent of dangling structure.
+//! stays a probability distribution.
 
 use crate::graph::NodeGraph;
 
@@ -21,8 +20,10 @@ pub struct PageRankConfig {
     /// Stop when the L1 change between iterations falls below this. `1e-9` is tight
     /// enough for ranking the top entities on graphs up to millions of nodes.
     pub tolerance: f64,
-    /// Hard cap on iterations so a pathological graph still terminates. `100` is far
-    /// more than the ~50–60 the power method needs at `d = 0.85`.
+    /// Hard cap on iterations so a pathological graph still terminates. The L1 change after
+    /// `k` iterations is at most `2 · d^k`, and graphs with a two-node cycle or with several
+    /// closed groups of nodes come close to it. At `d = 0.85` the default tolerance therefore
+    /// takes up to 132 iterations; the default of `200` leaves room for it.
     pub max_iterations: usize,
 }
 
@@ -31,7 +32,7 @@ impl Default for PageRankConfig {
         PageRankConfig {
             damping: 0.85,
             tolerance: 1e-9,
-            max_iterations: 100,
+            max_iterations: 200,
         }
     }
 }

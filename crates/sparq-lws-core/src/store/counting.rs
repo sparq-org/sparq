@@ -357,6 +357,7 @@ impl<S: SparqClient> CountingSparqClient<S> {
     }
 }
 
+#[deny(clippy::missing_trait_methods)]
 #[async_trait]
 impl<S: SparqClient> SparqClient for CountingSparqClient<S> {
     /// Snapshot of every record IRI and the blob key it names, including retained bodies.
@@ -951,6 +952,7 @@ impl<B: BlobStore> KeyAdmin for CountingBlobStore<B> {
     }
 }
 
+#[deny(clippy::missing_trait_methods)]
 #[async_trait]
 impl<B: BlobStore> BlobStore for CountingBlobStore<B> {
     #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]

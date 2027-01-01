@@ -114,7 +114,8 @@ let manifest = ProofManifest {
         SubProof { inputs: scan.inputs,   proof_hex: encode_artifacts(&scan_art) },
         SubProof { inputs: filter_inputs, proof_hex: encode_artifacts(&filter_art) },
     ],
-    binding_edges: vec![BindingEdge { from_proof: 0, from_row: 0, from_slot: 2, to_proof: 1 }],
+    // `filter` stays None on this string-lane edge; a value edge names its FILTER conjunct
+    binding_edges: vec![BindingEdge { from_proof: 0, from_row: 0, from_slot: 2, to_proof: 1, filter: None }],
     join_edges: vec![],
     hidden_revocation: None,
     fully_hidden_revocation: None,

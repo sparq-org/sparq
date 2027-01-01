@@ -9,7 +9,7 @@
 //!     and a subsequent `query` observes the change (the write path is real);
 //!   - a bad SPARQL string surfaces as an MCP tool error (`isError`), not a panic.
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use sparq_core::Graph;
 use sparq_mcp::{McpServer, ServerConfig};
 
@@ -175,6 +175,35 @@ fn read_only_server_lists_read_tools_only() {
     // Each tool ships a proper inputSchema object.
     for tool in resp["result"]["tools"].as_array().unwrap() {
         assert_eq!(tool["inputSchema"]["type"], "object");
+    }
+}
+
+/// The tools that `server` lists, each with whether it says that it only reads.
+fn read_only_hints(server: &mut McpServer) -> Vec<(String, bool)> {
+    let list = call(server, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#);
+    let hint = |tool: &Value| {
+        let hint = tool["annotations"]["readOnlyHint"].as_bool();
+        (tool["name"].as_str().unwrap().to_string(), hint.unwrap())
+    };
+    let tools = list["result"]["tools"].as_array().unwrap();
+    tools.iter().map(hint).collect()
+}
+
+/// A client takes a tool without this hint for one that may delete data.
+#[test]
+fn the_tools_of_a_read_only_server_say_that_they_only_read() {
+    let reading = read_only_hints(&mut McpServer::new(graph()));
+    assert!(reading.iter().all(|(_, reads)| *reads), "{reading:?}");
+
+    let config = ServerConfig {
+        allow_update: true,
+        ..ServerConfig::default()
+    };
+    let all = read_only_hints(&mut McpServer::with_config(graph(), config));
+    assert!(all.len() > reading.len());
+    for (name, reads) in all {
+        let expected = reading.contains(&(name.clone(), true));
+        assert_eq!(reads, expected, "{name}");
     }
 }
 
@@ -483,9 +512,155 @@ fn unknown_method_is_method_not_found() {
 }
 
 #[test]
-fn malformed_json_is_invalid_request() {
+fn malformed_json_is_a_parse_error() {
     let mut server = McpServer::new(graph());
     let resp = parse(&server.handle_message("{ not json").unwrap());
-    assert_eq!(resp["error"]["code"], -32600);
+    assert_eq!(resp["error"]["code"], -32700);
     assert!(resp["id"].is_null());
+}
+
+/// A client waits for the answer to an id that it sent, so an error must carry that id, and a
+/// request must not pass for a notification because its id is null.
+#[test]
+fn an_invalid_request_is_answered_under_its_own_id() {
+    let mut server = McpServer::new(graph());
+    for (request, id) in [
+        (r#"{"jsonrpc":"2.0","id":7}"#, json!(7)),
+        (r#"{"jsonrpc":"2.0","id":"a","method":5}"#, json!("a")),
+        (
+            r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#,
+            json!(null),
+        ),
+        (r#"{"jsonrpc":"2.0","id":[1],"method":"ping"}"#, json!(null)),
+        (r#"{"jsonrpc":"2.0","id":{},"method":5}"#, json!(null)),
+        ("5", json!(null)),
+    ] {
+        let alone = call(&mut server, request);
+        assert_eq!(alone["error"]["code"], -32600, "{request}: {alone}");
+        assert_eq!(alone["id"], id, "{request}: {alone}");
+        let batch = call(&mut server, &format!("[{request}]"));
+        assert_eq!(batch.as_array().map(Vec::len), Some(1), "{batch}");
+        assert_eq!(batch[0]["error"]["code"], -32600, "{request}: {batch}");
+        assert_eq!(batch[0]["id"], id, "{request}: {batch}");
+    }
+}
+
+/// The server sends no requests, so it has nothing to say to a response.
+#[test]
+fn a_response_is_not_answered() {
+    let mut server = McpServer::new(graph());
+    for response in [
+        r#"{"jsonrpc":"2.0","id":1,"result":{}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"no"}}"#,
+    ] {
+        assert_eq!(server.handle_message(response), None);
+        assert_eq!(server.handle_message(&format!("[{response}]")), None);
+    }
+}
+
+/// The text of a tool result, and whether it is an error.
+fn call_tool(server: &mut McpServer, name: &str, arguments: Value) -> (String, bool) {
+    let request = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": name, "arguments": arguments }
+    });
+    let result = call(server, &request.to_string())["result"].take();
+    let text = result["content"][0]["text"].as_str().expect("tool text");
+    (text.to_string(), result["isError"] == true)
+}
+
+/// An argument that the tool can't use is an error. If it were ignored, the answer would look
+/// like the one that was asked for.
+#[test]
+fn arguments_that_do_not_fit_the_schema_are_refused() {
+    let mut server = McpServer::new(graph());
+    for (tool, arguments, message) in [
+        (
+            "stats",
+            json!([1]),
+            "the `arguments` of a tool must be an object",
+        ),
+        (
+            "stats",
+            json!({"graph": "x"}),
+            "`stats` has no argument `graph`",
+        ),
+        (
+            "introspect",
+            json!({"fromat": "text"}),
+            "`introspect` has no argument `fromat`",
+        ),
+        (
+            "introspect",
+            json!({"format": 3}),
+            "argument `format` must be a string",
+        ),
+        (
+            "introspect",
+            json!({"format": "text", "budget_chars": "9"}),
+            "argument `budget_chars` must be an integer of at least 1",
+        ),
+        (
+            "facets",
+            json!({"predicates": "p"}),
+            "argument `predicates` must be an array",
+        ),
+        (
+            "facets",
+            json!({"top_k": 51}),
+            "argument `top_k` must be an integer from 1 to 50",
+        ),
+        (
+            "facets",
+            json!({"top_k": 1.5}),
+            "argument `top_k` must be an integer from 1 to 50",
+        ),
+        (
+            "void",
+            json!({"characteristic_sets": "yes"}),
+            "argument `characteristic_sets` must be a boolean",
+        ),
+    ] {
+        let (text, is_error) = call_tool(&mut server, tool, arguments);
+        assert!(is_error, "{tool}: {text}");
+        assert_eq!(text, message);
+    }
+    // A null is an argument that was left out.
+    let (left_out, is_error) = call_tool(&mut server, "introspect", json!({"format": null}));
+    assert!(!is_error, "{left_out}");
+    assert_eq!(left_out, call_tool(&mut server, "introspect", json!({})).0);
+}
+
+/// The IRI goes into every triple of the descriptor.
+#[test]
+fn void_refuses_a_dataset_that_is_not_an_iri() {
+    let mut server = McpServer::new(graph());
+    let (text, is_error) = call_tool(&mut server, "void", json!({"dataset": "a> <b"}));
+    assert!(is_error, "{text}");
+    assert!(text.contains("`dataset`"), "{text}");
+}
+
+/// A dataset can keep all of its triples in named graphs. It is not empty then.
+#[test]
+fn sizes_mention_the_named_graphs() {
+    let quads = "<urn:s> <urn:p> <urn:a> <urn:g> .
+<urn:s> <urn:p> <urn:b> <urn:g> .
+<urn:s> <urn:p> <urn:a> <urn:h> .";
+    let graph = Graph::load_dataset(quads, "nquads").expect("load quads");
+    let config = ServerConfig {
+        allow_update: true,
+        ..ServerConfig::default()
+    };
+    let mut server = McpServer::with_config(graph, config);
+    let (stats, _) = call_tool(&mut server, "stats", json!({}));
+    let stats = parse(&stats);
+    assert_eq!(stats["triples"], 0);
+    assert_eq!(stats["named_graphs"], 2);
+    assert_eq!(stats["named_graph_triples"], 3);
+    let insert = json!({"sparql": "INSERT DATA { <urn:a> <urn:b> <urn:c> }"});
+    let (updated, _) = call_tool(&mut server, "update", insert);
+    assert_eq!(
+        updated,
+        "ok; graph now has 1 triples, and 3 in named graphs (2)"
+    );
 }

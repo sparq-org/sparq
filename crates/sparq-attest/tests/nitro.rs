@@ -71,7 +71,14 @@ fn a_valid_document_gives_its_payload() {
 
 #[test]
 fn embedded_aws_root_matches_its_published_fingerprint() {
-    assert!(!nitro::aws_root_g1().is_empty());
+    use sha2::{Digest, Sha256};
+
+    let root = nitro::aws_root_g1();
+    assert!(!root.is_empty());
+    assert_eq!(
+        <[u8; 32]>::from(Sha256::digest(root)),
+        nitro::AWS_ROOT_G1_SHA256
+    );
 }
 
 #[test]
@@ -440,5 +447,137 @@ fn p384_certificate_and_cose_bytes() {
             "0oREoQE4IqBHcGF5bG9hZFhg92IrsgGN7f+QM9bqbTeiVoa2ZX+sh70rNQjaSKLCncV+skDPKUopt440",
             "iLkvNYoIMO47T70Fmh/6C5RPog9uFLERlG+8J6tJHEyE3AbX5ePleP+GuDbQRjAwxul+gvhW",
         )
+    );
+}
+
+#[test]
+fn extended_key_usage_requires_a_list_of_identifiers() {
+    #[derive(der::Sequence)]
+    struct InvalidUsage {
+        purpose: der::asn1::Null,
+    }
+
+    impl const_oid::AssociatedOid for InvalidUsage {
+        const OID: const_oid::ObjectIdentifier = const_oid::db::rfc5280::ID_CE_EXT_KEY_USAGE;
+    }
+
+    impl AsExtension for InvalidUsage {
+        fn critical(&self, _: &Name, _: &[x509_cert::ext::Extension]) -> bool {
+            false
+        }
+    }
+
+    let root_key = SigningKey::generate();
+    let leaf_key = SigningKey::generate();
+    let root = cert(Profile::Root, "CN=root", &root_key, &root_key);
+    let leaf = cert_with(
+        leaf_profile("CN=root"),
+        "CN=leaf",
+        &leaf_key,
+        &root_key,
+        Validity::from_now(Duration::from_secs(3600)).unwrap(),
+        |builder| {
+            builder
+                .add_extension(&InvalidUsage {
+                    purpose: der::asn1::Null,
+                })
+                .unwrap();
+        },
+    );
+    let nitro = TestNitro::with_chain(root, vec![], leaf, leaf_key);
+    assert_eq!(
+        check(&nitro, now_ms()).unwrap_err().0,
+        "attestation certificate chain does not verify"
+    );
+}
+
+#[test]
+fn freshness_and_document_size_limits_are_inclusive() {
+    let mut nitro = TestNitro::new();
+    let now = now_ms();
+    nitro.timestamp = Some(now + 60_000);
+    let document = nitro.sign(&nitro.payload(&DATA, &NONCE), -35);
+    assert_eq!(check(&nitro, now).unwrap().timestamp, now + 60_000);
+    assert_eq!(
+        check(&nitro, now + 60_000 + MAX_AGE_MS).unwrap().timestamp,
+        now + 60_000
+    );
+    let mut padded = document;
+    padded.resize(nitro::MAX_DOCUMENT_BYTES, 0);
+    assert_eq!(
+        nitro::verify(&padded, &nitro.root, now, MAX_AGE_MS)
+            .unwrap_err()
+            .0,
+        "attestation has bytes after a CBOR item"
+    );
+}
+
+#[test]
+fn measurement_and_bundle_limits() {
+    let nitro = TestNitro::new();
+    let now = now_ms();
+    let with_field = |field: &str, value: Value| {
+        let mut payload = nitro.payload(&DATA, &NONCE);
+        let fields = payload.as_map_mut().unwrap();
+        fields
+            .iter_mut()
+            .find(|(key, _)| key.as_text() == Some(field))
+            .unwrap()
+            .1 = value;
+        nitro::verify(&nitro.sign(&payload, -35), &nitro.root, now, MAX_AGE_MS)
+            .map_err(|error| error.0)
+    };
+    let pcr = |i: u64| (Value::Integer(i.into()), Value::Bytes(PCR0.to_vec()));
+    let full = Value::Map((0..32).map(pcr).collect());
+    assert_eq!(
+        with_field("pcrs", full).unwrap().pcrs,
+        (0..32).map(|i| (i, PCR0.to_vec())).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        with_field("pcrs", Value::Map((0..33).map(pcr).collect())),
+        Err("attestation PCR count")
+    );
+    for entries in [vec![pcr(0), pcr(0)], vec![pcr(32)]] {
+        assert_eq!(
+            with_field("pcrs", Value::Map(entries)),
+            Err("attestation PCR index")
+        );
+    }
+    for len in [0, 1025] {
+        assert_eq!(
+            with_field("certificate", Value::Bytes(vec![0; len])),
+            Err("attestation byte field is missing or too long")
+        );
+    }
+    assert_eq!(
+        with_field("nonce", Value::Bytes(vec![7; 1024]))
+            .unwrap()
+            .nonce,
+        Some(vec![7; 1024])
+    );
+    assert_eq!(
+        with_field("nonce", Value::Bytes(vec![7; 1025])),
+        Err("attestation user field is not bytes of at most 1024")
+    );
+    let bundle = |len| Value::Array(vec![Value::Bytes(nitro.leaf.clone()); len]);
+    for len in [0, 9] {
+        assert_eq!(
+            with_field("cabundle", bundle(len)),
+            Err("attestation CA bundle length")
+        );
+    }
+    assert_eq!(
+        with_field("cabundle", bundle(8)),
+        Err("attestation chain does not start at the trusted root")
+    );
+    assert_eq!(
+        with_field(
+            "cabundle",
+            Value::Array(vec![
+                Value::Bytes(nitro.root.clone()),
+                Value::Bytes(nitro.leaf.clone())
+            ])
+        ),
+        Err("attestation chain certificate is not a CA")
     );
 }

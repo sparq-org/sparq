@@ -1,6 +1,6 @@
 //! (sq-o5bi) ONLINE consistent snapshot backup + restore for the serving
 //! store — exporting an already-immutable pinned [`Generation`](crate::Generation) to a
-//! single self-describing artifact WHILE SERVING, and re-hydrating a ring/writer from one.
+//! single self-describing artifact while serving, then reading back a graph and metadata.
 //!
 //! ## What this is (and what it is NOT)
 //!
@@ -18,12 +18,8 @@
 //! v1 follows the Stardog backup-ID model: ONE artifact is the unit of backup/restore. The
 //! file is a small textual header (the recorded *generation number = writer seq*, the
 //! per-pod epoch vectors, the triple count, and an integrity digest of the body) followed by
-//! the full dataset serialised as **N-Quads** (default graph + every named graph — the
-//! self-describing, lossless, format-stable body that round-trips through
-//! `Graph::load_dataset`). Choosing a self-describing body (over reusing the WAL-backed
-//! directory layout) is deliberate: the artifact does not couple to the on-disk persisted
-//! layout, so it stays a stable interchange + the base half of the future change-stream /
-//! point-in-time-recovery companions.
+//! the default and named graph quads as **N-Quads**. Empty named graphs have no
+//! quads and disappear on import. The artifact serves as the base for [`crate::backup_delta`].
 //!
 //! **Out of scope (a separate concern):** at-rest encryption of the artifact. The integrity
 //! digest here is a NON-cryptographic checksum — it detects truncation/corruption/version
@@ -57,19 +53,14 @@ const FORMAT_VERSION: u32 = 1;
 
 /// The consistent point-in-time metadata captured ALONGSIDE the triples in a backup: the
 /// recorded generation number (= the single writer's sequence — the read-your-writes token),
-/// the per-pod epoch vectors at that generation, and the triple count. This is exactly the
-/// "pinned generation (triples + dict + per-pod epoch vectors + writer seq)" the artifact
-/// records so a restore re-establishes the same serving identity.
+/// the per-pod epoch vector at that generation, and the triple count.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BackupMeta {
     /// The generation number the backup was taken at — the single sequenced writer's seq, and
-    /// the read-your-writes token a client round-trips. A restored ring is re-seeded so its
-    /// generation 0 *carries* these epochs (see `import`); the recorded number lets an
-    /// operator/PITR layer correlate the artifact with the writer history it came from.
+    /// the read-your-writes token for the original ring. Use this number to chain deltas.
     pub generation: u64,
-    /// The per-pod epoch vector as of the backed-up generation. Restored verbatim onto the
-    /// re-seeded ring's first generation so cache-invalidation epochs are continuous across a
-    /// restore (a pod's epoch never appears to go backwards).
+    /// The recorded epoch vector. [`import`] returns it separately from the graph.
+    /// A new ring starts at generation zero with an empty epoch vector.
     pub epochs: PodEpochs,
     /// The number of triples in the body (default graph + named graphs). Cross-checked on
     /// import against the actual decoded count — a mismatch fails the restore closed.
@@ -147,7 +138,7 @@ pub(crate) fn body_digest(bytes: &[u8]) -> u64 {
 /// stopping the world**: nothing here touches the ring or the writer, and the caller pins
 /// the generation lock-free.
 ///
-/// The body is the full dataset (default + named graphs) as N-Quads; the header records the
+/// The body contains the quads as N-Quads. Empty named graphs are omitted. The header records
 /// generation/writer-seq, the per-pod epoch vectors, the triple count and the body digest.
 pub fn export<W: Write>(generation: &Generation<Graph>, out: &mut W) -> Result<(), BackupError> {
     let graph = generation.snapshot();
@@ -485,5 +476,106 @@ mod tests {
         buf.truncate(buf.len() - 5); // chop the tail of the body
         let err = expect_err(import(&buf[..]));
         assert!(matches!(err, BackupError::Corrupt(_)), "{:?}", err);
+    }
+
+    /// Published test vectors of FNV-1a (64 bits): an artifact is read by other builds.
+    #[test]
+    fn body_digest_is_fnv1a() {
+        assert_eq!(body_digest(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(body_digest(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(body_digest(b"foobar"), 0x8594_4171_f739_67e8);
+    }
+
+    /// The artifact, line by line. A change here is a new format version.
+    const ARTIFACT: &str = "SPARQ-BACKUP 1\ngeneration 1\ntriples 3\nbody-bytes 152\n\
+         body-fnv1a64 @\nepoch 1\nepoch-entry 1 http://ex/g\n\n\
+         <http://ex/s> <http://ex/p> \"lit\" .\n\
+         <http://ex/s> <http://ex/p> <http://ex/o> <http://ex/g> .\n\
+         <http://ex/s> <http://ex/p> <http://ex/o> <http://ex/h> .\n";
+
+    /// [`ARTIFACT`] with its digest filled in.
+    fn artifact() -> String {
+        let (_, body) = ARTIFACT.split_once("\n\n").expect("blank line");
+        ARTIFACT.replace('@', &format!("{:016x}", body_digest(body.as_bytes())))
+    }
+
+    #[test]
+    fn the_format_is_written_and_read_exactly() {
+        let (_, body) = ARTIFACT.split_once("\n\n").expect("blank line");
+        let ring: GenerationRing<Graph> = GenerationRing::new(graph_with(""));
+        let generation = ring.publish(graph_with(body), [PodId::new("http://ex/g")]);
+        let mut written = Vec::new();
+        export(&generation, &mut written).expect("export");
+        assert_eq!(String::from_utf8(written).expect("text"), artifact());
+
+        let (graph, meta) = import(artifact().as_bytes()).expect("import");
+        assert_eq!((meta.generation, meta.triples), (1, 3));
+        assert_eq!(&meta.epochs, generation.epochs());
+        assert_eq!(graph_to_nquads(&graph), body);
+    }
+
+    /// Every line of the header is needed and checked, and the message names what is wrong.
+    #[test]
+    fn import_names_the_header_line_that_is_wrong() {
+        for (line, wrong, message) in [
+            ("SPARQ-BACKUP 1", "SPARQ-BACKUP", "missing/invalid format version"),
+            ("SPARQ-BACKUP 1", "SPARQ-BACKUP 2", "unsupported backup format version 2"),
+            ("generation 1", "generation x", "invalid `generation` header value \"x\""),
+            ("generation 1\n", "", "missing `generation` header"),
+            ("triples 3\n", "", "missing `triples` header"),
+            ("body-bytes 152\n", "", "missing `body-bytes` header"),
+            ("body-fnv1a64 ", "body-fnv1a64 x", "invalid body-fnv1a64 digest"),
+            ("body-fnv1a64 ", "color ", "unknown backup header key \"color\""),
+            ("epoch 1", "epoch 2", "epoch count 2 != 1 epoch-entry lines"),
+            ("epoch-entry 1 ", "epoch-entry x ", "invalid epoch-entry epoch"),
+            ("epoch-entry 1 http://ex/g", "epoch-entry 1", "missing epoch-entry pod IRI"),
+        ] {
+            let text = artifact();
+            assert!(text.contains(line), "{line}");
+            let err = expect_err(import(text.replacen(line, wrong, 1).as_bytes())).to_string();
+            assert!(err.starts_with("backup format error: "), "{err}");
+            assert!(err.contains(message), "{err}");
+        }
+        let without_digest: Vec<_> =
+            artifact().lines().filter(|l| !l.starts_with("body-fnv")).map(str::to_owned).collect();
+        let err = expect_err(import(without_digest.join("\n").as_bytes())).to_string();
+        assert!(err.contains("missing `body-fnv1a64` header"), "{err}");
+        // The count of epochs is optional, as for an artifact without any.
+        import(artifact().replacen("epoch 1\n", "", 1).as_bytes()).map(|_| ()).expect("import");
+    }
+
+    /// A body with the right digest can still be no text, or no N-Quads.
+    #[test]
+    fn import_rejects_a_body_that_is_not_nquads() {
+        for (body, message) in [
+            (&b"\xff\n"[..], "body is not valid UTF-8"),
+            (&b"<http://ex/s> .\n"[..], "body failed to parse as N-Quads"),
+        ] {
+            let mut art = format!(
+                "SPARQ-BACKUP 1\ngeneration 0\ntriples 1\nbody-bytes {}\nbody-fnv1a64 {:016x}\n\n",
+                body.len(),
+                body_digest(body)
+            )
+            .into_bytes();
+            art.extend_from_slice(body);
+            let err = expect_err(import(&art[..]));
+            assert!(matches!(err, BackupError::Corrupt(_)), "{err:?}");
+            assert!(err.to_string().starts_with(&format!("backup corrupt: {message}")), "{err}");
+        }
+    }
+
+    /// The end of the input inside the header is an error of the format, and an error of the
+    /// reader stays one.
+    #[test]
+    fn import_reports_a_header_that_stops() {
+        let err = expect_err(import(&b"SPARQ-BACKUP 1\ngeneration 0\n"[..])).to_string();
+        assert_eq!(err, "backup format error: unexpected end of artifact in header");
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("no disk"))
+            }
+        }
+        assert_eq!(expect_err(import(Broken)).to_string(), "backup I/O error: no disk");
     }
 }

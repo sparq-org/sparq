@@ -80,23 +80,27 @@ pub fn negotiate_graph(accept: Option<&str>) -> GraphFormat {
 /// Negotiates the CONSTRUCT/DESCRIBE + GSP-read graph serialisation with Oxigraph-parity
 /// strictness (sq-406acc) — the RDF-graph analogue of [`negotiate_or_406`].
 ///
-/// An absent or empty header defaults to N-Triples, as does the `*/*` range.
+/// An absent or empty header defaults to N-Triples. On their own, `*/*` and
+/// `application/*` select N-Triples, and `text/*` selects Turtle. A more specific
+/// range sets the weight for a media type even when that weight is zero.
 ///
 /// # Errors
-/// Returns [`NotAcceptable`] for a nonempty header with no supported positive-weight
-/// range. The only supported wildcard is `*/*`.
+/// Returns [`NotAcceptable`] if a nonempty header leaves no supported media type
+/// with a positive weight.
 pub fn negotiate_graph_or_406(accept: Option<&str>) -> Result<GraphFormat, NotAcceptable> {
-    choose_format(accept, GraphFormat::NTriples, |media| match media {
-        "application/n-triples" => Some((GraphFormat::NTriples, 2)),
-        "text/turtle" => Some((GraphFormat::Turtle, 2)),
-        "application/rdf+xml" => Some((GraphFormat::RdfXml, 2)),
-        // Prefer an exact match over the older RDF/XML aliases at equal weight.
-        "application/xml" | "text/xml" => Some((GraphFormat::RdfXml, 1)),
+    let formats = [
+        ("application/n-triples", GraphFormat::NTriples),
+        ("text/turtle", GraphFormat::Turtle),
+        ("application/rdf+xml", GraphFormat::RdfXml),
         #[cfg(feature = "jsonld")]
-        "application/ld+json" => Some((GraphFormat::JsonLd, 2)),
-        "*/*" => Some((GraphFormat::NTriples, 0)),
-        _ => None,
-    })
+        ("application/ld+json", GraphFormat::JsonLd),
+    ];
+    // An exact match is preferred over these older names at equal weight.
+    let aliases = [
+        ("application/xml", GraphFormat::RdfXml, ALIAS),
+        ("text/xml", GraphFormat::RdfXml, ALIAS),
+    ];
+    choose_format(accept, &formats, &aliases)
 }
 
 /// A nonempty `Accept` header with no supported range of positive weight.
@@ -115,39 +119,61 @@ pub fn negotiate(accept: Option<&str>) -> Format {
 
 /// Negotiates the SELECT/ASK result format with Oxigraph-parity strictness (sq-406acc).
 ///
-/// An absent or empty header defaults to JSON, as does the `*/*` range.
+/// An absent or empty header defaults to JSON. On their own, `*/*` and
+/// `application/*` select JSON, and `text/*` selects CSV. A more specific
+/// range sets the weight for a media type even when that weight is zero.
 ///
 /// # Errors
-/// Returns [`NotAcceptable`] if a nonempty header has no supported positive-weight
-/// range. The only supported wildcard is `*/*`.
+/// Returns [`NotAcceptable`] if a nonempty header leaves no supported media type
+/// with a positive weight.
 ///
 /// The selection logic (q-values, specificity, `q=0` rejection) is identical to [`negotiate`];
 /// the only difference is that a present-but-unsatisfiable header is reported as an error
 /// instead of silently falling back to JSON.
 pub fn negotiate_or_406(accept: Option<&str>) -> Result<Format, NotAcceptable> {
-    choose_format(accept, Format::Json, |media| match media {
-        "application/sparql-results+json" | "application/json" => Some((Format::Json, 2)),
-        "application/sparql-results+xml" | "application/xml" | "text/xml" => Some((Format::Xml, 2)),
-        "text/csv" => Some((Format::Csv, 2)),
-        "text/tab-separated-values" => Some((Format::Tsv, 2)),
-        "*/*" => Some((Format::Json, 0)),
-        _ => None,
-    })
+    let formats = [
+        ("application/sparql-results+json", Format::Json),
+        ("application/sparql-results+xml", Format::Xml),
+        ("text/csv", Format::Csv),
+        ("text/tab-separated-values", Format::Tsv),
+    ];
+    let aliases = [
+        ("application/json", Format::Json, EXACT),
+        ("application/xml", Format::Xml, EXACT),
+        ("text/xml", Format::Xml, EXACT),
+    ];
+    choose_format(accept, &formats, &aliases)
 }
+
+/// How closely a media range describes a format. The closer one wins at equal weight.
+type Closeness = u8;
+const EXACT: Closeness = 3;
+const ALIAS: Closeness = 2;
+const TYPE_RANGE: Closeness = 1;
+const ANY: Closeness = 0;
 
 #[cfg(test)]
 thread_local! {
     static RANGE_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn choose_format<F>(
+/// `formats` holds the media type of each format, the default first.
+fn choose_format<F: Copy>(
     accept: Option<&str>,
-    default: F,
-    lookup: impl Fn(&str) -> Option<(F, u8)>,
+    formats: &[(&str, F)],
+    aliases: &[(&str, F, Closeness)],
 ) -> Result<F, NotAcceptable> {
+    let default = formats[0].1;
+    let lookup = |media: &str| {
+        let format = formats.iter().find(|(name, _)| *name == media);
+        let alias = aliases.iter().find(|(name, ..)| *name == media);
+        format
+            .map(|&(_, f)| (f, EXACT))
+            .or(alias.map(|&(_, f, closeness)| (f, closeness)))
+    };
     let accept = accept.unwrap_or_default();
     let trimmed = accept.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed == "*/*" {
         return Ok(default);
     }
     // An exact match of the entire header is a single range with implicit
@@ -158,16 +184,39 @@ fn choose_format<F>(
 
     #[cfg(test)]
     RANGE_PARSES.set(RANGE_PARSES.get() + 1);
+    let ranges: Vec<_> = sparq_core::accept::media_ranges(accept).collect();
+    // The most specific range decides about a type, also with the weight zero. So `text/*` speaks
+    // for the types that the header doesn't name, and `*/*` for the rest.
+    let unnamed: Vec<_> = formats
+        .iter()
+        .filter(|(name, _)| ranges.iter().all(|range| range.essence != *name))
+        .collect();
+    let of_type = |name: &str, kind: &str| name.split_once('/').is_some_and(|(of, _)| of == kind);
+    let type_named = |name: &str| {
+        let mut kinds = ranges
+            .iter()
+            .filter_map(|range| range.essence.strip_suffix("/*"));
+        kinds.any(|kind| of_type(name, kind))
+    };
     let mut best = None;
-    for range in sparq_core::accept::media_ranges(accept) {
+    for range in &ranges {
         if range.q <= 0.0 {
             continue;
         }
-        let Some((format, specificity)) = lookup(&range.essence) else {
+        let found = match range.essence.strip_suffix("/*") {
+            Some("*") => (unnamed.iter().find(|(name, _)| !type_named(name)))
+                .map(|&&(_, format)| (format, ANY)),
+            Some(kind) => unnamed
+                .iter()
+                .find(|(name, _)| of_type(name, kind))
+                .map(|&&(_, format)| (format, TYPE_RANGE)),
+            None => lookup(&range.essence),
+        };
+        let Some((format, closeness)) = found else {
             continue;
         };
-        // Keep the earlier range on a tie in both weight and specificity.
-        let rank = (range.q, specificity);
+        // Keep the earlier range on a tie in both weight and closeness.
+        let rank = (range.q, closeness);
         if best.as_ref().is_none_or(|&(_, current)| rank > current) {
             best = Some((format, rank));
         }
@@ -280,6 +329,53 @@ mod tests {
     #[test]
     fn exact_beats_wildcard() {
         assert_eq!(negotiate(Some("text/csv, */*")), Format::Csv);
+    }
+
+    #[test]
+    fn a_wildcard_chooses_among_the_types_that_are_not_named() {
+        for (accept, expected) in [
+            ("application/*", Ok(Format::Json)),
+            ("text/*", Ok(Format::Csv)),
+            ("TEXT/*;q=0.5", Ok(Format::Csv)),
+            ("image/*", Err(NotAcceptable)),
+            ("text/*;q=0", Err(NotAcceptable)),
+            ("application/*, text/csv;q=0.9", Ok(Format::Json)),
+            ("text/csv;q=0.9, application/*;q=0.8", Ok(Format::Csv)),
+            ("text/*, application/sparql-results+xml", Ok(Format::Xml)),
+            ("*/*, text/*", Ok(Format::Csv)),
+            // The weight of a named type is its own, not that of the wildcard.
+            ("text/csv;q=0, text/*", Ok(Format::Tsv)),
+            ("text/*, text/csv;q=0.1", Ok(Format::Tsv)),
+            ("application/sparql-results+json;q=0, */*", Ok(Format::Xml)),
+            ("application/*;q=0, */*;q=1", Ok(Format::Csv)),
+            ("application/*;q=0.2, */*;q=0.1", Ok(Format::Json)),
+            (
+                "application/*;q=0.1, text/csv;q=0, */*;q=0.2",
+                Ok(Format::Tsv),
+            ),
+            ("application/*;q=0, text/*;q=0, */*", Err(NotAcceptable)),
+            (
+                "text/csv;q=0, text/tab-separated-values;q=0, text/*",
+                Err(NotAcceptable),
+            ),
+        ] {
+            assert_eq!(negotiate_or_406(Some(accept)), expected, "{accept}");
+        }
+        for (accept, expected) in [
+            ("application/*", GraphFormat::NTriples),
+            ("text/*", GraphFormat::Turtle),
+            ("text/*, application/xml", GraphFormat::RdfXml),
+            (
+                "application/n-triples;q=0, application/*",
+                GraphFormat::RdfXml,
+            ),
+        ] {
+            assert_eq!(
+                negotiate_graph_or_406(Some(accept)),
+                Ok(expected),
+                "{accept}"
+            );
+        }
     }
 
     #[test]

@@ -226,3 +226,30 @@ test("untilAborted – an abort after the work settled does not cancel anything"
   await untilAborted(Promise.resolve(1), controller.signal, () => assert.fail("too late"));
   controller.abort();
 });
+
+test("local names and language tags containing SERVICE stay local", () => {
+  for (const term of ["?éservice", "$service日", "ex:a.service", "ex:service.b", '"x"@service']) {
+    assert.equal(queryUsesService(`PREFIX ex: <urn:> SELECT * { ?s ?p ${term} }`), false, term);
+  }
+  assert.ok(queryUsesService("SELECT * { ?s ?p ?o.SERVICE <urn:e> { ?s ?p ?o } }"));
+});
+
+test("malformed result envelopes cannot masquerade as empty answers", () => {
+  for (const json of ["{}", "null", '{"boolean":"false"}', '{"head":{"vars":[]},"results":{"bindings":{}}}',
+    '{"head":{"vars":["s"]},"results":{"bindings":[null]}}']) {
+    assert.equal(parseServiceResults(json, 10).kind, "error", json);
+  }
+  const ask = parseServiceResults('{"head":{},"boolean":false}', 1);
+  assert.ok(ask.kind === "ask" && !ask.value);
+});
+
+test("a capped answer keeps only the visible rows in the raw document", () => {
+  const capped = parseServiceResults(SELECT_JSON, 1);
+  assert.ok(capped.kind === "select");
+  assert.deepEqual(JSON.parse(capped.rawJson), capped.results);
+  assert.deepEqual(capped.results.results.bindings.map((r) => r.name.value), ["Alice"]);
+  const empty = parseServiceResults(SELECT_JSON, 0);
+  assert.ok(empty.kind === "select" && empty.truncated);
+  assert.equal(empty.rowCount, 0);
+  assert.equal(empty.totalRows, 2);
+});

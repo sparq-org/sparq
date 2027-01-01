@@ -658,7 +658,7 @@ fn canonical_json(value: &Json) -> Result<String, JsonLdError> {
     match value {
         Json::Obj(members) => {
             let mut sorted: Vec<_> = members.iter().collect();
-            sorted.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+            crate::sort::sort_by(&mut sorted, |(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
             out.push('{');
             for (i, (key, value)) in sorted.into_iter().enumerate() {
                 if i != 0 {

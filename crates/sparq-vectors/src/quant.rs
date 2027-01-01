@@ -28,26 +28,12 @@
 //! [`fit`]: ProductQuantizer::fit
 //! [`encode`]: ProductQuantizer::encode
 //!
-//! # Intended use with [`DiskAnnIndex`](crate::diskann::DiskAnnIndex)
+//! # Use with [`DiskAnnIndex`](crate::diskann::DiskAnnIndex)
 //!
-//! This module is the **PQ-compressed in-RAM candidate cache** that closes `diskann.rs`'s honest
-//! gap to *full* DiskANN (see that module's "Honest scope" note). The wiring, kept here as the
-//! contract rather than baked into the `.spqg` format prematurely (no driving recall budget yet —
-//! see this crate's open beads — `bd list -l area:sparq-vectors`):
-//!
-//! 1. After building the `.spqg` graph, [`fit`](ProductQuantizer::fit) a [`ProductQuantizer`] on
-//!    the store's vectors and [`encode_store`](ProductQuantizer::encode_store) every vector into a
-//!    flat `count × M`-byte code array — small enough to stay resident (e.g. 100M × 16 B = 1.6 GB
-//!    where the f32 vectors would be 100M × dim × 4 B).
-//! 2. The Vamana greedy search ranks candidates with [`DistanceTable`] lookups against those codes
-//!    (RAM-only, no disk), and reads the full-precision vector from the mmap **only** for the
-//!    final beam to re-rank — DiskANN's "search on PQ, re-rank on disk" loop.
-//! 3. The codebook + SQ/PQ params persist alongside the graph; the `.spqg` header's 4 reserved
-//!    bytes carry an encoding tag so this lands as a backwards-compatible format bump.
-//!
-//! The encoders/decoders/distance-estimators are complete and tested here; `search_slots` in
-//! `diskann.rs` is unchanged (it still searches full-precision from the mmap), so nothing regresses
-//! and the integration is a localized follow-up, not a rewrite.
+//! [`DiskAnnIndex::build_with_pq`](crate::DiskAnnIndex::build_with_pq) fits the quantizer
+//! and stores its codebook and codes after the graph records in `.spqg`. The encoding
+//! tag is `1`. Unfiltered search ranks candidates with [`DistanceTable`] and re-ranks
+//! the final beam using full-precision vectors. Filtered search uses full precision.
 
 use crate::simd::sq_dist;
 use crate::store::VectorStore;
@@ -376,7 +362,7 @@ impl ProductQuantizer {
     }
 
     /// Reconstructs an approximate (normalized-space) vector by concatenating the chosen centroid
-    /// of each subspace — the PQ re-rank preview. Panics on a code length mismatch.
+    /// of each subspace. Panics if the code length differs from `m` or any byte is ≥ `k`.
     pub fn reconstruct(&self, code: &[u8]) -> Vec<f32> {
         assert_eq!(code.len(), self.m, "code len {} != M {}", code.len(), self.m);
         let mut out = vec![0f32; self.dim];
@@ -611,7 +597,8 @@ impl DistanceTable {
     }
 
     /// Estimated squared-Euclidean distance from the query to a PQ `code` (the ADC sum). Panics on
-    /// a code length mismatch.
+    /// a code length mismatch. Each byte must be below `k`. An invalid index can read
+    /// another row or panic if it falls outside the table.
     pub fn distance(&self, code: &[u8]) -> f32 {
         assert_eq!(code.len(), self.m, "code len {} != M {}", code.len(), self.m);
         let mut acc = 0f32;
@@ -623,6 +610,7 @@ impl DistanceTable {
 
     /// Estimated cosine similarity from the query to a PQ `code` (`1 − d²/2`), directly comparable
     /// to the exact/HNSW/DiskANN cosine scores.
+    /// See [`Self::distance`] for code requirements and panics.
     pub fn cosine(&self, code: &[u8]) -> f32 {
         cosine_from_sq_dist(self.distance(code))
     }
@@ -675,11 +663,11 @@ impl EncodedStore {
     pub fn stride(&self) -> usize {
         self.stride
     }
-    /// The term id at `slot`.
+    /// The term id at `slot`. Panics if `slot >= self.len()`.
     pub fn id(&self, slot: usize) -> Id {
         self.ids[slot]
     }
-    /// The code bytes for `slot`.
+    /// The code bytes for `slot`. Panics for an out-of-range slot with nonzero stride.
     pub fn code(&self, slot: usize) -> &[u8] {
         &self.codes[slot * self.stride..(slot + 1) * self.stride]
     }

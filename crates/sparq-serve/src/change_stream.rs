@@ -7,7 +7,7 @@
 //! Every committed generation emits ONE ordered, monotonically-sequenced **change
 //! record**: a `(seq, generation, timestamp, inserts[], deletes[])` tuple persisted to
 //! a segmented, fsync'd append-only log. A consumer polls the log by sequence number
-//! and **replays from any offset after a restart** ([`open`](ChangeLog::open) re-reads the
+//! and **replays from any retained offset after a restart** ([`open`](ChangeLog::open) reads the
 //! segments from disk and resumes mid-stream) — unlike the in-process WebSocket SELECT-diff
 //! subscriptions path, which is ephemeral (a disconnect misses every change) and per-query
 //! rather than a raw durable cross-service change log.
@@ -21,12 +21,12 @@
 //! This is the **opt-in `change-stream` feature** (default OFF). The serving core (ring +
 //! sequenced writer) builds, clips, and tests byte-identically without it; turning it on
 //! pulls only `sparq-engine/serialize-rdf` (the N-Quads serialiser already used by
-//! [`backup`](crate::backup)) — no new external dependency, no HTTP, no async runtime
+//! `backup`) — no new external dependency, no HTTP, no async runtime
 //! (library-first §6.1).
 //!
 //! ## Where the change-set comes from (same-lineage quad diff)
 //!
-//! A change record is computed exactly like a [`backup_delta`](crate::backup_delta):
+//! A change record is computed exactly like a `backup_delta`:
 //! the **quad-set difference** of two consecutive same-lineage generations' N-Quads
 //! serialisations — a quad in `to` but not `from` is an insert, a quad in `from` but not
 //! `to` is a delete. This is correct precisely because the two generations share a writer
@@ -38,9 +38,8 @@
 //!
 //! ## Durability + ordering contract (Neptune-Streams shape)
 //!
-//! - **Ordered, gapless, monotonic.** Sequence numbers start at the first recorded
-//!   generation and increase by exactly one per record; a record's `generation` equals its
-//!   `seq` for a single-writer ring (recorded explicitly so the two never silently drift).
+//! - **Ordered, gapless, monotonic.** A new log starts at sequence number zero.
+//!   Each record advances the sequence by one, independently of the ring generation.
 //!   [`record_commit`](ChangeLog::record_commit) rejects a non-forward or out-of-order
 //!   commit (fail-closed).
 //! - **Durable.** Each appended record is followed by an `fsync` of the active segment file
@@ -61,12 +60,10 @@
 //! - **Replayable after restart.** [`ChangeLog::open`] re-reads every segment in order,
 //!   validates each record's framing + digest (fail-closed on a torn tail — a half-written
 //!   trailing record is truncated, not silently replayed), and resumes appending at the next
-//!   seq. [`ChangeLog::poll`] streams records from any `from_seq` onward.
-//! - **Re-baseline (honest gap).** (sq-r2cu1) A BROKEN stream — a dropped record
-//!   after a recording I/O failure (see [`into_commit_hook`](ChangeLog::into_commit_hook)'s
-//!   error policy), or a `Writer::restore` (new lineage; the commit hook deliberately never
-//!   fires) — fail-closes every later [`record_commit`](ChangeLog::record_commit) via the
-//!   discontinuity check. [`ChangeLog::rebase_to`] is the explicit operator resync: it
+//!   seq. [`ChangeLog::poll`] collects records from a retained offset onward.
+//! - **Re-baseline.** Once the log has a record, a missed commit or restore can
+//!   leave the next commit out of sequence. [`ChangeLog::record_commit`] rejects
+//!   a predecessor that differs from the last recorded generation. [`ChangeLog::rebase_to`]
 //!   appends a **gap record** ([`ChangeRecord::rebase`] `= true`, no changes) honestly
 //!   marking the uncaptured span and re-arms recording from the given generation — the log
 //!   is never wiped, and a consumer replaying past the gap record KNOWS the stream is not a
@@ -79,7 +76,7 @@
 //! ## Fail-closed, same digest family as backup
 //!
 //! Each record is length-framed and carries the SAME non-cryptographic FNV-1a body digest
-//! the [`backup`](crate::backup) family uses: it detects truncation/corruption/version
+//! the `backup` family uses: it detects truncation/corruption/version
 //! mismatch, NOT tampering. At-rest **encryption + cryptographic authenticity are out of
 //! scope** (a separate concern), exactly as for backup. A consumer that needs an authentic
 //! cross-service feed must wrap its own signing around the records.
@@ -152,9 +149,7 @@ pub struct ChangeRecord {
     /// The record's monotonic sequence number — the poll offset. Increases by exactly one
     /// per record across the whole log (gapless), so `poll(from_seq)` resumes deterministically.
     pub seq: u64,
-    /// The generation/writer-seq this record captures the commit TO (its predecessor is the
-    /// previous recorded generation). Recorded explicitly so `seq` and `generation` never
-    /// silently drift (they are equal for a single-writer ring).
+    /// The committed generation or rebase target. It can differ from the log offset `seq`.
     pub generation: u64,
     /// Commit timestamp in nanoseconds since the Unix epoch (wall clock at
     /// [`record_commit`](ChangeLog::record_commit) time). Advisory ordering metadata only —
@@ -279,6 +274,8 @@ pub struct ChangeLog {
     active_first_seq: u64,
     /// Current size of the active segment in bytes (avoids an fstat per append).
     active_bytes: u64,
+    /// A failed append may have left bytes after `active_bytes`.
+    torn: bool,
     /// The seq the NEXT recorded commit will get. `0` for a fresh, empty log.
     next_seq: u64,
     /// The earliest seq still retained on disk — `0` until retention drops a segment, then
@@ -301,6 +298,7 @@ impl ChangeLog {
     /// *recovered* rather than rejected: a trailing record whose framed length runs past the
     /// end of the file is treated as never-committed and the segment is truncated back to the
     /// last complete record, so the log resumes from the last durably-acknowledged commit.
+    /// In the same way a newest segment without a complete header is started again.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, BackupError> {
         Self::open_with_config(dir, ChangeLogConfig::default())
     }
@@ -340,6 +338,10 @@ impl ChangeLog {
 
         // No segment yet (fresh log): start a first segment keyed at seq 0.
         let (active, active_first_seq, active_bytes) = match active_path {
+            Some(path) if active_valid_bytes == 0 => {
+                let (f, bytes) = create_segment(&path)?;
+                (f, active_first_seq, bytes)
+            }
             Some(path) => {
                 // Truncate any torn tail back to the last valid record, then open for append.
                 let mut f = OpenOptions::new().read(true).write(true).open(&path)?;
@@ -360,14 +362,14 @@ impl ChangeLog {
             active,
             active_first_seq,
             active_bytes,
+            torn: false,
             next_seq,
             first_seq,
             last_generation,
         })
     }
 
-    /// The seq the NEXT [`record_commit`](Self::record_commit) will assign — i.e. the count
-    /// of records already in the log, and the resume offset after a restart.
+    /// The next record offset. It includes records removed by retention.
     pub fn next_seq(&self) -> u64 {
         self.next_seq
     }
@@ -559,19 +561,15 @@ impl ChangeLog {
         Ok(record)
     }
 
-    /// (sq-r2cu1) **Explicit operator re-base** — the resync primitive for a
-    /// BROKEN stream. Once a record is dropped (a recording I/O failure inside
-    /// [`into_commit_hook`](Self::into_commit_hook)) or a `Writer::restore` replaces the
-    /// lineage (the hook deliberately never fires for a restore publish),
-    /// [`last_generation`](Self::last_generation) stops matching the writer's next commit
-    /// and the discontinuity check fail-closes EVERY later
-    /// [`record_commit`](Self::record_commit). This appends an honest **gap record**
+    /// Resumes recording after a gap. Once the log has a record, a missed commit or
+    /// restore can cause the next commit to fail the predecessor check in
+    /// [`Self::record_commit`]. This appends a **gap record**
     /// ([`ChangeRecord::rebase`] `= true`, empty changes, `generation` = the new baseline)
     /// and re-arms recording: the next `record_commit` must start `from` exactly
     /// `generation`. The log is never wiped — everything already recorded stays replayable,
     /// and a consumer replaying past the gap record knows the span
     /// `(previous generation, generation]` was NOT captured (re-bootstrap from a
-    /// [`backup`](crate::backup) at or after `generation`, then resume).
+    /// `backup` at or after `generation`, then resume).
     ///
     /// `generation` is the generation the stream re-baselines TO — typically the ring's
     /// CURRENT generation number at the moment the operator resyncs (the next commits will
@@ -649,6 +647,8 @@ impl ChangeLog {
         let frame_header = format!("record {} {:016x}\n", body_bytes.len(), digest);
         let frame_len = frame_header.len() as u64 + body_bytes.len() as u64 + 1;
 
+        self.discard_torn_append()?;
+
         // Roll to a new segment if the active one is at/over target AND already holds at least
         // one record (a single oversize record still lands in its own segment, never split).
         let holds_record = self.next_seq > self.active_first_seq;
@@ -656,14 +656,37 @@ impl ChangeLog {
             self.roll_segment()?;
         }
 
-        self.active.write_all(frame_header.as_bytes())?;
-        self.active.write_all(body_bytes)?;
+        self.torn = true;
+        if let Err(e) = self.write_frame(frame_header.as_bytes(), body_bytes) {
+            // At once, so that no reader sees a record that is about to be replaced. If
+            // this fails as well, the next append does it.
+            let _ = self.discard_torn_append();
+            return Err(e.into());
+        }
+        self.torn = false;
+        self.active_bytes += frame_len;
+        Ok(())
+    }
+
+    fn write_frame(&mut self, frame_header: &[u8], body: &[u8]) -> io::Result<()> {
+        self.active.write_all(frame_header)?;
+        self.active.write_all(body)?;
         self.active.write_all(b"\n")?;
         self.active.flush()?;
         if self.config.fsync {
             self.active.sync_data()?;
         }
-        self.active_bytes += frame_len;
+        Ok(())
+    }
+
+    /// Cuts the active segment back to its last complete record after a failed append.
+    /// Records after the rest of a failed one would be lost to every reader.
+    fn discard_torn_append(&mut self) -> io::Result<()> {
+        if self.torn {
+            self.active.set_len(self.active_bytes)?;
+            self.active.seek_end()?;
+            self.torn = false;
+        }
         Ok(())
     }
 
@@ -690,7 +713,7 @@ impl ChangeLog {
     /// segments were dropped by [`apply_retention`](Self::apply_retention)), the poll
     /// **fails closed** with [`BackupError::Format`] rather than silently skipping the
     /// dropped records — a consumer that cannot tolerate the gap must handle it explicitly
-    /// (e.g. re-bootstrap from a [`backup`](crate::backup), then resume from
+    /// (e.g. re-bootstrap from a `backup`, then resume from
     /// [`first_seq`](Self::first_seq)).
     pub fn poll(&self, from_seq: u64) -> Result<Vec<ChangeRecord>, BackupError> {
         read_from(&self.dir, from_seq)
@@ -710,11 +733,10 @@ impl ChangeLog {
     /// hook runs, the commit is already published (and, for a durable applier, already
     /// durably sealed) — so a recording failure must not reject or roll back the write.
     /// The failed append is DROPPED and reported to `on_error` (surface it to the
-    /// operator's log). Fail-closed honesty is preserved downstream: the log's
-    /// [`last_generation`](Self::last_generation) does not advance on a dropped record,
-    /// so the NEXT [`record_commit`](Self::record_commit) fails its discontinuity check
-    /// (and every later one, until the log is re-based) rather than silently papering
-    /// over the gap — `on_error` keeps firing, never a quietly incomplete stream.
+    /// operator’s log). Once the log has a record, a dropped commit leaves
+    /// [`Self::last_generation`] behind and subsequent commits fail the continuity
+    /// check. An empty log accepts any starting generation, so the caller must
+    /// track an initial failure through `on_error`.
     /// Re-baselining a broken stream (as after a [`Writer::restore`](crate::Writer::restore),
     /// which also breaks lineage and deliberately never fires the hook) is a separate,
     /// explicit operator action: stop the recorder, re-open the log directory, and
@@ -840,7 +862,8 @@ pub(crate) fn read_from(dir: &Path, from_seq: u64) -> Result<Vec<ChangeRecord>, 
 /// Fail-closed on a mid-stream corruption (bad magic/version, bad digest, or a seq that is
 /// not exactly `expected`); a torn TAIL (a frame header whose declared body length runs past
 /// EOF, or a missing body terminator) stops reading cleanly and is reported via `valid_bytes`
-/// so the caller can truncate it away on open.
+/// so the caller can truncate it away on open. A file with less than the header line holds no
+/// record and has 0 valid bytes: the process died while it created the segment.
 fn recover_segment(
     path: &Path,
     expected_first_seq: u64,
@@ -849,8 +872,11 @@ fn recover_segment(
     let mut reader = BufReader::new(file);
 
     // --- Magic + version line ---
-    let header = read_line_opt(&mut reader)?
-        .ok_or_else(|| BackupError::Format(format!("empty change-stream segment {:?}", path)))?;
+    let mut header = String::new();
+    io::BufRead::read_line(&mut reader, &mut header)?;
+    if is_unfinished_header(header.as_bytes()) {
+        return Ok((0, Vec::new()));
+    }
     let mut parts = header.splitn(2, ' ');
     let magic = parts.next().unwrap_or("");
     if magic != SEGMENT_MAGIC {
@@ -871,7 +897,7 @@ fn recover_segment(
     }
 
     // The byte offset just past the header line == the start of the first record frame.
-    let mut valid_bytes = header.len() as u64 + 1; // +1 for the '\n'
+    let mut valid_bytes = header.len() as u64;
     let mut records = Vec::new();
     let mut expected_seq = expected_first_seq;
 
@@ -1113,19 +1139,60 @@ fn segment_path(dir: &Path, first_seq: u64) -> PathBuf {
     ))
 }
 
+/// The first line of every segment file.
+fn segment_header() -> String {
+    format!("{SEGMENT_MAGIC} {SEGMENT_FORMAT_VERSION}\n")
+}
+
+/// Whether `start` is what an interrupted [`create_segment`] leaves: less than the header.
+fn is_unfinished_header(start: &[u8]) -> bool {
+    let header = segment_header();
+    start.len() < header.len() && header.as_bytes().starts_with(start)
+}
+
 /// Creates a new (empty) segment file, writing its magic+version header, and returns the
-/// open-for-append file plus its current byte length.
+/// open-for-append file plus its current byte length. An existing file is an error, unless
+/// an interrupted attempt left it.
 fn create_segment(path: &Path) -> Result<(File, u64), BackupError> {
     let mut f = OpenOptions::new()
         .read(true)
         .write(true)
-        .create_new(true)
+        .create(true)
+        .truncate(false)
         .open(path)?;
-    let header = format!("{} {}\n", SEGMENT_MAGIC, SEGMENT_FORMAT_VERSION);
+    let header = segment_header();
+    let mut found = Vec::new();
+    io::Read::by_ref(&mut f).take(header.len() as u64).read_to_end(&mut found)?;
+    if !is_unfinished_header(&found) {
+        return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
+    }
+    f.set_len(0)?;
+    f.seek_end()?;
     f.write_all(header.as_bytes())?;
     f.flush()?;
     f.sync_data()?;
+    sync_parent_dir(path)?;
     Ok((f, header.len() as u64))
+}
+
+/// fsyncs the directory CONTAINING `path`, committing the directory entry a preceding
+/// `create`/`rename` only staged. Syncing a file's CONTENTS does not persist the name that
+/// points at them: on POSIX, without this a crash right afterwards can bring the old directory
+/// entry back, or lose a freshly created file entirely.
+#[cfg(unix)]
+pub(crate) fn sync_parent_dir(path: &Path) -> io::Result<()> {
+    match path.parent() {
+        Some(dir) if dir.as_os_str().is_empty() => File::open(".")?.sync_all(),
+        Some(dir) => File::open(dir)?.sync_all(),
+        None => Ok(()),
+    }
+}
+
+/// Directory fsync is a POSIX notion: here a directory cannot be opened as a file. How durable
+/// a new name is, is then up to the filesystem.
+#[cfg(not(unix))]
+pub(crate) fn sync_parent_dir(_path: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 /// Lists every change-stream segment file in `dir` as `(first_seq, path)`. Non-segment files
@@ -2064,6 +2131,37 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
+    /// The limits are exact: a log that just fits its budget is left alone, a segment goes in
+    /// the nanosecond in which its newest record reaches the age, and the report counts what went.
+    #[test]
+    fn retention_limits_are_exact() {
+        let tmp = scratch("limits");
+        let _ = fs::remove_dir_all(&tmp);
+        let (mut log, _ring, _last) = one_record_segments(&tmp, 4);
+        let len = |seq| fs::metadata(segment_path(&tmp, seq)).expect("meta").len();
+        let (first, second) = (len(0), len(1));
+        let size = |bytes| RetentionPolicy { max_total_bytes: Some(bytes), ..Default::default() };
+        let report = |segments_dropped, bytes_dropped, first_retained_seq| RetentionReport {
+            segments_dropped,
+            bytes_dropped,
+            first_retained_seq,
+        };
+
+        let total = first + second + len(2) + len(3);
+        assert_eq!(log.apply_retention(&size(total)).expect("fits"), report(0, 0, 0));
+        let budget = total - first - second;
+        let dropped = report(2, first + second, 2);
+        assert_eq!(log.apply_retention(&size(budget)).expect("size"), dropped);
+
+        let age = RetentionPolicy { max_age: Some(Duration::from_nanos(50)), ..Default::default() };
+        let written = log.poll(2).expect("poll")[0].timestamp_unix_nanos;
+        let third = len(2);
+        assert_eq!(log.apply_retention_at(&age, written + 49).expect("age"), report(0, 0, 2));
+        assert_eq!(log.apply_retention_at(&age, written + 50).expect("age"), report(1, third, 3));
+        assert_eq!(log.first_seq(), 3);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
     /// Age pressure via the deterministic `apply_retention_at`: with `now` before every
     /// record's cutoff nothing is dropped; with `now` far in the future every non-active
     /// segment is dropped. A flipped age comparison turns the first phase red (everything
@@ -2366,6 +2464,9 @@ mod tests {
             changes: Vec::new(),
             rebase: true,
         };
+        let marked = encode_record_body(&rec);
+        let unmarked = decode_record_body(&marked.replace("rebase 1", "rebase 0"), Path::new(""));
+        assert_eq!(unmarked.expect("decode"), ChangeRecord { rebase: false, ..rec.clone() });
         let tmp = scratch("rebase-rt");
         let _ = fs::remove_dir_all(&tmp);
         write_segment_with_body(&tmp, &encode_record_body(&rec));
@@ -2511,6 +2612,278 @@ mod tests {
         let reopened = ChangeLog::open(&tmp).expect("reopen");
         assert_eq!(reopened.next_seq(), 4);
         assert_eq!(reopened.last_generation(), Some(1));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// A commit that could not be written leaves part of its record in the file, or all of
+    /// it. The next append replaces those bytes, so the stream stays readable.
+    #[test]
+    fn append_after_a_failed_append_replaces_its_bytes() {
+        for left_over in ["", "record 9", "record 9 00\nseq 1\n", "whole record"] {
+            let tmp = scratch("failed-append");
+            let _ = fs::remove_dir_all(&tmp);
+            let ring: GenerationRing<Graph> = GenerationRing::new(graph_with(""));
+            let mut generations = vec![ring.current()];
+            for i in 1..=4 {
+                let nq = format!("<http://ex/s{i}> <http://ex/p> <http://ex/o> .\n");
+                generations.push(ring.publish(graph_with(&nq), []));
+            }
+            let mut log = ChangeLog::open(&tmp).expect("open");
+            log.record_commit(&generations[0], &generations[1]).expect("record");
+            let path = segment_path(&tmp, 0);
+
+            // A handle that cannot write stands for a full disk.
+            let writable = std::mem::replace(&mut log.active, File::open(&path).expect("open"));
+            err_of(log.record_commit(&generations[1], &generations[2]));
+            log.active = writable;
+            let mut bytes = left_over.as_bytes().to_vec();
+            if left_over == "whole record" {
+                bytes = fs::read(&path).expect("read");
+                let end_of_header = bytes.iter().position(|&b| b == b'\n').expect("a header") + 1;
+                bytes.drain(..end_of_header);
+            }
+            log.active.write_all(&bytes).expect("write");
+
+            err_of(log.record_commit(&generations[2], &generations[3]));
+            assert_eq!(log.rebase_to(3).expect("rebase").seq, 1);
+            log.record_commit(&generations[3], &generations[4]).expect("record");
+            let seen = |records: Vec<ChangeRecord>| {
+                records.iter().map(|r| (r.seq, r.generation, r.rebase)).collect::<Vec<_>>()
+            };
+            let expected = [(0, 1, false), (1, 3, true), (2, 4, false)];
+            assert_eq!(seen(log.poll(0).expect("poll")), expected, "{left_over:?}");
+            drop(log);
+            let log = ChangeLog::open(&tmp).expect("reopen");
+            assert_eq!((log.next_seq(), log.last_generation()), (3, Some(4)));
+            assert_eq!(seen(log.poll(0).expect("poll")), expected, "{left_over:?}");
+            let _ = fs::remove_dir_all(&tmp);
+        }
+    }
+
+    /// A crash while a segment is created leaves a file with none or a part of its header.
+    /// It holds no record, so the log opens, stays readable and goes on in that file.
+    #[test]
+    fn open_completes_a_segment_that_was_never_started() {
+        let header = format!("{SEGMENT_MAGIC} {SEGMENT_FORMAT_VERSION}\n");
+        for first_seq in [0, 1] {
+            for written in 0..header.len() {
+                let tmp = scratch("cut-header");
+                let _ = fs::remove_dir_all(&tmp);
+                let ring: GenerationRing<Graph> = GenerationRing::new(graph_with(""));
+                let g0 = ring.current();
+                let g1 = ring.publish(graph_with("<http://ex/a> <http://ex/p> <http://ex/b> .\n"), []);
+                let g2 = ring.publish(graph_with(""), []);
+                let mut generations = vec![(g0, g1.clone()), (g1, g2)];
+                fs::create_dir_all(&tmp).expect("create");
+                if first_seq == 1 {
+                    let (from, to) = generations.remove(0);
+                    let mut log = ChangeLog::open(&tmp).expect("open");
+                    log.record_commit(&from, &to).expect("record");
+                }
+                fs::write(segment_path(&tmp, first_seq), &header[..written]).expect("write");
+                assert_eq!(read_from(&tmp, 0).expect("poll").len() as u64, first_seq);
+
+                let mut log = ChangeLog::open(&tmp).expect("open");
+                assert_eq!(log.next_seq(), first_seq);
+                for (from, to) in &generations {
+                    log.record_commit(from, to).expect("record");
+                }
+                drop(log);
+                let log = ChangeLog::open(&tmp).expect("reopen");
+                assert_eq!((log.next_seq(), log.last_generation()), (2, Some(2)));
+                assert_eq!(log.poll(0).expect("poll").len(), 2);
+                let _ = fs::remove_dir_all(&tmp);
+            }
+        }
+    }
+
+    /// Only the newest segment can be unfinished. Records that are missing before another
+    /// segment are an error.
+    #[test]
+    fn an_unfinished_segment_before_another_one_is_corrupt() {
+        let tmp = scratch("cut-middle");
+        let ring = one_record_segments(&tmp, 3);
+        fs::write(segment_path(&tmp, 1), "").expect("write");
+        assert!(matches!(err_of(read_from(&tmp, 0)), BackupError::Corrupt(_)));
+        assert!(matches!(err_of(ChangeLog::open(&tmp)), BackupError::Corrupt(_)));
+        drop(ring);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// Creating a segment takes over what an interrupted attempt left, and no other file.
+    #[test]
+    fn create_segment_does_not_replace_other_files() {
+        let tmp = scratch("create");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("create");
+        let path = segment_path(&tmp, 0);
+        let header = format!("{SEGMENT_MAGIC} {SEGMENT_FORMAT_VERSION}\n");
+        for content in ["other", &header, &format!("{header}record")] {
+            fs::write(&path, content).expect("write");
+            err_of(create_segment(&path));
+            assert_eq!(fs::read_to_string(&path).expect("read"), content);
+        }
+        // A roll that failed half-way is repeated by the next append.
+        let (mut log, ring, last) = {
+            fs::remove_file(&path).expect("remove");
+            one_record_segments(&tmp, 1)
+        };
+        fs::write(segment_path(&tmp, 1), &header[..5]).expect("write");
+        let next = ring.publish(graph_with(""), []);
+        log.record_commit(&last, &next).expect("record");
+        assert_eq!(log.poll(0).expect("poll").len(), 2);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_parent_dir_opens_the_directory_of_the_file() {
+        let tmp = scratch("sync");
+        let _ = fs::remove_dir_all(&tmp);
+        sync_parent_dir(&tmp.join("file")).expect_err("no such directory");
+        fs::create_dir_all(&tmp).expect("create");
+        sync_parent_dir(&tmp.join("file")).expect("sync");
+        // A bare name stands in the current directory, and the root has no parent.
+        sync_parent_dir(Path::new("file")).expect("sync the current directory");
+        sync_parent_dir(Path::new("/")).expect("nothing to sync");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// The bytes of a segment. Files that exist must stay readable, so a change here needs a
+    /// new `SEGMENT_FORMAT_VERSION`.
+    #[test]
+    fn a_segment_has_exactly_these_bytes() {
+        let tmp = scratch("golden");
+        let _ = fs::remove_dir_all(&tmp);
+        let change = |op, quad: &str| Change { op, quad: quad.to_string() };
+        let commit = ChangeRecord {
+            seq: 0,
+            generation: 7,
+            timestamp_unix_nanos: 5,
+            changes: vec![
+                change(ChangeOp::Insert, "<http://ex/a> <http://ex/p> <http://ex/b> ."),
+                change(ChangeOp::Delete, "<http://ex/c> <http://ex/p> \"é\" ."),
+                change(ChangeOp::Delete, "<http://ex/d> <http://ex/p> \"\" ."),
+            ],
+            rebase: false,
+        };
+        let gap = ChangeRecord {
+            seq: 1,
+            generation: 9,
+            timestamp_unix_nanos: 6,
+            changes: Vec::new(),
+            rebase: true,
+        };
+        assert_eq!((commit.insert_count(), commit.delete_count()), (1, 2));
+        let mut log = ChangeLog::open(&tmp).expect("open");
+        log.append(&commit).expect("append");
+        log.append(&gap).expect("append");
+        let expected = "SPARQ-CHANGESTREAM 1\n\
+            record 169 bea510b48db1f006\n\
+            seq 0\ngeneration 7\ntimestamp 5\ninserts 1\ndeletes 2\n\
+            + <http://ex/a> <http://ex/p> <http://ex/b> .\n\
+            - <http://ex/c> <http://ex/p> \"é\" .\n\
+            - <http://ex/d> <http://ex/p> \"\" .\n\
+            \n\
+            record 60 c9a61c80c982623d\n\
+            seq 1\ngeneration 9\ntimestamp 6\nrebase 1\ninserts 0\ndeletes 0\n\
+            \n";
+        let path = tmp.join("changestream-00000000000000000000.cdc");
+        assert_eq!(fs::read_to_string(path).expect("read"), expected);
+        assert_eq!(log.active_bytes, expected.len() as u64);
+        assert_eq!(log.poll(0).expect("poll"), [commit, gap]);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// A log that a crash cut at any byte opens with the records before the cut, and the
+    /// file ends right after the last of them.
+    #[test]
+    fn a_log_cut_at_any_byte_keeps_the_complete_records() {
+        let tmp = scratch("cut-anywhere");
+        let _ = fs::remove_dir_all(&tmp);
+        let ring: GenerationRing<Graph> = GenerationRing::new(graph_with(""));
+        let mut log = ChangeLog::open(&tmp).expect("open");
+        let mut last = ring.current();
+        let mut ends = vec![log.active_bytes];
+        for i in 0..3 {
+            let nq = format!("<http://ex/s{i}> <http://ex/p> <http://ex/o> .\n");
+            let next = ring.publish(graph_with(&nq), []);
+            log.record_commit(&last, &next).expect("record");
+            ends.push(log.active_bytes);
+            last = next;
+        }
+        let records = log.poll(0).expect("poll");
+        drop(log);
+        let path = segment_path(&tmp, 0);
+        let whole = fs::read(&path).expect("read");
+        assert_eq!(ends[3], whole.len() as u64);
+
+        for cut in ends[0]..=ends[3] {
+            fs::write(&path, &whole[..cut as usize]).expect("write");
+            let complete = ends[1..].iter().filter(|&&end| end <= cut).count();
+            assert_eq!(read_from(&tmp, 0).expect("poll"), records[..complete], "{cut}");
+            let log = ChangeLog::open(&tmp).expect("open");
+            assert_eq!(log.next_seq(), complete as u64, "{cut}");
+            assert_eq!(log.last_generation(), complete.checked_sub(1).map(|i| records[i].generation));
+            assert_eq!(log.active_bytes, ends[complete], "{cut}");
+            assert_eq!(fs::metadata(&path).expect("metadata").len(), ends[complete], "{cut}");
+        }
+        // Neither is a record complete whose last byte is not the end of a line.
+        let mut wrong_end = whole;
+        *wrong_end.last_mut().expect("bytes") = b'x';
+        fs::write(&path, wrong_end).expect("write");
+        assert_eq!(read_from(&tmp, 0).expect("poll"), records[..2]);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// A segment takes records until it has reached its target size, and at least one.
+    /// A log that is opened again counts the bytes that are already there.
+    #[test]
+    fn a_segment_is_closed_once_it_reaches_its_target() {
+        assert_eq!(ChangeLogConfig::default().segment_target_bytes, 64 << 20);
+        let tmp = scratch("target");
+        let record = |seq| ChangeRecord {
+            seq,
+            generation: seq + 1,
+            timestamp_unix_nanos: 5,
+            changes: Vec::new(),
+            rebase: false,
+        };
+        let header = segment_header().len() as u64;
+        // Every record here has the same size.
+        let size = {
+            let _ = fs::remove_dir_all(&tmp);
+            let mut log = ChangeLog::open(&tmp).expect("open");
+            log.append(&record(0)).expect("append");
+            log.active_bytes - header
+        };
+        for (target, first_seqs) in [
+            (0, vec![0, 1, 2, 3]),
+            (header + size, vec![0, 1, 2, 3]),
+            (header + size + 1, vec![0, 2]),
+            (header + 2 * size, vec![0, 2]),
+            (header + 2 * size + 1, vec![0, 3]),
+        ] {
+            for reopen in [false, true] {
+                let _ = fs::remove_dir_all(&tmp);
+                let config = ChangeLogConfig { segment_target_bytes: target, ..Default::default() };
+                let open = || ChangeLog::open_with_config(&tmp, config.clone()).expect("open");
+                let mut log = open();
+                for seq in 0..4 {
+                    log.append(&record(seq)).expect("append");
+                    log.next_seq = seq + 1;
+                    if reopen {
+                        log = open();
+                        assert_eq!(log.next_seq(), seq + 1);
+                    }
+                }
+                let mut segments = segment_files(&tmp).expect("list");
+                segments.sort();
+                let keys: Vec<u64> = segments.iter().map(|(seq, _)| *seq).collect();
+                assert_eq!(keys, first_seqs, "target {target}, reopen {reopen}");
+                assert_eq!(log.poll(0).expect("poll").len(), 4);
+            }
+        }
         let _ = fs::remove_dir_all(&tmp);
     }
 }

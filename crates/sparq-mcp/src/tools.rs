@@ -7,7 +7,7 @@
 //! - `shapes` → `crate::shapes::class_shape(...)` (the data-grounded predicate/datatype/
 //!   cardinality constraints for one class IRI; structured grounding for a client LLM —
 //!   no server-side model). sq-zak4f
-//! - `stats` → graph triple count + introspection totals.
+//! - `stats` → triple counts + introspection totals.
 //! - `classes` → per-class instance and predicate counts.
 //! - `prefixes` → namespace declarations + per-namespace distinct-IRI term counts.
 //! - `void` → `sparq_introspect::Introspection::to_void` (W3C VoID N-Triples).
@@ -52,6 +52,66 @@ impl ToolSpec {
             "inputSchema": (self.input_schema)(),
         })
     }
+
+    /// The entry of this tool in the answer to `tools/list`. `reads_only` promises that no call
+    /// changes data. A client takes a tool without that hint for one that may destroy data, and
+    /// asks its user before each call.
+    pub(crate) fn listing(&self, reads_only: bool) -> Value {
+        let mut entry = self.to_json();
+        entry["annotations"] = json!({ "readOnlyHint": reads_only });
+        entry
+    }
+}
+
+/// The arguments of a `tools/call`, checked against the schema that the tool of that name in
+/// `tools` advertises: their names, their JSON types and the range of each number. Without this
+/// a misspelled or wrongly typed option would be ignored, and the caller would take the answer
+/// for the one it asked for. A missing argument, and what a string says, is the tool's to check.
+pub(crate) fn call_arguments(tools: &[&ToolSpec], params: &Value) -> Result<Value, String> {
+    let mut args = params.get("arguments").cloned().unwrap_or(Value::Null);
+    if args.is_null() {
+        args = json!({});
+    }
+    let given = args
+        .as_object_mut()
+        .ok_or("the `arguments` of a tool must be an object")?;
+    // Some clients send null for an optional argument that they leave out.
+    given.retain(|_, value| !value.is_null());
+    let name = params.get("name").and_then(Value::as_str);
+    if let Some(tool) = tools.iter().find(|tool| Some(tool.name) == name) {
+        let schema = (tool.input_schema)();
+        for (name, value) in given {
+            let expected = schema["properties"]
+                .get(name)
+                .ok_or_else(|| format!("`{}` has no argument `{name}`", tool.name))?;
+            check_type(value, expected)
+                .map_err(|kind| format!("argument `{name}` must be {kind}"))?;
+        }
+    }
+    Ok(args)
+}
+
+/// Whether `value` has the JSON type of the property schema `expected`, or else a description of
+/// that type.
+fn check_type(value: &Value, expected: &Value) -> Result<(), String> {
+    let (fits, kind) = match expected["type"].as_str() {
+        Some("string") => (value.is_string(), "a string".to_string()),
+        Some("boolean") => (value.is_boolean(), "a boolean".to_string()),
+        Some("array") => (value.is_array(), "an array".to_string()),
+        Some("object") => (value.is_object(), "an object".to_string()),
+        Some("integer") => {
+            let min = expected["minimum"].as_u64().unwrap_or(0);
+            let max = expected["maximum"].as_u64();
+            let fits = |n| n >= min && max.is_none_or(|max| n <= max);
+            let kind = match max {
+                Some(max) => format!("an integer from {min} to {max}"),
+                None => format!("an integer of at least {min}"),
+            };
+            (value.as_u64().is_some_and(fits), kind)
+        }
+        _ => (true, String::new()),
+    };
+    fits.then_some(()).ok_or(kind)
 }
 
 /// The `query` tool: run a read-only SELECT or ASK and return SPARQL 1.1 JSON results.
@@ -164,10 +224,12 @@ pub const SHAPES: ToolSpec = ToolSpec {
 /// The `stats` tool: dataset totals (triples, distinct subjects, typed entities, …).
 pub const STATS: ToolSpec = ToolSpec {
     name: "stats",
-    description: "Return summary statistics for the loaded graph: total triples, \
+    description: "Return summary statistics for the default graph: total triples, \
                   distinct subjects, typed entities, and the number of distinct \
-                  classes / predicates / namespaces. Cheap, structured counts for \
-                  deciding how to query the dataset.",
+                  classes / predicates / namespaces. `named_graphs` and \
+                  `named_graph_triples` say how much more the named graphs hold (query \
+                  them with GRAPH). Cheap, structured counts for deciding how to query \
+                  the dataset.",
     input_schema: || {
         json!({
             "type": "object",
@@ -454,8 +516,8 @@ pub const TEMPLATE_INVOKE: ToolSpec = ToolSpec {
 #[cfg(feature = "text")]
 pub const TEXT_SEARCH: ToolSpec = ToolSpec {
     name: "text_search",
-    description: "Full-text search over the RDF graph's string literals (BM25-ranked, \
-                  best first). Returns the matching literals (N-Triples form) with their \
+    description: "Full-text search over the string literals of the default graph \
+                  (BM25-ranked, best first). Returns the matching literals (N-Triples form) with their \
                   relevance scores; to reach the subjects/predicates carrying a matched \
                   literal, follow up with a query tool call that filters on the literal \
                   value. mode \"and\" (default) requires every token; \"any\" ranks the \
@@ -679,6 +741,11 @@ pub(crate) const WRITE: &[&ToolSpec] = &[
     #[cfg(feature = "shacl")]
     &APPLY_FORM_EDIT,
 ];
+
+/// Whether the tool called `name` can change the graph of a server that allows updates.
+pub(crate) fn can_write(name: &str) -> bool {
+    name == "template_invoke" || WRITE.iter().any(|tool| tool.name == name)
+}
 
 /// The read-only tool set, always advertised in the default build. `ask` / `nl_query`
 /// (feature `nlq`) are appended by [`advertised`] only when a model backend is configured.

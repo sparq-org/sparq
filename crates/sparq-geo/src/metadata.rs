@@ -22,9 +22,9 @@
 //!
 //! ## Coordinate / spatial dimension
 //!
-//! sparq-geo's geometry model is the 2-D GML/WKT Simple-Features profile (the
-//! GML parser rejects 3-D coordinates with `srsDimension="3"`, and the WKT path
-//! is `geo_types::Geometry<f64>`, which is 2-D). So `coordinateDimension` and
+//! The geometry model is two-dimensional. For `srsDimension="3"`, the GML
+//! parser reads XYZ positions and drops Z. The WKT path also uses the 2-D
+//! `geo_types::Geometry<f64>`. So `coordinateDimension` and
 //! `spatialDimension` are both **2** for every non-empty geometry — there is no
 //! Z (elevation) nor M (measure) ordinate in this profile. The values are
 //! reported honestly as 2 rather than guessed per geometry.

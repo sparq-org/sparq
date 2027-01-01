@@ -54,6 +54,8 @@ pub mod loader;
 mod html;
 pub mod options;
 pub mod rdf_text;
+#[doc(hidden)]
+pub mod sort;
 pub mod untrusted;
 
 // Document-level algorithms. Only the high-level `api` facade remains a placeholder.

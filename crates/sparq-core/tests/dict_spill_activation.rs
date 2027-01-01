@@ -285,3 +285,33 @@ fn spill_build_empty_input_opens_empty() {
     assert_eq!(g.dict().len(), 0, "empty spill build interns no terms");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The settings come from the environment of the process, so each build runs in one of its own.
+#[cfg(unix)]
+#[test]
+fn the_environment_switches_the_build_to_the_dictionary_on_disk() {
+    if let Some(dir) = std::env::var_os("SPARQ_TEST_BUILD_DIR") {
+        let built = Graph::build_external(synthetic_nt(5).as_bytes(), "ntriples", dir.as_ref(), 1024);
+        println!("result: {}", built.err().unwrap_or_default());
+        return;
+    }
+    let root = scratch("environment");
+    let build = |name: &str, settings: &[(&str, &str)]| {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "the_environment_switches_the_build_to_the_dictionary_on_disk", "--nocapture"])
+            .env_remove("SPARQ_DICT_SPILL")
+            .env("SPARQ_TEST_BUILD_DIR", root.join(name))
+            .envs(settings.iter().copied())
+            .output()
+            .unwrap();
+        let out = String::from_utf8(out.stdout).unwrap();
+        let result = out.lines().find_map(|line| Some(line.split_once("result: ")?.1.to_owned()));
+        (result.expect("the build has run"), root.join(name).join("dict-meta.bin").exists())
+    };
+    // Only the build with the dictionary on disk asks for free space.
+    let floor = ("SPARQ_DICT_SPILL_DISK_FLOOR_MB", "1000000000000");
+    assert_eq!(build("memory", &[floor]), (String::new(), true));
+    let (error, exists) = build("disk", &[floor, ("SPARQ_DICT_SPILL", "1")]);
+    assert!(error.contains("below the configured floor") && !exists, "{error}");
+    std::fs::remove_dir_all(&root).ok();
+}

@@ -30,9 +30,9 @@ pub struct Request {
     #[serde(default)]
     pub jsonrpc: String,
     /// The correlation id. Absent ⇒ this is a notification (no response is sent).
-    /// JSON-RPC permits a string or a number; we keep the raw `Value` and echo it
-    /// back verbatim, which is exactly what the spec requires.
-    #[serde(default)]
+    /// MCP permits a string or a number, which is echoed back verbatim. Any other value,
+    /// also `null`, is kept here so that the request is refused and not left unanswered.
+    #[serde(default, deserialize_with = "present")]
     pub id: Option<Value>,
     /// The RPC method name (`initialize`, `tools/list`, `tools/call`, …).
     pub method: String,
@@ -46,6 +46,11 @@ impl Request {
     pub fn is_notification(&self) -> bool {
         self.id.is_none()
     }
+}
+
+/// Keeps a `null` that is written out apart from a member that is absent.
+fn present<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(value).map(Some)
 }
 
 /// A JSON-RPC 2.0 response. Exactly one of `result` / `error` is set; `id` echoes
@@ -102,6 +107,8 @@ impl RpcError {
     }
 }
 
+/// The standard JSON-RPC error code for a message that is not JSON.
+pub const PARSE_ERROR: i64 = -32700;
 /// The standard JSON-RPC error code for a malformed request object.
 pub const INVALID_REQUEST: i64 = -32600;
 /// The standard JSON-RPC error code for an unknown method.
