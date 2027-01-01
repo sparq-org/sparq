@@ -1,0 +1,14 @@
+{
+ "pr": 8142,
+ "sha": "45dac94a79c96fa922f47d5af8b505c8f6def824",
+ "title": "feat(zk): prove conclusions, single visits and unlinkable claims from hidden facts",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGHcYeSCgkLUr9C293LwnSnD",
+ "joined": "2027-01-01T11:25:19.646653+00:00",
+ "hold_from": "2027-01-01T11:25:19.646653+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
