@@ -149,6 +149,7 @@ fn live_set_mutations_write_through_to_the_backing_store() {
     assert_eq!(block_on(tags.remove(&rdf)), Ok(true));
     assert_eq!(block_on(tags.remove(&rdf)), Ok(false));
     assert!(!state.contains(&term("alice"), &tag, &literal("rdf")));
+    assert_eq!(block_on(tags.contains(&rdf)), Ok(false));
     assert_eq!(block_on(tags.values()), Ok(Vec::new()));
 }
 
