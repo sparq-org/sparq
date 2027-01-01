@@ -35,6 +35,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and again when the store was opened, so that a restart with a long log took very long. Now
   a batch moves them once, and opening a store applies its log as one batch.
 
+- **Large updates in place are much faster.** A big `LOAD`, `INSERT` or `DELETE` now takes time in
+  proportion to its size, and no longer to the square of it. In a store in memory that holds also
+  for many named graphs in one update. A store in a directory still looks at all its graphs when it
+  creates one (#8165).
+
 - **sparq-server:** requests that the SPARQL Protocol and the Graph Store HTTP Protocol describe
   and the server got wrong. The W3C's protocol tests now run against it. (#2874)
   - Relative IRIs resolve against the URL of the endpoint in queries and updates, and against the
@@ -87,13 +92,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **sparq-lws-core (LWS):** after a change that could not be put back at once, a container listing no longer stays without
   `Last-Modified` until the next change to the container.
-
-### Changed
-
-- **Large updates in place are much faster.** A big `LOAD`, `INSERT` or `DELETE` now takes time in
-  proportion to its size, and no longer to the square of it. In a store in memory that holds also
-  for many named graphs in one update. A store in a directory still looks at all its graphs when it
-  creates one (#8165).
 
 ## [0.2.1] - 2026-12-31
 
