@@ -38,6 +38,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **sparq-reason, sparq-reason-wasm:** N3 rules in WebAssembly use the fast paths for transitive
+  properties and joins with IRIs of up to 72 bytes, as on other machines. Before, IRIs
+  longer than 36 bytes switched them off there.
+
 - **sparq-introspect:** `facets`, and with it `POST /facets` and the MCP tool, counts a whole
   graph from the POS index, and builds the text only of values that can be among the most
   frequent. The benchmark now compares it with the same counts in SPARQL (#2708).

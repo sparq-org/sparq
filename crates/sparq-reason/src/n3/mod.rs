@@ -682,14 +682,20 @@ impl SharedTerm {
     }
 }
 
+/// The longest text of a leaf that a binding copies: the size of a term on a 64-bit machine.
+/// The rules for paths and joins decline longer leaves, so everyday IRIs have to fit on 32 bits
+/// (WebAssembly) too, where a term is half as large.
+const INLINE_TEXT_BYTES: usize = 72;
+
 impl BoundTerm {
     #[inline]
     fn fits_inline(term: &Term) -> bool {
-        // Copy a leaf inline when its strings fit within one term's size.
         // Share compounds without traversing them to estimate their size.
         match term {
-            Term::Iri(s) | Term::Blank(s) | Term::Var(s) => s.len() <= bounded::TERM_NODE_BYTES,
-            Term::Lit(..) => bounded::term_bytes(term) <= 2 * bounded::TERM_NODE_BYTES,
+            Term::Iri(s) | Term::Blank(s) | Term::Var(s) => s.len() <= INLINE_TEXT_BYTES,
+            Term::Lit(..) => {
+                bounded::term_bytes(term) <= bounded::TERM_NODE_BYTES + INLINE_TEXT_BYTES
+            }
             _ => false,
         }
     }
@@ -16136,12 +16142,23 @@ mod tests {
     }
 
     #[test]
+    fn everyday_leaves_are_copied_on_every_machine() {
+        let iri = |n: usize| Term::Iri("i".repeat(n));
+        let string = "http://www.w3.org/2001/XMLSchema#string";
+        let lit = |n: usize| Term::Lit("l".repeat(n - string.len()), string.into(), None);
+        for (term, fits) in [(iri(72), true), (iri(73), false), (lit(72), true), (lit(73), false)] {
+            assert_eq!(BoundTerm::fits_inline(&term), fits, "{term:?}");
+        }
+        assert!(!BoundTerm::fits_inline(&Term::List(Vec::new())));
+    }
+
+    #[test]
     fn delta_joins_defer_only_bounded_probes_and_preserve_fact_order() {
         // The second round revisits an asserted fact before deriving a
         // fresh one. A second rule can produce the same row in that round.
         let chain = "{ ?x :p ?y . ?y :q ?z } => { ?x :p ?z } .";
         let transitive = "{ ?x :r ?y . ?y :r ?z } => { ?x :r ?z } .";
-        let large = format!("<urn:{}>", "s".repeat(bounded::TERM_NODE_BYTES));
+        let large = format!("<urn:{}>", "s".repeat(INLINE_TEXT_BYTES));
         for (subject, extra, deferred) in [
             (":s", "", true),
             ("_:s", chain, true),
