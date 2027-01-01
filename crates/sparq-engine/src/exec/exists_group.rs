@@ -711,19 +711,21 @@ pub(super) fn matches(
     ))
 }
 
-/// Is this a blank node or a triple term?
+/// Is this a blank node, or a triple term with one?
 fn is_unnamed(graph: &Graph, local: &LocalVocab, id: Id) -> bool {
     use sparq_core::dict::{is_inline, TermParts};
     if id == NO_ID || is_inline(id) {
         return false;
     }
-    if is_local(id) {
-        return !matches!(local.term(id), Term::NamedNode(_) | Term::Literal(_));
+    if !is_local(id)
+        && matches!(
+            graph.dict().term_parts(id),
+            TermParts::Iri { .. } | TermParts::Lit { .. }
+        )
+    {
+        return false;
     }
-    !matches!(
-        graph.dict().term_parts(id),
-        TermParts::Iri { .. } | TermParts::Lit { .. }
-    )
+    term_of(graph, local, id).is_none_or(|term| !exists_domain::is_constant(&term))
 }
 
 /// Test the alternatives in turn, each for the keys without a match so far.

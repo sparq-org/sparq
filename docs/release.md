@@ -9,28 +9,32 @@ The maintainer can [hold a release](#controls) by requesting changes.
 1. About once an hour, [release-train.yml](../.github/workflows/release-train.yml)
    checks out `main`. GitHub can start its schedule hours late, so
    [post-merge.yml](../.github/workflows/post-merge.yml) also starts it after a merge
-   when the last run is 50 minutes old. While a release is on its way nothing else
-   merges, so the train then starts itself again after ten minutes, for up to twelve
+   when the last run is 50 minutes old. While a release is due or on its way, the train
+   starts itself again after ten minutes, for up to twelve
    hours per version PR and per version commit. If main moves during the decision, the job reloads the
    code and tags. After three attempts it reports `WAIT` in the summary.
-   If shipped content changed since the last final tag, the App opens or
-   updates one PR from `release-plz-main`. Changes can accumulate for up to
-   a day between refreshes.
-2. A release is due once 24 hours have passed since the last tag. The train
-   checks the App's commit and build artifact at the exact PR head. It
+2. A release is due once 24 hours have passed since the last tag and shipped content
+   changed. **No version PR is open before that.** When main is green, the App opens one
+   from `release-plz-main`. On a busy main some suite is nearly always running. So after
+   six hours the train also accepts suites that run again after a pass. Later steps
+   accept that too, because every suite must pass on the version commit in any case.
+   The train checks the App's commit and build artifact at the exact PR head. It
    regenerates the release and compares the files with the branch.
-3. Only a due release with no pause or maintainer veto can get the
-   `release:landing` label. The PR must propose the target version.
-   The merge queue stands back for **at most three hours** while the train
-   refreshes the PR or waits for checks. Even on a busy `WAIT` run, the writer
+3. Other PRs keep merging while the version PR is built and checked. Only if one of them
+   makes the version PR stale does the train refresh it once more with the
+   `release:landing` label on. The merge queue then stands back until the PR has landed,
+   for **at most 90 minutes in any 24 hours**. A label that is taken off and put on again
+   does not restart that time. Even on a busy `WAIT` run, the writer
    can recheck these conditions and apply just the label. The time limit
-   never waives a check. While main is red the label is removed, so a fix can land.
-4. The train requires green main, a passing `ci-fast` on the exact PR head,
+   never waives a check. The label comes off while main is red or after `ci-fast` failed on
+   the version PR, so a fix can land. The train reports such a failure in an issue.
+4. The train requires a main without a red suite, a passing `ci-fast` on the exact PR head,
    a conflict-free merge and a passing
    [release interval guard](#8d-publish-rate-protections-issues-1135-2552--what-stops-a-runaway-release).
    It rechecks the maintainer's veto, main and the control file just before
-   squash-merging that head. An untagged version on main then signals the
-   queue to stand back while suites run on the version commit.
+   squash-merging that head. The queue then stands back until every suite has started on the
+   version commit, because GitHub starts a suite only on the newest commit of a branch. That
+   takes a few minutes. Merges go on while the suites run.
 5. [post-merge.yml](../.github/workflows/post-merge.yml) starts the full suites.
    [release-plz.yml](../.github/workflows/release-plz.yml) targets the commit
    that last changed the workspace version line. If its first attempt has to wait,
@@ -58,9 +62,9 @@ byte for byte. This preserves unrelated edits, including prose in a file updated
 the release. A conflict or mismatch makes the PR stale. When the release is due and
 there is no hold, the train refreshes a stale PR immediately.
 
-The first PR for a version opens even if main moved while it was built. Only an open PR
-can carry the label that makes the queue stand back, so a busy main cannot keep a due
-release from starting. The stale PR has to be refreshed before it can land.
+The first PR for a version opens even if main moved while it was built, because only an open
+PR can carry the label. If it is stale, its one refresh happens with the label on, so a busy
+main cannot overtake it again.
 
 Writers recheck main before writing. If it moves during verification, the job
 waits for the next run. The [GitHub merge API](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request)
@@ -78,7 +82,7 @@ read the reviews, it stops.
 **To pause scheduled releases**, set `state = "paused"` in
 [`ci/release-train.toml`](../ci/release-train.toml) on main or set the
 repository variable `RELEASE_TRAIN` to `paused`. Either control prevents
-the landing label and merge. Proposal refreshes may continue. The writer
+a new version PR, the landing label and the merge. The writer
 reads the file from live main before landing. Only `state = "on"` enables
 releases. A missing, unreadable or unrecognized file holds them.
 
@@ -93,7 +97,7 @@ A change counts from the next run.
 
 For a preview, run the **release-train** workflow on `main` with the default
 `dry_run=true`. It can build the patch, with no PR, label, issue, dispatch or merge.
-Set `dry_run=false` for a live decision. `now=true` brings a refresh forward and
+Set `dry_run=false` for a live decision. `now=true` opens or refreshes the PR early and
 keeps the minimum interval. An optional `version=X.Y.Z` must exceed the current
 workspace version. Leave it empty for normal version selection. See §8e for the
 App installation and job permissions.
