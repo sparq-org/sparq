@@ -277,6 +277,8 @@ fn random_joins_match_the_ordinary_plan_on_a_raw_store() {
         feature = "parallel",
         not(target_arch = "wasm32")
     ))]
+    // The unified planner replaces the sparse and sibling plans. Count DP plans,
+    // index probes and directly merged scans on compressed stores.
     let mut used = [0; 3];
     for i in 0..queries {
         let q = random_query(&mut rng);
@@ -300,9 +302,9 @@ fn random_joins_match_the_ordinary_plan_on_a_raw_store() {
                     not(target_arch = "wasm32")
                 ))]
                 {
-                    bind_join_run_grouping::SPARSE_USED.take();
+                    bind_join_run_grouping::DP_PLAN.take();
                     bind_join_run_grouping::take_observed();
-                    wcoj_tests::SIBLING_ROWS.take();
+                    wcoj_tests::MERGED_SCANS.take();
                 }
                 let got = crate::query_with_budget(zipped, &q, budget).unwrap();
                 #[cfg(all(
@@ -311,9 +313,9 @@ fn random_joins_match_the_ordinary_plan_on_a_raw_store() {
                     not(target_arch = "wasm32")
                 ))]
                 {
-                    used[0] += usize::from(bind_join_run_grouping::SPARSE_USED.take());
+                    used[0] += usize::from(bind_join_run_grouping::DP_PLAN.take().is_some());
                     used[1] += usize::from(bind_join_run_grouping::take_observed().1 > 0);
-                    used[2] += usize::from(wcoj_tests::SIBLING_ROWS.take().is_some());
+                    used[2] += usize::from(wcoj_tests::MERGED_SCANS.take() > 0);
                 }
                 assert!(bag(got) == expected, "query {i}: {q}");
             }

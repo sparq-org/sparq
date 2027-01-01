@@ -918,6 +918,22 @@ impl CompressedPerm {
         first_count + (last - first - 1) * BLOCK + buf.len()
     }
 
+    /// The row `n` places after the first one that is not below `lo`.
+    pub(crate) fn row_after(&self, lo: [Id; 3], n: usize) -> Option<[Id; 3]> {
+        let first = self
+            .dir
+            .partition_point(|&(k, _)| k <= lo)
+            .saturating_sub(1);
+        let mut rows = Vec::with_capacity(BLOCK);
+        self.decode_block_at(self.dir.get(first)?.1 as usize, &mut rows);
+        let at = n.checked_add(rows.partition_point(|r| *r < lo))?;
+        if at >= BLOCK {
+            rows.clear();
+            self.decode_block_at(self.dir.get(first + at / BLOCK)?.1 as usize, &mut rows);
+        }
+        rows.get(at % BLOCK).copied()
+    }
+
     /// Candidate block offsets in index order, shared by buffered and lazy scans.
     /// Only the last block can hold rows after `hi`, and comes with `true`.
     fn range_blocks(&self, lo: [Id; 3], hi: [Id; 3]) -> impl Iterator<Item = (usize, bool)> + '_ {

@@ -265,7 +265,7 @@ pub(super) fn eval_flat_binary<const MIXED: bool>(
 
 #[cfg(feature = "dp-planner")]
 pub(super) enum BgpOutput<'a> {
-    /// Root SELECT eligible for the indexed executor.
+    /// Root SELECT, which restores its own header.
     PlainSelect(&'a [Variable]),
     /// Ordinary execution, optionally with a projection at the root join.
     General(Option<&'a [Variable]>),
@@ -334,7 +334,7 @@ pub(super) fn eval_flat_binary_inner<const MIXED: bool>(
     #[cfg(feature = "dp-planner")]
     if let Some(cfg) = (!MIXED).then(crate::dp::active).flatten() {
         if let Some(bindings) = eval_bgp_dp(graph, &prepared, pat_filters, cfg, output, sink.as_deref_mut()) {
-            return bindings.map(Some);
+            return Ok(Some(bindings));
         }
     }
 

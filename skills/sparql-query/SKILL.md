@@ -1448,20 +1448,15 @@ SPARQL Update `USING` identity behavior.
 - **DP join-order enumerator (DPccp)** is the `dp-planner` cargo feature (bead `sq-iywur`;
   Moerkotte & Neumann, VLDB 2006; made default-on for `sparq-cli` by bead `sq-7d3dj.30.5`).
   The library leaves the feature off by default. When compiled, DP is active on
-  eligible binary groups with at least three patterns. It minimizes the sum
-  of estimated intermediate cardinalities (`Cout`) by default. For a star with a
-  deadline or cancellation flag, the planner can also price leaf scans
-  and index lookups. This requires a common key and a pattern whose only
-  variable is that key. With a budget, a large pending update set can defer
-  ordered reads to the ordinary plan. At most one arm may lack
-  evidence of uniqueness on the key. Pending changes to a predicate prevent
-  its saved counts from establishing uniqueness. The planner treats distinct subject
-  counts as evidence only if the store has the PSO index. In parallel
-  builds, an interruptible star with a leaf large enough for a parallel
-  scan keeps `Cout` and the generic executor unless the smallest key-only
-  range has at least one other parallel-sized leaf to probe and probing
-  each such leaf costs less than scanning it.
-  The planner compares range estimates before executing any joins.
+  eligible binary groups with at least three patterns. It minimizes the
+  estimated time of all joins: reading ranges, merging, hashing or looking keys
+  up, and writing rows, weighted by their width. The first estimates come from
+  exact range sizes and distinct counts. These cannot see that patterns depend
+  on each other, so the planner then measures the joins of its plan. It draws a
+  few evenly spaced rows from the indexes and counts their matches in the next
+  pattern. If a join is much larger or smaller than estimated, it plans again.
+  These lookups are limited to a small share of the cost of the plan, so cheap
+  queries run without them. The same query on the same store gets the same plan.
   Use these helpers to change the planner for the calling thread.
   ```rust
   // Cargo.toml: sparq-engine = { version = "0.1", features = ["dp-planner"] }
@@ -1472,55 +1467,28 @@ SPARQL Update `USING` identity behavior.
   // Explicit install at a custom budget:
   let rows = sparq_engine::with_dp_planner_budget(1024, || sparq_engine::query(&graph, sparql))?;
   ```
-  A top-level SELECT projection directly over a plain BGP can execute the
-  winning splits with ordered scans and index bind joins. Each split must
-  share exactly one variable, and each pattern must have distinct variable
-  slots. A selective subtree can drive a leaf lookup. Other scans can use
-  the optional `semijoin-bitmap` prefilter. Under a deadline or cancellation
-  flag, the executor accounts for block decoding when choosing between
-  compressed lookups and an ordered scan. In parallel builds, a selective
-  non-star BGP with fixed predicates on raw indexes can also try a chain
-  of bind joins when the estimated savings justify avoiding a parallel scan.
-  A pair of leaves that `Cout` can merge directly contributes no scan savings.
-  The chain adds one leaf at each join. The estimated cost of probing with
-  the actual driver must stay below the cost of scanning that leaf or
-  the smallest parallel scan, whichever is larger. The original `Cout` tree
-  takes over if this limit is reached or the seed and intermediate results
-  exceed their shared row allowance. The executor counts matching pairs
-  before filtering. It can check a new key against the next leaf's ordered
-  range before copying a row, then join all matches to preserve duplicates.
-  It can reuse columns once neither the projection nor any pending leaf
-  needs them. A deadline or cancellation still stops the query.
-  When the largest range is a leaf at the projected root and all other
-  leaves are small, the executor can skip it for an empty sibling.
-  If the sibling produces fewer rows than every input and probes save a
-  parallel scan, the executor can probe that leaf within the same row
-  allowance. If the probe exceeds the allowance, the executor scans the
-  leaf and joins it with the completed sibling.
-  For a wide interruptible SELECT on native parallel builds, a subject
-  star can start from a small, exact key-only range on raw indexes.
-  Each other arm must have a fixed predicate and cost less to probe
-  than to scan. The executor requires a large scan beside a pair of
-  ordered payload scans in the original tree. It bounds the total seed,
-  intermediate and final rows by the scan savings and a fixed cap.
-  Exceeding either bound discards the trial and runs the original tree.
-  An interruptible join tries to merge compatible ordered ranges directly,
-  skipping gaps in the keys. On compressed indexes it does so only when
-  both leaves need scans.
-  Other connected inputs use a merge or hash join.
+  The executor follows the tree, and uses the first of these joins that fits:
 
-  A deadline, cancellation flag or row or byte limit allows indexed joins.
-  With a row or byte cap, the executor checks known projection counts before
-  copying rows and limits speculative reservations for chain probes. Merge and
-  hash joins in the indexed plan and direct merges of scan pairs check growing
-  results at their output width. The executor also checks each completed
-  intermediate at its own width. An indexed bind sizes the matches for each
-  key against the remaining allowance before copying them. For two
-  materialized inputs sorted on the same key, the indexed plan checks the
-  matching runs first. A large candidate product switches the join to hash
-  probing, which checks the limit for each probe row. Extra shared columns
-  still have to match. Direct join indexes and sparse maps count toward the
-  byte limit. Input charges cover the small membership bitmaps.
+  - Two ranges merge in place if the index holds both in the order of their
+    only shared variable. A compressed store, or one with pending updates in
+    the larger range, first has to copy the ranges, so a few keys are looked up.
+  - An input with few keys looks them up in the other side, if that is a single
+    pattern that shares one variable with it. A lookup counts as reading
+    several rows of a plain range, or a quarter of a compressed block.
+  - Otherwise both sides are read and joined with a merge or hash join.
+
+  A join starts with the side that has the smallest range. If it yields no row,
+  the other side is skipped. A SELECT projection directly over a plain BGP also
+  drops columns that nothing needs any more, so that rows stay narrow. All
+  this is the same for every query form, with or without a limit.
+
+  A deadline, cancellation flag or row or byte limit allows the same joins.
+  With a row or byte cap, the executor sizes the matches for each looked up key
+  against the remaining allowance before copying them, unless a pushed-down
+  filter can still drop them. Merge and hash joins check growing results at
+  their output width. If both inputs repeat one key so often that a merge would
+  build a large product between two checks, a hash join replaces the merge. The
+  executor also checks each completed intermediate at its own width.
 
   A grouped scan can maintain counts and inline integer sums per group.
   When a fold lays out members it charges one ID per scanned row along

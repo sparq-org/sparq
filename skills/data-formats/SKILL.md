@@ -319,6 +319,9 @@ also bind a leading prefix of the requested order.
 or deletion in the order chosen by `scan`. A false result means a raw scan borrows.
 The first `estimate` or `has_pending` after an update can sort pending changes
 in the chosen order.
+`row_at(&pattern, n)` returns row `n` of `scan` as subject, predicate and object without
+reading the rows before it. After an update it can return a deleted row, so use it to
+draw samples and not for answers.
 
 Check `graph.store().has_exact_pred_stats()` before relying on the counts from
 `pred_stat(predicate_id)` to establish uniqueness. A fresh base with both predicate
