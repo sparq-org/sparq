@@ -274,6 +274,8 @@ Only container images were published. Use 0.2.1.
   keys, signatures and proofs keep their byte formats.
   `sparq_lws_authn::jose::sign_es256` takes a `p256::ecdsa::SigningKey` and
   produces the same deterministic signature as `EcKey::sign`.
+- **sparq-core** takes much less memory for a named graph that a store has on disk and that
+  nobody has read yet. A Solid server has such a graph for every resource after a start.
 - **sparq-reason** now shares one id-level rules kernel across the opt-in
   `compiled-rules`, `datalog` and `rif-core` features. RIF-Core evaluates ordinary
   rules directly and reuses N3's fast path for transitive rules. Newly derived
