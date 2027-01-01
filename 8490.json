@@ -1,0 +1,14 @@
+{
+ "pr": 8490,
+ "sha": "03e123936b015806c294a10f365ed0bd4d722926",
+ "title": "ci(post-merge): rerun a fixed suite soon while a release is due",
+ "message": "A fixed suite of the release gate could wait a day for its next run and hold the\ndaily release. While a release is due it now waits for at most an hour.\n\nClaude-Session: https://claude.ai/code/session_01KLrUev7ok1QbZPZcCGpotc\n",
+ "thread": "",
+ "joined": "2027-01-01T21:13:55.861984+00:00",
+ "hold_from": "2027-01-01T21:13:55.861984+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
