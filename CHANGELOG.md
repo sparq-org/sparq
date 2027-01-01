@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **HTTP and HTTPS `LOAD`** in updates is available with the opt-in `load-http` feature of
+  `sparq-engine` and `sparq-server`. The server (`--load-allow`) and Rust's strict policy
+  (`LoadHttp::new(true, hosts)`) allow only listed hosts. In Rust, `LoadHttp::new(false, hosts)`
+  also allows other hosts with public addresses. Both modes use the address checks of
+  `SERVICE` and limit download size and time (#8083).
+
+- **sparq-server, sparq-cli:** the feature `terse-vectors` resolves `V("phrase")` in a terse
+  query to the entity with that label. If no label matches, it takes the entity nearest to a
+  vector that the client sends, from the store in `--terse-vectors` (#3231).
+
 - **sparq-engine, sparq-cli, sparq-server, sparq-py:** dates, times and durations as the SPARQL
   community group proposes them in SEP-0002. `+`, `-`, `*` and `/` work with them, by the rules
   of XPath: `?end - ?start` is an `xsd:dayTimeDuration`. `YEAR`, `MONTH`, `DAY`, `TIMEZONE` and
@@ -16,10 +26,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   New are `ADJUST`, which changes the time zone, and casts to `xsd:time`, `xsd:duration`,
   `xsd:dayTimeDuration` and `xsd:yearMonthDuration`. In the library this is the opt-in feature
   `sep-0002`. Before, all of this was an error.
-
-- **sparq-server, sparq-cli:** the feature `terse-vectors` resolves `V("phrase")` in a terse
-  query to the entity with that label. If no label matches, it takes the entity nearest to a
-  vector that the client sends, from the store in `--terse-vectors` (#3231).
 
 - **sparq-cli:** `ask` (opt-in feature `ask`) answers a question in plain language over a data
   file or an index directory. A model behind the endpoint in `SPARQ_NLQ_ENDPOINT_URL` writes

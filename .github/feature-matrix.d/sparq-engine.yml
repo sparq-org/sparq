@@ -67,9 +67,11 @@
 # tests/federation_features/* (loopback ureq path) + the exec `service_exec_tests` canned-transport
 # module — which did NOT move. So `cargo test -p sparq-engine --features service` still runs real
 # federated tests; the moved in-src parser/egress/transport unit tests run in the new-crate leg.
+# `load-http` (LOAD over HTTP) is in this leg because it shares the HTTP client, and one of its
+# tests (tests/load_http.rs) checks that neither feature gives permission for the other.
 - name: "sparq-engine (service)"
   crate: "sparq-engine"
-  features: "service"
+  features: "service,load-http"
   test: true
 
 # sq-lsp7k.2.2: LOCAL rows-returning SERVICE handlers. The whole

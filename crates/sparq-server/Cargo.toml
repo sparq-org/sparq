@@ -205,6 +205,9 @@ time-travel = ["server"]
 # no federation code compiles and a SERVICE clause errors at execution. See the README
 # and skills/http-server/SKILL.md.
 service = ["server", "sparq-engine/service"]
+# `load-http` (default OFF) lets `LOAD <http://…>` in an update read documents, from the hosts in
+# --load-allow / SPARQ_LOAD_ALLOW and no others. The list is empty by default.
+load-http = ["server", "sparq-engine/load-http"]
 # `geo` (default OFF) installs sparq-geo's geof: extension-function registry
 # (GeoSPARQL distance / sf* relations / envelope / boundary / convexHull) on the
 # query, update and subscription paths — see docs/extension-functions.md. Off, the
