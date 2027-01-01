@@ -69,6 +69,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **sparq-terse:** a `V("phrase")` that is the label of two entities, or a part of two labels,
   is an error that names both. It used to take one of them.
 
+- **sparq-server:** an event stream (`GET /subscriptions/sse`) reports an update that commits
+  while the stream opens. It stayed unknown to the client until the next update.
+- **sparq-server:** the server does not start with a `--service-allow` or `--cors-allow-origin` entry
+  whose port is not a number, such as `[::1]:80x`. It ignored such a port, or the whole entry.
+
 - **sparq-wasm, @sparq-org/sparq:** when a document uses a prefix that it does not declare,
   the error of `Store.parseShaclCompact` gives the line and column of that name, not of
   what follows it.
