@@ -29,6 +29,7 @@ export interface EditorState {
 
 /** Absolute position of the start of the line that contains `pos`. */
 function lineStartOf(text: string, pos: number): number {
+  if (pos === 0) return 0;
   const i = text.lastIndexOf("\n", pos - 1);
   return i === -1 ? 0 : i + 1;
 }
@@ -81,17 +82,18 @@ export function applyCommentToggle(
   const newBlock = newLines.join("\n");
   const newText = text.slice(0, bStart) + newBlock + text.slice(bEnd);
 
-  // Adjust an absolute position `pos` in [bStart, bEnd] after the transform.
-  //
-  // For a position on line index `li` (0-indexed from bStart), all of lines 0..li have
-  // had ±P characters prepended, so the total shift is ±P * (li + 1).  When removing and
-  // the shift would go past bStart we clamp to bStart.
+  // Only lines that actually lost a prefix shift the selection back.
   function adjustPos(pos: number): number {
-    if (pos < bStart) return pos;
     if (pos >= bEnd) return pos + (newBlock.length - block.length);
-    const countLines = text.slice(bStart, pos).split("\n").length; // li + 1
-    const delta = allCommented ? -P : P;
-    return Math.max(bStart, pos + delta * countLines);
+    let start = bStart;
+    let shift = 0;
+    for (let i = 0; i < lines.length; i++) {
+      const delta = newLines[i].length - lines[i].length;
+      if (pos <= start + lines[i].length) return shift + Math.max(start, pos + delta);
+      shift += delta;
+      start += lines[i].length + 1;
+    }
+    return pos + shift;
   }
 
   if (selStart === selEnd) {

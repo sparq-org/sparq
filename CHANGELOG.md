@@ -13,16 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   query to the entity with that label. If no label matches, it takes the entity nearest to a
   vector that the client sends, from the store in `--terse-vectors` (#3231).
 
-### Changed
-
-- **sparq-hdt:** loading an HDT file is faster, because each term goes into the graph's
-  dictionary once instead of twice. The ids stay the same. `StageTimings`, which only
-  benchmarks use, no longer has `dict_merge`. (#3517)
-
-- **sparq-hdt:** `save` (feature `write`) is many times faster. It no longer searches the
-  finished dictionary for every triple, nor builds an index that the file does not contain.
-  The same graph now always gives the same bytes; two properties used to change places at
-  random. The feature adds no dependency any more.
+- **sparq-lws-crypt:** `StreamSealer` and `StreamOpener` seal and open bytes of any length in
+  constant memory, for objects that are too large for one envelope (format `s1`).
 
 ### Fixed
 
@@ -51,13 +43,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **sparq-prov:** with a clock, `prov_from_proof` puts `prov:generatedAtTime` on each fact that a
   rule generated. Before, it stood on the rule's activity, which made that activity a
   `prov:Entity` as well, and PROV allows nothing to be both.
+- **Datalog rules** (`sparq-reason`, feature `datalog`): a string or an IRI in a rule now
+  decodes its escapes as Turtle does, so `"a\nb"` or `"say \"hi\""` matches the data. A lone
+  `-` or `+`, a relative IRI, and an `AGGREGATE` output that is also an `ON` variable are now
+  errors. Before, such a rule loaded and matched nothing, or joined on the computed value.
+
 - **sparq-terse:** a `V("phrase")` that is the label of two entities, or a part of two labels,
   is an error that names both. It used to take one of them.
+
+- **sparq-wasm, @sparq-org/sparq:** when a document uses a prefix that it does not declare,
+  the error of `Store.parseShaclCompact` gives the line and column of that name, not of
+  what follows it.
 
 - **sparq-fedplan:** two `StreamJoin`s that run at the same time no longer use the same
   temporary files, so none reads or deletes rows of the other. Values with line breaks or
   control characters come back from such a file as they were, and never make two different
   join keys equal.
+
+### Changed
+
+- **sparq-hdt:** loading an HDT file is faster, because each term goes into the graph's
+  dictionary once instead of twice. The ids stay the same. `StageTimings`, which only
+  benchmarks use, no longer has `dict_merge`. (#3517)
+
+- **sparq-hdt:** `save` (feature `write`) is many times faster. It no longer searches the
+  finished dictionary for every triple, nor builds an index that the file does not contain.
+  The same graph now always gives the same bytes; two properties used to change places at
+  random. The feature adds no dependency any more.
 
 ## [0.2.1] - 2026-12-31
 
@@ -99,6 +111,13 @@ is not on npm or PyPI. 0.2.1 is the first complete release with the changes list
   reports the graphs that queries read, across worker threads and under a `DatasetView`.
   `sparq-server --access-audit-graphs` (feature `access-audit`) writes them to the
   access-audit sink for each query on `/sparql` (#3376).
+
+### Fixed
+
+- Live query results of `sparq-server` keep the base direction of a value (`its:dir`), and a
+  change of the direction alone is reported. A live query that fails gives the status and the
+  message of `/sparql`, also for a memory limit and for a refused `SERVICE`. Live queries no
+  longer miss updates after a restore while other clients were writing. (#2874)
 
 ### Merged changes
 
@@ -343,6 +362,8 @@ Only container images were published. Use 0.2.1.
   anything is written, when the default graph is in memory over directory-backed named
   graphs, or when the request drops a graph name the dataset stores more than once.
 
+- **sparq-core:** N-Quads and TriG with many small named graphs load much faster on
+  several threads. Each graph was merged through tables of its own for every thread.
 - **sparq-core / sparq-engine:** while a committed journal frame is not fully applied,
   `Graph::check_writable`, `commit_txn_ops` and the update entry points return an error
   until the store is reopened, which recovers the frame. A caller that commits a frame
@@ -447,6 +468,10 @@ Only container images were published. Use 0.2.1.
   variable, binding or literal with an unreadable attribute, which used to be ignored. A
   self-closing `<result/>` counts as a solution.
 
+- **sparq-lws-core (LWS):** a `Link` header with an `anchor` for another resource gives the resource
+  being written no type and no link, and doesn't make it a container. Types stated in Turtle are read
+  however the client writes `text/turtle`, except types in the LWS namespace, which only the server
+  gives. An `&` in a `Slug` no longer cuts the name off.
 - **sparq-lws-core:** on the Solid surface, `DELETE` removes the access rules of a document or
   container together with it, so they no longer apply to a resource created later at the same
   name. With trash enabled they are kept, inactive, and come back with a restore. Rules left by
@@ -502,6 +527,9 @@ Only container images were published. Use 0.2.1.
   date and time. 30 February was read as 2 March, and `24:30:00` as half past midnight.
   A SAML assertion with a character reference that XML doesn't allow, such as `&#+65;` or `&#0;`,
   is refused.
+
+- **sparq-lws-core:** with the embedded index, the server looks up the record and the access rules of
+  a resource directly instead of through SPARQL queries. Reads, writes and pod queries take less time.
 
 - **sparq-solid:** a very long list of triple patterns in a pod query is answered instead of
   overflowing the stack.
