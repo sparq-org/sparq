@@ -110,6 +110,10 @@ case "$1" in
   --health-probe) exec curl -sf --max-time 1 "http://$3/" ;;
   -version) echo test-java; exit 0 ;;
 esac
+case "$*" in
+  *--version) echo ELK test; exit 0 ;;
+  *--classify\ --output*) cp "$BOX/elk-taxonomy" "${!#}"; exit 0 ;;
+esac
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --addr|--bind) port="${2##*:}" ;;
@@ -125,6 +129,79 @@ if [[ $FAULT == java-dead && ${0##*/} == java ]]; then exit 3; fi
 if [[ $FAULT == stubborn ]]; then trap '' TERM; fi
 exec python3 "$STANDIN" --serve "$port"
 '''
+
+
+# A small ontology in OBO, ELK's taxonomy of it (direct super-classes) and sparq's pairs (all).
+EL_OBO = """format-version: 1.2
+
+[Term]
+id: GO:1
+is_a: GO:2 {source="x"} ! two
+relationship: part_of GO:3
+relationship: has_part GO:3 {cardinality="1"}
+disjoint_from: GO:4
+
+[Term]
+id: GO:2
+is_a: GO:3
+
+[Term]
+id: GO:4
+intersection_of: GO:2
+intersection_of: part_of GO:3
+
+[Term]
+id: GO:5
+intersection_of: GO:2
+intersection_of: part_of GO:3 {all_only="true"}
+
+[Term]
+id: GO:6
+is_a: GO:5
+is_obsolete: true
+
+[Typedef]
+id: part_of
+xref: BFO:0000050
+is_transitive: true
+domain: GO:3
+is_a: overlaps
+
+[Typedef]
+id: overlaps
+range: GO:3
+is_symmetric: true
+holds_over_chain: part_of overlaps
+
+[Typedef]
+id: tag
+is_metadata_tag: true
+"""
+EL_OBO_AXIOMS = """
+DisjointClasses(GO_1 GO_4)
+EquivalentClasses(GO_4 ObjectIntersectionOf(ObjectSomeValuesFrom(BFO_0000050 GO_3) GO_2))
+ObjectPropertyDomain(BFO_0000050 GO_3)
+ObjectPropertyRange(go#overlaps GO_3)
+SubClassOf(GO_1 GO_2)
+SubClassOf(GO_1 ObjectSomeValuesFrom(BFO_0000050 GO_3))
+SubClassOf(GO_2 GO_3)
+SubObjectPropertyOf(BFO_0000050 go#overlaps)
+SubObjectPropertyOf(ObjectPropertyChain(BFO_0000050 go#overlaps) go#overlaps)
+TransitiveObjectProperty(BFO_0000050)
+""".split("\n")[1:-1]
+EL_TAXONOMY = """Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+Declaration(Class(<urn:a>))
+SubClassOf(<urn:a> <urn:b>)
+SubClassOf(<urn:b> <urn:c>)
+SubClassOf(<urn:c> owl:Thing)
+EquivalentClasses(owl:Nothing <urn:none>)
+"""
+EL_PAIRS = """urn:a\turn:b
+urn:a\turn:c
+urn:b\turn:c
+urn:none\thttp://www.w3.org/2002/07/owl#Nothing
+urn:none\turn:a
+"""
 
 
 def put(path, text="", executable=False):
@@ -189,11 +266,14 @@ if sys.argv[0].endswith("http_sparql_adapter.py") or (len(sys.argv) > 1 and sys.
     stub(examples / "bench_oracle", "printf 'snikmeta_triples\t1\ttriples\n'")
     stub(examples / "bench_shacl", "printf 'shape\t0\t1\ttrue\t1\t2\n'")
     stub(examples / "bench_text", "printf 'and_terms\t7\t1\n'")
-    stub(examples / "reason_el_real_bench", "echo 'subsumptions=3 classify_s=0.5'")
+    stub(examples / "reason_el_real_bench",
+         "cp \"$BOX/el-pairs\" \"$3\"; echo 'subsumptions=3 classify_s=0.5'")
+    put(box / "gather/go-pinned/src/ontology/go-edit.obo", EL_OBO)
+    put(box / "elk-taxonomy", EL_TAXONOMY)
+    put(box / "el-pairs", EL_PAIRS)
     stub(examples / "ore_bench", "echo 'profile=ALCH verdict=consistent'")
     stub(examples / "ql_npd_requiem_bench", "printf 'npd\tq1\tok\t3\t2\t1\t1\t1\t1\t7\t1\t1\n'")
     put(box / "ore/a.owl", "tiny ontology")
-    put(box / "gather/go.owl", "tiny ontology")
     put(box / "gather/npd-benchmark/npd.owl", "tiny ontology")
     put(box / "gather/npd-benchmark/q1.rq", "ASK {}")
     stub(box / "scripts/bench/fts-corpus-gen/target/release/fts-corpus-gen",
@@ -212,7 +292,7 @@ else printf 'sample\t7\t1\n'; fi''')
     put(box / "bench/geo/queries-geographica/sample.jena.rq", "SELECT * WHERE {}")
     put(box / "bench/geo/queries-geographica/expected-geographica.tsv", "sample\t7\n")
     for name in ("scripts/bench-adapters/http_sparql_adapter.py", "scripts/bench/jena-text-fts-driver.py",
-                 "bench/pss-update-set/compare.py"):
+                 "scripts/bench/el_ontology.py", "bench/pss-update-set/compare.py"):
         (box / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / name, box / name)
 
@@ -252,7 +332,7 @@ def run_case(box, name, *, queries=None, fault="", send=None, args=(), iters="2"
         env = dict(PATH=str(box / "bin"), BOX=box, TMPDIR=box / "tmp", PYTHONPATH=box, LC_ALL="C",
                    STANDIN=Path(__file__).resolve(), CURL=shutil.which("curl"), FAULT=fault,
                    OUT_DIR="out", GATHER=box / "gather", ONLY="sparq", TIMEOUT_S="5",
-                   ORE_CORPUS_DIR="ore", REASON_EL_ONTOLOGIES="go", REASON_QL_SUITES="npd",
+                   ORE_CORPUS_DIR="ore", REASON_EL_ONTOLOGIES="go", GO_COMMIT="pinned", REASON_QL_SUITES="npd",
                    JENA_HOME=box / "jena", FUSEKI_DIR=box / "jena", FUSEKI_FETCH="0",
                    FUSEKI_GEO_JAR=box / "jena/fuseki-server.jar", GEO_FETCH_JENA="0",
                    FUSEKI_STOP_S="1", GEO_SMOKE="1", GEO_GEOGRAPHICA="1", GG_WORKLOADS="sample",
@@ -323,6 +403,44 @@ exit 23
         self.assertEqual(result.returncode, 23, result.stderr)
         self.assertEqual(result.stdout, b"$(exit 99)\n<one argument><>\n")
         self.assertIn(b"[example] started", result.stderr)
+
+
+class ElOntology(unittest.TestCase):
+    def run_tool(self, *args):
+        return subprocess.run([sys.executable, ROOT / "scripts/bench/el_ontology.py", *args],
+                              capture_output=True, text=True)
+
+    def test_both_forms_hold_the_same_axioms(self):
+        with tempfile.TemporaryDirectory() as directory:
+            box = Path(directory)
+            put(box / "x.obo", EL_OBO)
+            result = self.run_tool("convert", box / "x", box / "x.obo")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            short = (box / "x.ofn").read_text().replace("<http://purl.obolibrary.org/obo/", "").replace(">", "")
+            axioms = [line for line in short.splitlines()
+                      if not line.startswith(("Prefix", "Ontology", "Declaration", ")"))]
+            self.assertEqual(sorted(axioms), EL_OBO_AXIOMS)
+            triples = (box / "x.nt").read_text()
+            for predicate, count in (("rdf-schema#subClassOf", 3), ("owl#equivalentClass", 1),
+                                     ("owl#disjointWith", 1), ("owl#intersectionOf", 1),
+                                     ("owl#someValuesFrom", 2), ("rdf-schema#subPropertyOf", 1),
+                                     ("owl#propertyChainAxiom", 1), ("rdf-schema#domain", 1),
+                                     ("rdf-schema#range", 1), ("owl#TransitiveProperty", 1),
+                                     ("22-rdf-syntax-ns#first", 4)):
+                self.assertEqual(triples.count(predicate + ">"), count, predicate)
+        self.assertEqual(json.loads(result.stdout)["left_out"], {
+            "qualified relationship": 1, "qualified intersection_of": 1, "is_symmetric": 1})
+
+    def test_every_difference_is_found(self):
+        nothing = "urn:none\thttp://www.w3.org/2002/07/owl#Nothing\n"
+        for pairs, agree in ((EL_PAIRS, True), (EL_PAIRS.replace("urn:a\turn:c\n", ""), False),
+                             (EL_PAIRS + "urn:c\turn:a\n", False), (EL_PAIRS.replace(nothing, ""), False)):
+            with self.subTest(pairs=pairs), tempfile.TemporaryDirectory() as directory:
+                put(Path(directory) / "taxonomy", EL_TAXONOMY)
+                put(Path(directory) / "pairs", pairs)
+                result = self.run_tool("compare", f"{directory}/taxonomy", f"{directory}/pairs")
+                self.assertEqual(json.loads(result.stdout)["agree"], agree)
+                self.assertEqual(result.returncode, 0 if agree else 1)
 
 
 class Runners(unittest.TestCase):
@@ -520,6 +638,10 @@ class Runners(unittest.TestCase):
         self.assertEqual(dl["verdict_before_timing"]["sparq_verdict"], "consistent")
         el = self.envelope("reason-el")
         self.assertEqual(el["oracle_before_timing"]["sparq_subsumptions"], "3")
+        self.assertEqual(el["oracle_before_timing"]["pairs_agree"], "n/a")
+        both = self.envelope("reason-el", ONLY="sparq elk", ELK_JAR="data.nt")
+        self.assertEqual(both["oracle_before_timing"]["pairs_agree"], "true")
+        self.assertEqual(both["oracle_before_timing"]["elk_subsumptions"], "3")
         self.assertEqual(self.envelope("reason-ql")["ucq_sizes"], {"q1": 2})
 
 

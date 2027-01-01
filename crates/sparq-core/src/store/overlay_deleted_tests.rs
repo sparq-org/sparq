@@ -611,7 +611,7 @@ fn concurrent_partial_reads_share_the_pass_count() {
 
 #[test]
 fn bulk_undelete_releases_sparse_buckets() {
-    let base: Vec<_> = (0..8192).map(|s| [s, 1, s]).collect();
+    let base: Vec<_> = (0..if cfg!(miri) { 1024 } else { 8192 }).map(|s| [s, 1, s]).collect();
     let mut store = TripleStore::from_triples(base.clone());
     store.apply_delta(&[[9000, 1, 1]], &base);
     let capacity = |store: &TripleStore| store.overlay.as_ref().unwrap().deleted.capacity();
@@ -815,7 +815,9 @@ fn random_pending_ranges_match_fresh_indexes() {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
         seed >> 8
     };
-    let mut base: Vec<_> = (0..700)
+    // Under Miri the base still fills more than one block.
+    let (scale, samples) = if cfg!(miri) { (4, 1) } else { (1, 2) };
+    let mut base: Vec<_> = (0..700 / scale)
         .map(|_| [2 * (rand() % 300 + 1), rand() % 7, rand() % 37])
         .collect();
     base.sort_unstable();
@@ -824,9 +826,9 @@ fn random_pending_ranges_match_fresh_indexes() {
         (1usize, 0, false),
         (0, 1, false),
         (7, 13, true),
-        (91, 48, false),
-        (421, 373, true),
-        (451, 379, false),
+        (91 / scale, 48 / scale, false),
+        (421 / scale, 373 / scale, true),
+        (451 / scale, 379 / scale, false),
     ] {
         let mut del = base.clone();
         if clustered {
@@ -870,15 +872,17 @@ fn random_pending_ranges_match_fresh_indexes() {
             for &t in base.iter().chain(&add) {
                 assert_eq!(store.contains(t), fresh.contains(t));
             }
-            for &perm in BUILT {
-                for t in base
+            for &perm in BUILT.iter().step_by(scale) {
+                for (i, t) in base
                     .iter()
-                    .step_by(80)
-                    .chain(del.iter().take(2))
-                    .chain(add.iter().take(2))
+                    .step_by(80 * scale)
+                    .chain(del.iter().take(samples))
+                    .chain(add.iter().take(samples))
                     .chain(&[[0; 3], [999; 3]])
+                    .enumerate()
                 {
-                    for lead in 0..=3 {
+                    // Every triple gives the same pattern without a leading column.
+                    for lead in usize::from(i > 0)..=3 {
                         let mut pat = [None; 3];
                         for &i in &perm.order()[..lead] {
                             pat[i] = Some(t[i]);

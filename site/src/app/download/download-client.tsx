@@ -81,7 +81,7 @@ const GUI_PRERELEASE_PATTERNS: Record<OsKey, RegExp> = {
   "macos-arm":   /^sparq-gui_.*_aarch64\.dmg$/,
   "macos-intel": /^sparq-gui_.*_x86_64\.dmg$/,
   windows:       /^sparq-gui_.*_x64\.msi$/,
-  linux:         /^sparq-gui_.*_amd64\.(AppImage|deb)$/,
+  linux:         /^sparq-gui_.*_amd64\.AppImage$/,
 };
 
 // Linux secondary (.deb) has its own specific pattern to distinguish from AppImage.
@@ -187,15 +187,13 @@ const GUI_PLATFORMS: GuiPlatform[] = [
     icon: <Cpu className="size-5" aria-hidden />,
     bypass: (
       <>
-        The <code className="font-mono text-xs">.AppImage</code> is a portable,
-        self-contained binary — no install needed. Mark it executable, then run
-        it:
+        Save the portable <code className="font-mono text-xs">.AppImage</code> as{" "}
+        <code className="font-mono text-xs">sparq-gui.AppImage</code> and run these commands.
         <pre className="mt-2 overflow-x-auto rounded-md bg-muted px-3 py-2 text-xs">
           <code>chmod +x sparq-gui.AppImage{"\n"}./sparq-gui.AppImage</code>
         </pre>
-        A <code className="font-mono text-xs">.deb</code> is published for
-        Debian/Ubuntu (button above). arm64 Linux builds are attached to each
-        release on the Releases page.
+        Check the Releases page for available Debian/Ubuntu{" "}
+        <code className="font-mono text-xs">.deb</code> and arm64 Linux builds.
       </>
     ),
   },
@@ -734,9 +732,9 @@ function CliServerCard({
     <>
       Portable archive for <strong>{cliLabel}</strong> (
       <code className="font-mono text-xs">.{cliExt}</code>). Extract and run{" "}
-      <code className="font-mono text-xs">sparq</code> (CLI) or{" "}
+      <code className="font-mono text-xs">sparq-cli</code> (CLI) or{" "}
       <code className="font-mono text-xs">sparq-server</code> (HTTP server) —
-      no installer, no signing dialog.
+      no installer required.
     </>
   );
 
@@ -774,10 +772,10 @@ function CliServerCard({
       <CardContent className="space-y-3 text-sm text-muted-foreground">
         <p className="measure">
           The archive carries both the{" "}
-          <code className="font-mono text-xs">sparq</code> CLI and the{" "}
+          <code className="font-mono text-xs">sparq-cli</code> CLI and the{" "}
           <code className="font-mono text-xs">sparq-server</code> HTTP server
-          binary. Extract and run either — no installer, no signing dialog.
-          Every platform&rsquo;s build is on the{" "}
+          binary. Extract and run either — no installer required.
+          Find the available builds on the{" "}
           <a
             className="text-primary underline underline-offset-4"
             href={RELEASES_URL}
@@ -822,7 +820,7 @@ export function DownloadClient({ children }: { children?: React.ReactNode }) {
         <p className="measure text-muted-foreground">
           The sparq desktop GUI bundles the engine and the workbench into a
           native app for macOS, Windows, and Linux. Prefer not to install
-          anything? The full SPARQL workbench runs entirely in your browser at{" "}
+          anything? The SPARQL workbench runs in your browser at{" "}
           {/* [OPUS-4.8] sq-ymr2e.4 — inline prose links carry a PERSISTENT underline (WCAG 2.1
               §1.4.1 Use of Color / axe `link-in-text-block`). */}
           {/* [OPUS-4.8] sq-4hiqe — /app is the single workbench; hard anchor not next/link. */}
@@ -832,7 +830,7 @@ export function DownloadClient({ children }: { children?: React.ReactNode }) {
           >
             /app
           </a>{" "}
-          — no download required.
+          — no desktop install required.
         </p>
       </header>
 
@@ -873,9 +871,8 @@ export function DownloadClient({ children }: { children?: React.ReactNode }) {
                 <strong>not code-signed or notarized</strong>, so macOS
                 Gatekeeper and Windows SmartScreen will warn the first time you
                 open them. That&rsquo;s expected — see the per-OS instructions
-                on each card to allow the app. Officially signed and notarized
-                builds (Apple Developer ID + Windows Authenticode) are coming;
-                until then, only install builds you fetched yourself from the{" "}
+                on each card to allow the app. Only install builds you
+                fetched yourself from the{" "}
                 <a
                   className="text-primary underline underline-offset-4"
                   href={RELEASES_URL}
@@ -887,7 +884,7 @@ export function DownloadClient({ children }: { children?: React.ReactNode }) {
                 . Each release attaches a{" "}
                 <code className="font-mono text-xs">SHA256SUMS</code> manifest
                 and SLSA build-provenance attestations you can verify with{" "}
-                <code className="font-mono text-xs">gh attestation verify</code>
+                <code className="font-mono text-xs">gh attestation verify FILE --repo sparq-org/sparq</code>
                 .
               </>
             )}
@@ -922,6 +919,7 @@ export function DownloadClient({ children }: { children?: React.ReactNode }) {
                 <p className="text-sm text-muted-foreground">
                   Recommended installer for your platform — {primary.label},{" "}
                   <code className="font-mono text-xs">{primary.ext}</code>.
+                  Check the CPU type. The browser only suggests an operating system.
                 </p>
               </div>
               <div className="w-full space-y-2 md:w-80">
@@ -968,13 +966,11 @@ export function DownloadClient({ children }: { children?: React.ReactNode }) {
         <h2 className="text-xl font-semibold">Command-line &amp; server</h2>
         <p className="measure text-sm text-muted-foreground">
           The same releases carry the standalone{" "}
-          <code className="font-mono text-xs">sparq</code> CLI and the{" "}
+          <code className="font-mono text-xs">sparq-cli</code> CLI and the{" "}
           <code className="font-mono text-xs">sparq-server</code> HTTP server
           in <strong>one combined archive</strong>, built across a broad OS &times;
-          CPU matrix (macOS/Windows/Linux, x86-64 + arm64). Plain executables —
-          no signing dialog. The button below fetches the build for{" "}
-          <strong>{cli.label}</strong>; every other platform&rsquo;s archive is
-          on the{" "}
+          CPU matrix (macOS/Windows/Linux, x86-64 + arm64). The card below is for{" "}
+          <strong>{cli.label}</strong>. Find other builds on the{" "}
           <a
             className="text-primary underline underline-offset-4"
             href={RELEASES_URL}
@@ -1000,9 +996,8 @@ export function DownloadClient({ children }: { children?: React.ReactNode }) {
       <section className="space-y-3">
         <h2 className="text-xl font-semibold">No install needed</h2>
         <p className="measure text-sm text-muted-foreground">
-          The web playground runs the same engine compiled to WebAssembly,
-          entirely in your browser tab — nothing is uploaded, nothing is
-          installed.
+          Local queries run in your browser tab using WebAssembly. In endpoint
+          mode the workbench sends queries to the selected server.
         </p>
         <div className="flex flex-wrap items-center gap-3">
           <Button asChild variant="default" size="sm">
@@ -1013,7 +1008,7 @@ export function DownloadClient({ children }: { children?: React.ReactNode }) {
           </Button>
           <Badge variant="success" className="h-6 gap-1.5">
             <ShieldCheck className="size-3.5" aria-hidden />
-            Runs locally — nothing uploaded
+            Local mode runs in your tab
           </Badge>
         </div>
       </section>

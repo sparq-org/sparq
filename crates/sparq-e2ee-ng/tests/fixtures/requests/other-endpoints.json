@@ -1,0 +1,93 @@
+{
+  "id": "requests/other-endpoints",
+  "requirements": ["BR-1"],
+  "why": "Each request asks another endpoint, somewhere in it. What such an endpoint is asked can contain values from the dataset, and the request itself is confidential. SILENT hides an error and not the question. A request with several operations is refused as a whole, so the dataset stays empty.",
+  "cases": [
+    {
+      "query": "SELECT * WHERE { SERVICE <https://other.example/sparql> { ?s ?p ?o } }",
+      "expect": "refused"
+    },
+    {
+      "query": "SELECT * WHERE { SERVICE SILENT <https://other.example/sparql> { ?s ?p ?o } }",
+      "expect": "refused"
+    },
+    {
+      "query": "SELECT * WHERE { ?s ?p ?o . SERVICE ?o { ?a ?b ?c } }",
+      "expect": "refused"
+    },
+    {
+      "query": "SELECT * WHERE { ?s ?p ?o OPTIONAL { SERVICE <https://other.example/sparql> { ?o ?q ?r } } }",
+      "expect": "refused"
+    },
+    {
+      "query": "SELECT * WHERE { { ?s ?p ?o } UNION { SERVICE <https://other.example/sparql> { ?s ?p ?o } } }",
+      "expect": "refused"
+    },
+    {
+      "query": "SELECT * WHERE { ?s ?p ?o MINUS { SERVICE <https://other.example/sparql> { ?s ?p ?o } } }",
+      "expect": "refused"
+    },
+    {
+      "query": "SELECT * WHERE { GRAPH ?g { SERVICE <https://other.example/sparql> { ?s ?p ?o } } }",
+      "expect": "refused"
+    },
+    {
+      "query": "SELECT * WHERE { { SELECT ?s WHERE { SERVICE <https://other.example/sparql> { ?s ?p ?o } } } }",
+      "expect": "refused"
+    },
+    {
+      "query": "SELECT * WHERE { ?s ?p ?o FILTER EXISTS { SERVICE <https://other.example/sparql> { ?s ?p ?o } } }",
+      "expect": "refused"
+    },
+    {
+      "query": "SELECT * WHERE { ?s ?p ?o BIND(NOT EXISTS { SERVICE <https://other.example/sparql> { ?s ?p ?o } } AS ?x) }",
+      "expect": "refused"
+    },
+    {
+      "query": "SELECT ?s WHERE { ?s ?p ?o } ORDER BY (EXISTS { SERVICE <https://other.example/sparql> { ?s ?p ?o } })",
+      "expect": "refused"
+    },
+    {
+      "query": "SELECT ?s WHERE { ?s ?p ?o } GROUP BY ?s HAVING (EXISTS { SERVICE <https://other.example/sparql> { ?s ?p ?o } })",
+      "expect": "refused"
+    },
+    {
+      "query": "SELECT (EXISTS { SERVICE <https://other.example/sparql> { ?s ?p ?o } } AS ?x) WHERE { ?s ?p ?o }",
+      "expect": "refused"
+    },
+    {
+      "query": "ASK { SERVICE <https://other.example/sparql> { ?s ?p ?o } }",
+      "expect": "refused"
+    },
+    {
+      "query": "CONSTRUCT { ?s ?p ?o } WHERE { SERVICE <https://other.example/sparql> { ?s ?p ?o } }",
+      "expect": "refused"
+    },
+    {
+      "query": "DESCRIBE ?s WHERE { SERVICE <https://other.example/sparql> { ?s ?p ?o } }",
+      "expect": "refused"
+    },
+    {
+      "update": "INSERT { ?s ?p ?o } WHERE { SERVICE <https://other.example/sparql> { ?s ?p ?o } }",
+      "expect": "refused"
+    },
+    {
+      "update": "DELETE { ?s ?p ?o } WHERE { SERVICE <https://other.example/sparql> { ?s ?p ?o } }",
+      "expect": "refused"
+    },
+    {
+      "update": "INSERT { ?s ?p ?o } WHERE { ?s ?p ?o FILTER NOT EXISTS { SERVICE SILENT <https://other.example/sparql> { ?s ?p ?o } } }",
+      "expect": "refused"
+    },
+    {"update": "LOAD <https://other.example/data>", "expect": "refused"},
+    {"update": "LOAD SILENT <https://other.example/data>", "expect": "refused"},
+    {
+      "update": "LOAD <https://other.example/data> INTO GRAPH <https://a.example/g>",
+      "expect": "refused"
+    },
+    {
+      "update": "INSERT DATA { <https://a.example/s> <https://a.example/p> 1 } ; LOAD <https://other.example/data>",
+      "expect": "refused"
+    }
+  ]
+}

@@ -31,10 +31,15 @@ pub mod cs;
 mod cs_gate;
 mod dataset;
 mod exec;
+pub use exec::answer_part::{AnswerPart, PartEnd, Position};
 pub use exec::is_builtin_cast;
 mod query_failure;
 pub use query_failure::{BudgetExceeded, EvaluationCapacity, QueryFailure};
 mod explain;
+#[cfg(feature = "read-trace")]
+mod read_trace;
+#[cfg(feature = "read-trace")]
+pub use read_trace::{with_read_trace, GraphReads, ReadTrace};
 #[cfg(feature = "persistent-stats")]
 pub mod stats;
 // [OPUS-4.8] (sq-u4lgr, #902) Structured EXPLAIN: typed `PlanNode` plan tree + JSON +
@@ -1013,6 +1018,8 @@ pub fn ask_view_with_budget(v: &DatasetView, sparql: &str, budget: &QueryBudget)
 /// clause lists cannot be opened from its store. Boxed so that `None` moves a pointer through the
 /// `Result` rather than a whole `Graph`.
 pub(crate) fn active_dataset(graph: &Graph, q: &Query) -> Result<Option<Box<Graph>>, String> {
+    #[cfg(feature = "read-trace")]
+    read_trace::query(q);
     q.dataset()
         .map(|ds| dataset::build_active(graph, ds).map(Box::new))
         .transpose()
@@ -1667,6 +1674,48 @@ pub fn query_json_stream_prepared_with_budget(
     })
 }
 
+/// Passes one part of a SELECT answer in SPARQL JSON to `sink`: the rows after `after`, until the
+/// answer or the budget ends. `max_rows` limits the rows of the part, but not the evaluation.
+///
+/// Where [`query_json_stream_prepared_with_budget`] fails at a row, byte or time limit, a part that
+/// has rows ends there and says where the next one starts. `close` returns the text that follows
+/// the last row, such as `]}}`.
+///
+/// Each part evaluates the query again. The rows of earlier parts are passed over and compared, so
+/// that the parts together are the complete answer in its order.
+pub fn query_json_part_prepared_with_budget(
+    graph: &Graph,
+    prepared: &PreparedQuery,
+    budget: &QueryBudget,
+    after: Position,
+    max_rows: Option<usize>,
+    mut close: impl FnMut(&AnswerPart) -> String,
+    mut sink: impl FnMut(String) -> std::ops::ControlFlow<()>,
+) -> Result<AnswerPart, String> {
+    let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics)?;
+    let q = prepared.query_for_budget(budget);
+    let Query::Select { pattern, .. } = q else {
+        return Err("only SELECT queries can be answered in parts".into());
+    };
+    let active = active_dataset(graph, q)?;
+    let graph = active.as_deref().unwrap_or(graph);
+    let _view_scope = view_scope(&active);
+    let repeatable = exec::budget::repeatable(budget, q);
+    exec::budget::with_query_budget(budget, semantics, repeatable, || {
+        let _query_base = exec::set_query_base(q.base_iri().map(|b| b.as_str()));
+        let max_rows = max_rows.into_iter().chain(budget.max_rows).min();
+        let mut part = exec::answer_part::Part::new(after, max_rows, pattern);
+        exec::answer_part::eval_select_json_part(
+            graph,
+            pattern,
+            JSON_CHUNK_BYTES,
+            &mut part,
+            &mut close,
+            &mut sink,
+        )
+    })
+}
+
 /// Counts the solutions of a SELECT query *without* materialising the result
 /// terms (the id-level row count equals the solution count). Used to measure
 /// engine compute in isolation from result serialisation.
@@ -1957,10 +2006,9 @@ mod temporal_cache_tests {
         assert!(max.contains("08:00:00-05:00"), "MAX must keep the last of equal members, got {max}");
     }
 
-    /// xsd:time must stay on the lexical (OtherXsd) comparison path — the cache must
-    /// not pull it onto the timeline.
+    /// xsd:time is outside the date cache and compares with other times of day.
     #[test]
-    fn time_stays_lexical() {
+    fn time_compares_without_the_date_cache() {
         let data = r#"@prefix ex: <http://ex/> . @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
             ex:a ex:t "09:00:00"^^xsd:time . ex:b ex:t "13:00:00"^^xsd:time .
         "#;
@@ -1971,7 +2019,7 @@ mod temporal_cache_tests {
                SELECT ?s WHERE { ?s ex:t ?v . FILTER(?v < "12:00:00"^^xsd:time) }"#,
         )
         .unwrap();
-        assert_eq!(r.rows.len(), 1); // lexical "09:..." < "12:..." — same answer as before
+        assert_eq!(r.rows.len(), 1);
     }
 
     /// Computed (BIND) integers in the inline range resolve to inline ids without a

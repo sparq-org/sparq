@@ -13,9 +13,10 @@
 //! `research/lws-design-records.md` §3 (RSS `decisions/0001-embed-sparq-in-process.md`).
 //!
 //! ## Why this is a net simplification over the HTTP path
-//! - **Shared query builders.** Queries and updates use the injection-safe builders in
-//!   [`super::sparql`]. Read plans use balanced constant-graph branches for short walks
-//!   and the VALUES plan for longer walks, using the same builder as the HTTP plan.
+//! - **Shared update builders, direct lookups.** Updates, and the queries over many records, use the
+//!   injection-safe builders in [`super::sparql`]. What asks for the record or the members of a
+//!   resource it names (a read plan, metadata, a listing) reads them from the resource's own graph
+//!   (`record`), and answers like the builder's query of the same name.
 //! - **Named-graph isolation is REAL here (fixes the HTTP path's DEVIATION-1).** The engine's
 //!   `query`/`update_in_place` fully support `GRAPH <g> { … }` over a single [`Graph`] that holds the
 //!   default graph PLUS named graphs (graph IRI == resource IRI, the WAC-design model). The live
@@ -90,6 +91,7 @@ use super::sparq::{DeleteOutcome, ReadPlan, ResourceMeta, SparqClient, SparqErro
 use super::sparql;
 use super::timestamp;
 
+mod record;
 mod references;
 #[cfg(feature = "log-shipping")]
 mod replica_index;
@@ -194,8 +196,6 @@ struct ActorGraph {
     stop_reason: Option<String>,
     #[cfg(test)]
     apply_failure: Option<sparq_engine::ApplyError>,
-    #[cfg(test)]
-    read_plan_query: Option<String>,
 }
 
 impl ActorGraph {
@@ -429,8 +429,6 @@ fn actor_loop(graph: Graph, mut rx: mpsc::UnboundedReceiver<Job>, lifecycle: &su
         stop_reason: None,
         #[cfg(test)]
         apply_failure: None,
-        #[cfg(test)]
-        read_plan_query: None,
     };
     if graph.is_frozen() {
         lifecycle.stop();
@@ -584,6 +582,31 @@ impl EmbeddedSparqClient {
             .await
     }
 
+    /// Fold the log of one named graph into its base on the graph actor, after previously queued
+    /// writes ([`Graph::compact_named_slot`]). `slot` is the number of the graph's directory,
+    /// `named/<slot>` in the backing directory.
+    ///
+    /// The other graphs are left alone, so requests wait only as long as this graph takes.
+    /// Returns whether the graph was folded: `false` when no graph has this slot, or its log is
+    /// empty. This maintenance job does not increment [`Self::engine_round_trips`].
+    /// A fold on a replica preserves both its role and the applied position.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend error when the fold fails or the actor has stopped. Unless the store is
+    /// then frozen ([`super::Lifecycle::has_stopped`]) it goes on as before, and the fold can be
+    /// tried again.
+    pub async fn compact_graph(&self, slot: u32) -> Result<bool, SparqError> {
+        self.actor
+            .call_barrier(move |graph| {
+                refuse_frozen(graph)?;
+                graph
+                    .compact_named_slot(slot)
+                    .map_err(|e| engine_err("compact_graph", e))
+            })
+            .await
+    }
+
     /// Give an existing graph to a new actor. For example, use a fork of a
     /// snapshot to check its wrapped keys before restoring it. Use
     /// [Self::open_data_dir] for a live native store so retained pins are loaded.
@@ -624,16 +647,6 @@ impl EmbeddedSparqClient {
     /// analogue of the HTTP client's request count. A query that fails to BUILD (a rejected untrusted
     /// IRI) returns before ever reaching here, so a fail-closed rejection is correctly NOT counted as
     /// a round-trip.
-    /// The children `q` selects, or `None` once their IRIs pass `max_bytes`.
-    async fn children(
-        &self,
-        q: String,
-        max_bytes: usize,
-    ) -> Result<Option<Vec<String>>, SparqError> {
-        self.dispatch(move |graph| graph_children(graph, &q, max_bytes))
-            .await
-    }
-
     async fn dispatch<T, F>(&self, f: F) -> Result<T, SparqError>
     where
         F: FnOnce(&mut ActorGraph) -> Result<T, SparqError> + Send + 'static,
@@ -645,6 +658,18 @@ impl EmbeddedSparqClient {
                 refuse_frozen(graph)?;
                 f(graph)
             })
+            .await
+    }
+
+    /// See [`record::children`].
+    async fn children(
+        &self,
+        container: &str,
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<String>>, SparqError> {
+        let name = record::name(container)?;
+        self.dispatch(move |graph| record::children(graph, &name, max_rows, max_bytes))
             .await
     }
 
@@ -722,12 +747,15 @@ fn graph_blob_keys(graph: &Graph) -> Result<std::collections::HashSet<String>, S
 /// hold on them: a snapshot between that job and the holder's own check then never names bytes
 /// already reclaimed. `dir` selects the hold directory, whose etag is the held resource. That
 /// resource answers in one lookup, and only once it moved on are all records asked.
-fn hold_names_live_bytes(graph: &mut ActorGraph, dir: &str, key: &str) -> Result<bool, SparqError> {
-    let held = graph_meta(graph, dir)?.etag;
-    match graph_meta(graph, &sparql::select_meta(&held)?) {
-        Ok(now) if now.blob_key == key => return Ok(true),
-        Ok(_) | Err(SparqError::NotFound) => {}
-        Err(e) => return Err(e),
+fn hold_names_live_bytes(
+    graph: &mut ActorGraph,
+    dir: &oxrdf::Term,
+    key: &str,
+) -> Result<bool, SparqError> {
+    let dir = record::meta(graph, dir, "hold")?.ok_or(SparqError::NotFound)?;
+    let held = record::meta(graph, &record::name(&dir.etag)?, "hold")?;
+    if held.is_some_and(|now| now.blob_key == key) {
+        return Ok(true);
     }
     graph.blob_referenced(key)
 }
@@ -743,36 +771,6 @@ fn graph_reclaiming(graph: &Graph) -> Result<Vec<String>, SparqError> {
         .iter()
         .filter_map(|row| term_value(row.get(col).and_then(|c| c.as_ref())))
         .collect())
-}
-
-/// The children `query` selects, or `None` once their IRIs pass `max_bytes`.
-fn graph_children(
-    graph: &Graph,
-    query: &str,
-    max_bytes: usize,
-) -> Result<Option<Vec<String>>, SparqError> {
-    let result = sparq_engine::query(graph, query).map_err(|e| engine_err("list_children", e))?;
-    let child_col = var_col(&result, "child").ok_or_else(|| {
-        SparqError::Backend("fatal: select-children result missing ?child column".into())
-    })?;
-    let mut children = Vec::with_capacity(result.rows.len());
-    let mut bytes = 0usize;
-    for row in &result.rows {
-        // A `SELECT ?child` row MUST carry a bound `child`. A missing/unbound value is a
-        // malformed result, NOT an empty list — surface it as a fatal error (the same
-        // fail-closed posture as the HTTP impl), because `list_children` feeds the
-        // empty-container DELETE check (a silently-shortened list could wrongly allow a
-        // non-empty container's delete).
-        let child = term_value(row.get(child_col).and_then(|c| c.as_ref())).ok_or_else(|| {
-            SparqError::Backend("fatal: select-children row missing the 'child' binding".into())
-        })?;
-        bytes = bytes.saturating_add(child.len());
-        if bytes > max_bytes {
-            return Ok(None);
-        }
-        children.push(child);
-    }
-    Ok(Some(children))
 }
 
 /// A graph a failed directory swap froze ([`Graph::is_frozen`]) is reported as failed, never
@@ -998,7 +996,7 @@ impl EmbeddedSparqClient {
     ) -> Result<Option<ResourceMeta>, SparqError> {
         self.lifecycle.require_writer()?;
         super::limits::refuse_marker_operands(&[Some(iri)])?;
-        let q = sparql::select_meta(iri)?;
+        let name = record::name(iri)?;
         let mut update = meta_update(iri, &meta)?;
         if let Some(old) = expected {
             update.push_str("; ");
@@ -1006,13 +1004,7 @@ impl EmbeddedSparqClient {
         }
         let expected = expected.cloned();
         self.dispatch(move |graph| {
-            let result =
-                sparq_engine::query(graph, &q).map_err(|e| engine_err("select_meta", e))?;
-            let previous = match meta_from_result(&result) {
-                Ok(m) => Some(m),
-                Err(SparqError::NotFound) => None,
-                Err(e) => return Err(e),
-            };
+            let previous = record::meta(graph, &name, "meta")?;
             if expected.is_some() && previous != expected {
                 return Ok(None);
             }
@@ -1035,39 +1027,27 @@ impl EmbeddedSparqClient {
         // is needed (the HTTP path needs them only because an UPDATE over HTTP cannot report whether
         // its container-EXISTS guard matched). The builder's guarded `DELETE/INSERT … WHERE` is still
         // used VERBATIM, so the committed triples are identical to the HTTP path.
-        let exists_q = sparql::ask_exists(container)?;
+        let parent = record::name(container)?;
         // A hold may only be published on bytes a record still names (see `hold_names_live_bytes`).
         let hold = (super::is_hold_record(container) && !meta.blob_key.is_empty())
-            .then(|| sparql::select_meta(container).map(|dir| (dir, meta.blob_key.clone())))
-            .transpose()?;
-        let previous_q = return_previous
-            .then(|| sparql::select_meta(child))
-            .transpose()?;
+            .then(|| meta.blob_key.clone());
+        let replaced = return_previous.then(|| record::name(child)).transpose()?;
         let nonce = next_nonce();
         let create_u = sparql::update_create_child_meta(container, child, &meta, &nonce, None)?;
         self.dispatch(move |graph| {
             // Container must exist (else 404). Checked inside the same job as the insert, so no
             // concurrent delete can race between this check and the insert.
-            if !sparq_engine::ask(graph, &exists_q)
-                .map_err(|e| engine_err("create_child/exists", e))?
-            {
+            if !record::exists(graph, &parent)? {
                 return Err(SparqError::NotFound);
             }
-            if let Some((dir, key)) = hold {
-                if !hold_names_live_bytes(graph, &dir, &key)? {
+            if let Some(key) = hold {
+                if !hold_names_live_bytes(graph, &parent, &key)? {
                     return Err(SparqError::NotFound);
                 }
             }
-            let previous = if let Some(q) = previous_q {
-                let result = sparq_engine::query(graph, &q)
-                    .map_err(|e| engine_err("create_child/previous", e))?;
-                match meta_from_result(&result) {
-                    Ok(meta) => Some(meta),
-                    Err(SparqError::NotFound) => None,
-                    Err(e) => return Err(e),
-                }
-            } else {
-                None
+            let previous = match &replaced {
+                Some(child) => record::meta(graph, child, "meta")?,
+                None => None,
             };
             commit(graph, &create_u, "create_child/insert")?;
             Ok(previous)
@@ -1112,9 +1092,11 @@ impl SparqClient for EmbeddedSparqClient {
     }
 
     async fn get_meta(&self, iri: &str) -> Result<ResourceMeta, SparqError> {
-        // SAME query as the HTTP/in-mem paths — the injection-safe `select_meta` builder VERBATIM.
-        let q = sparql::select_meta(iri)?;
-        self.dispatch(move |graph| graph_meta(graph, &q)).await
+        let name = record::name(iri)?;
+        self.dispatch(move |graph| {
+            record::meta(graph, &name, "meta")?.ok_or(SparqError::NotFound)
+        })
+        .await
     }
 
     async fn put_meta(&self, iri: &str, meta: ResourceMeta) -> Result<(), SparqError> {
@@ -1284,25 +1266,20 @@ impl SparqClient for EmbeddedSparqClient {
     async fn publish_append(&self, iri: &str, key: &str, blob_key: &str) -> Result<(), SparqError> {
         self.lifecycle.require_writer()?;
         super::limits::refuse_marker_operands(&[Some(iri)])?;
-        let q = sparql::select_meta(iri)?;
+        let name = record::name(iri)?;
         let dir = super::append_dir(key);
-        let directory_q = sparql::select_meta(&dir)?;
+        let directory = record::name(&dir)?;
         let iri = iri.to_string();
         let key = key.to_string();
         let blob_key = blob_key.to_string();
         self.dispatch(move |graph| {
-            let result =
-                sparq_engine::query(graph, &q).map_err(|e| engine_err("append/read", e))?;
-            let mut meta = meta_from_result(&result)?;
+            let read = |name| record::meta(graph, name, "meta");
+            let mut meta = read(&name)?.ok_or(SparqError::NotFound)?;
             if meta.blob_key != key {
                 return Err(SparqError::NotFound);
             }
-            let directory = sparq_engine::query(graph, &directory_q)
-                .map_err(|e| engine_err("append/directory", e))?;
-            match meta_from_result(&directory) {
-                Ok(directory) => meta.append_seq = meta.append_seq.max(directory.append_seq),
-                Err(SparqError::NotFound) => {}
-                Err(e) => return Err(e),
+            if let Some(directory) = read(&directory)? {
+                meta.append_seq = meta.append_seq.max(directory.append_seq);
             }
             super::sparq::advance_append(&mut meta)?;
             let nonce = meta.etag.trim_matches('"').to_owned();
@@ -1326,16 +1303,11 @@ impl SparqClient for EmbeddedSparqClient {
     async fn raise_marker(&self, iri: &str, value: i64) -> Result<i64, SparqError> {
         self.lifecycle.require_writer()?;
         // Read and written in ONE actor job, so no other index operation lands in between.
-        let q = sparql::select_meta(iri)?;
+        let name = record::name(iri)?;
         let iri = iri.to_string();
         self.dispatch(move |graph| {
-            let result =
-                sparq_engine::query(graph, &q).map_err(|e| engine_err("select_meta", e))?;
-            let stored = match meta_from_result(&result) {
-                Ok(m) => super::sparq::marker_time(&m),
-                Err(SparqError::NotFound) => None,
-                Err(e) => return Err(e),
-            };
+            let stored = record::meta(graph, &name, "meta")?;
+            let stored = stored.and_then(|m| super::sparq::marker_time(&m));
             let raised = stored.map_or(value, |t| t.max(value));
             if stored != Some(raised) {
                 let meta = super::sparq::marker_meta(&raised.to_string());
@@ -1355,11 +1327,9 @@ impl SparqClient for EmbeddedSparqClient {
     }
 
     async fn exists(&self, iri: &str) -> Result<bool, SparqError> {
-        let q = sparql::ask_exists(iri)?;
-        self.dispatch(move |graph| {
-            sparq_engine::ask(graph, &q).map_err(|e| engine_err("ask_exists", e))
-        })
-        .await
+        let name = record::name(iri)?;
+        self.dispatch(move |graph| record::exists(graph, &name))
+            .await
     }
 
     async fn begin_reclaim_with_appends(&self, blob_key: &str) -> Result<(bool, bool), SparqError> {
@@ -1439,7 +1409,7 @@ impl SparqClient for EmbeddedSparqClient {
     ) -> Result<super::history::RetiredResource, SparqError> {
         self.lifecycle.require_writer()?;
         super::limits::refuse_marker_operands(&[Some(iri), parent])?;
-        let q = sparql::select_meta(iri)?;
+        let name = record::name(iri)?;
         let mut u = sparql::update_delete_resource_with_parent(iri, parent)?;
         let iri = iri.to_string();
         self.dispatch(move |graph| {
@@ -1449,13 +1419,7 @@ impl SparqClient for EmbeddedSparqClient {
                 u.push_str(&sparql::update_delete_resource(&v.member)?);
             }
 
-            let result = sparq_engine::query(graph, &q)
-                .map_err(|e| engine_err("delete_resource/read", e))?;
-            let key = match meta_from_result(&result) {
-                Ok(meta) => Some(meta.blob_key),
-                Err(SparqError::NotFound) => None,
-                Err(e) => return Err(e),
-            };
+            let key = record::meta(graph, &name, "meta")?.map(|meta| meta.blob_key);
             commit(graph, &u, "delete_resource")?;
             graph.refresh_version_member(&iri);
             Ok(super::history::RetiredResource {
@@ -1496,8 +1460,7 @@ impl SparqClient for EmbeddedSparqClient {
         // HTTP path needs the markers because a SPARQL UPDATE over HTTP cannot return rows AND a
         // concurrent op could mutate state between the update and a separate probe; here the actor
         // thread runs one job at a time and OWNS the graph, so check-then-act IS atomic.
-        let exists_q = sparql::ask_exists(iri)?;
-        let children_q = sparql::select_children(iri)?;
+        let name = record::name(iri)?;
         // Build the conditional-delete update with a nonce the builder requires, even though we do not
         // consult the marker afterwards — the marker INSERT is harmless (it lands in the scratch
         // graph; pruned by the reconciler) and keeps the SAME query string as the HTTP path. The
@@ -1507,15 +1470,11 @@ impl SparqClient for EmbeddedSparqClient {
         let delete_u = sparql::update_delete_container_if_empty(iri, parent, &nonce)?;
         self.dispatch(move |graph| {
             // 1. Exists? (absent ⇒ NotFound, nothing deleted.)
-            if !sparq_engine::ask(graph, &exists_q)
-                .map_err(|e| engine_err("delete_if_empty/exists", e))?
-            {
+            if !record::exists(graph, &name)? {
                 return Ok(DeleteOutcome::NotFound);
             }
             // 2. Empty? (any `ldp:contains` member ⇒ NotEmpty, nothing deleted.)
-            let children = sparq_engine::query(graph, &children_q)
-                .map_err(|e| engine_err("delete_if_empty/children", e))?;
-            if !children.rows.is_empty() {
+            if record::children(graph, &name, 0, usize::MAX)?.is_none() {
                 return Ok(DeleteOutcome::NotEmpty);
             }
             // 3. Exists + empty ⇒ run the guarded atomic delete (container graph + parent edge +
@@ -1558,19 +1517,15 @@ impl SparqClient for EmbeddedSparqClient {
     ) -> Result<bool, SparqError> {
         self.lifecycle.require_writer()?;
         super::limits::refuse_marker_operands(&[Some(container), Some(child)])?;
-        let parent_q = sparql::ask_exists(container)?;
-        let child_q = sparql::ask_exists(child)?;
+        let parent = record::name(container)?;
+        let absent = record::name(child)?;
         let update =
             sparql::update_create_child_meta(container, child, &meta, &next_nonce(), None)?;
         self.dispatch(move |graph| {
-            if !sparq_engine::ask(graph, &parent_q)
-                .map_err(|e| engine_err("create_child_if_absent/parent", e))?
-            {
+            if !record::exists(graph, &parent)? {
                 return Err(SparqError::NotFound);
             }
-            if sparq_engine::ask(graph, &child_q)
-                .map_err(|e| engine_err("create_child_if_absent/child", e))?
-            {
+            if record::exists(graph, &absent)? {
                 return Ok(false);
             }
             commit(graph, &update, "create_child_if_absent")?;
@@ -1588,8 +1543,8 @@ impl SparqClient for EmbeddedSparqClient {
     }
 
     async fn list_children(&self, container: &str) -> Result<Vec<String>, SparqError> {
-        let children = self.children(sparql::select_children(container)?, usize::MAX);
-        Ok(children.await?.unwrap_or_default())
+        let children = self.children(container, usize::MAX, usize::MAX).await?;
+        Ok(children.unwrap_or_default())
     }
 
     async fn list_children_within(
@@ -1597,150 +1552,33 @@ impl SparqClient for EmbeddedSparqClient {
         container: &str,
         max_bytes: usize,
     ) -> Result<Option<Vec<String>>, SparqError> {
-        // Read from the container's own graph's index rather than through a query: the engine
-        // evaluates `GRAPH` whole before a LIMIT applies. The index counts the members exactly
-        // before any is read, so a listing with more than can fit is refused unread, and one
-        // that fits is read whole (nothing is left out).
-        let rows = super::sparq::max_rows(container, max_bytes);
-        let name = oxrdf::NamedNode::new(container)
-            .map_err(|e| SparqError::Backend(format!("container IRI: {e}")))?;
-        self.dispatch(move |graph| {
-            let container = graph
-                .try_named_graph(&oxrdf::Term::NamedNode(name))
-                .map_err(|e| engine_err("list_children", e.to_string()))?;
-            let Some(g) = container else {
-                return Ok(Some(Vec::new()));
-            };
-            let id = |iri: &str| {
-                let id = g
-                    .dict()
-                    .lookup(&oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked(
-                        iri,
-                    )));
-                (id != sparq_core::dict::NO_ID).then_some(id)
-            };
-            let (Some(s), Some(p)) = (id(&sparql::s_record()), id(sparql::LDP_CONTAINS)) else {
-                return Ok(Some(Vec::new()));
-            };
-            let pattern = [Some(s), Some(p), None];
-            if g.store().estimate(&pattern) > rows {
-                return Ok(None);
-            }
-            let scan = g.store().scan(&pattern);
-            let mut children = Vec::with_capacity(scan.rows.len());
-            let mut bytes = 0usize;
-            for row in scan.rows.iter() {
-                let [_, _, o] = scan.to_spo(row);
-                // A member is an IRI; anything else is a malformed index (see `children`).
-                let oxrdf::Term::NamedNode(child) = g.dict().term(o) else {
-                    return Err(SparqError::Backend(
-                        "fatal: a containment member is not an IRI".into(),
-                    ));
-                };
-                bytes = bytes.saturating_add(child.as_str().len());
-                if bytes > max_bytes {
-                    return Ok(None);
-                }
-                children.push(child.into_string());
-            }
-            Ok(Some(children))
-        })
-        .await
+        let max_rows = super::sparq::max_rows(container, max_bytes);
+        self.children(container, max_rows, max_bytes).await
     }
 
     async fn referenced_blob_keys(&self) -> Result<std::collections::HashSet<String>, SparqError> {
         self.dispatch(|graph| graph_blob_keys(graph)).await
     }
 
-    /// Read the target and ACL candidates in one indivisible actor job. Short walks
-    /// use balanced constant GRAPH branches; longer walks use VALUES. Every IRI is
-    /// validated before dispatch; any build, execution or row error fails the whole plan.
-    /// All records come from the same graph state, with the caller's candidate order and
-    /// duplicate roles retained when assembling the result.
+    /// Read the target and ACL candidates in one indivisible actor job, so all of them come from
+    /// the same graph state. A name that is no IRI, or a malformed record, fails the whole plan:
+    /// without the nearest ACL an ancestor's grants would apply.
     async fn read_plan(
         &self,
         target: &str,
         acl_candidates: &[String],
     ) -> Result<ReadPlan, SparqError> {
-        let q = sparql::select_read_plan(target, acl_candidates)?;
-        let target = target.to_string();
-        let candidates: Vec<String> = acl_candidates.to_vec();
+        let target = record::name(target)?;
+        let candidates = acl_candidates.iter().map(|acl| record::name(acl));
+        let candidates = candidates.collect::<Result<Vec<_>, _>>()?;
+        let documents = acl_candidates.to_vec();
         self.dispatch(move |graph| {
-            #[cfg(test)]
-            {
-                graph.read_plan_query = Some(q.clone());
-            }
-            let result =
-                sparq_engine::query(graph, &q).map_err(|e| engine_err("select_read_plan", e))?;
-            // Resolve the result columns once (a row missing a REQUIRED binding is a malformed
-            // result — fatal, never silently dropped: dropping a present own-ACL row could wrongly
-            // inherit an ancestor's grants, an authz-affecting change).
-            let g_col = var_col(&result, "g").ok_or_else(|| {
-                SparqError::Backend("fatal: read-plan result missing ?g column".into())
-            })?;
-            let ct_col = var_col(&result, "ct").ok_or_else(|| {
-                SparqError::Backend("fatal: read-plan result missing ?ct column".into())
-            })?;
-            let bk_col = var_col(&result, "bk").ok_or_else(|| {
-                SparqError::Backend("fatal: read-plan result missing ?bk column".into())
-            })?;
-            let et_col = var_col(&result, "etag").ok_or_else(|| {
-                SparqError::Backend("fatal: read-plan result missing ?etag column".into())
-            })?;
-            let mod_col = var_col(&result, "mod"); // OPTIONAL — may be absent from the header.
-
-            // Key each row by its graph IRI. First row per graph wins (the record is single-valued
-            // per graph — `update_put_meta`/`update_create_child` keep it so — mirroring
-            // `select_meta`'s `LIMIT 1` determinism and the HTTP client's `entry().or_insert`).
-            let mut by_graph: std::collections::HashMap<String, ResourceMeta> =
-                std::collections::HashMap::with_capacity(result.rows.len());
-            for row in &result.rows {
-                let graph_iri =
-                    term_value(row.get(g_col).and_then(|c| c.as_ref())).ok_or_else(|| {
-                        SparqError::Backend("fatal: read-plan row missing the ?g binding".into())
-                    })?;
-                let content_type = term_value(row.get(ct_col).and_then(|c| c.as_ref()))
-                    .ok_or_else(|| {
-                        SparqError::Backend("fatal: read-plan row missing contentType".into())
-                    })?;
-                let blob_key =
-                    term_value(row.get(bk_col).and_then(|c| c.as_ref())).ok_or_else(|| {
-                        SparqError::Backend("fatal: read-plan row missing blobKey".into())
-                    })?;
-                let etag =
-                    term_value(row.get(et_col).and_then(|c| c.as_ref())).ok_or_else(|| {
-                        SparqError::Backend("fatal: read-plan row missing etag".into())
-                    })?;
-                // `?mod` (`pss:modified`) is OPTIONAL — an absent column, an unbound cell, or an
-                // unparseable value all ⇒ `None` (fail OPEN — never a spurious 304), exactly as
-                // `get_meta` treats it.
-                let last_modified = mod_col
-                    .and_then(|col| term_value(row.get(col).and_then(|c| c.as_ref())))
-                    .and_then(|s| timestamp::from_xsd_datetime(&s));
-                by_graph.entry(graph_iri).or_insert(ResourceMeta {
-                    content_type,
-                    blob_key,
-                    etag,
-                    last_modified,
-                    append_seq: var_col(&result, "appendSeq")
-                        .and_then(|col| term_value(row.get(col).and_then(|c| c.as_ref())))
-                        .map(|s| s.parse())
-                        .transpose()
-                        .map_err(|_| SparqError::Backend("invalid append sequence".into()))?
-                        .unwrap_or(0),
-                });
-            }
-
-            // Assemble the plan in the caller's roles: the RAW target's metadata, and one entry per
-            // candidate in the caller's (nearest-first) order — `Some(etag)` iff indexed. Absence
-            // here is authoritative (the row came from the engine, not a cache), so a missing entry
-            // is a genuinely-absent ACL, keeping the "nearest present wins" WAC walk exact.
+            let meta = |name| record::meta(graph, name, "read-plan");
+            let present = candidates.iter().map(|name| Ok(meta(name)?.map(|m| m.etag)));
+            let present = present.collect::<Result<Vec<_>, SparqError>>()?;
             Ok(ReadPlan {
-                target: by_graph.get(&target).cloned(),
-                acls: candidates
-                    .iter()
-                    .map(|c| (c.clone(), by_graph.get(c).map(|m| m.etag.clone())))
-                    .collect(),
+                target: meta(&target)?,
+                acls: documents.into_iter().zip(present).collect(),
             })
         })
         .await

@@ -5,6 +5,7 @@
 #   bash run.sh                        # bundle bytes + Node-runtime latency comparison
 #   bash run.sh --browser              # + in-browser (headless Chromium) comparison
 #   bash run.sh --quick                # smoke tier for the latency stages
+#   bash run.sh --corpus sp2b          # latency on the data of bench/sp2b (or watdiv)
 #
 # Stage (a) — bundle.mjs — is deterministic (pinned immutable npm artifact vs
 # the shipped sparq bundle) and needs no quiet box. Stage (b) — the
@@ -24,14 +25,20 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 BUNDLE_ONLY=0
 BROWSER=0
-QUICK=()
-for a in "$@"; do
+COMPARE=()
+while [ $# -gt 0 ]; do
+  a=$1
+  shift
   case "$a" in
     --bundle-only) BUNDLE_ONLY=1 ;;
     --browser) BROWSER=1 ;;
-    --quick) QUICK=(--quick) ;;
+    --quick) COMPARE+=(--quick) ;;
+    --corpus)
+      COMPARE+=(--corpus "${1:?--corpus needs a value}")
+      shift
+      ;;
     -h|--help)
-      sed -n '2,17p' "${BASH_SOURCE[0]}"
+      sed -n '2,18p' "${BASH_SOURCE[0]}"
       exit 0
       ;;
     *)
@@ -51,4 +58,4 @@ RUNTIME=node
 if [ "$BROWSER" -eq 1 ]; then
   RUNTIME=node,chromium
 fi
-node "$HERE/browser/compare.mjs" --runtime "$RUNTIME" ${QUICK[@]:+"${QUICK[@]}"}
+node "$HERE/browser/compare.mjs" --runtime "$RUNTIME" ${COMPARE[@]:+"${COMPARE[@]}"}

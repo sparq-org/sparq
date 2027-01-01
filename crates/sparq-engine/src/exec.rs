@@ -12,7 +12,7 @@ use oxrdf::{BlankNode, Literal, NamedOrBlankNode, Term, Variable};
 use rustc_hash::FxHashMap;
 use sparq_core::dict::{self, Id, NO_ID};
 use sparq_core::store::Pattern as IdPattern;
-use sparq_core::temporal::{ExactTemporal, ExactTimeline, Temporal};
+use sparq_core::temporal::{ExactTemporal, ExactTimeline, OtherTime, Temporal};
 use sparq_core::Graph;
 // sq-ev41x (epic sq-qonbz): the id-level numeric value tower (`Num` / `Dec` /
 // `ArithOp` / `RoundMode` and the XSD lexical helpers) now lives in the `sparq-substrate`
@@ -348,6 +348,22 @@ impl sjoin::Budget for EngineBudget {
     }
 }
 
+/// [`EngineBudget`] for a join whose rows leave in blocks. It never holds a whole group, so the
+/// size of a group is no reason to refuse it.
+struct BlockBudget;
+
+impl sjoin::Budget for BlockBudget {
+    #[inline]
+    fn exhausted(&self, rows: usize) -> bool {
+        EngineBudget.exhausted(rows)
+    }
+
+    #[inline]
+    fn poll_within_group(&self) -> bool {
+        EngineBudget.poll_within_group()
+    }
+}
+
 /// Ids at or above this base index into the per-query [`LocalVocab`] instead of the graph
 /// dictionary. It sits ABOVE the dictionary range `[1, INLINE_BASE)` and the inline-integer
 /// range `[INLINE_BASE, INLINE_BASE + 2^30)`, i.e. at `INLINE_BASE + 2^30 = 3·2^30`, leaving
@@ -611,6 +627,7 @@ impl Bindings {
 
 mod entry;
 pub use self::entry::*;
+pub(crate) mod answer_part;
 #[path = "stream_pipeline.rs"]
 pub(crate) mod stream_pipeline;
 use self::stream_pipeline::{JoinSink, Sink};
@@ -682,12 +699,17 @@ mod bind_join_run_grouping;
 mod compose;
 use self::compose::*;
 
+/// Joins of rows that do not all bind the shared variables.
+mod partial_keys;
+
 mod antijoin;
 use self::antijoin::*;
 
 /// Evaluation seeded from the keys of an already known operand.
 #[cfg(not(target_arch = "wasm32"))]
 mod restrict;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod restrict_tests;
 #[cfg(not(target_arch = "wasm32"))]
 mod path_walk;
 #[cfg(not(target_arch = "wasm32"))]
@@ -697,8 +719,12 @@ mod path_group_tests;
 /// Set-at-a-time EXISTS.
 #[cfg(not(target_arch = "wasm32"))]
 mod exists_join;
+#[cfg(not(target_arch = "wasm32"))]
+mod exists_group;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod exists_join_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod exists_group_tests;
 
 #[cfg(feature = "parallel")]
 mod worker;
@@ -819,6 +845,8 @@ use self::terms::*;
 mod exact_decimal_tests;
 #[cfg(test)]
 mod wcoj_tests;
+#[cfg(test)]
+mod compressed_tests;
 #[cfg(test)]
 mod function_tests;
 /// sq-98w7z.1 — per-row builtin memoisation: (A) the REGEX/REPLACE
@@ -956,6 +984,8 @@ mod columnar_filter_seam;
 /// shared variable triggering the compatibility scan with bound-domain-overlap check).
 #[cfg(test)]
 mod minus_bindings_unit;
+#[cfg(test)]
+mod partial_keys_tests;
 /// Direct unit tests for `effective_boolean` / `ebv`: the three-valued logic gate
 /// used by every FILTER application. Pins the SPARQL 3VL contract at the function
 /// level so a mutation that collapses error→false or error→true is caught here.

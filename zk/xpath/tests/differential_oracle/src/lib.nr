@@ -29,53 +29,71 @@
 // is still byte-positional; making it codepoint-positional for a PRIVATE string stays
 // open as sq-hjvte in the noir_XPath face repo.
 
+use std::hint::black_box;
 use xpath::{
-    cast_double_to_integer, compare_double_int_eq, compare_double_int_ge,
-    compare_double_int_gt, compare_double_int_le, compare_double_int_lt,
-    compare_int_double_eq, compare_int_double_ge, compare_int_double_gt,
-    compare_int_double_le, compare_int_double_lt, contains, datetime_from_components,
-    datetime_less_than, day_from_datetime, ends_with, hours_from_datetime,
-    minutes_from_datetime, month_from_datetime, numeric_divide_int,
+    cast_double_to_integer, compare_double_float_eq, compare_double_float_ge,
+    compare_double_float_gt, compare_double_float_le, compare_double_float_lt,
+    compare_double_int_eq, compare_double_int_ge, compare_double_int_gt, compare_double_int_le,
+    compare_double_int_lt, compare_float_double_eq, compare_float_double_ge,
+    compare_float_double_gt, compare_float_double_le, compare_float_double_lt,
+    compare_float_int_eq, compare_float_int_ge, compare_float_int_gt, compare_float_int_le,
+    compare_float_int_lt, compare_int_double_eq, compare_int_double_ge, compare_int_double_gt,
+    compare_int_double_le, compare_int_double_lt, compare_int_float_eq, compare_int_float_ge,
+    compare_int_float_gt, compare_int_float_le, compare_int_float_lt, contains,
+    datetime_from_components, datetime_less_than, day_from_datetime, duration_divide_by_duration,
+    duration_from_microseconds, ends_with, hours_from_datetime, max_int_partial, max_int_seq,
+    min_int_partial, min_int_seq, minutes_from_datetime, month_from_datetime, numeric_divide_int,
     numeric_divide_int_as_double, round_double, seconds_from_datetime, starts_with,
-    string_length, substring, XsdDouble, year_from_datetime,
+    string_length, substring, XsdDouble, XsdFloat, XsdYearMonthDuration, year_from_datetime,
+    ym_duration_divide_by_duration,
 };
+
+unconstrained fn witness<T>(value: T) -> T {
+    value
+}
+
+/// Hides a value from the compiler, so that the circuit has to work out the answer.
+fn input<T>(value: T) -> T {
+    // Safety: any value is allowed here, just as a prover may pick any input.
+    unsafe { witness(black_box(value)) }
+}
 
 /// fn:string-length -- CODEPOINTS, not bytes, and stopping at the NUL terminator.
 /// Oracle: SPARQL `STRLEN(<literal>)`.
 #[test]
 fn differential_oracle_string_length() {
     // STRLEN("hello") -> 5
-    let s0: str<5> = "hello";
+    let s0: str<5> = input("hello");
     assert(string_length::<5>(s0) == 5);
     // STRLEN("") -> 0
-    let s1: str<0> = "";
+    let s1: str<0> = input("");
     assert(string_length::<0>(s1) == 0);
     // STRLEN("hello") -> 5
-    let s2: str<10> = "hello\0\0\0\0\0";
+    let s2: str<10> = input("hello\0\0\0\0\0");
     assert(string_length::<10>(s2) == 5);
     // STRLEN("\u{e9}") -> 1
-    let s3: str<2> = "é";
+    let s3: str<2> = input("é");
     assert(string_length::<2>(s3) == 1);
     // STRLEN("a\u{e9}") -> 2
-    let s4: str<3> = "aé";
+    let s4: str<3> = input("aé");
     assert(string_length::<3>(s4) == 2);
     // STRLEN("na\u{ef}ve") -> 5
-    let s5: str<6> = "naïve";
+    let s5: str<6> = input("naïve");
     assert(string_length::<6>(s5) == 5);
     // STRLEN("\u{65e5}\u{672c}\u{8a9e}") -> 3
-    let s6: str<9> = "日本語";
+    let s6: str<9> = input("日本語");
     assert(string_length::<9>(s6) == 3);
     // STRLEN("\u{1d11e}") -> 1
-    let s7: str<4> = "𝄞";
+    let s7: str<4> = input("𝄞");
     assert(string_length::<4>(s7) == 1);
     // STRLEN("e\u{301}") -> 2
-    let s8: str<3> = "é";
+    let s8: str<3> = input("é");
     assert(string_length::<3>(s8) == 2);
     // STRLEN("\u{fb00}") -> 1
-    let s9: str<3> = "ﬀ";
+    let s9: str<3> = input("ﬀ");
     assert(string_length::<3>(s9) == 1);
     // STRLEN("\u{65e5}\u{672c}\u{8a9e}") -> 3
-    let s10: str<15> = "日本語\0\0\0\0\0\0";
+    let s10: str<15> = input("日本語\0\0\0\0\0\0");
     assert(string_length::<15>(s10) == 3);
 }
 
@@ -83,68 +101,68 @@ fn differential_oracle_string_length() {
 #[test]
 fn differential_oracle_starts_with() {
     // STRSTARTS("hello", "ell") -> false
-    let h0: str<5> = "hello";
-    let n0: str<3> = "ell";
+    let h0: str<5> = input("hello");
+    let n0: str<3> = input("ell");
     assert(starts_with::<5, 3>(h0, n0) == false);
     // STRSTARTS("hello", "hel") -> true
-    let h1: str<5> = "hello";
-    let n1: str<3> = "hel";
+    let h1: str<5> = input("hello");
+    let n1: str<3> = input("hel");
     assert(starts_with::<5, 3>(h1, n1) == true);
     // STRSTARTS("hello", "llo") -> false
-    let h2: str<5> = "hello";
-    let n2: str<3> = "llo";
+    let h2: str<5> = input("hello");
+    let n2: str<3> = input("llo");
     assert(starts_with::<5, 3>(h2, n2) == false);
     // STRSTARTS("hello", "") -> true
-    let h3: str<5> = "hello";
-    let n3: str<0> = "";
+    let h3: str<5> = input("hello");
+    let n3: str<0> = input("");
     assert(starts_with::<5, 0>(h3, n3) == true);
     // STRSTARTS("hello", "zzz") -> false
-    let h4: str<5> = "hello";
-    let n4: str<3> = "zzz";
+    let h4: str<5> = input("hello");
+    let n4: str<3> = input("zzz");
     assert(starts_with::<5, 3>(h4, n4) == false);
     // STRSTARTS("hello", "llo") -> false
-    let h5: str<10> = "hello\0\0\0\0\0";
-    let n5: str<3> = "llo";
+    let h5: str<10> = input("hello\0\0\0\0\0");
+    let n5: str<3> = input("llo");
     assert(starts_with::<10, 3>(h5, n5) == false);
     // STRSTARTS("hello", "llo") -> false
-    let h6: str<5> = "hello";
-    let n6: str<6> = "llo\0\0\0";
+    let h6: str<5> = input("hello");
+    let n6: str<6> = input("llo\0\0\0");
     assert(starts_with::<5, 6>(h6, n6) == false);
     // STRSTARTS("hello", "hell") -> true
-    let h7: str<10> = "hello\0\0\0\0\0";
-    let n7: str<4> = "hell";
+    let h7: str<10> = input("hello\0\0\0\0\0");
+    let n7: str<4> = input("hell");
     assert(starts_with::<10, 4>(h7, n7) == true);
     // STRSTARTS("na\u{ef}ve", "\u{ef}") -> false
-    let h8: str<6> = "naïve";
-    let n8: str<2> = "ï";
+    let h8: str<6> = input("naïve");
+    let n8: str<2> = input("ï");
     assert(starts_with::<6, 2>(h8, n8) == false);
     // STRSTARTS("na\u{ef}ve", "na") -> true
-    let h9: str<6> = "naïve";
-    let n9: str<2> = "na";
+    let h9: str<6> = input("naïve");
+    let n9: str<2> = input("na");
     assert(starts_with::<6, 2>(h9, n9) == true);
     // STRSTARTS("na\u{ef}ve", "ve") -> false
-    let h10: str<6> = "naïve";
-    let n10: str<2> = "ve";
+    let h10: str<6> = input("naïve");
+    let n10: str<2> = input("ve");
     assert(starts_with::<6, 2>(h10, n10) == false);
     // STRSTARTS("\u{65e5}\u{672c}\u{8a9e}", "\u{672c}") -> false
-    let h11: str<9> = "日本語";
-    let n11: str<3> = "本";
+    let h11: str<9> = input("日本語");
+    let n11: str<3> = input("本");
     assert(starts_with::<9, 3>(h11, n11) == false);
     // STRSTARTS("\u{65e5}\u{672c}\u{8a9e}", "\u{65e5}") -> true
-    let h12: str<9> = "日本語";
-    let n12: str<3> = "日";
+    let h12: str<9> = input("日本語");
+    let n12: str<3> = input("日");
     assert(starts_with::<9, 3>(h12, n12) == true);
     // STRSTARTS("\u{65e5}\u{672c}\u{8a9e}", "\u{8a9e}") -> false
-    let h13: str<9> = "日本語";
-    let n13: str<3> = "語";
+    let h13: str<9> = input("日本語");
+    let n13: str<3> = input("語");
     assert(starts_with::<9, 3>(h13, n13) == false);
     // STRSTARTS("\u{1d11e}", "\u{1d11e}") -> true
-    let h14: str<4> = "𝄞";
-    let n14: str<4> = "𝄞";
+    let h14: str<4> = input("𝄞");
+    let n14: str<4> = input("𝄞");
     assert(starts_with::<4, 4>(h14, n14) == true);
     // STRSTARTS("lo", "hello") -> false
-    let h15: str<10> = "lo\0\0\0\0\0\0\0\0";
-    let n15: str<5> = "hello";
+    let h15: str<10> = input("lo\0\0\0\0\0\0\0\0");
+    let n15: str<5> = input("hello");
     assert(starts_with::<10, 5>(h15, n15) == false);
 }
 
@@ -152,68 +170,68 @@ fn differential_oracle_starts_with() {
 #[test]
 fn differential_oracle_ends_with() {
     // STRENDS("hello", "ell") -> false
-    let h0: str<5> = "hello";
-    let n0: str<3> = "ell";
+    let h0: str<5> = input("hello");
+    let n0: str<3> = input("ell");
     assert(ends_with::<5, 3>(h0, n0) == false);
     // STRENDS("hello", "hel") -> false
-    let h1: str<5> = "hello";
-    let n1: str<3> = "hel";
+    let h1: str<5> = input("hello");
+    let n1: str<3> = input("hel");
     assert(ends_with::<5, 3>(h1, n1) == false);
     // STRENDS("hello", "llo") -> true
-    let h2: str<5> = "hello";
-    let n2: str<3> = "llo";
+    let h2: str<5> = input("hello");
+    let n2: str<3> = input("llo");
     assert(ends_with::<5, 3>(h2, n2) == true);
     // STRENDS("hello", "") -> true
-    let h3: str<5> = "hello";
-    let n3: str<0> = "";
+    let h3: str<5> = input("hello");
+    let n3: str<0> = input("");
     assert(ends_with::<5, 0>(h3, n3) == true);
     // STRENDS("hello", "zzz") -> false
-    let h4: str<5> = "hello";
-    let n4: str<3> = "zzz";
+    let h4: str<5> = input("hello");
+    let n4: str<3> = input("zzz");
     assert(ends_with::<5, 3>(h4, n4) == false);
     // STRENDS("hello", "llo") -> true
-    let h5: str<10> = "hello\0\0\0\0\0";
-    let n5: str<3> = "llo";
+    let h5: str<10> = input("hello\0\0\0\0\0");
+    let n5: str<3> = input("llo");
     assert(ends_with::<10, 3>(h5, n5) == true);
     // STRENDS("hello", "llo") -> true
-    let h6: str<5> = "hello";
-    let n6: str<6> = "llo\0\0\0";
+    let h6: str<5> = input("hello");
+    let n6: str<6> = input("llo\0\0\0");
     assert(ends_with::<5, 6>(h6, n6) == true);
     // STRENDS("hello", "hell") -> false
-    let h7: str<10> = "hello\0\0\0\0\0";
-    let n7: str<4> = "hell";
+    let h7: str<10> = input("hello\0\0\0\0\0");
+    let n7: str<4> = input("hell");
     assert(ends_with::<10, 4>(h7, n7) == false);
     // STRENDS("na\u{ef}ve", "\u{ef}") -> false
-    let h8: str<6> = "naïve";
-    let n8: str<2> = "ï";
+    let h8: str<6> = input("naïve");
+    let n8: str<2> = input("ï");
     assert(ends_with::<6, 2>(h8, n8) == false);
     // STRENDS("na\u{ef}ve", "na") -> false
-    let h9: str<6> = "naïve";
-    let n9: str<2> = "na";
+    let h9: str<6> = input("naïve");
+    let n9: str<2> = input("na");
     assert(ends_with::<6, 2>(h9, n9) == false);
     // STRENDS("na\u{ef}ve", "ve") -> true
-    let h10: str<6> = "naïve";
-    let n10: str<2> = "ve";
+    let h10: str<6> = input("naïve");
+    let n10: str<2> = input("ve");
     assert(ends_with::<6, 2>(h10, n10) == true);
     // STRENDS("\u{65e5}\u{672c}\u{8a9e}", "\u{672c}") -> false
-    let h11: str<9> = "日本語";
-    let n11: str<3> = "本";
+    let h11: str<9> = input("日本語");
+    let n11: str<3> = input("本");
     assert(ends_with::<9, 3>(h11, n11) == false);
     // STRENDS("\u{65e5}\u{672c}\u{8a9e}", "\u{65e5}") -> false
-    let h12: str<9> = "日本語";
-    let n12: str<3> = "日";
+    let h12: str<9> = input("日本語");
+    let n12: str<3> = input("日");
     assert(ends_with::<9, 3>(h12, n12) == false);
     // STRENDS("\u{65e5}\u{672c}\u{8a9e}", "\u{8a9e}") -> true
-    let h13: str<9> = "日本語";
-    let n13: str<3> = "語";
+    let h13: str<9> = input("日本語");
+    let n13: str<3> = input("語");
     assert(ends_with::<9, 3>(h13, n13) == true);
     // STRENDS("\u{1d11e}", "\u{1d11e}") -> true
-    let h14: str<4> = "𝄞";
-    let n14: str<4> = "𝄞";
+    let h14: str<4> = input("𝄞");
+    let n14: str<4> = input("𝄞");
     assert(ends_with::<4, 4>(h14, n14) == true);
     // STRENDS("lo", "hello") -> false
-    let h15: str<10> = "lo\0\0\0\0\0\0\0\0";
-    let n15: str<5> = "hello";
+    let h15: str<10> = input("lo\0\0\0\0\0\0\0\0");
+    let n15: str<5> = input("hello");
     assert(ends_with::<10, 5>(h15, n15) == false);
 }
 
@@ -221,68 +239,68 @@ fn differential_oracle_ends_with() {
 #[test]
 fn differential_oracle_contains() {
     // CONTAINS("hello", "ell") -> true
-    let h0: str<5> = "hello";
-    let n0: str<3> = "ell";
+    let h0: str<5> = input("hello");
+    let n0: str<3> = input("ell");
     assert(contains::<5, 3>(h0, n0) == true);
     // CONTAINS("hello", "hel") -> true
-    let h1: str<5> = "hello";
-    let n1: str<3> = "hel";
+    let h1: str<5> = input("hello");
+    let n1: str<3> = input("hel");
     assert(contains::<5, 3>(h1, n1) == true);
     // CONTAINS("hello", "llo") -> true
-    let h2: str<5> = "hello";
-    let n2: str<3> = "llo";
+    let h2: str<5> = input("hello");
+    let n2: str<3> = input("llo");
     assert(contains::<5, 3>(h2, n2) == true);
     // CONTAINS("hello", "") -> true
-    let h3: str<5> = "hello";
-    let n3: str<0> = "";
+    let h3: str<5> = input("hello");
+    let n3: str<0> = input("");
     assert(contains::<5, 0>(h3, n3) == true);
     // CONTAINS("hello", "zzz") -> false
-    let h4: str<5> = "hello";
-    let n4: str<3> = "zzz";
+    let h4: str<5> = input("hello");
+    let n4: str<3> = input("zzz");
     assert(contains::<5, 3>(h4, n4) == false);
     // CONTAINS("hello", "llo") -> true
-    let h5: str<10> = "hello\0\0\0\0\0";
-    let n5: str<3> = "llo";
+    let h5: str<10> = input("hello\0\0\0\0\0");
+    let n5: str<3> = input("llo");
     assert(contains::<10, 3>(h5, n5) == true);
     // CONTAINS("hello", "llo") -> true
-    let h6: str<5> = "hello";
-    let n6: str<6> = "llo\0\0\0";
+    let h6: str<5> = input("hello");
+    let n6: str<6> = input("llo\0\0\0");
     assert(contains::<5, 6>(h6, n6) == true);
     // CONTAINS("hello", "hell") -> true
-    let h7: str<10> = "hello\0\0\0\0\0";
-    let n7: str<4> = "hell";
+    let h7: str<10> = input("hello\0\0\0\0\0");
+    let n7: str<4> = input("hell");
     assert(contains::<10, 4>(h7, n7) == true);
     // CONTAINS("na\u{ef}ve", "\u{ef}") -> true
-    let h8: str<6> = "naïve";
-    let n8: str<2> = "ï";
+    let h8: str<6> = input("naïve");
+    let n8: str<2> = input("ï");
     assert(contains::<6, 2>(h8, n8) == true);
     // CONTAINS("na\u{ef}ve", "na") -> true
-    let h9: str<6> = "naïve";
-    let n9: str<2> = "na";
+    let h9: str<6> = input("naïve");
+    let n9: str<2> = input("na");
     assert(contains::<6, 2>(h9, n9) == true);
     // CONTAINS("na\u{ef}ve", "ve") -> true
-    let h10: str<6> = "naïve";
-    let n10: str<2> = "ve";
+    let h10: str<6> = input("naïve");
+    let n10: str<2> = input("ve");
     assert(contains::<6, 2>(h10, n10) == true);
     // CONTAINS("\u{65e5}\u{672c}\u{8a9e}", "\u{672c}") -> true
-    let h11: str<9> = "日本語";
-    let n11: str<3> = "本";
+    let h11: str<9> = input("日本語");
+    let n11: str<3> = input("本");
     assert(contains::<9, 3>(h11, n11) == true);
     // CONTAINS("\u{65e5}\u{672c}\u{8a9e}", "\u{65e5}") -> true
-    let h12: str<9> = "日本語";
-    let n12: str<3> = "日";
+    let h12: str<9> = input("日本語");
+    let n12: str<3> = input("日");
     assert(contains::<9, 3>(h12, n12) == true);
     // CONTAINS("\u{65e5}\u{672c}\u{8a9e}", "\u{8a9e}") -> true
-    let h13: str<9> = "日本語";
-    let n13: str<3> = "語";
+    let h13: str<9> = input("日本語");
+    let n13: str<3> = input("語");
     assert(contains::<9, 3>(h13, n13) == true);
     // CONTAINS("\u{1d11e}", "\u{1d11e}") -> true
-    let h14: str<4> = "𝄞";
-    let n14: str<4> = "𝄞";
+    let h14: str<4> = input("𝄞");
+    let n14: str<4> = input("𝄞");
     assert(contains::<4, 4>(h14, n14) == true);
     // CONTAINS("lo", "hello") -> false
-    let h15: str<10> = "lo\0\0\0\0\0\0\0\0";
-    let n15: str<5> = "hello";
+    let h15: str<10> = input("lo\0\0\0\0\0\0\0\0");
+    let n15: str<5> = input("hello");
     assert(contains::<10, 5>(h15, n15) == false);
 }
 
@@ -296,15 +314,15 @@ fn differential_oracle_contains() {
 #[test]
 fn differential_oracle_substring() {
     // SUBSTR("hello", 2, 3) -> "ell"
-    let ss0: str<5> = "hello";
-    let (out0, len0) = substring::<5, 5>(ss0, 2, 3);
+    let ss0: str<5> = input("hello");
+    let (out0, len0) = substring::<5, 5>(ss0, input(2), input(3));
     assert(len0 == 3);
     assert(out0[0] == 101);
     assert(out0[1] == 108);
     assert(out0[2] == 108);
     // SUBSTR("hello", 1, 5) -> "hello"
-    let ss1: str<5> = "hello";
-    let (out1, len1) = substring::<5, 5>(ss1, 1, 5);
+    let ss1: str<5> = input("hello");
+    let (out1, len1) = substring::<5, 5>(ss1, input(1), input(5));
     assert(len1 == 5);
     assert(out1[0] == 104);
     assert(out1[1] == 101);
@@ -312,8 +330,8 @@ fn differential_oracle_substring() {
     assert(out1[3] == 108);
     assert(out1[4] == 111);
     // SUBSTR("hello", 1, 100) -> "hello"
-    let ss2: str<5> = "hello";
-    let (out2, len2) = substring::<5, 5>(ss2, 1, 100);
+    let ss2: str<5> = input("hello");
+    let (out2, len2) = substring::<5, 5>(ss2, input(1), input(100));
     assert(len2 == 5);
     assert(out2[0] == 104);
     assert(out2[1] == 101);
@@ -321,44 +339,44 @@ fn differential_oracle_substring() {
     assert(out2[3] == 108);
     assert(out2[4] == 111);
     // SUBSTR("hello", 3, 0) -> ""
-    let ss3: str<5> = "hello";
-    let (_out3, len3) = substring::<5, 5>(ss3, 3, 0);
+    let ss3: str<5> = input("hello");
+    let (_out3, len3) = substring::<5, 5>(ss3, input(3), input(0));
     assert(len3 == 0);
     // SUBSTR("hello", 7, 3) -> ""
-    let ss4: str<5> = "hello";
-    let (_out4, len4) = substring::<5, 5>(ss4, 7, 3);
+    let ss4: str<5> = input("hello");
+    let (_out4, len4) = substring::<5, 5>(ss4, input(7), input(3));
     assert(len4 == 0);
     // SUBSTR("hello", 5, 1) -> "o"
-    let ss5: str<5> = "hello";
-    let (out5, len5) = substring::<5, 5>(ss5, 5, 1);
+    let ss5: str<5> = input("hello");
+    let (out5, len5) = substring::<5, 5>(ss5, input(5), input(1));
     assert(len5 == 1);
     assert(out5[0] == 111);
     // SUBSTR("hello", 2, 3) -> "ell"
-    let ss6: str<10> = "hello\0\0\0\0\0";
-    let (out6, len6) = substring::<10, 10>(ss6, 2, 3);
+    let ss6: str<10> = input("hello\0\0\0\0\0");
+    let (out6, len6) = substring::<10, 10>(ss6, input(2), input(3));
     assert(len6 == 3);
     assert(out6[0] == 101);
     assert(out6[1] == 108);
     assert(out6[2] == 108);
     // SUBSTR("12345", 0, 3) -> "12"
-    let ss7: str<5> = "12345";
-    let (out7, len7) = substring::<5, 5>(ss7, 0, 3);
+    let ss7: str<5> = input("12345");
+    let (out7, len7) = substring::<5, 5>(ss7, input(0), input(3));
     assert(len7 == 2);
     assert(out7[0] == 49);
     assert(out7[1] == 50);
     // SUBSTR("hello", -2, 4) -> "h"
-    let ss8: str<5> = "hello";
-    let (out8, len8) = substring::<5, 5>(ss8, -2, 4);
+    let ss8: str<5> = input("hello");
+    let (out8, len8) = substring::<5, 5>(ss8, input(-2), input(4));
     assert(len8 == 1);
     assert(out8[0] == 104);
     // SUBSTR("12345", -3, 5) -> "1"
-    let ss9: str<5> = "12345";
-    let (out9, len9) = substring::<5, 5>(ss9, -3, 5);
+    let ss9: str<5> = input("12345");
+    let (out9, len9) = substring::<5, 5>(ss9, input(-3), input(5));
     assert(len9 == 1);
     assert(out9[0] == 49);
     // SUBSTR("hello", -100, 3) -> ""
-    let ss10: str<5> = "hello";
-    let (_out10, len10) = substring::<5, 5>(ss10, -100, 3);
+    let ss10: str<5> = input("hello");
+    let (_out10, len10) = substring::<5, 5>(ss10, input(-100), input(3));
     assert(len10 == 0);
 }
 
@@ -380,15 +398,15 @@ fn differential_oracle_substring() {
 fn differential_oracle_substring_multibyte() {
     // SUBSTR("na\u{ef}ve", 3, 1) -> "\u{ef}"
     // codepoint window (3, 1) -> byte window (3, 2)
-    let mss0: str<6> = "naïve";
-    let (mout0, mlen0) = substring::<6, 6>(mss0, 3, 2);
+    let mss0: str<6> = input("naïve");
+    let (mout0, mlen0) = substring::<6, 6>(mss0, input(3), input(2));
     assert(mlen0 == 2);
     assert(mout0[0] == 195);
     assert(mout0[1] == 175);
     // SUBSTR("na\u{ef}ve", 1, 3) -> "na\u{ef}"
     // codepoint window (1, 3) -> byte window (1, 4)
-    let mss1: str<6> = "naïve";
-    let (mout1, mlen1) = substring::<6, 6>(mss1, 1, 4);
+    let mss1: str<6> = input("naïve");
+    let (mout1, mlen1) = substring::<6, 6>(mss1, input(1), input(4));
     assert(mlen1 == 4);
     assert(mout1[0] == 110);
     assert(mout1[1] == 97);
@@ -396,8 +414,8 @@ fn differential_oracle_substring_multibyte() {
     assert(mout1[3] == 175);
     // SUBSTR("na\u{ef}ve", 3, 100) -> "\u{ef}ve"
     // codepoint window (3, 100) -> byte window (3, 4)
-    let mss2: str<6> = "naïve";
-    let (mout2, mlen2) = substring::<6, 6>(mss2, 3, 4);
+    let mss2: str<6> = input("naïve");
+    let (mout2, mlen2) = substring::<6, 6>(mss2, input(3), input(4));
     assert(mlen2 == 4);
     assert(mout2[0] == 195);
     assert(mout2[1] == 175);
@@ -405,8 +423,8 @@ fn differential_oracle_substring_multibyte() {
     assert(mout2[3] == 101);
     // SUBSTR("na\u{ef}ve", 1, 5) -> "na\u{ef}ve"
     // codepoint window (1, 5) -> byte window (1, 6)
-    let mss3: str<6> = "naïve";
-    let (mout3, mlen3) = substring::<6, 6>(mss3, 1, 6);
+    let mss3: str<6> = input("naïve");
+    let (mout3, mlen3) = substring::<6, 6>(mss3, input(1), input(6));
     assert(mlen3 == 6);
     assert(mout3[0] == 110);
     assert(mout3[1] == 97);
@@ -416,23 +434,23 @@ fn differential_oracle_substring_multibyte() {
     assert(mout3[5] == 101);
     // SUBSTR("na\u{ef}ve", 4, 2) -> "ve"
     // codepoint window (4, 2) -> byte window (5, 2)
-    let mss4: str<6> = "naïve";
-    let (mout4, mlen4) = substring::<6, 6>(mss4, 5, 2);
+    let mss4: str<6> = input("naïve");
+    let (mout4, mlen4) = substring::<6, 6>(mss4, input(5), input(2));
     assert(mlen4 == 2);
     assert(mout4[0] == 118);
     assert(mout4[1] == 101);
     // SUBSTR("\u{65e5}\u{672c}\u{8a9e}", 2, 1) -> "\u{672c}"
     // codepoint window (2, 1) -> byte window (4, 3)
-    let mss5: str<9> = "日本語";
-    let (mout5, mlen5) = substring::<9, 9>(mss5, 4, 3);
+    let mss5: str<9> = input("日本語");
+    let (mout5, mlen5) = substring::<9, 9>(mss5, input(4), input(3));
     assert(mlen5 == 3);
     assert(mout5[0] == 230);
     assert(mout5[1] == 156);
     assert(mout5[2] == 172);
     // SUBSTR("\u{65e5}\u{672c}\u{8a9e}", 2, 2) -> "\u{672c}\u{8a9e}"
     // codepoint window (2, 2) -> byte window (4, 6)
-    let mss6: str<9> = "日本語";
-    let (mout6, mlen6) = substring::<9, 9>(mss6, 4, 6);
+    let mss6: str<9> = input("日本語");
+    let (mout6, mlen6) = substring::<9, 9>(mss6, input(4), input(6));
     assert(mlen6 == 6);
     assert(mout6[0] == 230);
     assert(mout6[1] == 156);
@@ -442,8 +460,8 @@ fn differential_oracle_substring_multibyte() {
     assert(mout6[5] == 158);
     // SUBSTR("\u{65e5}\u{672c}\u{8a9e}", 2, 2) -> "\u{672c}\u{8a9e}"
     // codepoint window (2, 2) -> byte window (4, 6)
-    let mss7: str<15> = "日本語\0\0\0\0\0\0";
-    let (mout7, mlen7) = substring::<15, 15>(mss7, 4, 6);
+    let mss7: str<15> = input("日本語\0\0\0\0\0\0");
+    let (mout7, mlen7) = substring::<15, 15>(mss7, input(4), input(6));
     assert(mlen7 == 6);
     assert(mout7[0] == 230);
     assert(mout7[1] == 156);
@@ -453,8 +471,8 @@ fn differential_oracle_substring_multibyte() {
     assert(mout7[5] == 158);
     // SUBSTR("\u{1d11e}", 1, 1) -> "\u{1d11e}"
     // codepoint window (1, 1) -> byte window (1, 4)
-    let mss8: str<4> = "𝄞";
-    let (mout8, mlen8) = substring::<4, 4>(mss8, 1, 4);
+    let mss8: str<4> = input("𝄞");
+    let (mout8, mlen8) = substring::<4, 4>(mss8, input(1), input(4));
     assert(mlen8 == 4);
     assert(mout8[0] == 240);
     assert(mout8[1] == 157);
@@ -462,44 +480,55 @@ fn differential_oracle_substring_multibyte() {
     assert(mout8[3] == 158);
     // SUBSTR("a\u{e9}", 2, 1) -> "\u{e9}"
     // codepoint window (2, 1) -> byte window (2, 2)
-    let mss9: str<3> = "aé";
-    let (mout9, mlen9) = substring::<3, 3>(mss9, 2, 2);
+    let mss9: str<3> = input("aé");
+    let (mout9, mlen9) = substring::<3, 3>(mss9, input(2), input(2));
     assert(mlen9 == 2);
     assert(mout9[0] == 195);
     assert(mout9[1] == 169);
     // SUBSTR("e\u{301}", 2, 1) -> "\u{301}"
     // codepoint window (2, 1) -> byte window (2, 2)
-    let mss10: str<3> = "é";
-    let (mout10, mlen10) = substring::<3, 3>(mss10, 2, 2);
+    let mss10: str<3> = input("é");
+    let (mout10, mlen10) = substring::<3, 3>(mss10, input(2), input(2));
     assert(mlen10 == 2);
     assert(mout10[0] == 204);
     assert(mout10[1] == 129);
     // SUBSTR("\u{fb00}", 1, 1) -> "\u{fb00}"
     // codepoint window (1, 1) -> byte window (1, 3)
-    let mss11: str<3> = "ﬀ";
-    let (mout11, mlen11) = substring::<3, 3>(mss11, 1, 3);
+    let mss11: str<3> = input("ﬀ");
+    let (mout11, mlen11) = substring::<3, 3>(mss11, input(1), input(3));
     assert(mlen11 == 3);
     assert(mout11[0] == 239);
     assert(mout11[1] == 172);
     assert(mout11[2] == 128);
     // SUBSTR("\u{65e5}\u{672c}\u{8a9e}", 3, 0) -> ""
     // codepoint window (3, 0) -> byte window (1, 0)
-    let mss12: str<9> = "日本語";
-    let (_mout12, mlen12) = substring::<9, 9>(mss12, 1, 0);
+    let mss12: str<9> = input("日本語");
+    let (_mout12, mlen12) = substring::<9, 9>(mss12, input(1), input(0));
     assert(mlen12 == 0);
     // SUBSTR("\u{65e5}\u{672c}\u{8a9e}", 4, 2) -> ""
     // codepoint window (4, 2) -> byte window (1, 0)
-    let mss13: str<9> = "日本語";
-    let (_mout13, mlen13) = substring::<9, 9>(mss13, 1, 0);
+    let mss13: str<9> = input("日本語");
+    let (_mout13, mlen13) = substring::<9, 9>(mss13, input(1), input(0));
     assert(mlen13 == 0);
     // SUBSTR("\u{65e5}\u{672c}\u{8a9e}", 0, 2) -> "\u{65e5}"
     // codepoint window (0, 2) -> byte window (1, 3)
-    let mss14: str<9> = "日本語";
-    let (mout14, mlen14) = substring::<9, 9>(mss14, 1, 3);
+    let mss14: str<9> = input("日本語");
+    let (mout14, mlen14) = substring::<9, 9>(mss14, input(1), input(3));
     assert(mlen14 == 3);
     assert(mout14[0] == 230);
     assert(mout14[1] == 151);
     assert(mout14[2] == 165);
+}
+
+/// NOT an oracle row. The fourth byte of this string is not its fourth codepoint, and
+/// noir_XPath answers with the byte. If this test fails, `substring` counts codepoints:
+/// then pass the positions of differential_oracle_substring_multibyte VERBATIM and drop
+/// the conversion in the generator (codepoint_window_to_byte_window).
+#[test]
+fn substring_still_counts_bytes() {
+    let (unit, unit_len) = substring::<6, 6>(input("naïve"), input(4), input(1));
+    assert(unit_len == 1);
+    assert(unit[0] == 175);
 }
 
 /// op:numeric-divide on two xs:integer operands -- the DECIMAL quotient
@@ -515,35 +544,35 @@ fn differential_oracle_substring_multibyte() {
 #[test]
 fn differential_oracle_numeric_divide() {
     // xsd:double("7") / xsd:double("2") -> bits 0x400c000000000000 as u64
-    assert(numeric_divide_int_as_double(7, 2).to_bits() == 0x400c000000000000 as u64);
-    assert(numeric_divide_int(7, 2) == 3);
+    assert(numeric_divide_int_as_double(input(7), input(2)).to_bits() == 0x400c000000000000 as u64);
+    assert(numeric_divide_int(input(7), input(2)) == 3);
     // xsd:double("1") / xsd:double("3") -> bits 0x3fd5555555555555 as u64
-    assert(numeric_divide_int_as_double(1, 3).to_bits() == 0x3fd5555555555555 as u64);
-    assert(numeric_divide_int(1, 3) == 0);
+    assert(numeric_divide_int_as_double(input(1), input(3)).to_bits() == 0x3fd5555555555555 as u64);
+    assert(numeric_divide_int(input(1), input(3)) == 0);
     // xsd:double("10") / xsd:double("5") -> bits 0x4000000000000000 as u64
-    assert(numeric_divide_int_as_double(10, 5).to_bits() == 0x4000000000000000 as u64);
-    assert(numeric_divide_int(10, 5) == 2);
+    assert(numeric_divide_int_as_double(input(10), input(5)).to_bits() == 0x4000000000000000 as u64);
+    assert(numeric_divide_int(input(10), input(5)) == 2);
     // xsd:double("-7") / xsd:double("2") -> bits 0xc00c000000000000 as u64
-    assert(numeric_divide_int_as_double(-7, 2).to_bits() == 0xc00c000000000000 as u64);
-    assert(numeric_divide_int(-7, 2) == -3);
+    assert(numeric_divide_int_as_double(input(-7), input(2)).to_bits() == 0xc00c000000000000 as u64);
+    assert(numeric_divide_int(input(-7), input(2)) == -3);
     // xsd:double("7") / xsd:double("-2") -> bits 0xc00c000000000000 as u64
-    assert(numeric_divide_int_as_double(7, -2).to_bits() == 0xc00c000000000000 as u64);
-    assert(numeric_divide_int(7, -2) == -3);
+    assert(numeric_divide_int_as_double(input(7), input(-2)).to_bits() == 0xc00c000000000000 as u64);
+    assert(numeric_divide_int(input(7), input(-2)) == -3);
     // xsd:double("-7") / xsd:double("-2") -> bits 0x400c000000000000 as u64
-    assert(numeric_divide_int_as_double(-7, -2).to_bits() == 0x400c000000000000 as u64);
-    assert(numeric_divide_int(-7, -2) == 3);
+    assert(numeric_divide_int_as_double(input(-7), input(-2)).to_bits() == 0x400c000000000000 as u64);
+    assert(numeric_divide_int(input(-7), input(-2)) == 3);
     // xsd:double("1") / xsd:double("7") -> bits 0x3fc2492492492492 as u64
-    assert(numeric_divide_int_as_double(1, 7).to_bits() == 0x3fc2492492492492 as u64);
-    assert(numeric_divide_int(1, 7) == 0);
+    assert(numeric_divide_int_as_double(input(1), input(7)).to_bits() == 0x3fc2492492492492 as u64);
+    assert(numeric_divide_int(input(1), input(7)) == 0);
     // xsd:double("2") / xsd:double("3") -> bits 0x3fe5555555555555 as u64
-    assert(numeric_divide_int_as_double(2, 3).to_bits() == 0x3fe5555555555555 as u64);
-    assert(numeric_divide_int(2, 3) == 0);
+    assert(numeric_divide_int_as_double(input(2), input(3)).to_bits() == 0x3fe5555555555555 as u64);
+    assert(numeric_divide_int(input(2), input(3)) == 0);
     // xsd:double("100") / xsd:double("7") -> bits 0x402c924924924925 as u64
-    assert(numeric_divide_int_as_double(100, 7).to_bits() == 0x402c924924924925 as u64);
-    assert(numeric_divide_int(100, 7) == 14);
+    assert(numeric_divide_int_as_double(input(100), input(7)).to_bits() == 0x402c924924924925 as u64);
+    assert(numeric_divide_int(input(100), input(7)) == 14);
     // xsd:double("0") / xsd:double("5") -> bits 0x0000000000000000 as u64
-    assert(numeric_divide_int_as_double(0, 5).to_bits() == 0x0000000000000000 as u64);
-    assert(numeric_divide_int(0, 5) == 0);
+    assert(numeric_divide_int_as_double(input(0), input(5)).to_bits() == 0x0000000000000000 as u64);
+    assert(numeric_divide_int(input(0), input(5)) == 0);
 }
 
 /// fn:round for xs:double -- ties toward +INFINITY (F&O 3.1 sec. 4.4.4 fn:round), sign
@@ -552,199 +581,1518 @@ fn differential_oracle_numeric_divide() {
 #[test]
 fn differential_oracle_round_double() {
     // ROUND(xsd:double("2.5")) -> 3.0
-    assert(round_double(XsdDouble::from_bits(0x4004000000000000 as u64)).to_bits() == 0x4008000000000000 as u64);
+    assert(round_double(XsdDouble::from_bits(input(0x4004000000000000 as u64))).to_bits() == 0x4008000000000000 as u64);
     // ROUND(xsd:double("-2.5")) -> -2.0
-    assert(round_double(XsdDouble::from_bits(0xc004000000000000 as u64)).to_bits() == 0xc000000000000000 as u64);
+    assert(round_double(XsdDouble::from_bits(input(0xc004000000000000 as u64))).to_bits() == 0xc000000000000000 as u64);
     // ROUND(xsd:double("0.5")) -> 1.0
-    assert(round_double(XsdDouble::from_bits(0x3fe0000000000000 as u64)).to_bits() == 0x3ff0000000000000 as u64);
+    assert(round_double(XsdDouble::from_bits(input(0x3fe0000000000000 as u64))).to_bits() == 0x3ff0000000000000 as u64);
     // ROUND(xsd:double("1.5")) -> 2.0
-    assert(round_double(XsdDouble::from_bits(0x3ff8000000000000 as u64)).to_bits() == 0x4000000000000000 as u64);
+    assert(round_double(XsdDouble::from_bits(input(0x3ff8000000000000 as u64))).to_bits() == 0x4000000000000000 as u64);
     // ROUND(xsd:double("-1.5")) -> -1.0
-    assert(round_double(XsdDouble::from_bits(0xbff8000000000000 as u64)).to_bits() == 0xbff0000000000000 as u64);
+    assert(round_double(XsdDouble::from_bits(input(0xbff8000000000000 as u64))).to_bits() == 0xbff0000000000000 as u64);
     // ROUND(xsd:double("2.4999")) -> 2.0
-    assert(round_double(XsdDouble::from_bits(0x4003ffcb923a29c7 as u64)).to_bits() == 0x4000000000000000 as u64);
+    assert(round_double(XsdDouble::from_bits(input(0x4003ffcb923a29c7 as u64))).to_bits() == 0x4000000000000000 as u64);
     // ROUND(xsd:double("-0.5")) -> -0.0
-    assert(round_double(XsdDouble::from_bits(0xbfe0000000000000 as u64)).to_bits() == 0x8000000000000000 as u64);
+    assert(round_double(XsdDouble::from_bits(input(0xbfe0000000000000 as u64))).to_bits() == 0x8000000000000000 as u64);
     // ROUND(xsd:double("0")) -> 0.0
-    assert(round_double(XsdDouble::from_bits(0x0000000000000000 as u64)).to_bits() == 0x0000000000000000 as u64);
+    assert(round_double(XsdDouble::from_bits(input(0x0000000000000000 as u64))).to_bits() == 0x0000000000000000 as u64);
     // ROUND(xsd:double("-3")) -> -3.0
-    assert(round_double(XsdDouble::from_bits(0xc008000000000000 as u64)).to_bits() == 0xc008000000000000 as u64);
+    assert(round_double(XsdDouble::from_bits(input(0xc008000000000000 as u64))).to_bits() == 0xc008000000000000 as u64);
 }
 
-/// Mixed xs:integer <-> xs:double comparison. Every integer here is OUTSIDE the i8
-/// range the pre-sq-3x7dl.5 circuit truncated to (which made `256 = 0.0` TRUE -- a
-/// wrong FILTER verdict an adversarial prover could satisfy). Oracle: SPARQL
-/// relational operators, which promote the integer to double per XPath B.1.
+/// Mixed comparison of int and double: NaN is unordered, both zeros are equal,
+/// and an operand is rounded only when it is promoted to the wider type.
+/// Oracle: the SPARQL relational operators, checked against native Rust arithmetic.
 #[test]
-fn differential_oracle_mixed_compare() {
-    let d0 = XsdDouble::from_bits(0x0000000000000000 as u64);
+fn differential_oracle_compare_int_double() {
+    let i0: i64 = input(256);
+    let d0 = XsdDouble::from_bits(input(0x0000000000000000 as u64));
     // 256 = 0 -> false
-    assert(compare_int_double_eq(256, d0) == false);
+    assert(compare_int_double_eq(i0, d0) == false);
     // 0 = 256 -> false
-    assert(compare_double_int_eq(d0, 256) == false);
+    assert(compare_double_int_eq(d0, i0) == false);
     // 256 < 0 -> false
-    assert(compare_int_double_lt(256, d0) == false);
+    assert(compare_int_double_lt(i0, d0) == false);
     // 0 < 256 -> true
-    assert(compare_double_int_lt(d0, 256) == true);
+    assert(compare_double_int_lt(d0, i0) == true);
     // 256 > 0 -> true
-    assert(compare_int_double_gt(256, d0) == true);
+    assert(compare_int_double_gt(i0, d0) == true);
     // 0 > 256 -> false
-    assert(compare_double_int_gt(d0, 256) == false);
+    assert(compare_double_int_gt(d0, i0) == false);
     // 256 <= 0 -> false
-    assert(compare_int_double_le(256, d0) == false);
+    assert(compare_int_double_le(i0, d0) == false);
     // 0 <= 256 -> true
-    assert(compare_double_int_le(d0, 256) == true);
+    assert(compare_double_int_le(d0, i0) == true);
     // 256 >= 0 -> true
-    assert(compare_int_double_ge(256, d0) == true);
+    assert(compare_int_double_ge(i0, d0) == true);
     // 0 >= 256 -> false
-    assert(compare_double_int_ge(d0, 256) == false);
-    let d1 = XsdDouble::from_bits(0x4070000000000000 as u64);
+    assert(compare_double_int_ge(d0, i0) == false);
+    let i1: i64 = input(256);
+    let d1 = XsdDouble::from_bits(input(0x4070000000000000 as u64));
     // 256 = 256 -> true
-    assert(compare_int_double_eq(256, d1) == true);
+    assert(compare_int_double_eq(i1, d1) == true);
     // 256 = 256 -> true
-    assert(compare_double_int_eq(d1, 256) == true);
+    assert(compare_double_int_eq(d1, i1) == true);
     // 256 < 256 -> false
-    assert(compare_int_double_lt(256, d1) == false);
+    assert(compare_int_double_lt(i1, d1) == false);
     // 256 < 256 -> false
-    assert(compare_double_int_lt(d1, 256) == false);
+    assert(compare_double_int_lt(d1, i1) == false);
     // 256 > 256 -> false
-    assert(compare_int_double_gt(256, d1) == false);
+    assert(compare_int_double_gt(i1, d1) == false);
     // 256 > 256 -> false
-    assert(compare_double_int_gt(d1, 256) == false);
+    assert(compare_double_int_gt(d1, i1) == false);
     // 256 <= 256 -> true
-    assert(compare_int_double_le(256, d1) == true);
+    assert(compare_int_double_le(i1, d1) == true);
     // 256 <= 256 -> true
-    assert(compare_double_int_le(d1, 256) == true);
+    assert(compare_double_int_le(d1, i1) == true);
     // 256 >= 256 -> true
-    assert(compare_int_double_ge(256, d1) == true);
+    assert(compare_int_double_ge(i1, d1) == true);
     // 256 >= 256 -> true
-    assert(compare_double_int_ge(d1, 256) == true);
-    let d2 = XsdDouble::from_bits(0xc060200000000000 as u64);
+    assert(compare_double_int_ge(d1, i1) == true);
+    let i2: i64 = input(-129);
+    let d2 = XsdDouble::from_bits(input(0xc060200000000000 as u64));
     // -129 = -129 -> true
-    assert(compare_int_double_eq(-129, d2) == true);
+    assert(compare_int_double_eq(i2, d2) == true);
     // -129 = -129 -> true
-    assert(compare_double_int_eq(d2, -129) == true);
+    assert(compare_double_int_eq(d2, i2) == true);
     // -129 < -129 -> false
-    assert(compare_int_double_lt(-129, d2) == false);
+    assert(compare_int_double_lt(i2, d2) == false);
     // -129 < -129 -> false
-    assert(compare_double_int_lt(d2, -129) == false);
+    assert(compare_double_int_lt(d2, i2) == false);
     // -129 > -129 -> false
-    assert(compare_int_double_gt(-129, d2) == false);
+    assert(compare_int_double_gt(i2, d2) == false);
     // -129 > -129 -> false
-    assert(compare_double_int_gt(d2, -129) == false);
+    assert(compare_double_int_gt(d2, i2) == false);
     // -129 <= -129 -> true
-    assert(compare_int_double_le(-129, d2) == true);
+    assert(compare_int_double_le(i2, d2) == true);
     // -129 <= -129 -> true
-    assert(compare_double_int_le(d2, -129) == true);
+    assert(compare_double_int_le(d2, i2) == true);
     // -129 >= -129 -> true
-    assert(compare_int_double_ge(-129, d2) == true);
+    assert(compare_int_double_ge(i2, d2) == true);
     // -129 >= -129 -> true
-    assert(compare_double_int_ge(d2, -129) == true);
-    let d3 = XsdDouble::from_bits(0x4060000000000000 as u64);
+    assert(compare_double_int_ge(d2, i2) == true);
+    let i3: i64 = input(128);
+    let d3 = XsdDouble::from_bits(input(0x4060000000000000 as u64));
     // 128 = 128 -> true
-    assert(compare_int_double_eq(128, d3) == true);
+    assert(compare_int_double_eq(i3, d3) == true);
     // 128 = 128 -> true
-    assert(compare_double_int_eq(d3, 128) == true);
+    assert(compare_double_int_eq(d3, i3) == true);
     // 128 < 128 -> false
-    assert(compare_int_double_lt(128, d3) == false);
+    assert(compare_int_double_lt(i3, d3) == false);
     // 128 < 128 -> false
-    assert(compare_double_int_lt(d3, 128) == false);
+    assert(compare_double_int_lt(d3, i3) == false);
     // 128 > 128 -> false
-    assert(compare_int_double_gt(128, d3) == false);
+    assert(compare_int_double_gt(i3, d3) == false);
     // 128 > 128 -> false
-    assert(compare_double_int_gt(d3, 128) == false);
+    assert(compare_double_int_gt(d3, i3) == false);
     // 128 <= 128 -> true
-    assert(compare_int_double_le(128, d3) == true);
+    assert(compare_int_double_le(i3, d3) == true);
     // 128 <= 128 -> true
-    assert(compare_double_int_le(d3, 128) == true);
+    assert(compare_double_int_le(d3, i3) == true);
     // 128 >= 128 -> true
-    assert(compare_int_double_ge(128, d3) == true);
+    assert(compare_int_double_ge(i3, d3) == true);
     // 128 >= 128 -> true
-    assert(compare_double_int_ge(d3, 128) == true);
-    let d4 = XsdDouble::from_bits(0x4060000000000000 as u64);
+    assert(compare_double_int_ge(d3, i3) == true);
+    let i4: i64 = input(384);
+    let d4 = XsdDouble::from_bits(input(0x4060000000000000 as u64));
     // 384 = 128 -> false
-    assert(compare_int_double_eq(384, d4) == false);
+    assert(compare_int_double_eq(i4, d4) == false);
     // 128 = 384 -> false
-    assert(compare_double_int_eq(d4, 384) == false);
+    assert(compare_double_int_eq(d4, i4) == false);
     // 384 < 128 -> false
-    assert(compare_int_double_lt(384, d4) == false);
+    assert(compare_int_double_lt(i4, d4) == false);
     // 128 < 384 -> true
-    assert(compare_double_int_lt(d4, 384) == true);
+    assert(compare_double_int_lt(d4, i4) == true);
     // 384 > 128 -> true
-    assert(compare_int_double_gt(384, d4) == true);
+    assert(compare_int_double_gt(i4, d4) == true);
     // 128 > 384 -> false
-    assert(compare_double_int_gt(d4, 384) == false);
+    assert(compare_double_int_gt(d4, i4) == false);
     // 384 <= 128 -> false
-    assert(compare_int_double_le(384, d4) == false);
+    assert(compare_int_double_le(i4, d4) == false);
     // 128 <= 384 -> true
-    assert(compare_double_int_le(d4, 384) == true);
+    assert(compare_double_int_le(d4, i4) == true);
     // 384 >= 128 -> true
-    assert(compare_int_double_ge(384, d4) == true);
+    assert(compare_int_double_ge(i4, d4) == true);
     // 128 >= 384 -> false
-    assert(compare_double_int_ge(d4, 384) == false);
-    let d5 = XsdDouble::from_bits(0x4340000000000000 as u64);
+    assert(compare_double_int_ge(d4, i4) == false);
+    let i5: i64 = input(9007199254740993);
+    let d5 = XsdDouble::from_bits(input(0x4340000000000000 as u64));
     // 9007199254740993 = 9007199254740992 -> true
-    assert(compare_int_double_eq(9007199254740993, d5) == true);
+    assert(compare_int_double_eq(i5, d5) == true);
     // 9007199254740992 = 9007199254740993 -> true
-    assert(compare_double_int_eq(d5, 9007199254740993) == true);
+    assert(compare_double_int_eq(d5, i5) == true);
     // 9007199254740993 < 9007199254740992 -> false
-    assert(compare_int_double_lt(9007199254740993, d5) == false);
+    assert(compare_int_double_lt(i5, d5) == false);
     // 9007199254740992 < 9007199254740993 -> false
-    assert(compare_double_int_lt(d5, 9007199254740993) == false);
+    assert(compare_double_int_lt(d5, i5) == false);
     // 9007199254740993 > 9007199254740992 -> false
-    assert(compare_int_double_gt(9007199254740993, d5) == false);
+    assert(compare_int_double_gt(i5, d5) == false);
     // 9007199254740992 > 9007199254740993 -> false
-    assert(compare_double_int_gt(d5, 9007199254740993) == false);
+    assert(compare_double_int_gt(d5, i5) == false);
     // 9007199254740993 <= 9007199254740992 -> true
-    assert(compare_int_double_le(9007199254740993, d5) == true);
+    assert(compare_int_double_le(i5, d5) == true);
     // 9007199254740992 <= 9007199254740993 -> true
-    assert(compare_double_int_le(d5, 9007199254740993) == true);
+    assert(compare_double_int_le(d5, i5) == true);
     // 9007199254740993 >= 9007199254740992 -> true
-    assert(compare_int_double_ge(9007199254740993, d5) == true);
+    assert(compare_int_double_ge(i5, d5) == true);
     // 9007199254740992 >= 9007199254740993 -> true
-    assert(compare_double_int_ge(d5, 9007199254740993) == true);
-    let d6 = XsdDouble::from_bits(0x412e847f00000000 as u64);
+    assert(compare_double_int_ge(d5, i5) == true);
+    let i6: i64 = input(1000000);
+    let d6 = XsdDouble::from_bits(input(0x412e847f00000000 as u64));
     // 1000000 = 999999.5 -> false
-    assert(compare_int_double_eq(1000000, d6) == false);
+    assert(compare_int_double_eq(i6, d6) == false);
     // 999999.5 = 1000000 -> false
-    assert(compare_double_int_eq(d6, 1000000) == false);
+    assert(compare_double_int_eq(d6, i6) == false);
     // 1000000 < 999999.5 -> false
-    assert(compare_int_double_lt(1000000, d6) == false);
+    assert(compare_int_double_lt(i6, d6) == false);
     // 999999.5 < 1000000 -> true
-    assert(compare_double_int_lt(d6, 1000000) == true);
+    assert(compare_double_int_lt(d6, i6) == true);
     // 1000000 > 999999.5 -> true
-    assert(compare_int_double_gt(1000000, d6) == true);
+    assert(compare_int_double_gt(i6, d6) == true);
     // 999999.5 > 1000000 -> false
-    assert(compare_double_int_gt(d6, 1000000) == false);
+    assert(compare_double_int_gt(d6, i6) == false);
     // 1000000 <= 999999.5 -> false
-    assert(compare_int_double_le(1000000, d6) == false);
+    assert(compare_int_double_le(i6, d6) == false);
     // 999999.5 <= 1000000 -> true
-    assert(compare_double_int_le(d6, 1000000) == true);
+    assert(compare_double_int_le(d6, i6) == true);
     // 1000000 >= 999999.5 -> true
-    assert(compare_int_double_ge(1000000, d6) == true);
+    assert(compare_int_double_ge(i6, d6) == true);
     // 999999.5 >= 1000000 -> false
-    assert(compare_double_int_ge(d6, 1000000) == false);
-    let d7 = XsdDouble::from_bits(0x0000000000000000 as u64);
+    assert(compare_double_int_ge(d6, i6) == false);
+    let i7: i64 = input(-1000000);
+    let d7 = XsdDouble::from_bits(input(0x0000000000000000 as u64));
     // -1000000 = 0 -> false
-    assert(compare_int_double_eq(-1000000, d7) == false);
+    assert(compare_int_double_eq(i7, d7) == false);
     // 0 = -1000000 -> false
-    assert(compare_double_int_eq(d7, -1000000) == false);
+    assert(compare_double_int_eq(d7, i7) == false);
     // -1000000 < 0 -> true
-    assert(compare_int_double_lt(-1000000, d7) == true);
+    assert(compare_int_double_lt(i7, d7) == true);
     // 0 < -1000000 -> false
-    assert(compare_double_int_lt(d7, -1000000) == false);
+    assert(compare_double_int_lt(d7, i7) == false);
     // -1000000 > 0 -> false
-    assert(compare_int_double_gt(-1000000, d7) == false);
+    assert(compare_int_double_gt(i7, d7) == false);
     // 0 > -1000000 -> true
-    assert(compare_double_int_gt(d7, -1000000) == true);
+    assert(compare_double_int_gt(d7, i7) == true);
     // -1000000 <= 0 -> true
-    assert(compare_int_double_le(-1000000, d7) == true);
+    assert(compare_int_double_le(i7, d7) == true);
     // 0 <= -1000000 -> false
-    assert(compare_double_int_le(d7, -1000000) == false);
+    assert(compare_double_int_le(d7, i7) == false);
     // -1000000 >= 0 -> false
-    assert(compare_int_double_ge(-1000000, d7) == false);
+    assert(compare_int_double_ge(i7, d7) == false);
     // 0 >= -1000000 -> true
-    assert(compare_double_int_ge(d7, -1000000) == true);
+    assert(compare_double_int_ge(d7, i7) == true);
+    let i8: i64 = input(9223372036854775807);
+    let d8 = XsdDouble::from_bits(input(0x43e0000000000000 as u64));
+    // 9223372036854775807 = 9223372036854775808 -> true
+    assert(compare_int_double_eq(i8, d8) == true);
+    // 9223372036854775808 = 9223372036854775807 -> true
+    assert(compare_double_int_eq(d8, i8) == true);
+    // 9223372036854775807 < 9223372036854775808 -> false
+    assert(compare_int_double_lt(i8, d8) == false);
+    // 9223372036854775808 < 9223372036854775807 -> false
+    assert(compare_double_int_lt(d8, i8) == false);
+    // 9223372036854775807 > 9223372036854775808 -> false
+    assert(compare_int_double_gt(i8, d8) == false);
+    // 9223372036854775808 > 9223372036854775807 -> false
+    assert(compare_double_int_gt(d8, i8) == false);
+    // 9223372036854775807 <= 9223372036854775808 -> true
+    assert(compare_int_double_le(i8, d8) == true);
+    // 9223372036854775808 <= 9223372036854775807 -> true
+    assert(compare_double_int_le(d8, i8) == true);
+    // 9223372036854775807 >= 9223372036854775808 -> true
+    assert(compare_int_double_ge(i8, d8) == true);
+    // 9223372036854775808 >= 9223372036854775807 -> true
+    assert(compare_double_int_ge(d8, i8) == true);
+    let i9: i64 = input(-9223372036854775808);
+    let d9 = XsdDouble::from_bits(input(0xc3e0000000000000 as u64));
+    // -9223372036854775808 = -9223372036854775808 -> true
+    assert(compare_int_double_eq(i9, d9) == true);
+    // -9223372036854775808 = -9223372036854775808 -> true
+    assert(compare_double_int_eq(d9, i9) == true);
+    // -9223372036854775808 < -9223372036854775808 -> false
+    assert(compare_int_double_lt(i9, d9) == false);
+    // -9223372036854775808 < -9223372036854775808 -> false
+    assert(compare_double_int_lt(d9, i9) == false);
+    // -9223372036854775808 > -9223372036854775808 -> false
+    assert(compare_int_double_gt(i9, d9) == false);
+    // -9223372036854775808 > -9223372036854775808 -> false
+    assert(compare_double_int_gt(d9, i9) == false);
+    // -9223372036854775808 <= -9223372036854775808 -> true
+    assert(compare_int_double_le(i9, d9) == true);
+    // -9223372036854775808 <= -9223372036854775808 -> true
+    assert(compare_double_int_le(d9, i9) == true);
+    // -9223372036854775808 >= -9223372036854775808 -> true
+    assert(compare_int_double_ge(i9, d9) == true);
+    // -9223372036854775808 >= -9223372036854775808 -> true
+    assert(compare_double_int_ge(d9, i9) == true);
+    let i10: i64 = input(0);
+    let d10 = XsdDouble::from_bits(input(0x0000000000000000 as u64));
+    // 0 = 0 -> true
+    assert(compare_int_double_eq(i10, d10) == true);
+    // 0 = 0 -> true
+    assert(compare_double_int_eq(d10, i10) == true);
+    // 0 < 0 -> false
+    assert(compare_int_double_lt(i10, d10) == false);
+    // 0 < 0 -> false
+    assert(compare_double_int_lt(d10, i10) == false);
+    // 0 > 0 -> false
+    assert(compare_int_double_gt(i10, d10) == false);
+    // 0 > 0 -> false
+    assert(compare_double_int_gt(d10, i10) == false);
+    // 0 <= 0 -> true
+    assert(compare_int_double_le(i10, d10) == true);
+    // 0 <= 0 -> true
+    assert(compare_double_int_le(d10, i10) == true);
+    // 0 >= 0 -> true
+    assert(compare_int_double_ge(i10, d10) == true);
+    // 0 >= 0 -> true
+    assert(compare_double_int_ge(d10, i10) == true);
+    let i11: i64 = input(0);
+    let d11 = XsdDouble::from_bits(input(0x8000000000000000 as u64));
+    // 0 = -0 -> true
+    assert(compare_int_double_eq(i11, d11) == true);
+    // -0 = 0 -> true
+    assert(compare_double_int_eq(d11, i11) == true);
+    // 0 < -0 -> false
+    assert(compare_int_double_lt(i11, d11) == false);
+    // -0 < 0 -> false
+    assert(compare_double_int_lt(d11, i11) == false);
+    // 0 > -0 -> false
+    assert(compare_int_double_gt(i11, d11) == false);
+    // -0 > 0 -> false
+    assert(compare_double_int_gt(d11, i11) == false);
+    // 0 <= -0 -> true
+    assert(compare_int_double_le(i11, d11) == true);
+    // -0 <= 0 -> true
+    assert(compare_double_int_le(d11, i11) == true);
+    // 0 >= -0 -> true
+    assert(compare_int_double_ge(i11, d11) == true);
+    // -0 >= 0 -> true
+    assert(compare_double_int_ge(d11, i11) == true);
+    let i12: i64 = input(1);
+    let d12 = XsdDouble::from_bits(input(0x8000000000000000 as u64));
+    // 1 = -0 -> false
+    assert(compare_int_double_eq(i12, d12) == false);
+    // -0 = 1 -> false
+    assert(compare_double_int_eq(d12, i12) == false);
+    // 1 < -0 -> false
+    assert(compare_int_double_lt(i12, d12) == false);
+    // -0 < 1 -> true
+    assert(compare_double_int_lt(d12, i12) == true);
+    // 1 > -0 -> true
+    assert(compare_int_double_gt(i12, d12) == true);
+    // -0 > 1 -> false
+    assert(compare_double_int_gt(d12, i12) == false);
+    // 1 <= -0 -> false
+    assert(compare_int_double_le(i12, d12) == false);
+    // -0 <= 1 -> true
+    assert(compare_double_int_le(d12, i12) == true);
+    // 1 >= -0 -> true
+    assert(compare_int_double_ge(i12, d12) == true);
+    // -0 >= 1 -> false
+    assert(compare_double_int_ge(d12, i12) == false);
+    let i13: i64 = input(-1);
+    let d13 = XsdDouble::from_bits(input(0x8000000000000000 as u64));
+    // -1 = -0 -> false
+    assert(compare_int_double_eq(i13, d13) == false);
+    // -0 = -1 -> false
+    assert(compare_double_int_eq(d13, i13) == false);
+    // -1 < -0 -> true
+    assert(compare_int_double_lt(i13, d13) == true);
+    // -0 < -1 -> false
+    assert(compare_double_int_lt(d13, i13) == false);
+    // -1 > -0 -> false
+    assert(compare_int_double_gt(i13, d13) == false);
+    // -0 > -1 -> true
+    assert(compare_double_int_gt(d13, i13) == true);
+    // -1 <= -0 -> true
+    assert(compare_int_double_le(i13, d13) == true);
+    // -0 <= -1 -> false
+    assert(compare_double_int_le(d13, i13) == false);
+    // -1 >= -0 -> false
+    assert(compare_int_double_ge(i13, d13) == false);
+    // -0 >= -1 -> true
+    assert(compare_double_int_ge(d13, i13) == true);
+    let i14: i64 = input(0);
+    let d14 = XsdDouble::from_bits(input(0x0000000000000001 as u64));
+    // 0 = 5e-324 -> false
+    assert(compare_int_double_eq(i14, d14) == false);
+    // 5e-324 = 0 -> false
+    assert(compare_double_int_eq(d14, i14) == false);
+    // 0 < 5e-324 -> true
+    assert(compare_int_double_lt(i14, d14) == true);
+    // 5e-324 < 0 -> false
+    assert(compare_double_int_lt(d14, i14) == false);
+    // 0 > 5e-324 -> false
+    assert(compare_int_double_gt(i14, d14) == false);
+    // 5e-324 > 0 -> true
+    assert(compare_double_int_gt(d14, i14) == true);
+    // 0 <= 5e-324 -> true
+    assert(compare_int_double_le(i14, d14) == true);
+    // 5e-324 <= 0 -> false
+    assert(compare_double_int_le(d14, i14) == false);
+    // 0 >= 5e-324 -> false
+    assert(compare_int_double_ge(i14, d14) == false);
+    // 5e-324 >= 0 -> true
+    assert(compare_double_int_ge(d14, i14) == true);
+    let i15: i64 = input(0);
+    let d15 = XsdDouble::from_bits(input(0x8000000000000001 as u64));
+    // 0 = -5e-324 -> false
+    assert(compare_int_double_eq(i15, d15) == false);
+    // -5e-324 = 0 -> false
+    assert(compare_double_int_eq(d15, i15) == false);
+    // 0 < -5e-324 -> false
+    assert(compare_int_double_lt(i15, d15) == false);
+    // -5e-324 < 0 -> true
+    assert(compare_double_int_lt(d15, i15) == true);
+    // 0 > -5e-324 -> true
+    assert(compare_int_double_gt(i15, d15) == true);
+    // -5e-324 > 0 -> false
+    assert(compare_double_int_gt(d15, i15) == false);
+    // 0 <= -5e-324 -> false
+    assert(compare_int_double_le(i15, d15) == false);
+    // -5e-324 <= 0 -> true
+    assert(compare_double_int_le(d15, i15) == true);
+    // 0 >= -5e-324 -> true
+    assert(compare_int_double_ge(i15, d15) == true);
+    // -5e-324 >= 0 -> false
+    assert(compare_double_int_ge(d15, i15) == false);
+    let i16: i64 = input(0);
+    let d16 = XsdDouble::from_bits(input(0x7ff8000000000000 as u64));
+    // 0 = NaN -> false
+    assert(compare_int_double_eq(i16, d16) == false);
+    // NaN = 0 -> false
+    assert(compare_double_int_eq(d16, i16) == false);
+    // 0 < NaN -> false
+    assert(compare_int_double_lt(i16, d16) == false);
+    // NaN < 0 -> false
+    assert(compare_double_int_lt(d16, i16) == false);
+    // 0 > NaN -> false
+    assert(compare_int_double_gt(i16, d16) == false);
+    // NaN > 0 -> false
+    assert(compare_double_int_gt(d16, i16) == false);
+    // 0 <= NaN -> false
+    assert(compare_int_double_le(i16, d16) == false);
+    // NaN <= 0 -> false
+    assert(compare_double_int_le(d16, i16) == false);
+    // 0 >= NaN -> false
+    assert(compare_int_double_ge(i16, d16) == false);
+    // NaN >= 0 -> false
+    assert(compare_double_int_ge(d16, i16) == false);
+    let i17: i64 = input(256);
+    let d17 = XsdDouble::from_bits(input(0x7ff8000000000000 as u64));
+    // 256 = NaN -> false
+    assert(compare_int_double_eq(i17, d17) == false);
+    // NaN = 256 -> false
+    assert(compare_double_int_eq(d17, i17) == false);
+    // 256 < NaN -> false
+    assert(compare_int_double_lt(i17, d17) == false);
+    // NaN < 256 -> false
+    assert(compare_double_int_lt(d17, i17) == false);
+    // 256 > NaN -> false
+    assert(compare_int_double_gt(i17, d17) == false);
+    // NaN > 256 -> false
+    assert(compare_double_int_gt(d17, i17) == false);
+    // 256 <= NaN -> false
+    assert(compare_int_double_le(i17, d17) == false);
+    // NaN <= 256 -> false
+    assert(compare_double_int_le(d17, i17) == false);
+    // 256 >= NaN -> false
+    assert(compare_int_double_ge(i17, d17) == false);
+    // NaN >= 256 -> false
+    assert(compare_double_int_ge(d17, i17) == false);
+    let i18: i64 = input(-1);
+    let d18 = XsdDouble::from_bits(input(0xfff8000000000000 as u64));
+    // -1 = NaN -> false
+    assert(compare_int_double_eq(i18, d18) == false);
+    // NaN = -1 -> false
+    assert(compare_double_int_eq(d18, i18) == false);
+    // -1 < NaN -> false
+    assert(compare_int_double_lt(i18, d18) == false);
+    // NaN < -1 -> false
+    assert(compare_double_int_lt(d18, i18) == false);
+    // -1 > NaN -> false
+    assert(compare_int_double_gt(i18, d18) == false);
+    // NaN > -1 -> false
+    assert(compare_double_int_gt(d18, i18) == false);
+    // -1 <= NaN -> false
+    assert(compare_int_double_le(i18, d18) == false);
+    // NaN <= -1 -> false
+    assert(compare_double_int_le(d18, i18) == false);
+    // -1 >= NaN -> false
+    assert(compare_int_double_ge(i18, d18) == false);
+    // NaN >= -1 -> false
+    assert(compare_double_int_ge(d18, i18) == false);
+    let i19: i64 = input(0);
+    let d19 = XsdDouble::from_bits(input(0x7ff0000000000001 as u64));
+    // 0 = NaN -> false
+    assert(compare_int_double_eq(i19, d19) == false);
+    // NaN = 0 -> false
+    assert(compare_double_int_eq(d19, i19) == false);
+    // 0 < NaN -> false
+    assert(compare_int_double_lt(i19, d19) == false);
+    // NaN < 0 -> false
+    assert(compare_double_int_lt(d19, i19) == false);
+    // 0 > NaN -> false
+    assert(compare_int_double_gt(i19, d19) == false);
+    // NaN > 0 -> false
+    assert(compare_double_int_gt(d19, i19) == false);
+    // 0 <= NaN -> false
+    assert(compare_int_double_le(i19, d19) == false);
+    // NaN <= 0 -> false
+    assert(compare_double_int_le(d19, i19) == false);
+    // 0 >= NaN -> false
+    assert(compare_int_double_ge(i19, d19) == false);
+    // NaN >= 0 -> false
+    assert(compare_double_int_ge(d19, i19) == false);
+    let i20: i64 = input(9223372036854775807);
+    let d20 = XsdDouble::from_bits(input(0x7ff0000000000000 as u64));
+    // 9223372036854775807 = INF -> false
+    assert(compare_int_double_eq(i20, d20) == false);
+    // INF = 9223372036854775807 -> false
+    assert(compare_double_int_eq(d20, i20) == false);
+    // 9223372036854775807 < INF -> true
+    assert(compare_int_double_lt(i20, d20) == true);
+    // INF < 9223372036854775807 -> false
+    assert(compare_double_int_lt(d20, i20) == false);
+    // 9223372036854775807 > INF -> false
+    assert(compare_int_double_gt(i20, d20) == false);
+    // INF > 9223372036854775807 -> true
+    assert(compare_double_int_gt(d20, i20) == true);
+    // 9223372036854775807 <= INF -> true
+    assert(compare_int_double_le(i20, d20) == true);
+    // INF <= 9223372036854775807 -> false
+    assert(compare_double_int_le(d20, i20) == false);
+    // 9223372036854775807 >= INF -> false
+    assert(compare_int_double_ge(i20, d20) == false);
+    // INF >= 9223372036854775807 -> true
+    assert(compare_double_int_ge(d20, i20) == true);
+    let i21: i64 = input(-9223372036854775808);
+    let d21 = XsdDouble::from_bits(input(0xfff0000000000000 as u64));
+    // -9223372036854775808 = -INF -> false
+    assert(compare_int_double_eq(i21, d21) == false);
+    // -INF = -9223372036854775808 -> false
+    assert(compare_double_int_eq(d21, i21) == false);
+    // -9223372036854775808 < -INF -> false
+    assert(compare_int_double_lt(i21, d21) == false);
+    // -INF < -9223372036854775808 -> true
+    assert(compare_double_int_lt(d21, i21) == true);
+    // -9223372036854775808 > -INF -> true
+    assert(compare_int_double_gt(i21, d21) == true);
+    // -INF > -9223372036854775808 -> false
+    assert(compare_double_int_gt(d21, i21) == false);
+    // -9223372036854775808 <= -INF -> false
+    assert(compare_int_double_le(i21, d21) == false);
+    // -INF <= -9223372036854775808 -> true
+    assert(compare_double_int_le(d21, i21) == true);
+    // -9223372036854775808 >= -INF -> true
+    assert(compare_int_double_ge(i21, d21) == true);
+    // -INF >= -9223372036854775808 -> false
+    assert(compare_double_int_ge(d21, i21) == false);
+    let i22: i64 = input(0);
+    let d22 = XsdDouble::from_bits(input(0x7ff0000000000000 as u64));
+    // 0 = INF -> false
+    assert(compare_int_double_eq(i22, d22) == false);
+    // INF = 0 -> false
+    assert(compare_double_int_eq(d22, i22) == false);
+    // 0 < INF -> true
+    assert(compare_int_double_lt(i22, d22) == true);
+    // INF < 0 -> false
+    assert(compare_double_int_lt(d22, i22) == false);
+    // 0 > INF -> false
+    assert(compare_int_double_gt(i22, d22) == false);
+    // INF > 0 -> true
+    assert(compare_double_int_gt(d22, i22) == true);
+    // 0 <= INF -> true
+    assert(compare_int_double_le(i22, d22) == true);
+    // INF <= 0 -> false
+    assert(compare_double_int_le(d22, i22) == false);
+    // 0 >= INF -> false
+    assert(compare_int_double_ge(i22, d22) == false);
+    // INF >= 0 -> true
+    assert(compare_double_int_ge(d22, i22) == true);
+    let i23: i64 = input(0);
+    let d23 = XsdDouble::from_bits(input(0xfff0000000000000 as u64));
+    // 0 = -INF -> false
+    assert(compare_int_double_eq(i23, d23) == false);
+    // -INF = 0 -> false
+    assert(compare_double_int_eq(d23, i23) == false);
+    // 0 < -INF -> false
+    assert(compare_int_double_lt(i23, d23) == false);
+    // -INF < 0 -> true
+    assert(compare_double_int_lt(d23, i23) == true);
+    // 0 > -INF -> true
+    assert(compare_int_double_gt(i23, d23) == true);
+    // -INF > 0 -> false
+    assert(compare_double_int_gt(d23, i23) == false);
+    // 0 <= -INF -> false
+    assert(compare_int_double_le(i23, d23) == false);
+    // -INF <= 0 -> true
+    assert(compare_double_int_le(d23, i23) == true);
+    // 0 >= -INF -> true
+    assert(compare_int_double_ge(i23, d23) == true);
+    // -INF >= 0 -> false
+    assert(compare_double_int_ge(d23, i23) == false);
+}
+
+/// Mixed comparison of int and float: NaN is unordered, both zeros are equal,
+/// and an operand is rounded only when it is promoted to the wider type.
+/// Oracle: the SPARQL relational operators, checked against native Rust arithmetic.
+#[test]
+fn differential_oracle_compare_int_float() {
+    let i0: i64 = input(256);
+    let f0 = XsdFloat::from_bits(input(0x00000000 as u32));
+    // 256 = 0 -> false
+    assert(compare_int_float_eq(i0, f0) == false);
+    // 0 = 256 -> false
+    assert(compare_float_int_eq(f0, i0) == false);
+    // 256 < 0 -> false
+    assert(compare_int_float_lt(i0, f0) == false);
+    // 0 < 256 -> true
+    assert(compare_float_int_lt(f0, i0) == true);
+    // 256 > 0 -> true
+    assert(compare_int_float_gt(i0, f0) == true);
+    // 0 > 256 -> false
+    assert(compare_float_int_gt(f0, i0) == false);
+    // 256 <= 0 -> false
+    assert(compare_int_float_le(i0, f0) == false);
+    // 0 <= 256 -> true
+    assert(compare_float_int_le(f0, i0) == true);
+    // 256 >= 0 -> true
+    assert(compare_int_float_ge(i0, f0) == true);
+    // 0 >= 256 -> false
+    assert(compare_float_int_ge(f0, i0) == false);
+    let i1: i64 = input(-129);
+    let f1 = XsdFloat::from_bits(input(0xc3010000 as u32));
+    // -129 = -129 -> true
+    assert(compare_int_float_eq(i1, f1) == true);
+    // -129 = -129 -> true
+    assert(compare_float_int_eq(f1, i1) == true);
+    // -129 < -129 -> false
+    assert(compare_int_float_lt(i1, f1) == false);
+    // -129 < -129 -> false
+    assert(compare_float_int_lt(f1, i1) == false);
+    // -129 > -129 -> false
+    assert(compare_int_float_gt(i1, f1) == false);
+    // -129 > -129 -> false
+    assert(compare_float_int_gt(f1, i1) == false);
+    // -129 <= -129 -> true
+    assert(compare_int_float_le(i1, f1) == true);
+    // -129 <= -129 -> true
+    assert(compare_float_int_le(f1, i1) == true);
+    // -129 >= -129 -> true
+    assert(compare_int_float_ge(i1, f1) == true);
+    // -129 >= -129 -> true
+    assert(compare_float_int_ge(f1, i1) == true);
+    let i2: i64 = input(384);
+    let f2 = XsdFloat::from_bits(input(0x43000000 as u32));
+    // 384 = 128 -> false
+    assert(compare_int_float_eq(i2, f2) == false);
+    // 128 = 384 -> false
+    assert(compare_float_int_eq(f2, i2) == false);
+    // 384 < 128 -> false
+    assert(compare_int_float_lt(i2, f2) == false);
+    // 128 < 384 -> true
+    assert(compare_float_int_lt(f2, i2) == true);
+    // 384 > 128 -> true
+    assert(compare_int_float_gt(i2, f2) == true);
+    // 128 > 384 -> false
+    assert(compare_float_int_gt(f2, i2) == false);
+    // 384 <= 128 -> false
+    assert(compare_int_float_le(i2, f2) == false);
+    // 128 <= 384 -> true
+    assert(compare_float_int_le(f2, i2) == true);
+    // 384 >= 128 -> true
+    assert(compare_int_float_ge(i2, f2) == true);
+    // 128 >= 384 -> false
+    assert(compare_float_int_ge(f2, i2) == false);
+    let i3: i64 = input(1000000);
+    let f3 = XsdFloat::from_bits(input(0x497423f8 as u32));
+    // 1000000 = 999999.5 -> false
+    assert(compare_int_float_eq(i3, f3) == false);
+    // 999999.5 = 1000000 -> false
+    assert(compare_float_int_eq(f3, i3) == false);
+    // 1000000 < 999999.5 -> false
+    assert(compare_int_float_lt(i3, f3) == false);
+    // 999999.5 < 1000000 -> true
+    assert(compare_float_int_lt(f3, i3) == true);
+    // 1000000 > 999999.5 -> true
+    assert(compare_int_float_gt(i3, f3) == true);
+    // 999999.5 > 1000000 -> false
+    assert(compare_float_int_gt(f3, i3) == false);
+    // 1000000 <= 999999.5 -> false
+    assert(compare_int_float_le(i3, f3) == false);
+    // 999999.5 <= 1000000 -> true
+    assert(compare_float_int_le(f3, i3) == true);
+    // 1000000 >= 999999.5 -> true
+    assert(compare_int_float_ge(i3, f3) == true);
+    // 999999.5 >= 1000000 -> false
+    assert(compare_float_int_ge(f3, i3) == false);
+    let i4: i64 = input(16777216);
+    let f4 = XsdFloat::from_bits(input(0x4b800000 as u32));
+    // 16777216 = 16777216 -> true
+    assert(compare_int_float_eq(i4, f4) == true);
+    // 16777216 = 16777216 -> true
+    assert(compare_float_int_eq(f4, i4) == true);
+    // 16777216 < 16777216 -> false
+    assert(compare_int_float_lt(i4, f4) == false);
+    // 16777216 < 16777216 -> false
+    assert(compare_float_int_lt(f4, i4) == false);
+    // 16777216 > 16777216 -> false
+    assert(compare_int_float_gt(i4, f4) == false);
+    // 16777216 > 16777216 -> false
+    assert(compare_float_int_gt(f4, i4) == false);
+    // 16777216 <= 16777216 -> true
+    assert(compare_int_float_le(i4, f4) == true);
+    // 16777216 <= 16777216 -> true
+    assert(compare_float_int_le(f4, i4) == true);
+    // 16777216 >= 16777216 -> true
+    assert(compare_int_float_ge(i4, f4) == true);
+    // 16777216 >= 16777216 -> true
+    assert(compare_float_int_ge(f4, i4) == true);
+    let i5: i64 = input(16777217);
+    let f5 = XsdFloat::from_bits(input(0x4b800000 as u32));
+    // 16777217 = 16777216 -> true
+    assert(compare_int_float_eq(i5, f5) == true);
+    // 16777216 = 16777217 -> true
+    assert(compare_float_int_eq(f5, i5) == true);
+    // 16777217 < 16777216 -> false
+    assert(compare_int_float_lt(i5, f5) == false);
+    // 16777216 < 16777217 -> false
+    assert(compare_float_int_lt(f5, i5) == false);
+    // 16777217 > 16777216 -> false
+    assert(compare_int_float_gt(i5, f5) == false);
+    // 16777216 > 16777217 -> false
+    assert(compare_float_int_gt(f5, i5) == false);
+    // 16777217 <= 16777216 -> true
+    assert(compare_int_float_le(i5, f5) == true);
+    // 16777216 <= 16777217 -> true
+    assert(compare_float_int_le(f5, i5) == true);
+    // 16777217 >= 16777216 -> true
+    assert(compare_int_float_ge(i5, f5) == true);
+    // 16777216 >= 16777217 -> true
+    assert(compare_float_int_ge(f5, i5) == true);
+    let i6: i64 = input(16777219);
+    let f6 = XsdFloat::from_bits(input(0x4b800002 as u32));
+    // 16777219 = 16777220 -> true
+    assert(compare_int_float_eq(i6, f6) == true);
+    // 16777220 = 16777219 -> true
+    assert(compare_float_int_eq(f6, i6) == true);
+    // 16777219 < 16777220 -> false
+    assert(compare_int_float_lt(i6, f6) == false);
+    // 16777220 < 16777219 -> false
+    assert(compare_float_int_lt(f6, i6) == false);
+    // 16777219 > 16777220 -> false
+    assert(compare_int_float_gt(i6, f6) == false);
+    // 16777220 > 16777219 -> false
+    assert(compare_float_int_gt(f6, i6) == false);
+    // 16777219 <= 16777220 -> true
+    assert(compare_int_float_le(i6, f6) == true);
+    // 16777220 <= 16777219 -> true
+    assert(compare_float_int_le(f6, i6) == true);
+    // 16777219 >= 16777220 -> true
+    assert(compare_int_float_ge(i6, f6) == true);
+    // 16777220 >= 16777219 -> true
+    assert(compare_float_int_ge(f6, i6) == true);
+    let i7: i64 = input(-16777217);
+    let f7 = XsdFloat::from_bits(input(0xcb800000 as u32));
+    // -16777217 = -16777216 -> true
+    assert(compare_int_float_eq(i7, f7) == true);
+    // -16777216 = -16777217 -> true
+    assert(compare_float_int_eq(f7, i7) == true);
+    // -16777217 < -16777216 -> false
+    assert(compare_int_float_lt(i7, f7) == false);
+    // -16777216 < -16777217 -> false
+    assert(compare_float_int_lt(f7, i7) == false);
+    // -16777217 > -16777216 -> false
+    assert(compare_int_float_gt(i7, f7) == false);
+    // -16777216 > -16777217 -> false
+    assert(compare_float_int_gt(f7, i7) == false);
+    // -16777217 <= -16777216 -> true
+    assert(compare_int_float_le(i7, f7) == true);
+    // -16777216 <= -16777217 -> true
+    assert(compare_float_int_le(f7, i7) == true);
+    // -16777217 >= -16777216 -> true
+    assert(compare_int_float_ge(i7, f7) == true);
+    // -16777216 >= -16777217 -> true
+    assert(compare_float_int_ge(f7, i7) == true);
+    let i8: i64 = input(1152921573326323713);
+    let f8 = XsdFloat::from_bits(input(0x5d800001 as u32));
+    // 1152921573326323713 = 1152921642045800448 -> true
+    assert(compare_int_float_eq(i8, f8) == true);
+    // 1152921642045800448 = 1152921573326323713 -> true
+    assert(compare_float_int_eq(f8, i8) == true);
+    // 1152921573326323713 < 1152921642045800448 -> false
+    assert(compare_int_float_lt(i8, f8) == false);
+    // 1152921642045800448 < 1152921573326323713 -> false
+    assert(compare_float_int_lt(f8, i8) == false);
+    // 1152921573326323713 > 1152921642045800448 -> false
+    assert(compare_int_float_gt(i8, f8) == false);
+    // 1152921642045800448 > 1152921573326323713 -> false
+    assert(compare_float_int_gt(f8, i8) == false);
+    // 1152921573326323713 <= 1152921642045800448 -> true
+    assert(compare_int_float_le(i8, f8) == true);
+    // 1152921642045800448 <= 1152921573326323713 -> true
+    assert(compare_float_int_le(f8, i8) == true);
+    // 1152921573326323713 >= 1152921642045800448 -> true
+    assert(compare_int_float_ge(i8, f8) == true);
+    // 1152921642045800448 >= 1152921573326323713 -> true
+    assert(compare_float_int_ge(f8, i8) == true);
+    let i9: i64 = input(1152921573326323713);
+    let f9 = XsdFloat::from_bits(input(0x5d800000 as u32));
+    // 1152921573326323713 = 1152921504606846976 -> false
+    assert(compare_int_float_eq(i9, f9) == false);
+    // 1152921504606846976 = 1152921573326323713 -> false
+    assert(compare_float_int_eq(f9, i9) == false);
+    // 1152921573326323713 < 1152921504606846976 -> false
+    assert(compare_int_float_lt(i9, f9) == false);
+    // 1152921504606846976 < 1152921573326323713 -> true
+    assert(compare_float_int_lt(f9, i9) == true);
+    // 1152921573326323713 > 1152921504606846976 -> true
+    assert(compare_int_float_gt(i9, f9) == true);
+    // 1152921504606846976 > 1152921573326323713 -> false
+    assert(compare_float_int_gt(f9, i9) == false);
+    // 1152921573326323713 <= 1152921504606846976 -> false
+    assert(compare_int_float_le(i9, f9) == false);
+    // 1152921504606846976 <= 1152921573326323713 -> true
+    assert(compare_float_int_le(f9, i9) == true);
+    // 1152921573326323713 >= 1152921504606846976 -> true
+    assert(compare_int_float_ge(i9, f9) == true);
+    // 1152921504606846976 >= 1152921573326323713 -> false
+    assert(compare_float_int_ge(f9, i9) == false);
+    let i10: i64 = input(9223372036854775807);
+    let f10 = XsdFloat::from_bits(input(0x5f000000 as u32));
+    // 9223372036854775807 = 9223372036854775808 -> true
+    assert(compare_int_float_eq(i10, f10) == true);
+    // 9223372036854775808 = 9223372036854775807 -> true
+    assert(compare_float_int_eq(f10, i10) == true);
+    // 9223372036854775807 < 9223372036854775808 -> false
+    assert(compare_int_float_lt(i10, f10) == false);
+    // 9223372036854775808 < 9223372036854775807 -> false
+    assert(compare_float_int_lt(f10, i10) == false);
+    // 9223372036854775807 > 9223372036854775808 -> false
+    assert(compare_int_float_gt(i10, f10) == false);
+    // 9223372036854775808 > 9223372036854775807 -> false
+    assert(compare_float_int_gt(f10, i10) == false);
+    // 9223372036854775807 <= 9223372036854775808 -> true
+    assert(compare_int_float_le(i10, f10) == true);
+    // 9223372036854775808 <= 9223372036854775807 -> true
+    assert(compare_float_int_le(f10, i10) == true);
+    // 9223372036854775807 >= 9223372036854775808 -> true
+    assert(compare_int_float_ge(i10, f10) == true);
+    // 9223372036854775808 >= 9223372036854775807 -> true
+    assert(compare_float_int_ge(f10, i10) == true);
+    let i11: i64 = input(-9223372036854775808);
+    let f11 = XsdFloat::from_bits(input(0xdf000000 as u32));
+    // -9223372036854775808 = -9223372036854775808 -> true
+    assert(compare_int_float_eq(i11, f11) == true);
+    // -9223372036854775808 = -9223372036854775808 -> true
+    assert(compare_float_int_eq(f11, i11) == true);
+    // -9223372036854775808 < -9223372036854775808 -> false
+    assert(compare_int_float_lt(i11, f11) == false);
+    // -9223372036854775808 < -9223372036854775808 -> false
+    assert(compare_float_int_lt(f11, i11) == false);
+    // -9223372036854775808 > -9223372036854775808 -> false
+    assert(compare_int_float_gt(i11, f11) == false);
+    // -9223372036854775808 > -9223372036854775808 -> false
+    assert(compare_float_int_gt(f11, i11) == false);
+    // -9223372036854775808 <= -9223372036854775808 -> true
+    assert(compare_int_float_le(i11, f11) == true);
+    // -9223372036854775808 <= -9223372036854775808 -> true
+    assert(compare_float_int_le(f11, i11) == true);
+    // -9223372036854775808 >= -9223372036854775808 -> true
+    assert(compare_int_float_ge(i11, f11) == true);
+    // -9223372036854775808 >= -9223372036854775808 -> true
+    assert(compare_float_int_ge(f11, i11) == true);
+    let i12: i64 = input(0);
+    let f12 = XsdFloat::from_bits(input(0x00000000 as u32));
+    // 0 = 0 -> true
+    assert(compare_int_float_eq(i12, f12) == true);
+    // 0 = 0 -> true
+    assert(compare_float_int_eq(f12, i12) == true);
+    // 0 < 0 -> false
+    assert(compare_int_float_lt(i12, f12) == false);
+    // 0 < 0 -> false
+    assert(compare_float_int_lt(f12, i12) == false);
+    // 0 > 0 -> false
+    assert(compare_int_float_gt(i12, f12) == false);
+    // 0 > 0 -> false
+    assert(compare_float_int_gt(f12, i12) == false);
+    // 0 <= 0 -> true
+    assert(compare_int_float_le(i12, f12) == true);
+    // 0 <= 0 -> true
+    assert(compare_float_int_le(f12, i12) == true);
+    // 0 >= 0 -> true
+    assert(compare_int_float_ge(i12, f12) == true);
+    // 0 >= 0 -> true
+    assert(compare_float_int_ge(f12, i12) == true);
+    let i13: i64 = input(0);
+    let f13 = XsdFloat::from_bits(input(0x80000000 as u32));
+    // 0 = -0 -> true
+    assert(compare_int_float_eq(i13, f13) == true);
+    // -0 = 0 -> true
+    assert(compare_float_int_eq(f13, i13) == true);
+    // 0 < -0 -> false
+    assert(compare_int_float_lt(i13, f13) == false);
+    // -0 < 0 -> false
+    assert(compare_float_int_lt(f13, i13) == false);
+    // 0 > -0 -> false
+    assert(compare_int_float_gt(i13, f13) == false);
+    // -0 > 0 -> false
+    assert(compare_float_int_gt(f13, i13) == false);
+    // 0 <= -0 -> true
+    assert(compare_int_float_le(i13, f13) == true);
+    // -0 <= 0 -> true
+    assert(compare_float_int_le(f13, i13) == true);
+    // 0 >= -0 -> true
+    assert(compare_int_float_ge(i13, f13) == true);
+    // -0 >= 0 -> true
+    assert(compare_float_int_ge(f13, i13) == true);
+    let i14: i64 = input(1);
+    let f14 = XsdFloat::from_bits(input(0x80000000 as u32));
+    // 1 = -0 -> false
+    assert(compare_int_float_eq(i14, f14) == false);
+    // -0 = 1 -> false
+    assert(compare_float_int_eq(f14, i14) == false);
+    // 1 < -0 -> false
+    assert(compare_int_float_lt(i14, f14) == false);
+    // -0 < 1 -> true
+    assert(compare_float_int_lt(f14, i14) == true);
+    // 1 > -0 -> true
+    assert(compare_int_float_gt(i14, f14) == true);
+    // -0 > 1 -> false
+    assert(compare_float_int_gt(f14, i14) == false);
+    // 1 <= -0 -> false
+    assert(compare_int_float_le(i14, f14) == false);
+    // -0 <= 1 -> true
+    assert(compare_float_int_le(f14, i14) == true);
+    // 1 >= -0 -> true
+    assert(compare_int_float_ge(i14, f14) == true);
+    // -0 >= 1 -> false
+    assert(compare_float_int_ge(f14, i14) == false);
+    let i15: i64 = input(0);
+    let f15 = XsdFloat::from_bits(input(0x00000001 as u32));
+    // 0 = 1e-45 -> false
+    assert(compare_int_float_eq(i15, f15) == false);
+    // 1e-45 = 0 -> false
+    assert(compare_float_int_eq(f15, i15) == false);
+    // 0 < 1e-45 -> true
+    assert(compare_int_float_lt(i15, f15) == true);
+    // 1e-45 < 0 -> false
+    assert(compare_float_int_lt(f15, i15) == false);
+    // 0 > 1e-45 -> false
+    assert(compare_int_float_gt(i15, f15) == false);
+    // 1e-45 > 0 -> true
+    assert(compare_float_int_gt(f15, i15) == true);
+    // 0 <= 1e-45 -> true
+    assert(compare_int_float_le(i15, f15) == true);
+    // 1e-45 <= 0 -> false
+    assert(compare_float_int_le(f15, i15) == false);
+    // 0 >= 1e-45 -> false
+    assert(compare_int_float_ge(i15, f15) == false);
+    // 1e-45 >= 0 -> true
+    assert(compare_float_int_ge(f15, i15) == true);
+    let i16: i64 = input(0);
+    let f16 = XsdFloat::from_bits(input(0x80000001 as u32));
+    // 0 = -1e-45 -> false
+    assert(compare_int_float_eq(i16, f16) == false);
+    // -1e-45 = 0 -> false
+    assert(compare_float_int_eq(f16, i16) == false);
+    // 0 < -1e-45 -> false
+    assert(compare_int_float_lt(i16, f16) == false);
+    // -1e-45 < 0 -> true
+    assert(compare_float_int_lt(f16, i16) == true);
+    // 0 > -1e-45 -> true
+    assert(compare_int_float_gt(i16, f16) == true);
+    // -1e-45 > 0 -> false
+    assert(compare_float_int_gt(f16, i16) == false);
+    // 0 <= -1e-45 -> false
+    assert(compare_int_float_le(i16, f16) == false);
+    // -1e-45 <= 0 -> true
+    assert(compare_float_int_le(f16, i16) == true);
+    // 0 >= -1e-45 -> true
+    assert(compare_int_float_ge(i16, f16) == true);
+    // -1e-45 >= 0 -> false
+    assert(compare_float_int_ge(f16, i16) == false);
+    let i17: i64 = input(0);
+    let f17 = XsdFloat::from_bits(input(0x7fc00000 as u32));
+    // 0 = NaN -> false
+    assert(compare_int_float_eq(i17, f17) == false);
+    // NaN = 0 -> false
+    assert(compare_float_int_eq(f17, i17) == false);
+    // 0 < NaN -> false
+    assert(compare_int_float_lt(i17, f17) == false);
+    // NaN < 0 -> false
+    assert(compare_float_int_lt(f17, i17) == false);
+    // 0 > NaN -> false
+    assert(compare_int_float_gt(i17, f17) == false);
+    // NaN > 0 -> false
+    assert(compare_float_int_gt(f17, i17) == false);
+    // 0 <= NaN -> false
+    assert(compare_int_float_le(i17, f17) == false);
+    // NaN <= 0 -> false
+    assert(compare_float_int_le(f17, i17) == false);
+    // 0 >= NaN -> false
+    assert(compare_int_float_ge(i17, f17) == false);
+    // NaN >= 0 -> false
+    assert(compare_float_int_ge(f17, i17) == false);
+    let i18: i64 = input(16777217);
+    let f18 = XsdFloat::from_bits(input(0x7fc00000 as u32));
+    // 16777217 = NaN -> false
+    assert(compare_int_float_eq(i18, f18) == false);
+    // NaN = 16777217 -> false
+    assert(compare_float_int_eq(f18, i18) == false);
+    // 16777217 < NaN -> false
+    assert(compare_int_float_lt(i18, f18) == false);
+    // NaN < 16777217 -> false
+    assert(compare_float_int_lt(f18, i18) == false);
+    // 16777217 > NaN -> false
+    assert(compare_int_float_gt(i18, f18) == false);
+    // NaN > 16777217 -> false
+    assert(compare_float_int_gt(f18, i18) == false);
+    // 16777217 <= NaN -> false
+    assert(compare_int_float_le(i18, f18) == false);
+    // NaN <= 16777217 -> false
+    assert(compare_float_int_le(f18, i18) == false);
+    // 16777217 >= NaN -> false
+    assert(compare_int_float_ge(i18, f18) == false);
+    // NaN >= 16777217 -> false
+    assert(compare_float_int_ge(f18, i18) == false);
+    let i19: i64 = input(-1);
+    let f19 = XsdFloat::from_bits(input(0xffc00000 as u32));
+    // -1 = NaN -> false
+    assert(compare_int_float_eq(i19, f19) == false);
+    // NaN = -1 -> false
+    assert(compare_float_int_eq(f19, i19) == false);
+    // -1 < NaN -> false
+    assert(compare_int_float_lt(i19, f19) == false);
+    // NaN < -1 -> false
+    assert(compare_float_int_lt(f19, i19) == false);
+    // -1 > NaN -> false
+    assert(compare_int_float_gt(i19, f19) == false);
+    // NaN > -1 -> false
+    assert(compare_float_int_gt(f19, i19) == false);
+    // -1 <= NaN -> false
+    assert(compare_int_float_le(i19, f19) == false);
+    // NaN <= -1 -> false
+    assert(compare_float_int_le(f19, i19) == false);
+    // -1 >= NaN -> false
+    assert(compare_int_float_ge(i19, f19) == false);
+    // NaN >= -1 -> false
+    assert(compare_float_int_ge(f19, i19) == false);
+    let i20: i64 = input(0);
+    let f20 = XsdFloat::from_bits(input(0x7f800001 as u32));
+    // 0 = NaN -> false
+    assert(compare_int_float_eq(i20, f20) == false);
+    // NaN = 0 -> false
+    assert(compare_float_int_eq(f20, i20) == false);
+    // 0 < NaN -> false
+    assert(compare_int_float_lt(i20, f20) == false);
+    // NaN < 0 -> false
+    assert(compare_float_int_lt(f20, i20) == false);
+    // 0 > NaN -> false
+    assert(compare_int_float_gt(i20, f20) == false);
+    // NaN > 0 -> false
+    assert(compare_float_int_gt(f20, i20) == false);
+    // 0 <= NaN -> false
+    assert(compare_int_float_le(i20, f20) == false);
+    // NaN <= 0 -> false
+    assert(compare_float_int_le(f20, i20) == false);
+    // 0 >= NaN -> false
+    assert(compare_int_float_ge(i20, f20) == false);
+    // NaN >= 0 -> false
+    assert(compare_float_int_ge(f20, i20) == false);
+    let i21: i64 = input(9223372036854775807);
+    let f21 = XsdFloat::from_bits(input(0x7f800000 as u32));
+    // 9223372036854775807 = INF -> false
+    assert(compare_int_float_eq(i21, f21) == false);
+    // INF = 9223372036854775807 -> false
+    assert(compare_float_int_eq(f21, i21) == false);
+    // 9223372036854775807 < INF -> true
+    assert(compare_int_float_lt(i21, f21) == true);
+    // INF < 9223372036854775807 -> false
+    assert(compare_float_int_lt(f21, i21) == false);
+    // 9223372036854775807 > INF -> false
+    assert(compare_int_float_gt(i21, f21) == false);
+    // INF > 9223372036854775807 -> true
+    assert(compare_float_int_gt(f21, i21) == true);
+    // 9223372036854775807 <= INF -> true
+    assert(compare_int_float_le(i21, f21) == true);
+    // INF <= 9223372036854775807 -> false
+    assert(compare_float_int_le(f21, i21) == false);
+    // 9223372036854775807 >= INF -> false
+    assert(compare_int_float_ge(i21, f21) == false);
+    // INF >= 9223372036854775807 -> true
+    assert(compare_float_int_ge(f21, i21) == true);
+    let i22: i64 = input(-9223372036854775808);
+    let f22 = XsdFloat::from_bits(input(0xff800000 as u32));
+    // -9223372036854775808 = -INF -> false
+    assert(compare_int_float_eq(i22, f22) == false);
+    // -INF = -9223372036854775808 -> false
+    assert(compare_float_int_eq(f22, i22) == false);
+    // -9223372036854775808 < -INF -> false
+    assert(compare_int_float_lt(i22, f22) == false);
+    // -INF < -9223372036854775808 -> true
+    assert(compare_float_int_lt(f22, i22) == true);
+    // -9223372036854775808 > -INF -> true
+    assert(compare_int_float_gt(i22, f22) == true);
+    // -INF > -9223372036854775808 -> false
+    assert(compare_float_int_gt(f22, i22) == false);
+    // -9223372036854775808 <= -INF -> false
+    assert(compare_int_float_le(i22, f22) == false);
+    // -INF <= -9223372036854775808 -> true
+    assert(compare_float_int_le(f22, i22) == true);
+    // -9223372036854775808 >= -INF -> true
+    assert(compare_int_float_ge(i22, f22) == true);
+    // -INF >= -9223372036854775808 -> false
+    assert(compare_float_int_ge(f22, i22) == false);
+}
+
+/// Mixed comparison of float and double: NaN is unordered, both zeros are equal,
+/// and an operand is rounded only when it is promoted to the wider type.
+/// Oracle: the SPARQL relational operators, checked against native Rust arithmetic.
+#[test]
+fn differential_oracle_compare_float_double() {
+    let f0 = XsdFloat::from_bits(input(0x3f000000 as u32));
+    let d0 = XsdDouble::from_bits(input(0x3fe0000000000000 as u64));
+    // 0.5 = 0.5 -> true
+    assert(compare_float_double_eq(f0, d0) == true);
+    // 0.5 = 0.5 -> true
+    assert(compare_double_float_eq(d0, f0) == true);
+    // 0.5 < 0.5 -> false
+    assert(compare_float_double_lt(f0, d0) == false);
+    // 0.5 < 0.5 -> false
+    assert(compare_double_float_lt(d0, f0) == false);
+    // 0.5 > 0.5 -> false
+    assert(compare_float_double_gt(f0, d0) == false);
+    // 0.5 > 0.5 -> false
+    assert(compare_double_float_gt(d0, f0) == false);
+    // 0.5 <= 0.5 -> true
+    assert(compare_float_double_le(f0, d0) == true);
+    // 0.5 <= 0.5 -> true
+    assert(compare_double_float_le(d0, f0) == true);
+    // 0.5 >= 0.5 -> true
+    assert(compare_float_double_ge(f0, d0) == true);
+    // 0.5 >= 0.5 -> true
+    assert(compare_double_float_ge(d0, f0) == true);
+    let f1 = XsdFloat::from_bits(input(0x3dcccccd as u32));
+    let d1 = XsdDouble::from_bits(input(0x3fb999999999999a as u64));
+    // 0.1 = 0.1 -> false
+    assert(compare_float_double_eq(f1, d1) == false);
+    // 0.1 = 0.1 -> false
+    assert(compare_double_float_eq(d1, f1) == false);
+    // 0.1 < 0.1 -> false
+    assert(compare_float_double_lt(f1, d1) == false);
+    // 0.1 < 0.1 -> true
+    assert(compare_double_float_lt(d1, f1) == true);
+    // 0.1 > 0.1 -> true
+    assert(compare_float_double_gt(f1, d1) == true);
+    // 0.1 > 0.1 -> false
+    assert(compare_double_float_gt(d1, f1) == false);
+    // 0.1 <= 0.1 -> false
+    assert(compare_float_double_le(f1, d1) == false);
+    // 0.1 <= 0.1 -> true
+    assert(compare_double_float_le(d1, f1) == true);
+    // 0.1 >= 0.1 -> true
+    assert(compare_float_double_ge(f1, d1) == true);
+    // 0.1 >= 0.1 -> false
+    assert(compare_double_float_ge(d1, f1) == false);
+    let f2 = XsdFloat::from_bits(input(0x3dcccccd as u32));
+    let d2 = XsdDouble::from_bits(input(0x3fb99999a0000000 as u64));
+    // 0.1 = 0.10000000149011612 -> true
+    assert(compare_float_double_eq(f2, d2) == true);
+    // 0.10000000149011612 = 0.1 -> true
+    assert(compare_double_float_eq(d2, f2) == true);
+    // 0.1 < 0.10000000149011612 -> false
+    assert(compare_float_double_lt(f2, d2) == false);
+    // 0.10000000149011612 < 0.1 -> false
+    assert(compare_double_float_lt(d2, f2) == false);
+    // 0.1 > 0.10000000149011612 -> false
+    assert(compare_float_double_gt(f2, d2) == false);
+    // 0.10000000149011612 > 0.1 -> false
+    assert(compare_double_float_gt(d2, f2) == false);
+    // 0.1 <= 0.10000000149011612 -> true
+    assert(compare_float_double_le(f2, d2) == true);
+    // 0.10000000149011612 <= 0.1 -> true
+    assert(compare_double_float_le(d2, f2) == true);
+    // 0.1 >= 0.10000000149011612 -> true
+    assert(compare_float_double_ge(f2, d2) == true);
+    // 0.10000000149011612 >= 0.1 -> true
+    assert(compare_double_float_ge(d2, f2) == true);
+    let f3 = XsdFloat::from_bits(input(0x4b800000 as u32));
+    let d3 = XsdDouble::from_bits(input(0x4170000010000000 as u64));
+    // 16777216 = 16777217 -> false
+    assert(compare_float_double_eq(f3, d3) == false);
+    // 16777217 = 16777216 -> false
+    assert(compare_double_float_eq(d3, f3) == false);
+    // 16777216 < 16777217 -> true
+    assert(compare_float_double_lt(f3, d3) == true);
+    // 16777217 < 16777216 -> false
+    assert(compare_double_float_lt(d3, f3) == false);
+    // 16777216 > 16777217 -> false
+    assert(compare_float_double_gt(f3, d3) == false);
+    // 16777217 > 16777216 -> true
+    assert(compare_double_float_gt(d3, f3) == true);
+    // 16777216 <= 16777217 -> true
+    assert(compare_float_double_le(f3, d3) == true);
+    // 16777217 <= 16777216 -> false
+    assert(compare_double_float_le(d3, f3) == false);
+    // 16777216 >= 16777217 -> false
+    assert(compare_float_double_ge(f3, d3) == false);
+    // 16777217 >= 16777216 -> true
+    assert(compare_double_float_ge(d3, f3) == true);
+    let f4 = XsdFloat::from_bits(input(0x00000001 as u32));
+    let d4 = XsdDouble::from_bits(input(0x36a0000000000000 as u64));
+    // 1e-45 = 1.401298464324817e-45 -> true
+    assert(compare_float_double_eq(f4, d4) == true);
+    // 1.401298464324817e-45 = 1e-45 -> true
+    assert(compare_double_float_eq(d4, f4) == true);
+    // 1e-45 < 1.401298464324817e-45 -> false
+    assert(compare_float_double_lt(f4, d4) == false);
+    // 1.401298464324817e-45 < 1e-45 -> false
+    assert(compare_double_float_lt(d4, f4) == false);
+    // 1e-45 > 1.401298464324817e-45 -> false
+    assert(compare_float_double_gt(f4, d4) == false);
+    // 1.401298464324817e-45 > 1e-45 -> false
+    assert(compare_double_float_gt(d4, f4) == false);
+    // 1e-45 <= 1.401298464324817e-45 -> true
+    assert(compare_float_double_le(f4, d4) == true);
+    // 1.401298464324817e-45 <= 1e-45 -> true
+    assert(compare_double_float_le(d4, f4) == true);
+    // 1e-45 >= 1.401298464324817e-45 -> true
+    assert(compare_float_double_ge(f4, d4) == true);
+    // 1.401298464324817e-45 >= 1e-45 -> true
+    assert(compare_double_float_ge(d4, f4) == true);
+    let f5 = XsdFloat::from_bits(input(0x007fffff as u32));
+    let d5 = XsdDouble::from_bits(input(0x380fffffc0000000 as u64));
+    // 1.1754942e-38 = 1.1754942106924411e-38 -> true
+    assert(compare_float_double_eq(f5, d5) == true);
+    // 1.1754942106924411e-38 = 1.1754942e-38 -> true
+    assert(compare_double_float_eq(d5, f5) == true);
+    // 1.1754942e-38 < 1.1754942106924411e-38 -> false
+    assert(compare_float_double_lt(f5, d5) == false);
+    // 1.1754942106924411e-38 < 1.1754942e-38 -> false
+    assert(compare_double_float_lt(d5, f5) == false);
+    // 1.1754942e-38 > 1.1754942106924411e-38 -> false
+    assert(compare_float_double_gt(f5, d5) == false);
+    // 1.1754942106924411e-38 > 1.1754942e-38 -> false
+    assert(compare_double_float_gt(d5, f5) == false);
+    // 1.1754942e-38 <= 1.1754942106924411e-38 -> true
+    assert(compare_float_double_le(f5, d5) == true);
+    // 1.1754942106924411e-38 <= 1.1754942e-38 -> true
+    assert(compare_double_float_le(d5, f5) == true);
+    // 1.1754942e-38 >= 1.1754942106924411e-38 -> true
+    assert(compare_float_double_ge(f5, d5) == true);
+    // 1.1754942106924411e-38 >= 1.1754942e-38 -> true
+    assert(compare_double_float_ge(d5, f5) == true);
+    let f6 = XsdFloat::from_bits(input(0x00000001 as u32));
+    let d6 = XsdDouble::from_bits(input(0x0000000000000000 as u64));
+    // 1e-45 = 0 -> false
+    assert(compare_float_double_eq(f6, d6) == false);
+    // 0 = 1e-45 -> false
+    assert(compare_double_float_eq(d6, f6) == false);
+    // 1e-45 < 0 -> false
+    assert(compare_float_double_lt(f6, d6) == false);
+    // 0 < 1e-45 -> true
+    assert(compare_double_float_lt(d6, f6) == true);
+    // 1e-45 > 0 -> true
+    assert(compare_float_double_gt(f6, d6) == true);
+    // 0 > 1e-45 -> false
+    assert(compare_double_float_gt(d6, f6) == false);
+    // 1e-45 <= 0 -> false
+    assert(compare_float_double_le(f6, d6) == false);
+    // 0 <= 1e-45 -> true
+    assert(compare_double_float_le(d6, f6) == true);
+    // 1e-45 >= 0 -> true
+    assert(compare_float_double_ge(f6, d6) == true);
+    // 0 >= 1e-45 -> false
+    assert(compare_double_float_ge(d6, f6) == false);
+    let f7 = XsdFloat::from_bits(input(0x7f7fffff as u32));
+    let d7 = XsdDouble::from_bits(input(0x47efffffe0000000 as u64));
+    // 3.4028235e38 = 3.4028234663852886e38 -> true
+    assert(compare_float_double_eq(f7, d7) == true);
+    // 3.4028234663852886e38 = 3.4028235e38 -> true
+    assert(compare_double_float_eq(d7, f7) == true);
+    // 3.4028235e38 < 3.4028234663852886e38 -> false
+    assert(compare_float_double_lt(f7, d7) == false);
+    // 3.4028234663852886e38 < 3.4028235e38 -> false
+    assert(compare_double_float_lt(d7, f7) == false);
+    // 3.4028235e38 > 3.4028234663852886e38 -> false
+    assert(compare_float_double_gt(f7, d7) == false);
+    // 3.4028234663852886e38 > 3.4028235e38 -> false
+    assert(compare_double_float_gt(d7, f7) == false);
+    // 3.4028235e38 <= 3.4028234663852886e38 -> true
+    assert(compare_float_double_le(f7, d7) == true);
+    // 3.4028234663852886e38 <= 3.4028235e38 -> true
+    assert(compare_double_float_le(d7, f7) == true);
+    // 3.4028235e38 >= 3.4028234663852886e38 -> true
+    assert(compare_float_double_ge(f7, d7) == true);
+    // 3.4028234663852886e38 >= 3.4028235e38 -> true
+    assert(compare_double_float_ge(d7, f7) == true);
+    let f8 = XsdFloat::from_bits(input(0x7f800000 as u32));
+    let d8 = XsdDouble::from_bits(input(0x7e37e43c8800759c as u64));
+    // INF = 1e300 -> false
+    assert(compare_float_double_eq(f8, d8) == false);
+    // 1e300 = INF -> false
+    assert(compare_double_float_eq(d8, f8) == false);
+    // INF < 1e300 -> false
+    assert(compare_float_double_lt(f8, d8) == false);
+    // 1e300 < INF -> true
+    assert(compare_double_float_lt(d8, f8) == true);
+    // INF > 1e300 -> true
+    assert(compare_float_double_gt(f8, d8) == true);
+    // 1e300 > INF -> false
+    assert(compare_double_float_gt(d8, f8) == false);
+    // INF <= 1e300 -> false
+    assert(compare_float_double_le(f8, d8) == false);
+    // 1e300 <= INF -> true
+    assert(compare_double_float_le(d8, f8) == true);
+    // INF >= 1e300 -> true
+    assert(compare_float_double_ge(f8, d8) == true);
+    // 1e300 >= INF -> false
+    assert(compare_double_float_ge(d8, f8) == false);
+    let f9 = XsdFloat::from_bits(input(0x00000000 as u32));
+    let d9 = XsdDouble::from_bits(input(0x8000000000000000 as u64));
+    // 0 = -0 -> true
+    assert(compare_float_double_eq(f9, d9) == true);
+    // -0 = 0 -> true
+    assert(compare_double_float_eq(d9, f9) == true);
+    // 0 < -0 -> false
+    assert(compare_float_double_lt(f9, d9) == false);
+    // -0 < 0 -> false
+    assert(compare_double_float_lt(d9, f9) == false);
+    // 0 > -0 -> false
+    assert(compare_float_double_gt(f9, d9) == false);
+    // -0 > 0 -> false
+    assert(compare_double_float_gt(d9, f9) == false);
+    // 0 <= -0 -> true
+    assert(compare_float_double_le(f9, d9) == true);
+    // -0 <= 0 -> true
+    assert(compare_double_float_le(d9, f9) == true);
+    // 0 >= -0 -> true
+    assert(compare_float_double_ge(f9, d9) == true);
+    // -0 >= 0 -> true
+    assert(compare_double_float_ge(d9, f9) == true);
+    let f10 = XsdFloat::from_bits(input(0x80000000 as u32));
+    let d10 = XsdDouble::from_bits(input(0x0000000000000000 as u64));
+    // -0 = 0 -> true
+    assert(compare_float_double_eq(f10, d10) == true);
+    // 0 = -0 -> true
+    assert(compare_double_float_eq(d10, f10) == true);
+    // -0 < 0 -> false
+    assert(compare_float_double_lt(f10, d10) == false);
+    // 0 < -0 -> false
+    assert(compare_double_float_lt(d10, f10) == false);
+    // -0 > 0 -> false
+    assert(compare_float_double_gt(f10, d10) == false);
+    // 0 > -0 -> false
+    assert(compare_double_float_gt(d10, f10) == false);
+    // -0 <= 0 -> true
+    assert(compare_float_double_le(f10, d10) == true);
+    // 0 <= -0 -> true
+    assert(compare_double_float_le(d10, f10) == true);
+    // -0 >= 0 -> true
+    assert(compare_float_double_ge(f10, d10) == true);
+    // 0 >= -0 -> true
+    assert(compare_double_float_ge(d10, f10) == true);
+    let f11 = XsdFloat::from_bits(input(0x80000000 as u32));
+    let d11 = XsdDouble::from_bits(input(0x8000000000000001 as u64));
+    // -0 = -5e-324 -> false
+    assert(compare_float_double_eq(f11, d11) == false);
+    // -5e-324 = -0 -> false
+    assert(compare_double_float_eq(d11, f11) == false);
+    // -0 < -5e-324 -> false
+    assert(compare_float_double_lt(f11, d11) == false);
+    // -5e-324 < -0 -> true
+    assert(compare_double_float_lt(d11, f11) == true);
+    // -0 > -5e-324 -> true
+    assert(compare_float_double_gt(f11, d11) == true);
+    // -5e-324 > -0 -> false
+    assert(compare_double_float_gt(d11, f11) == false);
+    // -0 <= -5e-324 -> false
+    assert(compare_float_double_le(f11, d11) == false);
+    // -5e-324 <= -0 -> true
+    assert(compare_double_float_le(d11, f11) == true);
+    // -0 >= -5e-324 -> true
+    assert(compare_float_double_ge(f11, d11) == true);
+    // -5e-324 >= -0 -> false
+    assert(compare_double_float_ge(d11, f11) == false);
+    let f12 = XsdFloat::from_bits(input(0x7f800000 as u32));
+    let d12 = XsdDouble::from_bits(input(0x7ff0000000000000 as u64));
+    // INF = INF -> true
+    assert(compare_float_double_eq(f12, d12) == true);
+    // INF = INF -> true
+    assert(compare_double_float_eq(d12, f12) == true);
+    // INF < INF -> false
+    assert(compare_float_double_lt(f12, d12) == false);
+    // INF < INF -> false
+    assert(compare_double_float_lt(d12, f12) == false);
+    // INF > INF -> false
+    assert(compare_float_double_gt(f12, d12) == false);
+    // INF > INF -> false
+    assert(compare_double_float_gt(d12, f12) == false);
+    // INF <= INF -> true
+    assert(compare_float_double_le(f12, d12) == true);
+    // INF <= INF -> true
+    assert(compare_double_float_le(d12, f12) == true);
+    // INF >= INF -> true
+    assert(compare_float_double_ge(f12, d12) == true);
+    // INF >= INF -> true
+    assert(compare_double_float_ge(d12, f12) == true);
+    let f13 = XsdFloat::from_bits(input(0xff800000 as u32));
+    let d13 = XsdDouble::from_bits(input(0xfff0000000000000 as u64));
+    // -INF = -INF -> true
+    assert(compare_float_double_eq(f13, d13) == true);
+    // -INF = -INF -> true
+    assert(compare_double_float_eq(d13, f13) == true);
+    // -INF < -INF -> false
+    assert(compare_float_double_lt(f13, d13) == false);
+    // -INF < -INF -> false
+    assert(compare_double_float_lt(d13, f13) == false);
+    // -INF > -INF -> false
+    assert(compare_float_double_gt(f13, d13) == false);
+    // -INF > -INF -> false
+    assert(compare_double_float_gt(d13, f13) == false);
+    // -INF <= -INF -> true
+    assert(compare_float_double_le(f13, d13) == true);
+    // -INF <= -INF -> true
+    assert(compare_double_float_le(d13, f13) == true);
+    // -INF >= -INF -> true
+    assert(compare_float_double_ge(f13, d13) == true);
+    // -INF >= -INF -> true
+    assert(compare_double_float_ge(d13, f13) == true);
+    let f14 = XsdFloat::from_bits(input(0xff800000 as u32));
+    let d14 = XsdDouble::from_bits(input(0x7ff0000000000000 as u64));
+    // -INF = INF -> false
+    assert(compare_float_double_eq(f14, d14) == false);
+    // INF = -INF -> false
+    assert(compare_double_float_eq(d14, f14) == false);
+    // -INF < INF -> true
+    assert(compare_float_double_lt(f14, d14) == true);
+    // INF < -INF -> false
+    assert(compare_double_float_lt(d14, f14) == false);
+    // -INF > INF -> false
+    assert(compare_float_double_gt(f14, d14) == false);
+    // INF > -INF -> true
+    assert(compare_double_float_gt(d14, f14) == true);
+    // -INF <= INF -> true
+    assert(compare_float_double_le(f14, d14) == true);
+    // INF <= -INF -> false
+    assert(compare_double_float_le(d14, f14) == false);
+    // -INF >= INF -> false
+    assert(compare_float_double_ge(f14, d14) == false);
+    // INF >= -INF -> true
+    assert(compare_double_float_ge(d14, f14) == true);
+    let f15 = XsdFloat::from_bits(input(0x7fc00000 as u32));
+    let d15 = XsdDouble::from_bits(input(0x7ff8000000000000 as u64));
+    // NaN = NaN -> false
+    assert(compare_float_double_eq(f15, d15) == false);
+    // NaN = NaN -> false
+    assert(compare_double_float_eq(d15, f15) == false);
+    // NaN < NaN -> false
+    assert(compare_float_double_lt(f15, d15) == false);
+    // NaN < NaN -> false
+    assert(compare_double_float_lt(d15, f15) == false);
+    // NaN > NaN -> false
+    assert(compare_float_double_gt(f15, d15) == false);
+    // NaN > NaN -> false
+    assert(compare_double_float_gt(d15, f15) == false);
+    // NaN <= NaN -> false
+    assert(compare_float_double_le(f15, d15) == false);
+    // NaN <= NaN -> false
+    assert(compare_double_float_le(d15, f15) == false);
+    // NaN >= NaN -> false
+    assert(compare_float_double_ge(f15, d15) == false);
+    // NaN >= NaN -> false
+    assert(compare_double_float_ge(d15, f15) == false);
+    let f16 = XsdFloat::from_bits(input(0x7fc00000 as u32));
+    let d16 = XsdDouble::from_bits(input(0x0000000000000000 as u64));
+    // NaN = 0 -> false
+    assert(compare_float_double_eq(f16, d16) == false);
+    // 0 = NaN -> false
+    assert(compare_double_float_eq(d16, f16) == false);
+    // NaN < 0 -> false
+    assert(compare_float_double_lt(f16, d16) == false);
+    // 0 < NaN -> false
+    assert(compare_double_float_lt(d16, f16) == false);
+    // NaN > 0 -> false
+    assert(compare_float_double_gt(f16, d16) == false);
+    // 0 > NaN -> false
+    assert(compare_double_float_gt(d16, f16) == false);
+    // NaN <= 0 -> false
+    assert(compare_float_double_le(f16, d16) == false);
+    // 0 <= NaN -> false
+    assert(compare_double_float_le(d16, f16) == false);
+    // NaN >= 0 -> false
+    assert(compare_float_double_ge(f16, d16) == false);
+    // 0 >= NaN -> false
+    assert(compare_double_float_ge(d16, f16) == false);
+    let f17 = XsdFloat::from_bits(input(0x00000000 as u32));
+    let d17 = XsdDouble::from_bits(input(0x7ff8000000000000 as u64));
+    // 0 = NaN -> false
+    assert(compare_float_double_eq(f17, d17) == false);
+    // NaN = 0 -> false
+    assert(compare_double_float_eq(d17, f17) == false);
+    // 0 < NaN -> false
+    assert(compare_float_double_lt(f17, d17) == false);
+    // NaN < 0 -> false
+    assert(compare_double_float_lt(d17, f17) == false);
+    // 0 > NaN -> false
+    assert(compare_float_double_gt(f17, d17) == false);
+    // NaN > 0 -> false
+    assert(compare_double_float_gt(d17, f17) == false);
+    // 0 <= NaN -> false
+    assert(compare_float_double_le(f17, d17) == false);
+    // NaN <= 0 -> false
+    assert(compare_double_float_le(d17, f17) == false);
+    // 0 >= NaN -> false
+    assert(compare_float_double_ge(f17, d17) == false);
+    // NaN >= 0 -> false
+    assert(compare_double_float_ge(d17, f17) == false);
+    let f18 = XsdFloat::from_bits(input(0x7f800001 as u32));
+    let d18 = XsdDouble::from_bits(input(0x7ff0000000000000 as u64));
+    // NaN = INF -> false
+    assert(compare_float_double_eq(f18, d18) == false);
+    // INF = NaN -> false
+    assert(compare_double_float_eq(d18, f18) == false);
+    // NaN < INF -> false
+    assert(compare_float_double_lt(f18, d18) == false);
+    // INF < NaN -> false
+    assert(compare_double_float_lt(d18, f18) == false);
+    // NaN > INF -> false
+    assert(compare_float_double_gt(f18, d18) == false);
+    // INF > NaN -> false
+    assert(compare_double_float_gt(d18, f18) == false);
+    // NaN <= INF -> false
+    assert(compare_float_double_le(f18, d18) == false);
+    // INF <= NaN -> false
+    assert(compare_double_float_le(d18, f18) == false);
+    // NaN >= INF -> false
+    assert(compare_float_double_ge(f18, d18) == false);
+    // INF >= NaN -> false
+    assert(compare_double_float_ge(d18, f18) == false);
+    let f19 = XsdFloat::from_bits(input(0x7f800000 as u32));
+    let d19 = XsdDouble::from_bits(input(0x7ff0000000000001 as u64));
+    // INF = NaN -> false
+    assert(compare_float_double_eq(f19, d19) == false);
+    // NaN = INF -> false
+    assert(compare_double_float_eq(d19, f19) == false);
+    // INF < NaN -> false
+    assert(compare_float_double_lt(f19, d19) == false);
+    // NaN < INF -> false
+    assert(compare_double_float_lt(d19, f19) == false);
+    // INF > NaN -> false
+    assert(compare_float_double_gt(f19, d19) == false);
+    // NaN > INF -> false
+    assert(compare_double_float_gt(d19, f19) == false);
+    // INF <= NaN -> false
+    assert(compare_float_double_le(f19, d19) == false);
+    // NaN <= INF -> false
+    assert(compare_double_float_le(d19, f19) == false);
+    // INF >= NaN -> false
+    assert(compare_float_double_ge(f19, d19) == false);
+    // NaN >= INF -> false
+    assert(compare_double_float_ge(d19, f19) == false);
 }
 
 /// xs:integer(xs:double) -- TRUNCATES toward zero (F&O 3.1 sec. 19.1.2.4 "Casting to
@@ -753,19 +2101,19 @@ fn differential_oracle_mixed_compare() {
 #[test]
 fn differential_oracle_double_to_integer_cast() {
     // xsd:integer(xsd:double("3.9")) -> 3
-    assert(cast_double_to_integer(XsdDouble::from_bits(0x400f333333333333 as u64)).unwrap() == 3);
+    assert(cast_double_to_integer(XsdDouble::from_bits(input(0x400f333333333333 as u64))).unwrap() == 3);
     // xsd:integer(xsd:double("-3.9")) -> -3
-    assert(cast_double_to_integer(XsdDouble::from_bits(0xc00f333333333333 as u64)).unwrap() == -3);
+    assert(cast_double_to_integer(XsdDouble::from_bits(input(0xc00f333333333333 as u64))).unwrap() == -3);
     // xsd:integer(xsd:double("0")) -> 0
-    assert(cast_double_to_integer(XsdDouble::from_bits(0x0000000000000000 as u64)).unwrap() == 0);
+    assert(cast_double_to_integer(XsdDouble::from_bits(input(0x0000000000000000 as u64))).unwrap() == 0);
     // xsd:integer(xsd:double("-0.5")) -> 0
-    assert(cast_double_to_integer(XsdDouble::from_bits(0xbfe0000000000000 as u64)).unwrap() == 0);
+    assert(cast_double_to_integer(XsdDouble::from_bits(input(0xbfe0000000000000 as u64))).unwrap() == 0);
     // xsd:integer(xsd:double("2.5")) -> 2
-    assert(cast_double_to_integer(XsdDouble::from_bits(0x4004000000000000 as u64)).unwrap() == 2);
+    assert(cast_double_to_integer(XsdDouble::from_bits(input(0x4004000000000000 as u64))).unwrap() == 2);
     // xsd:integer(xsd:double("9007199254740992")) -> 9007199254740992
-    assert(cast_double_to_integer(XsdDouble::from_bits(0x4340000000000000 as u64)).unwrap() == 9007199254740992);
+    assert(cast_double_to_integer(XsdDouble::from_bits(input(0x4340000000000000 as u64))).unwrap() == 9007199254740992);
     // xsd:integer(xsd:double("-2.5")) -> -2
-    assert(cast_double_to_integer(XsdDouble::from_bits(0xc004000000000000 as u64)).unwrap() == -2);
+    assert(cast_double_to_integer(XsdDouble::from_bits(input(0xc004000000000000 as u64))).unwrap() == -2);
 }
 
 /// Pre-1970 xs:dateTime. The epoch is a SIGNED microsecond count; the pre-sq-3x7dl.7
@@ -774,7 +2122,7 @@ fn differential_oracle_double_to_integer_cast() {
 #[test]
 fn differential_oracle_datetime_pre_1970() {
     // xsd:dateTime("1969-07-20T20:17:40Z")
-    let dt0 = datetime_from_components(1969, 7, 20, 20, 17, 40, 0);
+    let dt0 = datetime_from_components(input(1969), input(7), input(20), input(20), input(17), input(40), input(0));
     assert(year_from_datetime(dt0) == 1969);
     assert(month_from_datetime(dt0) == 7);
     assert(day_from_datetime(dt0) == 20);
@@ -782,7 +2130,7 @@ fn differential_oracle_datetime_pre_1970() {
     assert(minutes_from_datetime(dt0) == 17);
     assert(seconds_from_datetime(dt0) == 40);
     // xsd:dateTime("1901-12-13T20:45:52Z")
-    let dt1 = datetime_from_components(1901, 12, 13, 20, 45, 52, 0);
+    let dt1 = datetime_from_components(input(1901), input(12), input(13), input(20), input(45), input(52), input(0));
     assert(year_from_datetime(dt1) == 1901);
     assert(month_from_datetime(dt1) == 12);
     assert(day_from_datetime(dt1) == 13);
@@ -790,7 +2138,7 @@ fn differential_oracle_datetime_pre_1970() {
     assert(minutes_from_datetime(dt1) == 45);
     assert(seconds_from_datetime(dt1) == 52);
     // xsd:dateTime("1969-12-31T23:59:59Z")
-    let dt2 = datetime_from_components(1969, 12, 31, 23, 59, 59, 0);
+    let dt2 = datetime_from_components(input(1969), input(12), input(31), input(23), input(59), input(59), input(0));
     assert(year_from_datetime(dt2) == 1969);
     assert(month_from_datetime(dt2) == 12);
     assert(day_from_datetime(dt2) == 31);
@@ -798,7 +2146,7 @@ fn differential_oracle_datetime_pre_1970() {
     assert(minutes_from_datetime(dt2) == 59);
     assert(seconds_from_datetime(dt2) == 59);
     // xsd:dateTime("1970-01-01T00:00:00Z")
-    let dt3 = datetime_from_components(1970, 1, 1, 0, 0, 0, 0);
+    let dt3 = datetime_from_components(input(1970), input(1), input(1), input(0), input(0), input(0), input(0));
     assert(year_from_datetime(dt3) == 1970);
     assert(month_from_datetime(dt3) == 1);
     assert(day_from_datetime(dt3) == 1);
@@ -806,7 +2154,7 @@ fn differential_oracle_datetime_pre_1970() {
     assert(minutes_from_datetime(dt3) == 0);
     assert(seconds_from_datetime(dt3) == 0);
     // xsd:dateTime("1970-01-01T00:00:01Z")
-    let dt4 = datetime_from_components(1970, 1, 1, 0, 0, 1, 0);
+    let dt4 = datetime_from_components(input(1970), input(1), input(1), input(0), input(0), input(1), input(0));
     assert(year_from_datetime(dt4) == 1970);
     assert(month_from_datetime(dt4) == 1);
     assert(day_from_datetime(dt4) == 1);
@@ -814,7 +2162,7 @@ fn differential_oracle_datetime_pre_1970() {
     assert(minutes_from_datetime(dt4) == 0);
     assert(seconds_from_datetime(dt4) == 1);
     // xsd:dateTime("1968-02-29T12:00:00Z")
-    let dt5 = datetime_from_components(1968, 2, 29, 12, 0, 0, 0);
+    let dt5 = datetime_from_components(input(1968), input(2), input(29), input(12), input(0), input(0), input(0));
     assert(year_from_datetime(dt5) == 1968);
     assert(month_from_datetime(dt5) == 2);
     assert(day_from_datetime(dt5) == 29);
@@ -822,7 +2170,7 @@ fn differential_oracle_datetime_pre_1970() {
     assert(minutes_from_datetime(dt5) == 0);
     assert(seconds_from_datetime(dt5) == 0);
     // xsd:dateTime("2024-06-15T08:09:10Z")
-    let dt6 = datetime_from_components(2024, 6, 15, 8, 9, 10, 0);
+    let dt6 = datetime_from_components(input(2024), input(6), input(15), input(8), input(9), input(10), input(0));
     assert(year_from_datetime(dt6) == 2024);
     assert(month_from_datetime(dt6) == 6);
     assert(day_from_datetime(dt6) == 15);
@@ -833,4 +2181,134 @@ fn differential_oracle_datetime_pre_1970() {
     assert(datetime_less_than(dt0, dt3) == true);
 }
 
-// Coverage: 312 live assertions (0 commented out).
+/// fn:min over integers. noir_XPath returns (value, present), and `present` is false
+/// for an empty sequence (sq-3x7dl.8). Oracle: SPARQL `MIN`, which leaves the
+/// answer unbound for an empty group.
+#[test]
+fn differential_oracle_min() {
+    // MIN over [] -> unbound
+    let (_min0, min_present0) = min_int_seq::<0>(input([]));
+    assert(min_present0 == false);
+    let (_min_partial0, min_partial_present0) = min_int_partial::<2>(input([-9223372036854775808, -9223372036854775808]), input(0));
+    assert(min_partial_present0 == false);
+    // MIN over [5] -> 5
+    let (min1, min_present1) = min_int_seq::<1>(input([5]));
+    assert(min_present1 == true);
+    assert(min1 == 5);
+    let (min_partial1, min_partial_present1) = min_int_partial::<3>(input([5, -9223372036854775808, -9223372036854775808]), input(1));
+    assert(min_partial_present1 == true);
+    assert(min_partial1 == 5);
+    // MIN over [3, -7, 5] -> -7
+    let (min2, min_present2) = min_int_seq::<3>(input([3, -7, 5]));
+    assert(min_present2 == true);
+    assert(min2 == -7);
+    let (min_partial2, min_partial_present2) = min_int_partial::<5>(input([3, -7, 5, -9223372036854775808, -9223372036854775808]), input(3));
+    assert(min_partial_present2 == true);
+    assert(min_partial2 == -7);
+    // MIN over [7, 8] -> 7
+    let (min3, min_present3) = min_int_seq::<2>(input([7, 8]));
+    assert(min_present3 == true);
+    assert(min3 == 7);
+    let (min_partial3, min_partial_present3) = min_int_partial::<4>(input([7, 8, -9223372036854775808, -9223372036854775808]), input(2));
+    assert(min_partial_present3 == true);
+    assert(min_partial3 == 7);
+    // MIN over [-2, -1] -> -2
+    let (min4, min_present4) = min_int_seq::<2>(input([-2, -1]));
+    assert(min_present4 == true);
+    assert(min4 == -2);
+    let (min_partial4, min_partial_present4) = min_int_partial::<4>(input([-2, -1, -9223372036854775808, -9223372036854775808]), input(2));
+    assert(min_partial_present4 == true);
+    assert(min_partial4 == -2);
+    // MIN over [0, -9223372036854775808, 9223372036854775807] -> -9223372036854775808
+    let (min5, min_present5) = min_int_seq::<3>(input([0, -9223372036854775808, 9223372036854775807]));
+    assert(min_present5 == true);
+    assert(min5 == -9223372036854775808);
+    let (min_partial5, min_partial_present5) = min_int_partial::<5>(input([0, -9223372036854775808, 9223372036854775807, -9223372036854775808, -9223372036854775808]), input(3));
+    assert(min_partial_present5 == true);
+    assert(min_partial5 == -9223372036854775808);
+}
+
+/// fn:max over integers. noir_XPath returns (value, present), and `present` is false
+/// for an empty sequence (sq-3x7dl.8). Oracle: SPARQL `MAX`, which leaves the
+/// answer unbound for an empty group.
+#[test]
+fn differential_oracle_max() {
+    // MAX over [] -> unbound
+    let (_max0, max_present0) = max_int_seq::<0>(input([]));
+    assert(max_present0 == false);
+    let (_max_partial0, max_partial_present0) = max_int_partial::<2>(input([9223372036854775807, 9223372036854775807]), input(0));
+    assert(max_partial_present0 == false);
+    // MAX over [5] -> 5
+    let (max1, max_present1) = max_int_seq::<1>(input([5]));
+    assert(max_present1 == true);
+    assert(max1 == 5);
+    let (max_partial1, max_partial_present1) = max_int_partial::<3>(input([5, 9223372036854775807, 9223372036854775807]), input(1));
+    assert(max_partial_present1 == true);
+    assert(max_partial1 == 5);
+    // MAX over [3, -7, 5] -> 5
+    let (max2, max_present2) = max_int_seq::<3>(input([3, -7, 5]));
+    assert(max_present2 == true);
+    assert(max2 == 5);
+    let (max_partial2, max_partial_present2) = max_int_partial::<5>(input([3, -7, 5, 9223372036854775807, 9223372036854775807]), input(3));
+    assert(max_partial_present2 == true);
+    assert(max_partial2 == 5);
+    // MAX over [7, 8] -> 8
+    let (max3, max_present3) = max_int_seq::<2>(input([7, 8]));
+    assert(max_present3 == true);
+    assert(max3 == 8);
+    let (max_partial3, max_partial_present3) = max_int_partial::<4>(input([7, 8, 9223372036854775807, 9223372036854775807]), input(2));
+    assert(max_partial_present3 == true);
+    assert(max_partial3 == 8);
+    // MAX over [-2, -1] -> -1
+    let (max4, max_present4) = max_int_seq::<2>(input([-2, -1]));
+    assert(max_present4 == true);
+    assert(max4 == -1);
+    let (max_partial4, max_partial_present4) = max_int_partial::<4>(input([-2, -1, 9223372036854775807, 9223372036854775807]), input(2));
+    assert(max_partial_present4 == true);
+    assert(max_partial4 == -1);
+    // MAX over [0, -9223372036854775808, 9223372036854775807] -> 9223372036854775807
+    let (max5, max_present5) = max_int_seq::<3>(input([0, -9223372036854775808, 9223372036854775807]));
+    assert(max_present5 == true);
+    assert(max5 == 9223372036854775807);
+    let (max_partial5, max_partial_present5) = max_int_partial::<5>(input([0, -9223372036854775808, 9223372036854775807, 9223372036854775807, 9223372036854775807]), input(3));
+    assert(max_partial_present5 == true);
+    assert(max_partial5 == 9223372036854775807);
+}
+
+/// The ratio of two durations, which is not cut to an integer (sq-3x7dl.9).
+/// sparq-engine has no arithmetic on durations. Oracle: SPARQL double division of the
+/// two lengths in microseconds, bit-cross-checked against native f64.
+#[test]
+fn differential_oracle_day_time_duration_ratio() {
+    // PT1H / PT40M -> 1.5
+    assert(duration_divide_by_duration(duration_from_microseconds(input(3600000000)), duration_from_microseconds(input(2400000000))).to_bits() == 0x3ff8000000000000 as u64);
+    // PT1S / PT3S -> 0.3333333333333333
+    assert(duration_divide_by_duration(duration_from_microseconds(input(1000000)), duration_from_microseconds(input(3000000))).to_bits() == 0x3fd5555555555555 as u64);
+    // -P1D / PT7H -> -3.4285714285714284
+    assert(duration_divide_by_duration(duration_from_microseconds(input(-86400000000)), duration_from_microseconds(input(25200000000))).to_bits() == 0xc00b6db6db6db6db as u64);
+    // PT0.000001S / -P1D -> -1.1574074074074074e-11
+    assert(duration_divide_by_duration(duration_from_microseconds(input(1)), duration_from_microseconds(input(-86400000000))).to_bits() == 0xbda9739fdcab50dc as u64);
+    // PT1H / PT60M -> 1.0
+    assert(duration_divide_by_duration(duration_from_microseconds(input(3600000000)), duration_from_microseconds(input(3600000000))).to_bits() == 0x3ff0000000000000 as u64);
+    // PT0S / PT1H -> 0.0
+    assert(duration_divide_by_duration(duration_from_microseconds(input(0)), duration_from_microseconds(input(3600000000))).to_bits() == 0x0000000000000000 as u64);
+}
+
+/// The ratio of two durations, which is not cut to an integer (sq-3x7dl.9).
+/// sparq-engine has no arithmetic on durations. Oracle: SPARQL double division of the
+/// two lengths in months, bit-cross-checked against native f64.
+#[test]
+fn differential_oracle_year_month_duration_ratio() {
+    // P3Y / P2Y -> 1.5
+    assert(ym_duration_divide_by_duration(XsdYearMonthDuration::new(input(36)), XsdYearMonthDuration::new(input(24))).to_bits() == 0x3ff8000000000000 as u64);
+    // P1Y / -P5M -> -2.4
+    assert(ym_duration_divide_by_duration(XsdYearMonthDuration::new(input(12)), XsdYearMonthDuration::new(input(-5))).to_bits() == 0xc003333333333333 as u64);
+    // P1M / P3M -> 0.3333333333333333
+    assert(ym_duration_divide_by_duration(XsdYearMonthDuration::new(input(1)), XsdYearMonthDuration::new(input(3))).to_bits() == 0x3fd5555555555555 as u64);
+    // P12M / P1Y -> 1.0
+    assert(ym_duration_divide_by_duration(XsdYearMonthDuration::new(input(12)), XsdYearMonthDuration::new(input(12))).to_bits() == 0x3ff0000000000000 as u64);
+    // P0M / P1Y -> 0.0
+    assert(ym_duration_divide_by_duration(XsdYearMonthDuration::new(input(0)), XsdYearMonthDuration::new(input(12))).to_bits() == 0x0000000000000000 as u64);
+}
+
+// Coverage: 959 live assertions (0 commented out).

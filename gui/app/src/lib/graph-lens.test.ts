@@ -218,3 +218,34 @@ test("names are one clean line, unique, and make a safe file name", () => {
   assert.equal(lensFileName("../My Lens!"), "my-lens.lens.json");
   assert.equal(lensFileName("🙂"), "graph.lens.json");
 });
+
+test("a lens variable belongs inside WHERE and has a case-sensitive name", () => {
+  assert.match(lensQueryProblem("panel", "SELECT ?s { ?s ?p ?o } ORDER BY ?node") ?? "", /WHERE/);
+});
+
+test("a SELECT alias has a case-sensitive name", () => {
+  assert.match(lensQueryProblem("nodes", "SELECT (?x AS ?Node) { ?node ?p ?x }") ?? "", /SELECT clause/);
+});
+
+test("the alias keyword needs no space before a variable", () => {
+  assert.equal(lensQueryProblem("nodes", "SELECT (?x as?node) { ?node ?p ?x }"), null);
+});
+
+test("a unique name still fits when a long lens is reopened", () => {
+  const name = "🙂".repeat(80);
+  const second = uniqueLensName(name, [name]);
+  const third = uniqueLensName(name, [name, second]);
+  const { lenses } = parseStoredLenses([name, second, third].map((name, i) => ({ ...queries, id: String(i), name })));
+  assert.deepEqual(lenses.map((l) => l.name), [name, "🙂".repeat(76) + " (2)", "🙂".repeat(76) + " (3)"]);
+});
+
+test("a prefix named select can start a group without creating a subquery", () => {
+  const query = "PREFIX select: <urn:> SELECT ?p WHERE { select:a ?p ?node }";
+  assert.equal(lensQueryProblem("panel", query), null);
+  assert.equal(bindTerms(query, "node", [object("<urn:b>")]),
+    "PREFIX select: <urn:> SELECT ?p WHERE { VALUES ?node { <urn:b> }  select:a ?p ?node }");
+});
+
+test("lens names remove direction marks as well as overrides", () => {
+  assert.equal(cleanLensName("a\u200Eb\u200Fc\u061Cd"), "a b c d");
+});

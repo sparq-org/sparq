@@ -948,6 +948,15 @@ mod tests {
             blob.exists("orphan").await.unwrap(),
             "a candidate referenced again by delete-time must NOT be GC'd (the recreate race)"
         );
+
+        // A dry run says the same.
+        let dry = ReconcileOptions {
+            dry_run: true,
+            ..opts()
+        };
+        let sparq = ToggleReferencedSparq::new(["orphan"]);
+        let report = reconcile_orphans(&sparq, &blob, &dry).await.unwrap();
+        assert_eq!((report.would_delete, report.skipped_revalidated), (0, 1));
     }
 
     #[tokio::test]
@@ -1336,6 +1345,82 @@ mod tests {
             blob.exists("orphan").await.unwrap(),
             "a failed referenced-set query must abort the sweep without deleting"
         );
+    }
+
+    /// Old orphans whose second look or deletion goes wrong, each in its own way, told by the key.
+    struct Trouble(InMemoryBlobStore);
+
+    #[async_trait::async_trait]
+    impl BlobStore for Trouble {
+        async fn get(&self, key: &str) -> Result<Bytes, BlobError> {
+            self.0.get(key).await
+        }
+        async fn put(&self, key: &str, body: Bytes) -> Result<(), BlobError> {
+            self.0.put(key, body).await
+        }
+        async fn exists(&self, key: &str) -> Result<bool, BlobError> {
+            self.0.exists(key).await
+        }
+        async fn delete(&self, key: &str) -> Result<(), BlobError> {
+            self.0.delete(key).await
+        }
+        async fn list(&self) -> Result<Vec<BlobEntry>, BlobError> {
+            self.0.list().await
+        }
+        async fn stat(&self, key: &str) -> Result<Option<BlobEntry>, BlobError> {
+            let entry = self.0.stat(key).await?;
+            match key {
+                "gone" => Ok(None),
+                "unreadable" => Err(BlobError::Backend("no answer".into())),
+                "undated" => Ok(entry.map(|entry| BlobEntry {
+                    last_modified: None,
+                    ..entry
+                })),
+                // Written again since the listing, but longer ago than the grace period.
+                "renewed" => Ok(entry.map(|entry| BlobEntry {
+                    last_modified: Some(ago(1800)),
+                    ..entry
+                })),
+                _ => Ok(entry),
+            }
+        }
+        async fn delete_if_unchanged(&self, key: &str, generation: u64) -> Result<bool, BlobError> {
+            match key {
+                "stuck" => Err(BlobError::Backend("no answer".into())),
+                _ => self.0.delete_if_unchanged(key, generation).await,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_orphan_that_cannot_be_checked_or_deleted_is_counted_and_kept() {
+        for (key, expected) in [
+            ("fine", (1, 0, 0)),
+            ("gone", (0, 1, 0)),
+            ("undated", (0, 1, 0)),
+            ("renewed", (0, 1, 0)),
+            ("unreadable", (0, 0, 1)),
+            ("stuck", (0, 0, 1)),
+        ] {
+            let blob = Trouble(InMemoryBlobStore::new());
+            blob.0
+                .put_with_time(key, Bytes::from_static(b"x"), ago(3600))
+                .unwrap();
+            let report = reconcile_orphans(&InMemorySparqClient::new(), &blob, &opts())
+                .await
+                .unwrap();
+            assert_eq!((report.scanned, report.orphaned), (1, 1), "{key}");
+            assert_eq!(
+                (
+                    report.deleted,
+                    report.skipped_revalidated,
+                    report.delete_errors
+                ),
+                expected,
+                "{key}"
+            );
+            assert_eq!(blob.exists(key).await.unwrap(), key != "fine", "{key}");
+        }
     }
 
     // --- test doubles for the fail-closed / unknown-age / fresh-recheck branches ---
