@@ -78,6 +78,7 @@ async function build({ plan, example }, staging, nargo, bb) {
   };
   const cached = lstatSync(work, { throwIfNoEntry: false });
   if (cached?.isSymbolicLink()) throw new Error('catalogue cache symbolic link rejected');
+  if (cached) restored++;
   if (!cached) {
     const scratch = mkdtempSync(join(cache, '.build-'));
     try {
@@ -109,6 +110,7 @@ async function build({ plan, example }, staging, nargo, bb) {
   return candidate;
 }
 
+let restored = 0;
 mkdirSync(cache, { recursive: true, mode: 0o700 });
 const staging = mkdtempSync(join(packageDir, '.catalogue-stage-'));
 try {
@@ -128,6 +130,7 @@ try {
     if (failed.length) throw new AggregateError(failed.map(result => result.reason), 'native catalogue build refused');
   } finally { rmSync(bins, { recursive: true, force: true }); }
 
+  console.log(`Catalogue: ${restored} validated cache hits across ${plans.size} plans`);
   const names = [];
   for (const planHash of plans.keys()) {
     const candidate = candidates.get(planHash);

@@ -95,6 +95,21 @@ class PackageExecution(unittest.TestCase):
         self.assertEqual(cache["with"]["path"], "/tmp/sparq-query-catalogue")
         self.assertIn("js/zk-query/assets/catalogue.json", cache["with"]["key"])
 
+    def test_cache_trial_isolates_both_restores_without_skipping_contracts(self):
+        job = self.doc["jobs"]["query-package"]
+        self.assertEqual(job["env"]["QUERY_CACHE_SCOPE"],
+                         "${{ inputs.query_cache_trial && github.sha || 'shared' }}")
+        self.assertEqual(job["env"]["SPARQ_QUERY_PIPELINE"], "1")
+        steps = {step.get("name"): step for step in job["steps"]}
+        for name in ("Cache native query catalogue compilations", "Restore query compiler agreement"):
+            cache = steps[name]["with"]
+            prefix = cache["restore-keys"].strip()
+            self.assertIn("${{ env.QUERY_CACHE_SCOPE }}", prefix)
+            self.assertNotIn("\n", prefix)
+            self.assertTrue(cache["key"].startswith(prefix))
+        self.assertIn("toolchain.pins.json", steps["Cache native query catalogue compilations"]["with"]["restore-keys"])
+        self.assertEqual(gate.check_query_workflow(ROOT, self.doc), [])
+
     def test_agreement_cache_saves_completed_entries_after_live_failure(self):
         steps = self.doc["jobs"]["query-package"]["steps"]
         cache = next(s for s in steps if s.get("name") == "Cache native query catalogue compilations")

@@ -1,7 +1,7 @@
 // Research grade and not externally audited. Every manifest claim is visited.
 import assert from 'node:assert/strict';
 import { hash, randomUUID } from 'node:crypto';
-import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync } from 'node:fs';
+import { appendFileSync, readFileSync, writeFileSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { execFile as execFileCallback, execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
@@ -90,6 +90,7 @@ export async function checkPrograms(claims, { directory, prepare, check, cache, 
     }
   }
   const run = async ({ sourceHash, generated, step }) => {
+    const start = performance.now();
     const cached = await step('read agreement cache', () => cache?.read(sourceHash));
     const work = await step('prepare evidence directory', () => {
       mkdirSync(directory, { recursive: true });
@@ -104,6 +105,11 @@ export async function checkPrograms(claims, { directory, prepare, check, cache, 
         renameSync(work, evidence);
       });
       if (!cached) await step('write agreement cache', () => cache?.write(result));
+      if (process.env.SPARQ_QUERY_TIMINGS) {
+        appendFileSync(process.env.SPARQ_QUERY_TIMINGS, JSON.stringify({
+          program: generated.name, cached: Boolean(cached), ms: performance.now() - start,
+        }) + '\n');
+      }
       return result;
     } finally {
       await step('clean evidence directory', () => rmSync(work, { recursive: true, force: true }));
@@ -125,7 +131,23 @@ export async function checkPrograms(claims, { directory, prepare, check, cache, 
   return results;
 }
 
+// A cold run can prepare the next native program during WebAssembly compilation.
+// Each stage has a single slot. A rejected task fails its own claim, but does
+// not prevent the next independent claim from running and reporting its result.
+export function serialStage() {
+  let ready = Promise.resolve();
+  return work => {
+    const result = ready.then(work);
+    ready = result.then(() => {}, () => {});
+    return result;
+  };
+}
+
 export async function agreement({ root, directory, nargo, bb, jobs }) {
+  const pipeline = process.env.SPARQ_QUERY_PIPELINE === '1' && jobs === 1;
+  const direct = work => work();
+  const native = pipeline ? serialStage() : direct;
+  const portable = pipeline ? serialStage() : direct;
   const summaryPath = join(directory, 'compiler-agreement.json');
   rmSync(summaryPath, { force: true });
   const { compilerControl } = await import('./compiler-control.mjs');
@@ -161,18 +183,22 @@ export async function agreement({ root, directory, nargo, bb, jobs }) {
     });
     const artifactPath = join(work, 'target', generated.name + '.json');
     const crs = new URL('../assets/crs/', import.meta.url).pathname;
-    await step('native compile', () => execFile(nargo, ['compile'], { cwd: work, env: { ...process.env, RAYON_NUM_THREADS: '1' } }));
-    const circuitSize = await step('native gate count', async () => { const { stdout: out } = await execFile(bb, ['gates', '-b', artifactPath, '-s', 'ultra_honk', '-t', 'noir-recursive']); return JSON.parse(out.slice(out.indexOf('{'))).functions[0].circuit_size; });
+    const circuitSize = await native(async () => {
+      await step('native compile', () => execFile(nargo, ['compile'], { cwd: work, env: { ...process.env, RAYON_NUM_THREADS: '1' } }));
+      const circuitSize = await step('native gate count', async () => { const { stdout: out } = await execFile(bb, ['gates', '-b', artifactPath, '-s', 'ultra_honk', '-t', 'noir-recursive']); return JSON.parse(out.slice(out.indexOf('{'))).functions[0].circuit_size; });
+      // A program larger than the bundled CRS is beyond this package's capacity: the
+      // prover refuses it, so no agreement is claimed and the summary counts it.
+      if (expectedStatus(circuitSize) === 'exceeds-package-crs') return circuitSize;
+      await step('native verification key', () => execFile(bb, ['write_vk', '-b', artifactPath, '-o', work, '-t', 'noir-recursive', '--crs_path', crs], { env: { ...process.env, HARDWARE_CONCURRENCY: '1' } }));
+      return circuitSize;
+    });
     const status = expectedStatus(circuitSize);
     const result = status => ({ status, sourceHash, circuitSize });
-    // A program larger than the bundled CRS is beyond this package's capacity: the
-    // prover refuses it, so no agreement is claimed and the summary counts it.
     if (status === 'exceeds-package-crs') return result(status);
-    await step('native verification key', () => execFile(bb, ['write_vk', '-b', artifactPath, '-o', work, '-t', 'noir-recursive', '--crs_path', crs], { env: { ...process.env, HARDWARE_CONCURRENCY: '1' } }));
     // Key agreement is claimed up to the WebAssembly prover bound; larger programs
     // (which that backend refuses) need ABI and bytecode agreement and a native key.
     const keyed = status === 'agreement';
-    const compile = () => execFile(process.execPath, [new URL('./compiler-agreement-case.mjs', import.meta.url).pathname, work, generated.name, join(work, 'vk'), work, ...(keyed ? [] : ['compile-only'])]);
+    const compile = () => portable(() => execFile(process.execPath, [new URL('./compiler-agreement-case.mjs', import.meta.url).pathname, work, generated.name, join(work, 'vk'), work, ...(keyed ? [] : ['compile-only'])]));
     if (keyed) await step('WebAssembly compile and key', compile);
     else {
       // Above the prover bound the WebAssembly compiler can run out of its 32-bit
@@ -196,7 +222,7 @@ export async function agreement({ root, directory, nargo, bb, jobs }) {
     },
     check,
     cache,
-    jobs,
+    jobs: pipeline ? 2 : jobs,
   });
   assert.equal(results.length, claims.length);
   const count = status => new Set(results.filter(r => r.status === status).map(r => r.sourceHash)).size;

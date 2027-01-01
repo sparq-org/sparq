@@ -54,6 +54,10 @@ name: zk-toolchain
 on:
   workflow_dispatch:
     inputs:
+      query_cache_trial:
+        description: Isolate Node catalogue and agreement caches by commit for repeat timings
+        type: boolean
+        default: false
       full_query_proofs:
         description: Run the complete query compiler and proof sweep
         type: boolean
@@ -137,7 +141,8 @@ jobs:
       group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-1' || format('{0}-query-package', github.run_id) }}
       queue: max
     # Rebuilds the whole catalogue (including the Solid targets), then runs every live
-    # Node contract and the WebAssembly proofs a few at a time, then compiler agreement serially.
+    # Node contract and the WebAssembly proofs a few at a time. Compiler agreement
+    # overlaps one native preparation with one portable check on the same runner.
     timeout-minutes: 240
     env:
       CARGO_BUILD_JOBS: "3"
@@ -145,6 +150,8 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_PROFILE_RELEASE_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
+      SPARQ_QUERY_PIPELINE: "1"
+      QUERY_CACHE_SCOPE: ${{ inputs.query_cache_trial && github.sha || 'shared' }}
       SPARQ_ZK_LIVE_LEDGER: ${{ github.workspace }}/.zk-query-package-${{ github.run_id }}-${{ github.run_attempt }}.txt
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -168,15 +175,19 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: /tmp/sparq-query-catalogue
-          key: query-catalogue-${{ runner.os }}-${{ hashFiles('js/zk-query/assets/catalogue.json', 'js/zk-query/scripts/build-circuits.mjs', 'js/zk-query/scripts/artifact.mjs', 'js/zk-query/scripts/cache.mjs') }}
+          # A changed catalogue may reuse individual complete-<input digest>
+          # entries. The builder still verifies every program and key against its pins.
+          key: query-catalogue-${{ env.QUERY_CACHE_SCOPE }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('js/zk-query/assets/toolchain.pins.json', 'js/zk-query/scripts/build-circuits.mjs', 'js/zk-query/scripts/artifact.mjs', 'js/zk-query/scripts/cache.mjs') }}-${{ hashFiles('js/zk-query/assets/catalogue.json') }}
+          restore-keys: |
+            query-catalogue-${{ env.QUERY_CACHE_SCOPE }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('js/zk-query/assets/toolchain.pins.json', 'js/zk-query/scripts/build-circuits.mjs', 'js/zk-query/scripts/artifact.mjs', 'js/zk-query/scripts/cache.mjs') }}-
       - name: Restore query compiler agreement
         id: query-agreement-restore
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/query-package-agreement
-          key: query-agreement-${{ runner.os }}-${{ hashFiles('js/zk-query/scripts/compiler-agreement.mjs', 'js/zk-query/scripts/compiler-agreement-case.mjs', 'js/zk-query/package-lock.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: query-agreement-${{ env.QUERY_CACHE_SCOPE }}-${{ runner.os }}-${{ hashFiles('js/zk-query/scripts/compiler-agreement.mjs', 'js/zk-query/scripts/compiler-agreement-case.mjs', 'js/zk-query/package-lock.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            query-agreement-${{ runner.os }}-${{ hashFiles('js/zk-query/scripts/compiler-agreement.mjs', 'js/zk-query/scripts/compiler-agreement-case.mjs', 'js/zk-query/package-lock.json') }}-
+            query-agreement-${{ env.QUERY_CACHE_SCOPE }}-${{ runner.os }}-${{ hashFiles('js/zk-query/scripts/compiler-agreement.mjs', 'js/zk-query/scripts/compiler-agreement-case.mjs', 'js/zk-query/package-lock.json') }}-
       - name: Build and exercise the split query prover package offline
         run: |
           set -euo pipefail
@@ -186,10 +197,16 @@ jobs:
           export SPARQ_QUERY_TEST_DIR="$RUNNER_TEMP/query-package-evidence"
           export SPARQ_QUERY_AGREEMENT_CACHE="$RUNNER_TEMP/query-package-agreement"
           npm ci --prefix js/zk-query --ignore-scripts
+          echo "Building package host at $(date -u +%T)"
           node js/zk-query/scripts/build.mjs
+          echo "Building catalogue at $(date -u +%T)"
           node js/zk-query/scripts/build-circuits.mjs
+          echo "Building issuance reference at $(date -u +%T)"
           cargo build --locked -p sparq-zk-query-wasm --example issuance_reference
           export SPARQ_ISSUANCE_REFERENCE="$GITHUB_WORKSPACE/target/debug/examples/issuance_reference"
+          export SPARQ_QUERY_TIMINGS="$RUNNER_TEMP/query-timings.jsonl"
+          export NODE_OPTIONS="--test-reporter=spec --test-reporter-destination=stdout --test-reporter=$GITHUB_WORKSPACE/js/zk-query/scripts/ci-timings.mjs --test-reporter-destination=stderr"
+          trap 'if [[ -f "$SPARQ_QUERY_TIMINGS" ]]; then cat "$SPARQ_QUERY_TIMINGS"; fi' EXIT
           python3 js/zk-query/scripts/offline.py cargo test --locked -p sparq-zk-query-wasm --test live -- --test-threads=1
       - name: Find completed query compiler agreement entries
         id: query-agreement-entries

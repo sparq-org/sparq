@@ -247,3 +247,23 @@ test('parallel jobs keep claim order, check each program once and report every f
   const passing = claims.filter(({ name }) => name !== 'bad');
   assert.deepEqual((await run(passing, 3)).map(result => result.case), [0, 2, 3, 4]);
 });
+
+test('pipeline overlaps native and portable work but serializes each stage after failures', async () => {
+  const { serialStage } = await import('../scripts/compiler-agreement.mjs');
+  const native = serialStage(), portable = serialStage();
+  const events = [];
+  const barrier = Promise.withResolvers();
+  const first = native(async () => {
+    events.push('native start');
+    await barrier.promise;
+    events.push('native fail');
+    throw new Error('compile failed');
+  });
+  const second = native(() => events.push('next native'));
+  await portable(() => events.push('portable'));
+  assert.deepEqual(events, ['native start', 'portable']);
+  barrier.resolve();
+  await assert.rejects(first, /compile failed/);
+  await second;
+  assert.deepEqual(events, ['native start', 'portable', 'native fail', 'next native']);
+});
