@@ -468,6 +468,7 @@ A suite starts when both conditions hold.
   failed or is still going.
 - Its interval has passed since that run started. A first failure does not wait when a path
   the table names changed, so that a fix is confirmed soon. A suite that failed twice in a row waits.
+  While a daily release is due, a red suite that the release needs waits for at most an hour.
 
 A suite whose inputs did not change does not run again, however long ago it last ran and even
 when it is red. The exception is a check that tries new random inputs in every run (`idle_hours` in
