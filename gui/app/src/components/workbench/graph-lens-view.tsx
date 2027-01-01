@@ -73,6 +73,7 @@ import {
   type StyleMap,
 } from "@/lib/graph-lens-style";
 import { keyOfRdfTerm } from "@/lib/inferred-facts";
+import { literalNote } from "@/components/workbench/browse-terms";
 import { abbreviateIri } from "@/lib/iri-label";
 import { useWorkspace } from "@/lib/workspace-context";
 
@@ -118,6 +119,20 @@ function cellText(t: SparqlTerm | undefined): string {
   if (!t) return "";
   return clip(
     t.type === "uri" ? abbreviateIri(t.value) : t.type === "literal" ? t.value : formatTerm(t),
+  );
+}
+
+/** A value of the side panel. The language can be all that sets two rows apart. */
+function CellValue({ term }: { term: SparqlTerm | undefined }) {
+  const text = cellText(term);
+  if (term?.type !== "literal") return text;
+  return (
+    <>
+      {text || <span className="text-muted-foreground">(empty text)</span>}
+      {term["xml:lang"] ? (
+        <span className="ml-1.5 text-[10px] text-muted-foreground">{literalNote(term)}</span>
+      ) : null}
+    </>
   );
 }
 
@@ -798,7 +813,7 @@ function Details({ outcome }: { outcome: QueryOutcome }) {
             <tr key={i} className="align-top">
               {vars.map((v) => (
                 <td key={v} className="break-words border-b py-1 pr-2" title={clip(formatTerm(row[v]))}>
-                  {cellText(row[v])}
+                  <CellValue term={row[v]} />
                 </td>
               ))}
             </tr>
