@@ -1,15 +1,14 @@
 {
  "pr": 8195,
- "sha": "d7e7097449b9129c2418aa72f1cd704173826875",
+ "sha": "c010b7ac7a791517ebab92fd92a1ff1b3cf9bea1",
  "title": "test(crdt): notice planted faults, and compare replicas faster",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGWKrJjpdwEfL8jZHyRJ3CRG",
  "joined": "2026-12-31T01:38:00.275235+00:00",
- "hold_from": "2026-12-31T14:06:20.424447+00:00",
+ "hold_from": "2027-01-01T00:19:20.259553+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "head moved, get the new head reviewed and add it again",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
