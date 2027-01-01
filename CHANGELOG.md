@@ -58,6 +58,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `save` also emptied an existing file before it refused a graph that HDT can't hold; the
   file now stays as it was.
 
+- **sparq-mcp:** `tools/list` says which tools only read (`readOnlyHint`). Without this hint,
+  clients take every tool for one that may delete data, and ask before each call. (#2874)
+
 - **sparq-prov:** with a clock, `prov_from_proof` puts `prov:generatedAtTime` on each fact that a
   rule generated. Before, it stood on the rule's activity, which made that activity a
   `prov:Entity` as well, and PROV allows nothing to be both.
