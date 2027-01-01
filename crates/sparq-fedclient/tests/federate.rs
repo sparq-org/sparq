@@ -1677,6 +1677,41 @@ fn bind_joins_send_full_blocks() {
 }
 
 #[test]
+fn unsupported_parts_are_checked_before_shortcuts() {
+    let data = parts([&["<urn:s> <urn:p> <urn:o>"], &["<urn:s> <urn:p> <urn:x>"]]);
+    let (endpoints, members) = federation(&data, true);
+    let fed = Federation::new(&members).probing(&endpoints, PatternProbeConfig::default());
+    for (right, reason) in [
+        ("SERVICE SILENT <urn:other> { ?s ?p ?o }", "no member"),
+        ("VALUES ?s { <urn:a> } LATERAL { ?s ?p ?o }", "LATERAL"),
+        ("FILTER EXISTS { SERVICE <http://m0.example/sparql> { ?s ?p ?o } }", "SERVICE"),
+        ("?s <urn:p>+ <<( ?a ?b ?c )>>", "a triple term in a path"),
+    ] {
+        for query in [
+            format!("SELECT ?x {{ VALUES ?x {{ <urn:x> }} MINUS {{ {right} }} }}"),
+            format!("SELECT ?x {{ VALUES ?x {{ }} OPTIONAL {{ {right} }} }}"),
+        ] {
+            for result in [
+                fed.query(&query).map(|_| ()),
+                fed.query_partial(&query, None).map(|_| ()),
+                fed.explain(&query).map(|_| ()),
+            ] {
+                assert!(
+                    matches!(&result, Err(QueryError::Unsupported(what)) if what.contains(reason)),
+                    "{query}: {result:?}"
+                );
+            }
+        }
+    }
+    assert!(endpoints.sent.lock().unwrap().is_empty());
+    // GRAPH is supported. A disjoint MINUS keeps the row and an empty left join stays empty.
+    let minus = "SELECT ?x { VALUES ?x { <urn:x> } MINUS { GRAPH <urn:g> { ?s ?p ?o } } }";
+    let optional = "SELECT ?x { VALUES ?x { } OPTIONAL { GRAPH <urn:g> { ?s ?p ?o } } }";
+    assert_eq!(solutions(fed.query(minus)).rows.len(), 1);
+    assert!(solutions(fed.query(optional)).rows.is_empty());
+}
+
+#[test]
 fn unsupported_parts_are_errors() {
     let data = parts([&["<urn:s> <urn:p> <urn:o>"], &["<urn:s> <urn:p> <urn:x>"]]);
     let (endpoints, members) = federation(&data, true);

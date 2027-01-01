@@ -186,6 +186,9 @@ over your own `Transport`.
   requests to other places.
 - **`QueryError::Unsupported`:** LATERAL, SERVICE in an EXISTS, and a triple term at the end
   of a path or in a pattern that a fragment server has.
+  Query execution, partial answers and explanations check LATERAL, SERVICE membership,
+  SERVICE in EXISTS and triple terms at path ends before evaluating any branch, even when
+  MINUS shares no variables or the left side of OPTIONAL is empty.
 - **Triple terms** need SPARQL 1.2 at the source. A source that names only older versions in
   its service description isn't asked for them (`Capability::triple_terms`). One that names
   none is asked, and if it refuses such a query, the whole query fails.

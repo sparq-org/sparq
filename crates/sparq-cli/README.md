@@ -6,9 +6,8 @@
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
 </p>
 
-The [sparq](../../README.md) CLI loads RDF files, builds and queries memory-mapped
-indexes, benchmarks queries and runs reasoners. It reads `.gz`, `.bz2` and `.zst`
-files transparently. SELECT and ASK support table, TSV, CSV, XML and JSON output.
+The [sparq](../../README.md) CLI loads RDF (including `.gz`, `.bz2` and `.zst`), builds and queries memory-mapped
+indexes, benchmarks queries and runs reasoners. SELECT and ASK support table, TSV, CSV, XML and JSON output.
 
 ## 🚀 Quickstart
 
@@ -31,8 +30,7 @@ cargo run --release -p sparq-cli --features ql -- query data.ttl turtle --reason
 
 ## ✨ Features
 
-- **`query`** — load a file and run one query; SELECT/ASK output as table / tsv / csv / xml /
-  json (`--format`), CONSTRUCT/DESCRIBE as N-Triples.
+- **`query`** loads a file and runs a query. Use `--format` for SELECT/ASK. CONSTRUCT/DESCRIBE return N-Triples.
 - **`--shapes <shapes-file>`** on `query` / `query-mmap` *(opt-in `shacl`)* — read SHACL validation results
   of the loaded graph as rows of `SERVICE <urn:sparq:shacl:validate> { … }`, and join them with the data.
 - **`ask <data-file> <format> <question>`** or **`ask <index-dir> <question>`** *(opt-in `ask`)* — answer a question in

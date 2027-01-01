@@ -233,6 +233,32 @@ impl<'a> Federation<'a> {
         result
     }
 
+    /// Check the entire query before probes or shortcuts can skip an unsupported branch.
+    fn validate(&self, pattern: &G) -> Result<(), QueryError> {
+        let mut pending = vec![(pattern, false)];
+        while let Some((g, in_exists)) = pending.pop() {
+            match g {
+                G::Lateral { .. } => return Err(QueryError::Unsupported("LATERAL".into())),
+                G::Service { name, .. } => {
+                    if in_exists {
+                        return Err(QueryError::Unsupported("SERVICE in EXISTS".into()));
+                    }
+                    service_index(name, self.named.iter().map(|m| m.url.as_str()))?;
+                }
+                G::Path { subject, object, .. }
+                    if matches!(subject, TermPattern::Triple(_))
+                        || matches!(object, TermPattern::Triple(_)) =>
+                {
+                    return Err(QueryError::Unsupported("a triple term in a path".into()));
+                }
+                _ => {}
+            }
+            pending.extend(algebra::children(g).into_iter().map(|child| (child, in_exists)));
+            pending.extend(expressions(g).into_iter().flat_map(exists).map(|inner| (inner, true)));
+        }
+        Ok(())
+    }
+
     /// The query as it is evaluated, without its FROM clauses, and where its triples are.
     fn prepare(&self, sparql: &str, now: &Literal) -> Result<(Query, Sources), QueryError> {
         let mut query = parse(sparql)?;
@@ -248,6 +274,7 @@ impl<'a> Federation<'a> {
         | Query::Describe {
             pattern, dataset, ..
         }) = &mut query;
+        self.validate(pattern)?;
         name_shared_blanks(pattern);
         spread_graphs(pattern);
         set_time(pattern, now);
@@ -260,6 +287,15 @@ impl<'a> Federation<'a> {
         let sources = Sources::select(self, &read, dataset);
         Ok((query, sources))
     }
+}
+
+fn service_index<'a>(
+    name: &NamedNodePattern,
+    mut urls: impl Iterator<Item = &'a str>,
+) -> Result<usize, QueryError> {
+    let member = |url| matches!(name, NamedNodePattern::NamedNode(n) if n.as_str() == url);
+    urls.position(member)
+        .ok_or_else(|| QueryError::Unsupported(format!("SERVICE {name}, which is no member")))
 }
 
 fn parse(sparql: &str) -> Result<Query, QueryError> {
@@ -1294,10 +1330,7 @@ impl<'a, W: Work> Run<'a, W> {
         g: &G,
         keys: Option<&Keys>,
     ) -> Result<Relation, QueryError> {
-        let member = |url: &String| *name == NamedNode::new_unchecked(url).into();
-        let source = self.sources.urls.iter().position(member).ok_or_else(|| {
-            QueryError::Unsupported(format!("SERVICE {name}, which is no member"))
-        })?;
+        let source = service_index(name, self.sources.urls.iter().map(String::as_str))?;
         let interface = self.sources.capabilities[source].interface;
         if matches!(interface, Interface::BrTpf | Interface::Tpf) || !unescaped(&g.to_string()) {
             return Err(QueryError::Unsupported(format!("this SERVICE {name}")));
