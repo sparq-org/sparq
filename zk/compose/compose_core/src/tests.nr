@@ -15,7 +15,8 @@ use crate::derivation::{
     RULE_RDFS9, row_present_in, rule_shape_ok,
 };
 use crate::filter_float::{filter_f64_check, filter_f64_composable_check};
-use crate::filter_int::{filter_int_check, OP_EQ, OP_GE, OP_GT, OP_LE, OP_LT, OP_NE};
+use crate::order;
+use crate::filter_int::{filter_int_check, filter_int_check_blackbox, OP_EQ, OP_GE, OP_GT, OP_LE, OP_LT, OP_NE};
 use crate::filter_signed::{filter_decimal_check, filter_signed_int_check, signed_int_encoding};
 use crate::n3::{
     BUILTIN_DIFFERENCE, BUILTIN_EQUAL_TO, BUILTIN_GREATER_THAN, BUILTIN_LESS_THAN, BUILTIN_MAX,
@@ -91,7 +92,7 @@ global S2: Field = 102;
 global O2: Field = 202;
 global P_OTHER: Field = 8;
 
-fn test_graphs() -> ([[[Field; 3]; 4]; 2], [u32; 2], [Field; 2]) {
+fn test_graphs() -> ([[[Field; 3]; 4]; 2], [Field; 2], [Field; 2]) {
     // [OPUS-4.8] sq-7p9c: the fixture's per-graph witnesses are laid out in
     // CANONICAL ascending-commitment order, the same canonicalisation a real host
     // builder performs (scan.nr step 1b / plan S2.5): `scan_check` now requires the
@@ -114,14 +115,14 @@ fn test_graphs() -> ([[[Field; 3]; 4]; 2], [u32; 2], [Field; 2]) {
         [[S2, P, O2], [0, 0, 0], [0, 0, 0], [0, 0, 0]],
         [[S1, P, O1], [S1, P_OTHER, O2], [0, 0, 0], [0, 0, 0]],
     ];
-    let counts: [u32; 2] = [1, 2];
+    let counts: [Field; 2] = [1, 2];
     let mut commitments: [Field; 2] = [0, 0];
     for g in 0..2 {
         let mut leaves: [Field; 4] = [0; 4];
         for i in 0..4 {
             leaves[i] = h3(enc[g][i][0], enc[g][i][1], enc[g][i][2]);
         }
-        commitments[g] = commit_fold(leaves, counts[g]);
+        commitments[g] = commit_fold(leaves, counts[g] as u32);
     }
     // [OPUS-4.8] Canonical-order invariant: the public commitments this fixture
     // hands to `scan_check` MUST already be strictly increasing (the circuit's
@@ -239,9 +240,11 @@ fn scan_rejects_suppressed_row() {
 #[test(should_fail_with = "disclosed row not in any committed graph")]
 fn scan_rejects_fabricated_row() {
     let (enc, counts, commitments) = test_graphs();
-    // A row that matches the pattern but is in NO committed graph.
-    let rows: [[Field; 3]; 2] = [[S1, P, O1], [999, P, 998]];
-    scan_check::<2, 4, 2>(commitments, p_pattern(), rows, 2, ATTR_BOTH, counts, enc);
+    // The whole answer for `S1 P ?o`, and a row that matches the pattern but is in NO
+    // committed graph.
+    let rows: [[Field; 3]; 2] = [[S1, P, O1], [S1, P, 998]];
+    let of_s1 = PatternSpec { is_const: [true, true, false], const_enc: [S1, P, 0] };
+    scan_check::<2, 4, 2>(commitments, of_s1, rows, 2, [false, true], counts, enc);
 }
 
 #[test(should_fail_with = "disclosed row does not match the pattern")]
@@ -261,14 +264,14 @@ fn scan_rejects_inactive_row_padding_as_disclosure() {
     scan_check::<2, 4, 2>(commitments, p_pattern(), rows, 1, ATTR_BOTH, counts, enc);
 }
 
-#[test(should_fail_with = "graph size exceeds circuit bucket")]
+#[test(should_fail_with = "count exceeds circuit bucket")]
 fn scan_rejects_oversized_count() {
     let (enc, _, commitments) = test_graphs();
     let rows: [[Field; 3]; 2] = [[S1, P, O1], [S2, P, O2]];
     scan_check::<2, 4, 2>(commitments, p_pattern(), rows, 2, ATTR_BOTH, [5, 1], enc);
 }
 
-#[test(should_fail_with = "row_count exceeds circuit bucket")]
+#[test(should_fail_with = "count exceeds circuit bucket")]
 fn scan_rejects_oversized_row_count() {
     let (enc, counts, commitments) = test_graphs();
     let rows: [[Field; 3]; 2] = [[S1, P, O1], [S2, P, O2]];
@@ -277,11 +280,11 @@ fn scan_rejects_oversized_row_count() {
 
 // One graph with `count` of two facts, and up to two disclosed rows, for the pattern
 // `?s ?p ?o` that every fact matches.
-fn scan_one_graph(enc: [[Field; 3]; 2], count: u32, rows: [[Field; 3]; 2], row_count: u32) {
+fn scan_one_graph(enc: [[Field; 3]; 2], count: Field, rows: [[Field; 3]; 2], row_count: Field) {
     let leaves = enc.map(|t: [Field; 3]| h3(t[0], t[1], t[2]));
     let everything = PatternSpec { is_const: [false; 3], const_enc: [0; 3] };
     scan_check::<1, 2, 2>(
-        [commit_fold(leaves, count)], everything, rows, row_count, [true], [count], [enc],
+        [commit_fold(leaves, count as u32)], everything, rows, row_count, [true], [count], [enc],
     );
 }
 
@@ -338,7 +341,7 @@ fn scan_rejects_a_suppressed_object() {
 }
 
 // FORGE: one graph counted twice.
-#[test(should_fail_with = "per-graph commitments not strictly increasing (duplicate-inclusion / COUNT forgery)")]
+#[test(should_fail_with = "number out of range, or digits of another number")]
 fn scan_rejects_the_same_graph_twice() {
     let (enc, counts, commitments) = test_graphs();
     scan_check::<2, 4, 2>(
@@ -453,7 +456,7 @@ fn filter_int_rejects_the_byte_before_zero() {
 #[test]
 fn filter_int_holds_the_largest_u64() {
     let digits = "18446744073709551615".as_bytes();
-    filter_int_check::<20>(
+    filter_int_check_blackbox::<20>(
         enc_int_literal(digits),
         OP_EQ,
         18446744073709551615,
@@ -466,7 +469,13 @@ fn filter_int_holds_the_largest_u64() {
 #[test(should_fail_with = "attempt to add with overflow")]
 fn filter_int_rejects_a_number_beyond_u64() {
     let digits = "18446744073709551616".as_bytes();
-    filter_int_check::<20>(enc_int_literal(digits), OP_EQ, 0, true, digits);
+    filter_int_check_blackbox::<20>(enc_int_literal(digits), OP_EQ, 0, true, digits);
+}
+
+// The pinned result programs compute the encoding in another way.
+#[test(should_fail_with = "operand encoding mismatch")]
+fn filter_int_in_a_result_rejects_the_digits_of_another_number() {
+    filter_int_check_blackbox::<2>(enc_int_literal([50, 52]), OP_EQ, 25, true, [50, 53]);
 }
 
 #[test(should_fail_with = "non-canonical leading zero")]
@@ -487,36 +496,36 @@ fn filter_int_rejects_unknown_op() {
 // filter_f64 -- IEEE semantics via sparq_ieee754.
 // ---------------------------------------------------------------------------
 
-global F64_ONE_POINT_FIVE: u64 = 0x3FF8000000000000;
-global F64_TWO_POINT_FIVE: u64 = 0x4004000000000000;
-global F64_NAN: u64 = 0x7FF8000000000000;
-global F64_POS_ZERO: u64 = 0x0000000000000000;
-global F64_NEG_ZERO: u64 = 0x8000000000000000;
+global F64_ONE_POINT_FIVE: Field = 0x3FF8000000000000;
+global F64_TWO_POINT_FIVE: Field = 0x4004000000000000;
+global F64_NAN: Field = 0x7FF8000000000000;
+global F64_POS_ZERO: Field = 0x0000000000000000;
+global F64_NEG_ZERO: Field = 0x8000000000000000;
 
 #[test]
 fn filter_f64_ordered_comparisons() {
-    filter_f64_check(F64_ONE_POINT_FIVE, F64_TWO_POINT_FIVE, OP_LT, true);
-    filter_f64_check(F64_ONE_POINT_FIVE, F64_TWO_POINT_FIVE, OP_GE, false);
-    filter_f64_check(F64_TWO_POINT_FIVE, F64_ONE_POINT_FIVE, OP_GT, true);
-    filter_f64_check(F64_ONE_POINT_FIVE, F64_ONE_POINT_FIVE, OP_LE, true);
-    filter_f64_check(F64_ONE_POINT_FIVE, F64_ONE_POINT_FIVE, OP_EQ, true);
+    filter_f64_check(F64_ONE_POINT_FIVE, F64_TWO_POINT_FIVE, order::OP_LT, true);
+    filter_f64_check(F64_ONE_POINT_FIVE, F64_TWO_POINT_FIVE, order::OP_GE, false);
+    filter_f64_check(F64_TWO_POINT_FIVE, F64_ONE_POINT_FIVE, order::OP_GT, true);
+    filter_f64_check(F64_ONE_POINT_FIVE, F64_ONE_POINT_FIVE, order::OP_LE, true);
+    filter_f64_check(F64_ONE_POINT_FIVE, F64_ONE_POINT_FIVE, order::OP_EQ, true);
 }
 
 #[test]
 fn filter_f64_ieee_edge_cases() {
     // NaN is unordered against everything, including itself; ne(NaN) = true.
-    filter_f64_check(F64_NAN, F64_ONE_POINT_FIVE, OP_LT, false);
-    filter_f64_check(F64_NAN, F64_ONE_POINT_FIVE, OP_GE, false);
-    filter_f64_check(F64_NAN, F64_NAN, OP_EQ, false);
-    filter_f64_check(F64_NAN, F64_NAN, OP_NE, true);
+    filter_f64_check(F64_NAN, F64_ONE_POINT_FIVE, order::OP_LT, false);
+    filter_f64_check(F64_NAN, F64_ONE_POINT_FIVE, order::OP_GE, false);
+    filter_f64_check(F64_NAN, F64_NAN, order::OP_EQ, false);
+    filter_f64_check(F64_NAN, F64_NAN, order::OP_NE, true);
     // -0 == +0 despite distinct bit patterns.
-    filter_f64_check(F64_NEG_ZERO, F64_POS_ZERO, OP_EQ, true);
-    filter_f64_check(F64_NEG_ZERO, F64_POS_ZERO, OP_LT, false);
+    filter_f64_check(F64_NEG_ZERO, F64_POS_ZERO, order::OP_EQ, true);
+    filter_f64_check(F64_NEG_ZERO, F64_POS_ZERO, order::OP_LT, false);
 }
 
 #[test(should_fail_with = "float filter verdict mismatch")]
 fn filter_f64_rejects_lying_verdict() {
-    filter_f64_check(F64_TWO_POINT_FIVE, F64_ONE_POINT_FIVE, OP_LT, true);
+    filter_f64_check(F64_TWO_POINT_FIVE, F64_ONE_POINT_FIVE, order::OP_LT, true);
 }
 
 #[test(should_fail_with = "unknown comparison operator")]
@@ -564,15 +573,15 @@ fn filter_f64_bound_to_its_literal_every_verdict() {
         double_verdicts("25".as_bytes(), F64_25, EQUAL);
         double_verdicts("25".as_bytes(), F64_24, ABOVE);
         // Nothing is ordered against NaN.
-        double_verdicts("25".as_bytes(), F64_NAN, [false, false, false, false, false, true]);
-        double_verdicts("0".as_bytes(), F64_NEG_ZERO, EQUAL);
+        double_verdicts("25".as_bytes(), F64_NAN as u64, [false, false, false, false, false, true]);
+        double_verdicts("0".as_bytes(), F64_NEG_ZERO as u64, EQUAL);
         // The longest number, which is still exact.
         double_verdicts("999999999999999".as_bytes(), F64_999999999999999, EQUAL);
     }
 }
 
 fn double_with_digits(digits: [u8; 2], op: u32, expected: bool) {
-    filter_f64_composable_check::<2>(enc_double_literal(digits), op, F64_POS_ZERO, expected, digits);
+    filter_f64_composable_check::<2>(enc_double_literal(digits), op, F64_POS_ZERO as u64, expected, digits);
 }
 
 #[test(should_fail_with = "not a decimal digit")]
@@ -766,7 +775,7 @@ fn filter_signed_int_every_verdict() {
         signed_int_verdicts(false, "0".as_bytes(), false, 0, EQUAL);
         // The smallest and the largest digit, and the longest number.
         signed_int_verdicts(false, "90".as_bytes(), false, 90, EQUAL);
-        signed_int_verdicts(true, "9999999999999999999".as_bytes(), true, 9999999999999999998, BELOW);
+        signed_int_verdicts(true, "99999999999999999".as_bytes(), true, 99999999999999998, BELOW);
     }
 }
 
@@ -953,10 +962,10 @@ fn filter_decimal_every_verdict() {
         // The longest number.
         decimal_verdicts(
             false,
-            "9999999999".as_bytes(),
-            "999999999".as_bytes(),
+            "99999999".as_bytes(),
+            "99999999".as_bytes(),
             false,
-            9999999999999999998,
+            9999999999999998,
             ABOVE,
         );
     }
@@ -1132,9 +1141,9 @@ global REV_LIST: Field = 0x1157;
 global REV_REF_BLINDING: Field = 0xb2;
 
 fn revoke_hidden_ref(
-    signed_version: u64,
-    version: u64,
-    min_version: u64,
+    signed_version: Field,
+    version: Field,
+    min_version: Field,
     status_list_root: Field,
     siblings: [Field; 2],
 ) {
@@ -1149,7 +1158,7 @@ fn revoke_hidden_ref(
         h4(
             SIG_DOMAIN_STATUS_REF_COMMITMENT,
             REV_LIST,
-            signed_version as Field,
+            signed_version,
             REV_REF_BLINDING,
         ),
         h3(SIG_DOMAIN_STATUS_IDX_COMMIT, 0, 0xb1),
@@ -1178,6 +1187,18 @@ fn revoke_hidden_ref_accepts_a_listed_version_from_the_floor_on() {
 #[test(should_fail_with = "status-list version is older than the policy floor")]
 fn revoke_hidden_ref_rejects_an_old_version() {
     revoke_hidden_ref(7, 7, 8, h2(h2(0, 1), h2(0, 0)), [1, h2(0, 0)]);
+}
+
+#[test(should_fail_with = "call to assert_max_bit_size")]
+fn revoke_hidden_ref_rejects_a_version_of_65_bits() {
+    let version = 0x10000000000000000;
+    revoke_hidden_ref(version, version, 7, h2(h2(0, 1), h2(0, 0)), [1, h2(0, 0)]);
+}
+
+// Every version would be newer than this one.
+#[test(should_fail_with = "number out of range, or digits of another number")]
+fn revoke_hidden_ref_rejects_a_negative_floor() {
+    revoke_hidden_ref(7, 7, -1, h2(h2(0, 1), h2(0, 0)), [1, h2(0, 0)]);
 }
 
 // FORGE: another version than the one that the issuer signed.
@@ -1644,7 +1665,7 @@ fn holder_pok_rejects_the_point_of_order_two() {
 /// A second secret for the same key: the secret plus the order of the group.
 global HSK_PLUS_ORDER: Field = HSK + RW_L_MINUS_1 + 1;
 
-#[test(should_fail_with = "call to assert_max_bit_size")]
+#[test(should_fail_with = "number out of range")]
 fn holder_pok_rejects_a_secret_beyond_the_group_order() {
     holder_pok(HDIG, HSK_PLUS_ORDER, holder_hpk());
 }
@@ -1674,7 +1695,7 @@ fn hidden_holder_set_rejects_the_point_of_order_two() {
     holder_set_with(HSK, Point { x: 0, y: -1 });
 }
 
-#[test(should_fail_with = "call to assert_max_bit_size")]
+#[test(should_fail_with = "number out of range")]
 fn hidden_holder_set_rejects_a_secret_beyond_the_group_order() {
     holder_set_with(HSK_PLUS_ORDER, holder_hpk());
 }
@@ -1826,7 +1847,7 @@ fn holder_set_once_rejects_the_number_of_another_holder() {
 
 // A second secret for the same key would give the holder a second number. The scalar
 // multiplication can't tell the two apart, so the bound of the secret has to.
-#[test(should_fail_with = "call to assert_max_bit_size")]
+#[test(should_fail_with = "number out of range")]
 fn holder_set_once_rejects_a_second_secret_for_the_same_key() {
     let second = nullifier_of(HSK_PLUS_ORDER, NF_EPOCH);
     assert(second != NF);
@@ -2125,11 +2146,11 @@ fn join_eq_mixed_slots_multi_row_accepts() {
 // slots `slot_a` and `slot_b`.
 struct JoinCase {
     enc_a: [[Field; 3]; 2],
-    count_a: u32,
+    count_a: Field,
     enc_b: [[Field; 3]; 2],
-    count_b: u32,
-    slot_a: u32,
-    slot_b: u32,
+    count_b: Field,
+    slot_a: Field,
+    slot_b: Field,
     row_a: [Field; 3],
     row_b: [Field; 3],
 }
@@ -2152,9 +2173,9 @@ impl JoinCase {
     }
 
     fn check(self) {
-        let commit = |enc: [[Field; 3]; 2], count: u32| {
+        let commit = |enc: [[Field; 3]; 2], count: Field| {
             let leaves = enc.map(|t: [Field; 3]| h3(t[0], t[1], t[2]));
-            commit_fold(leaves, if count <= 2 { count } else { 2 })
+            commit_fold(leaves, if count as u32 <= 2 { count as u32 } else { 2 })
         };
         join_eq_check::<2, 2>(
             commit(self.enc_a, self.count_a),
@@ -2229,14 +2250,14 @@ fn join_eq_rejects_a_forged_graph_b() {
     );
 }
 
-#[test(should_fail_with = "graph-A size exceeds circuit bucket")]
+#[test(should_fail_with = "count exceeds circuit bucket")]
 fn join_eq_rejects_too_many_facts_in_graph_a() {
     let mut case = JoinCase::new();
     case.count_a = 3;
     case.check();
 }
 
-#[test(should_fail_with = "graph-B size exceeds circuit bucket")]
+#[test(should_fail_with = "count exceeds circuit bucket")]
 fn join_eq_rejects_too_many_facts_in_graph_b() {
     let mut case = JoinCase::new();
     case.count_b = 3;
@@ -2261,7 +2282,7 @@ global NC: Field = 403;
 global ND: Field = 404;
 global GARBAGE: Field = 0xdead;
 
-fn path_graph() -> ([[[Field; 3]; 8]; 1], [u32; 1], [Field; 1]) {
+fn path_graph() -> ([[[Field; 3]; 8]; 1], [Field; 1], [Field; 1]) {
     let enc: [[[Field; 3]; 8]; 1] = [
         [
             [NA, P, NB],
@@ -2274,12 +2295,12 @@ fn path_graph() -> ([[[Field; 3]; 8]; 1], [u32; 1], [Field; 1]) {
             [0, 0, 0],
         ],
     ];
-    let counts: [u32; 1] = [5];
+    let counts: [Field; 1] = [5];
     let mut leaves: [Field; 8] = [0; 8];
     for i in 0..8 {
         leaves[i] = h3(enc[0][i][0], enc[0][i][1], enc[0][i][2]);
     }
-    let commitments: [Field; 1] = [commit_fold(leaves, counts[0])];
+    let commitments: [Field; 1] = [commit_fold(leaves, counts[0] as u32)];
     (enc, counts, commitments)
 }
 
@@ -2424,7 +2445,7 @@ fn path_rejects_zero_length_unequal_endpoints() {
     );
 }
 
-#[test(should_fail_with = "path length exceeds circuit depth bound")]
+#[test(should_fail_with = "count exceeds circuit bucket")]
 fn path_rejects_length_over_the_bound() {
     let (enc, counts, commitments) = path_graph();
     path_reach_check::<3, 1, 8>(
@@ -2459,7 +2480,7 @@ fn path_rejects_tampered_commitment() {
 // ascending-commitment order (the relation's step-1b contract, exactly like
 // `test_graphs`) and returns graph A's canonical index so the attribution
 // tests can name the truly-contributing graph regardless of hash order.
-fn path_cross_graphs() -> ([[[Field; 3]; 4]; 2], [u32; 2], [Field; 2], u32) {
+fn path_cross_graphs() -> ([[[Field; 3]; 4]; 2], [Field; 2], [Field; 2], u32) {
     let ga: [[Field; 3]; 4] = [[NA, P, NB], [NB, P, NC], [0, 0, 0], [0, 0, 0]];
     let gb: [[Field; 3]; 4] = [[S2, P_OTHER, O2], [0, 0, 0], [0, 0, 0], [0, 0, 0]];
     let mut la: [Field; 4] = [0; 4];
@@ -2543,7 +2564,7 @@ fn path_accepts_a_full_graph() {
     );
 }
 
-#[test(should_fail_with = "graph size exceeds circuit bucket")]
+#[test(should_fail_with = "count exceeds circuit bucket")]
 fn path_rejects_more_facts_than_the_bucket_holds() {
     let (enc, _counts, commitments) = path_graph();
     path_reach_check::<3, 1, 8>(
@@ -2595,11 +2616,11 @@ fn path_attributes_steps_not_the_start_of_a_longer_path() {
 
 // Family guard 1b carries over: duplicate (non-increasing) commitments are
 // rejected before any chain logic.
-#[test(should_fail_with = "per-graph commitments not strictly increasing")]
+#[test(should_fail_with = "number out of range, or digits of another number")]
 fn path_rejects_duplicate_commitments() {
     let (enc, counts, commitments) = path_graph();
     let enc2: [[[Field; 3]; 8]; 2] = [enc[0], enc[0]];
-    let counts2: [u32; 2] = [counts[0], counts[0]];
+    let counts2: [Field; 2] = [counts[0], counts[0]];
     let commitments2: [Field; 2] = [commitments[0], commitments[0]];
     path_reach_check::<3, 2, 8>(
         commitments2, P, NA, NB, false, 3, ATTR_BOTH, 1, [NB, GARBAGE, GARBAGE], counts2, enc2,
@@ -2654,7 +2675,7 @@ fn path_rejects_zero_length_occurrence_in_inactive_slot() {
 // spuriously attributed at the inactive step (provenance forgery). The accept
 // test pins that the correct circuit accepts [A only]; the reject test pins that
 // claiming [A,B] is rejected -- both mutations kill the surviving `contrib` mutant.
-fn path_graph_k2_attr_inactive() -> ([[[Field; 3]; 4]; 2], [u32; 2], [Field; 2], u32) {
+fn path_graph_k2_attr_inactive() -> ([[[Field; 3]; 4]; 2], [Field; 2], [Field; 2], u32) {
     // Graph A: the chain edge only. Graph B: (NB, P, ND) -- NB is the chain
     // endpoint; an inactive padding row nodes[1]=ND walks into this triple's
     // "present" check but the step is inactive and must not attribute.

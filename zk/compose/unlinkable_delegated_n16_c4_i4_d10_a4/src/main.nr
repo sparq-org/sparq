@@ -19,7 +19,7 @@ fn main(
     challenge: pub Field, // the verifier's nonce, against a second use of this proof
     policy: pub Policy, // the issuers and status lists that the verifier accepts
     verifier: pub Field, // the verifier's name
-    now: pub u64, // the verifier's clock, in seconds since 1970
+    now: pub Field, // the verifier's clock, in seconds since 1970
     epoch: pub Field, // the verifier and the period
     nullifier: pub Field, // the credential's number for this epoch
     claims: pub [[Field; 2]; C], // predicate and object of each claim

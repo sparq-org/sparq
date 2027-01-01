@@ -37,6 +37,7 @@ live tests/audit_forge_map.rs::finding_02_canonical_vk_used_not_prover_vk
 live tests/audit_forge_map.rs::finding_07_operand_substitution_bb_rejected
 live tests/audit_forge_map.rs::finding_11_n_relabel_bb_rejected
 live tests/capture_car_hire.rs::native_filter_proof_captures_into_manifest
+live tests/capture_car_hire.rs::the_proofs_on_the_website_fit_the_circuits
 live tests/differential_fuzz.rs::differential_fuzz_full_prove
 live tests/differential_fuzz.rs::differential_fuzz_witness_path
 live tests/differential_fuzz.rs::sq_wto_three_digit_operand_proves_not_silently_unprovable

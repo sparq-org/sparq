@@ -12,7 +12,8 @@
 //! noir-circuit-patterns "Standard library traits").
 
 use crate::filter_int::{OP_EQ, OP_GE, OP_GT, OP_LE, OP_LT, OP_NE};
-use crate::hashes::{h2, TYPE_CODE_LITERAL};
+use crate::order::{compare_doubles, read_double};
+use crate::short_literal::number_encoding;
 use sparq_ieee754::f64;
 
 /// Compose the float predicate verdict over two f64 values under the public
@@ -50,7 +51,7 @@ pub(crate) fn f64_verdict(a: f64, b: f64, op: u32) -> bool {
 /// 1. **Operand binding (same mechanism as `filter_int`).** Witness the canonical
 ///    decimal digits of the value; rebuild the canonical N-Triples token
 ///    `"<digits>"^^<http://www.w3.org/2001/XMLSchema#double>`, blake3-hash it
-///    (blackbox, one compression for short tokens), truncate to the low 31 bytes
+///    (`short_literal`, one compression), truncate to the low 31 bytes
 ///    big-endian (mirroring `sparq_zk::field::field_from_hash_bytes`), and assert
 ///    `h2(LITERAL, hs) == operand_enc`. So `operand_enc` (the scan-proof anchor)
 ///    pins the EXACT committed literal -- a prover cannot substitute a different
@@ -73,8 +74,8 @@ pub(crate) fn f64_verdict(a: f64, b: f64, op: u32) -> bool {
 /// `E` or a sign, so another spelling is unprovable by this member rather than silently
 /// mis-bound. `double_literal::filter_double_check` takes every spelling.
 ///
-/// `D` is the value's decimal digit count (a circuit-family parameter, the blake3
-/// blackbox needs a comptime token length -- mirrors `filter_int_d{D}`). `D <= 15`
+/// `D` is the value's decimal digit count (a circuit-family parameter, the
+/// token needs a length known at compile time -- mirrors `filter_int_d{D}`). `D <= 15`
 /// keeps `value <= 10^15 - 1 < 2^53`, so `f64::from` is EXACT (no rounding) over
 /// the whole member.
 pub fn filter_f64_composable_check<let D: u32>(
@@ -111,23 +112,7 @@ pub fn filter_f64_composable_check<let D: u32>(
     // encoding -- identical mechanism to `filter_int`, but with the xsd:double
     // datatype IRI. Token: '"' + digits + '"' + "^^<...#double>".
     let suffix: [u8; 43] = "^^<http://www.w3.org/2001/XMLSchema#double>".as_bytes();
-    let mut token: [u8; D + 45] = [0; D + 45];
-    token[0] = 34; // '"'
-    for i in 0..D {
-        token[i + 1] = digits[i];
-    }
-    token[D + 1] = 34; // '"'
-    for i in 0..43 {
-        token[D + 2 + i] = suffix[i];
-    }
-    let digest: [u8; 32] = std::hash::blake3(token);
-    // Big-endian over the low 31 bytes (digest[1..32]) -- mirrors
-    // `sparq_zk::field::field_from_hash_bytes` (truncation, 248 bits < modulus).
-    let mut hs: Field = 0;
-    for i in 1..32 {
-        hs = hs * 256 + (digest[i] as Field);
-    }
-    assert_eq(h2(TYPE_CODE_LITERAL, hs), operand_enc, "operand encoding mismatch");
+    assert_eq(number_encoding(0, digits, suffix), operand_enc, "operand encoding mismatch");
 
     // (2) Sound bits: derive the IEEE double FROM the bound value (no free a_bits).
     let a: f64 = f64::from(value);
@@ -140,10 +125,7 @@ pub fn filter_f64_composable_check<let D: u32>(
 
 /// Compare two f64 bit patterns under the public operator selector and
 /// assert the public verdict.
-pub fn filter_f64_check(a_bits: u64, b_bits: u64, op: u32, expected: bool) {
-    assert(op <= OP_NE, "unknown comparison operator");
-    let a = f64::new(a_bits);
-    let b = f64::new(b_bits);
-    let result = f64_verdict(a, b, op);
-    assert_eq(result, expected, "float filter verdict mismatch");
+pub fn filter_f64_check(a_bits: Field, b_bits: Field, op: Field, expected: bool) {
+    let result = compare_doubles(op, read_double(a_bits), read_double(b_bits));
+    assert(result == expected, "float filter verdict mismatch");
 }

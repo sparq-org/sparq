@@ -7,8 +7,8 @@
 # proved and verified end to end today; see the caveat below), and — for
 # the circuit — what is its ultra_honk bb-gates
 # `circuit_size`. So the maintainer can compare, e.g., the string-canonical
-# blake3-token FILTER lane (filter_int = 17,416 gates) against the dual-leaf
-# value lane (filter_value_dl_int = 3,033 gates) it unlocks, and see exactly which
+# blake3-token FILTER lane (filter_int) against the dual-leaf value lane
+# (filter_value_dl_int) it unlocks, and see exactly which
 # configs each method admits.
 #
 # TWO axes, joined from two regression-gated sources of truth — NOTHING is
