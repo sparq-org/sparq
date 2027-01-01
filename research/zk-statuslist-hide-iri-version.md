@@ -145,7 +145,7 @@ important operational requirement of the design.
 
 > **[OPUS-5] sq-kndw: the priors below were WRONG and are superseded by the
 > measurement.** Kept visible because the way they were wrong is the useful part.
-
+>
 > **Update, 2026-12-31.** The table is gone, so the numbers below are history. The versions are
 > field elements in the circuit now, and `compose_core/src/order.nr` checks that they have at
 > most 64 bits and compares them. The statement and the public inputs are the same. The
