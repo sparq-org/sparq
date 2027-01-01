@@ -223,8 +223,9 @@ export async function loadVerifier(): Promise<{ verifier: ProofVerifier; threads
   return { verifier, threads };
 }
 
-/** Cross-origin isolation gates bb.js multithreading (SharedArrayBuffer). GitHub
- *  Pages cannot set COOP/COEP, so this is normally false → single-threaded. */
+/** Cross-origin isolation gates bb.js multithreading (SharedArrayBuffer). GitHub Pages cannot set
+ *  COOP/COEP; a service worker adds them on the prover page only (src/lib/prover-page.ts), so the
+ *  same demo inside the /capabilities gallery proves on one thread. */
 function maxThreads(): number {
   if (typeof window === "undefined") return 1;
   if (!window.crossOriginIsolated) return 1;

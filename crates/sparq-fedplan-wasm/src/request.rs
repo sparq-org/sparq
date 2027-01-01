@@ -5,7 +5,8 @@
 
 use std::collections::HashSet;
 
-use serde::Deserialize;
+use serde::de::{value::MapAccessDeserializer, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use sparq_fedplan::{
     Bgp, CharSet, ClassPartition, PlanOptions, PredPartition, SourceDescriptor, SourceId, Term,
     TriplePattern, Var,
@@ -24,14 +25,38 @@ pub const MAX_CHARACTERISTIC_SETS: usize = 512;
 /// that quote one.
 pub const MAX_TERM_BYTES: usize = 2048;
 
+// Derived structs also accept positional arrays. Require named fields at every level.
+#[derive(Default)]
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct Fields<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for Fields<T> {
+            type Value = Object<T>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object with named fields")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+
+        de.deserialize_map(Fields(std::marker::PhantomData))
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Request {
-    sources: Vec<Source>,
+    sources: Vec<Object<Source>>,
     /// `[subject, predicate, object]`, each `?variable` or a term in N-Triples syntax.
     patterns: Vec<[String; 3]>,
     #[serde(default)]
-    options: Options,
+    options: Object<Options>,
 }
 
 #[derive(Deserialize)]
@@ -41,11 +66,11 @@ struct Source {
     #[serde(default)]
     total_triples: u64,
     #[serde(default)]
-    predicates: Vec<Predicate>,
+    predicates: Vec<Object<Predicate>>,
     #[serde(default)]
-    classes: Vec<Class>,
+    classes: Vec<Object<Class>>,
     #[serde(default)]
-    characteristic_sets: Vec<CharacteristicSet>,
+    characteristic_sets: Vec<Object<CharacteristicSet>>,
     #[serde(default)]
     authorities_complete: bool,
 }
@@ -70,7 +95,7 @@ struct Class {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CharacteristicSet {
     subjects: u64,
-    predicates: Vec<CharacteristicPredicate>,
+    predicates: Vec<Object<CharacteristicPredicate>>,
 }
 
 #[derive(Deserialize)]
@@ -84,9 +109,17 @@ struct CharacteristicPredicate {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Options {
+    #[serde(default, deserialize_with = "present")]
     request_cost: Option<f64>,
+    #[serde(default, deserialize_with = "present")]
     stream_threshold: Option<f64>,
+    #[serde(default, deserialize_with = "present")]
     use_predicate_selectivity: Option<bool>,
+}
+
+// Only an omitted option gets the default. A supplied value must have the right type.
+fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(de: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(de).map(Some)
 }
 
 pub(crate) fn parse(json: &str) -> Result<(Vec<SourceDescriptor>, Bgp, PlanOptions), String> {
@@ -96,14 +129,14 @@ pub(crate) fn parse(json: &str) -> Result<(Vec<SourceDescriptor>, Bgp, PlanOptio
             json.len()
         ));
     }
-    let request: Request =
+    let Object(request): Object<Request> =
         serde_json::from_str(json).map_err(|e| format!("invalid request: {e}"))?;
     bounded("sources", request.sources.len(), MAX_SOURCES)?;
     bounded("patterns", request.patterns.len(), MAX_PATTERNS)?;
     let char_sets = request
         .sources
         .iter()
-        .map(|s| s.characteristic_sets.len())
+        .map(|Object(s)| s.characteristic_sets.len())
         .sum::<usize>();
     if char_sets > MAX_CHARACTERISTIC_SETS {
         return Err(format!(
@@ -115,7 +148,7 @@ pub(crate) fn parse(json: &str) -> Result<(Vec<SourceDescriptor>, Bgp, PlanOptio
         .sources
         .into_iter()
         .enumerate()
-        .map(|(i, s)| descriptor(s).map_err(|e| format!("sources[{i}]: {e}")))
+        .map(|(i, Object(s))| descriptor(s).map_err(|e| format!("sources[{i}]: {e}")))
         .collect::<Result<_, _>>()?;
     let patterns = request
         .patterns
@@ -123,7 +156,7 @@ pub(crate) fn parse(json: &str) -> Result<(Vec<SourceDescriptor>, Bgp, PlanOptio
         .enumerate()
         .map(|(i, p)| pattern(p).map_err(|e| format!("patterns[{i}]: {e}")))
         .collect::<Result<_, _>>()?;
-    Ok((sources, Bgp::new(patterns), options(request.options)?))
+    Ok((sources, Bgp::new(patterns), options(request.options.0)?))
 }
 
 fn bounded(name: &str, len: usize, max: usize) -> Result<(), String> {
@@ -144,7 +177,7 @@ fn descriptor(source: Source) -> Result<SourceDescriptor, String> {
 
     // The builder keys partitions by IRI, so a duplicate would silently replace the first.
     let mut seen = HashSet::new();
-    for p in source.predicates {
+    for Object(p) in source.predicates {
         iri(&p.predicate)?;
         if !seen.insert(p.predicate.clone()) {
             return Err(format!("predicate {} is declared twice", p.predicate));
@@ -157,7 +190,7 @@ fn descriptor(source: Source) -> Result<SourceDescriptor, String> {
         });
     }
     let mut seen = HashSet::new();
-    for c in source.classes {
+    for Object(c) in source.classes {
         iri(&c.class)?;
         if !seen.insert(c.class.clone()) {
             return Err(format!("class {} is declared twice", c.class));
@@ -167,7 +200,7 @@ fn descriptor(source: Source) -> Result<SourceDescriptor, String> {
             entities: c.entities,
         });
     }
-    for (i, set) in source.characteristic_sets.into_iter().enumerate() {
+    for (i, Object(set)) in source.characteristic_sets.into_iter().enumerate() {
         builder =
             builder.char_set(char_set(set).map_err(|e| format!("characteristicSets[{i}]: {e}"))?);
     }
@@ -184,7 +217,7 @@ fn char_set(set: CharacteristicSet) -> Result<CharSet, String> {
         subjects: set.subjects,
         avg_multiplicity: Vec::with_capacity(set.predicates.len()),
     };
-    for p in set.predicates {
+    for Object(p) in set.predicates {
         iri(&p.predicate)?;
         if !seen.insert(p.predicate.clone()) {
             return Err(format!("predicate {} is listed twice", p.predicate));
@@ -224,7 +257,7 @@ fn pattern([subject, predicate, object]: [String; 3]) -> Result<TriplePattern, S
 fn term(text: &str) -> Result<Term, String> {
     short("term", text)?;
     if let Some(name) = text.strip_prefix('?') {
-        let valid = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_');
+        let valid = !name.starts_with(':') && oxrdf::VariableRef::new(name).is_ok();
         return match valid {
             true => Ok(Term::Var(Var::new(name))),
             false => Err(format!("{text:?} is not a variable name")),
@@ -232,7 +265,12 @@ fn term(text: &str) -> Result<Term, String> {
     }
     match text.parse::<oxrdf::Term>() {
         Ok(oxrdf::Term::NamedNode(n)) => Ok(Term::Iri(n.into_string())),
-        Ok(oxrdf::Term::Literal(l)) => Ok(Term::Literal(l.to_string())),
+        Ok(oxrdf::Term::Literal(l)) => {
+            if !text.trim_start().starts_with('"') || text.contains(['\n', '\r']) {
+                return Err(format!("{text:?} is not a quoted N-Triples literal"));
+            }
+            Ok(Term::Literal(l.to_string()))
+        }
         Ok(_) => Err(format!(
             "{text} is not supported in a pattern; use a variable, an IRI or a literal"
         )),

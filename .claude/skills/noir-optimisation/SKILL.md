@@ -1298,11 +1298,11 @@ single isolated use, use intercept + slope.
 **Read this as:** the first call to `Field::lt` in a circuit
 contributes ~2979 gates (setup + 1 call). The 2nd through Nth call
 each contribute 183. So a circuit calling `Field::lt` 10 times costs
-~2796 + 10*183 = ~4626 gates total -- not 10 * 2979 = 29,790.
+`2796 + 10 × 183 ≈ 4626` gates total. Multiplying the first-call cost by ten gives `10 × 2979 = 29,790` and counts setup ten times.
 
 Raw amortisation data (the slopes above are computed from these):
 
-```
+```text
 Field::lt           N=1: 2979,  N=2: 3162,  N=10: 4621,  N=20: 6444    -> 183/call
 assert_max_bit_size::<8>   N=1:  107,  N=2:  110,  N=10:  128,  N=20:  150    -> 2.3/call, setup ~105
 assert_max_bit_size::<16>  N=1: 2801,  N=2: 2804,  N=10: 2824,  N=20: 2848    -> 2.5/call, setup ~2799

@@ -209,6 +209,13 @@ Recorded only to show it was considered and is the worse form.
 
 ### 3.3 The signature-member cost class (separate from the ~4k FILTER question)
 
+> **Update (2026-12-30).** This section measured `hidden_issuer_d4` when it did two
+> scalar multiplications. Since the `sq-l15mi` soundness fix it does **four**: the two
+> new ones are the prime-order-subgroup checks (`[L]*P == O`) on `pk` and `R`, and they
+> are must-keep constraints. The counts below, here and in §6, are the values of that
+> time. The current ones are in
+> [`gate_count_snapshot.json`](../crates/sparq-zk-compose/tests/gate_count_snapshot.json).
+
 The `hidden_issuer_d4` (16,932) and `holder_pok` (10,334) members are a **different**
 dominant cost: in-circuit Baby-JubJub scalar-multiplication. `issuer.nr:117-135`
 (`scalar_mul`) is a 251-bit double-and-add; each `point_add` (`issuer.nr:99-108`)
@@ -425,6 +432,8 @@ captured as beads, children of the ZK epic **sq-1s2**, linking this record:
   numeric-lane FILTER member, scan anchoring, and the verifier reconstruction +
   real-bb cross-vectors; re-measure `bb gates`, re-baseline the snapshot. Audit-gated
   (sq-qhy4). Expected member ~3,200 gates (estimate; must be measured).
+  *Since landed* as the opt-in `dual-leaf` feature (`filter_value_dl_*` members, measured
+  in the snapshot); still not externally audited.
 - **sq-hb75** — rewrite `issuer.nr` `point_add`/`scalar_mul` in projective/extended
   TE coordinates (one normalisation per scalar-mul); re-measure. Curve-preserving
   (keeps all A9 binds). **[OPUS-4.8] DONE / measured / REJECTED:** implemented and
@@ -452,7 +461,8 @@ tens of percent), so any landed reduction must re-run
 ## 6. Measured baselines and impl beads
 
 Measured on this box (`bb gates -s ultra_honk`, `circuit_size`), reproducing
-`crates/sparq-zk-compose/tests/gate_count_snapshot.json`:
+`crates/sparq-zk-compose/tests/gate_count_snapshot.json` as it was when this record was
+written. That file is the current source; the table is not updated with it:
 
 | Member | `circuit_size` | Note |
 | --- | ---: | --- |
@@ -462,7 +472,7 @@ Measured on this box (`bb gates -s ultra_honk`, `circuit_size`), reproducing
 | `filter_int_d{1..4}` | 17,416 | age-style FILTER (blake3 binding) |
 | `filter_signed_int_d{2,4}` | 17,416 | signed variant |
 | `filter_decimal_i3_f2` | 17,416 | decimal variant |
-| `hidden_issuer_d4` | 16,932 | two Baby-JubJub scalar-muls (§3.3) |
+| `hidden_issuer_d4` | 16,932 | two Baby-JubJub scalar-muls when measured; four since `sq-l15mi` (§3.3) |
 | `holder_pok` | 10,334 | one scalar-mul (§3.3) |
 
 Expected after §3.1 (estimate, must be measured): a numeric-lane FILTER member

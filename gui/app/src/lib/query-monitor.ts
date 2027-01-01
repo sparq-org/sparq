@@ -115,10 +115,9 @@ function registryUrl(endpointUrl: string): string {
   if (endpoint.protocol !== "http:" && endpoint.protocol !== "https:") {
     throw new Error("Endpoint URL must use http:// or https://.");
   }
-  const segments = endpoint.pathname.split("/").filter(Boolean);
   // [SONNET-4.6] Assume the registry is a sibling of the SPARQL endpoint.
-  if (segments.length > 0) segments.pop();
-  endpoint.pathname = `/${[...segments, "queries"].join("/")}`;
+  const path = endpoint.pathname.replace(/\/+$/, "");
+  endpoint.pathname = path.slice(0, path.lastIndexOf("/") + 1) + "queries";
   endpoint.search = "";
   endpoint.hash = "";
   return endpoint.toString();

@@ -15,9 +15,9 @@
 // would bump it to 2. The pre-warm pill (`[data-prover="ready"]`) and the proof-result
 // card (`[data-proof-result]`) are the DOM anchors we await — no copy-scraping.
 //
-// THE COI RELOAD. The page ships the coi-serviceworker shim (public/coi-serviceworker.js,
-// registered in app/layout.tsx) so `crossOriginIsolated` becomes true on plain static
-// hosting. On a fresh visit that SW registers and reloads the tab ONCE; the cold-start
+// THE COI RELOAD. The page, alone on this site, ships the coi-serviceworker shim
+// (src/lib/prover-page.ts) so `crossOriginIsolated` becomes true on plain static hosting. Opened
+// directly, as here, that SW registers and reloads the tab ONCE; the cold-start
 // counter is per-document, so it is the POST-RELOAD load that pre-warms. We therefore
 // wait for the readiness pill to settle (which only happens after the reload) before
 // reading the counter — `gotoSettled` encapsulates that.

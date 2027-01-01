@@ -17,8 +17,8 @@ use crate::Store;
 impl Store {
     /// Rebuilds the store in place without the space that deleted triples still take.
     ///
-    /// `updateInPlace` and `applyDelta` mask deleted triples and never remove a term, so a
-    /// store under steady writes grows until it is rebuilt. `compact()` merges the pending
+    /// `updateInPlace` and `applyDelta` can leave unused terms and masked base
+    /// triples in the store. `compact()` merges the pending
     /// changes into fresh indexes and drops every term that no triple uses, in the default
     /// graph and in each named graph. Queries keep their solutions, blank node labels
     /// included, though rows without an `ORDER BY` may come in another order. A store
@@ -26,7 +26,7 @@ impl Store {
     /// left as it is.
     ///
     /// **WebAssembly memory never shrinks.** The freed space goes back to this module's
-    /// allocator, so later writes reuse it and `heapBytes()` falls, but the tab keeps the
+    /// allocator, so later writes can reuse it and `heapBytes()` may fall, but the tab keeps the
     /// pages it has already grown to. To return those, drop the whole wasm instance.
     ///
     /// The rebuild is O(store) and holds the old and new forms of one graph at a time, so

@@ -22,6 +22,9 @@ A real LDBC run points the harness at a downloaded dataset:
 GX_DATA_DIR=/data/graphalytics GX_DATASET=example-directed bash bench/graphalytics/run.sh
 ```
 
+Both modes default to `smoke-directed` and three iterations. `GX_ALGOS` accepts
+a comma-separated list. The runner builds the release example if it is missing.
+
 Env knobs: `GX_DATA_DIR`, `GX_DATASET`, `GX_ALGOS`, `GX_ITERS`, `GX_ALGOS_BIN`, `CARGO`,
 `GX_SKIP_ORACLE_CROSSCHECK`. See the header of `run.sh`.
 
@@ -50,7 +53,7 @@ committed under `data/*/` are generated from it, and **every run re-derives them
 (`GX_SKIP_ORACLE_CROSSCHECK=1` opts out). Without that, a committed reference decays into
 "whatever sparq printed last", which validates nothing.
 
-`run.sh` also runs a **gate self-test** before anything else: it feeds the validator known-
+`run.sh` also runs a **gate self-test** before the algorithm loop: it feeds the validator known-
 wrong answers of each kind (a float outside epsilon, a NaN, either infinity, a missing
 vertex, a merged partition, a split partition) and known-equivalent ones (a float inside
 epsilon, a pure relabelling), and aborts unless the validator rejects the former and accepts
@@ -58,11 +61,15 @@ the latter. A gate that cannot go red would make every green row below it meanin
 NaN is the sharp case, because every comparison against it is false, so a tolerance check
 that does not reject non-finite values *explicitly* accepts a wholly diverged result.
 
+The panel exits 1 for runner errors, reference disagreements and failed
+conformant sparq checks. CDLP and peer mismatches withhold timing but do not
+fail the run. Missing references, features and optional libraries are reported.
+
 ## The committed fixture is NOT an LDBC dataset
 
 `data/smoke-directed/` is a **sparq-authored 10-vertex graph written in the Graphalytics
 on-disk format**, not a dataset distributed by LDBC. It exists so the format parser and the
-validation gate are exercised in CI without a multi-gigabyte download. Its shape is chosen
+validation gate can run locally without a multi-gigabyte download. Its shape is chosen
 to make the easy-to-get-wrong parts of the spec load-bearing: two dangling vertices (so
 PageRank's dangling-mass redistribution is exercised), one isolated vertex (so the RDF
 projection must preserve a degree-0 node), and three weakly connected components.

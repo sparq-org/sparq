@@ -19,3 +19,18 @@ test("sample eligibility checks both default and named graphs for WKT or GML", (
   }
   assert.deepEqual(GEO_EXAMPLES.filter((q) => q.topology).map((q) => q.label), ["Topology property"]);
 });
+
+test("the spatial join can match a geometry and an area in different named graphs", () => {
+  const join = GEO_EXAMPLES.find((q) => q.label === "Spatial join")!.sparql;
+  const graphs = [...join.matchAll(/GRAPH (\?\w+) \{/g)].map((m) => m[1]);
+  assert.equal(new Set(graphs).size, 2);
+  assert.match(join, /geof:sfWithin\(\?geometry, \?area\)/);
+});
+
+test("an invalid geometry check does not tell the user the dataset is empty", () => {
+  assert.throws(() => inspectGeo({
+    query: () => '{"results":{"bindings":[]}}',
+    free() {},
+    shape() { throw new Error("unexpected shape"); },
+  }), /ASK/);
+});

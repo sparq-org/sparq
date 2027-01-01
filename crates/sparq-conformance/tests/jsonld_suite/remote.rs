@@ -1,16 +1,11 @@
 //! Manifest-driven virtual HTTP responses. No sockets or network clients.
 
 use super::common::*;
+use serde_json::Value;
 use sparq_jsonld::{
     DocumentLoader, FsLoader, Json, JsonLdError, JsonLdErrorCode as E, JsonLdOptions,
     RemoteDocument,
 };
-fn resolve_iri(base: &str, reference: &str) -> String {
-    sparq_jsonld::ActiveContext::new(Some(base))
-        .expand_iri(reference, true, false)
-        .unwrap_or_else(|| reference.into())
-}
-use serde_json::Value;
 use std::path::Path;
 
 pub struct ManifestLoader {
@@ -170,23 +165,41 @@ pub fn run(root: &Path, category: &str) -> Score {
             .unwrap_or(false);
         let loader = ManifestLoader::new(root, &entry);
         let input = Json::Str(resolve_iri(SUITE_BASE, &entry.input));
+        // Virtual errors and redirects do not require a local response body.
+        let status = entry
+            .options
+            .get("httpStatus")
+            .and_then(Value::as_u64)
+            .unwrap_or(200);
+        if (200..300).contains(&status) {
+            if let Some(path) = loader.url.strip_prefix(SUITE_BASE) {
+                let path = path.split(['?', '#']).next().unwrap_or(path);
+                if let Err(e) = std::fs::read(root.join(path)) {
+                    score.fail(&entry.id, format!("read input: {e}"));
+                    continue;
+                }
+            }
+        }
+        let context = match entry
+            .context
+            .as_ref()
+            .map(|path| {
+                let text = std::fs::read_to_string(root.join(path)).map_err(|e| e.to_string())?;
+                Json::parse(&text).map_err(|e| e.to_string())
+            })
+            .transpose()
+        {
+            Ok(context) => context,
+            Err(why) => {
+                score.fail(&entry.id, format!("read context: {why}"));
+                continue;
+            }
+        };
         let outcome = (|| {
             if entry.types.iter().any(|t| t.ends_with(":ToRDFTest")) {
                 return native_dataset(&input, &options, &loader)
                     .map(|dataset| Output::Rdf(Box::new(dataset)));
             }
-            let context = entry
-                .context
-                .as_ref()
-                .map(|p| {
-                    let text = std::fs::read_to_string(root.join(p)).map_err(|e| {
-                        JsonLdError::with_detail(E::LoadingDocumentFailed, e.to_string())
-                    })?;
-                    Json::parse(&text).map_err(|e| {
-                        JsonLdError::with_detail(E::LoadingDocumentFailed, e.to_string())
-                    })
-                })
-                .transpose()?;
             let output = if entry.types.iter().any(|t| t.ends_with(":CompactTest")) {
                 sparq_jsonld::compact::compact(
                     &input,
@@ -308,4 +321,18 @@ fn virtual_responses_apply_redirect_status_media_and_context_links() {
             .code(),
         E::LoadingDocumentFailed
     );
+}
+
+#[test]
+fn missing_files_cannot_supply_the_expected_remote_error() {
+    let f = crate::earl_fixture::Fixture::new();
+    f.write("ok.jsonld", "{}");
+    f.write("remote-doc-manifest.jsonld", r##"{"sequence":[
+        {"@id":"#missing","input":"absent.jsonld","expectErrorCode":"loading document failed"},
+        {"@id":"#bad-context","input":"ok.jsonld","context":"absent.jsonld","expectErrorCode":"loading document failed"},
+        {"@id":"#http","input":"absent.jsonld","option":{"httpStatus":404},"expectErrorCode":"loading document failed"}
+    ]}"##);
+    let score = run(f.root(), "remote-doc");
+    assert_eq!((score.pass, score.fail), (1, 2));
+    assert!(score.passed.contains("#http"));
 }

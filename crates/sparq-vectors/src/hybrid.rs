@@ -154,8 +154,8 @@ pub struct FusedHit {
     /// rescored this hit — the reranker's own score. The two are on different scales and are
     /// NOT comparable; order by the rank position, not by mixing scores across stages.
     pub score: f64,
-    /// `(arm name, 1-based rank in that arm)` for every arm that ranked this hit, in arm
-    /// declaration order.
+    /// `(arm name, 1-based rank)` for each positive-weight arm that ranked this hit,
+    /// in arm declaration order.
     pub ranks: Vec<(String, usize)>,
     /// The reranker's 1-based output position, when a [`Reranker`] rescored this hit.
     pub reranked: Option<usize>,
@@ -186,6 +186,7 @@ impl FusedHit {
 /// Parses a [`FusedHit::provenance`] string back into `(name, rank)` pairs, in order. The
 /// `rerank` entry (when present) comes through as an ordinary pair, so a consumer can read the
 /// second-stage position with the same parser.
+/// An empty string yields an empty list.
 ///
 /// # Errors
 /// On an empty entry, a missing `=`, or a rank that is not a positive integer.
@@ -456,7 +457,7 @@ pub struct RetrievalMetrics {
 }
 
 /// Computes [`RetrievalMetrics`] for one ranked list (best first) against `gold`, at cutoff `k`.
-/// Duplicate ids in `ranked` are counted once (the first occurrence decides the rank).
+/// Duplicate ids in either list count once. Ranks and the cutoff use distinct ids.
 pub fn evaluate(ranked: &[Id], gold: &[Id], k: usize) -> RetrievalMetrics {
     let gold_set: FxHashSet<Id> = gold.iter().copied().collect();
     let mut seen: FxHashSet<Id> = FxHashSet::default();

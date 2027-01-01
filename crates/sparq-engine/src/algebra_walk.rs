@@ -1,10 +1,16 @@
 //! Shared short-circuiting traversal of graph patterns, expressions and aggregates.
 //! Includes EXISTS subpatterns wherever an expression can occur.
 
-use spargebra::algebra::{AggregateExpression, Expression, GraphPattern, OrderExpression};
+use spargebra::algebra::{
+    AggregateExpression, AggregateFunction, Expression, Function, GraphPattern, OrderExpression,
+};
 
 pub(crate) trait Visitor {
     fn pattern(&mut self, _: &GraphPattern) -> bool {
+        true
+    }
+    /// Whether to visit what is inside a pattern that [`pattern`](Self::pattern) accepted.
+    fn descend(&mut self, _: &GraphPattern) -> bool {
         true
     }
     fn expression(&mut self, _: &Expression) -> bool {
@@ -17,7 +23,7 @@ pub(crate) trait Visitor {
 
 pub(crate) fn all_pattern(p: &GraphPattern, visitor: &mut impl Visitor) -> bool {
     visitor.pattern(p)
-        && match p {
+        && (!visitor.descend(p) || match p {
             GraphPattern::Bgp { .. } | GraphPattern::Path { .. } | GraphPattern::Values { .. } => {
                 true
             }
@@ -68,7 +74,7 @@ pub(crate) fn all_pattern(p: &GraphPattern, visitor: &mut impl Visitor) -> bool 
                 all_pattern(inner, visitor)
                     && aggregates.iter().all(|(_, a)| all_aggregate(a, visitor))
             }
-        }
+        })
 }
 
 fn all_aggregate(a: &AggregateExpression, visitor: &mut impl Visitor) -> bool {
@@ -112,4 +118,79 @@ pub(crate) fn all_expr(e: &Expression, visitor: &mut impl Visitor) -> bool {
             Expression::Exists(inner) => all_pattern(inner, visitor),
             Expression::FunctionCall(_, args) => args.iter().all(|e| all_expr(e, visitor)),
         }
+}
+
+/// Whether evaluating `p` again over the same data gives the same solutions. Calls into code
+/// that the engine can't inspect count as different: SERVICE, extension functions and aggregates.
+pub(crate) fn is_deterministic(p: &GraphPattern) -> bool {
+    struct Deterministic;
+    impl Visitor for Deterministic {
+        fn pattern(&mut self, p: &GraphPattern) -> bool {
+            !matches!(p, GraphPattern::Service { .. })
+        }
+        fn expression(&mut self, e: &Expression) -> bool {
+            let Expression::FunctionCall(f, args) = e else {
+                return true;
+            };
+            match f {
+                Function::Now
+                | Function::Rand
+                | Function::Uuid
+                | Function::StrUuid
+                | Function::BNode => false,
+                Function::Custom(iri) => args.len() == 1 && crate::is_builtin_cast(iri.as_str()),
+                _ => true,
+            }
+        }
+        fn aggregate(&mut self, a: &AggregateExpression) -> bool {
+            !matches!(
+                a,
+                AggregateExpression::FunctionCall {
+                    name: AggregateFunction::Custom(_),
+                    ..
+                }
+            )
+        }
+    }
+    all_pattern(p, &mut Deterministic)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calls_that_can_change_are_not_deterministic() {
+        let of = |body: &str| {
+            let agg = oxrdf::NamedNode::new_unchecked("http://e/agg");
+            let q = format!(
+                "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT * WHERE {{ {body} }}"
+            );
+            let parser = spargebra::SparqlParser::new().with_custom_aggregate_function(agg);
+            match parser.parse_query(&q).unwrap() {
+                spargebra::Query::Select { pattern, .. } => is_deterministic(&pattern),
+                _ => unreachable!(),
+            }
+        };
+        assert!(of(
+            "?s ?p ?o FILTER(xsd:integer(?o) > 3 && REGEX(STR(?s), \"a\"))"
+        ));
+        assert!(of(
+            "{ SELECT ?s (SUM(?o) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?s }"
+        ));
+        for body in [
+            "SERVICE <http://e/> { ?s ?p ?o }",
+            "?s ?p ?o OPTIONAL { SERVICE SILENT <http://e/> { ?s ?p ?x } }",
+            "?s ?p ?o FILTER(<http://e/f>(?o))",
+            "?s ?p ?o FILTER(xsd:integer(?o, 1))",
+            "?s ?p ?o BIND(STRUUID() AS ?x)",
+            "?s ?p ?o BIND(UUID() AS ?x)",
+            "?s ?p ?o BIND(BNODE() AS ?x)",
+            "?s ?p ?o FILTER(RAND() < 0.5)",
+            "?s ?p ?o FILTER EXISTS { ?s ?p ?x FILTER(NOW() > ?x) }",
+            "{ SELECT (<http://e/agg>(DISTINCT ?o) AS ?n) WHERE { ?s ?p ?o } }",
+        ] {
+            assert!(!of(body), "{body}");
+        }
+    }
 }

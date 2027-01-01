@@ -163,6 +163,7 @@ fn admits_the_single_matching_tuple() {
     let admission = admit(&request, &selected, &caps).expect("supported tuple admits");
 
     assert_eq!(admission.descriptor(), &selected);
+    assert_eq!(admission.descriptor().version(), 2);
     assert_eq!(admission.tuple(), &holder_authenticated());
     assert_eq!(admission.query_profile(), &profile());
     assert_eq!(admission.completeness(), Completeness::None);
@@ -179,6 +180,49 @@ fn admits_the_single_matching_tuple() {
     );
     assert!(admission.enforcer(Obligation::HolderBinding).is_none());
     assert!(admission.enforcer(Obligation::Anchor).is_none());
+}
+
+#[test]
+fn agreed_anchor_reaches_the_claim() {
+    let selected = descriptor(2, 7);
+    let caps = build(capabilities(selected.clone(), vec![agreed_unauthenticated()]));
+    let request = requirements(agreed_unauthenticated_request(vec![selected.clone()]));
+    assert_eq!(request.anchor(), Some(&digest(9)));
+    assert_eq!(format!("{:?}", digest(9)), format!("Digest32({})", "09".repeat(32)));
+    let admission = admit(&request, &selected, &caps).unwrap();
+    let claim = VerifiedClaim::new(
+        &admission,
+        ClaimEvidence {
+            result: "row",
+            statement_digest: digest(5),
+            established: vec![
+                Obligation::Mapping,
+                Obligation::Linking,
+                Obligation::Query,
+                Obligation::Anchor,
+            ],
+        },
+    )
+    .unwrap();
+    assert_eq!(claim.scope().anchor, Some(digest(9)));
+    assert_eq!(
+        claim.outcome(Obligation::Anchor),
+        &ObligationOutcome::Established(Enforcer::HostPublic(id("urn:test:host:anchor")))
+    );
+}
+
+#[test]
+fn ask_true_only_requires_selected_support() {
+    let mut spec = holder_authenticated_request(vec![descriptor(2, 7)]);
+    spec.contract = ResultContract::AskTrueOnly;
+    assert!(QueryRequirements::new(spec.clone()).is_ok());
+    spec.mode = EvaluationMode::ExactBounded;
+    assert_rejects(
+        QueryRequirements::new(spec),
+        FailureClass::Unsupported,
+        Phase::Request,
+        ErrorCode::ContractModeMismatch,
+    );
 }
 
 /// Guard test for the per-tuple match. Suggested mutation: delete the
@@ -624,6 +668,7 @@ fn mock_method_round_trip_preserves_claim_metadata() {
         .prepare("request", &admission, "Alice-secret".to_owned())
         .expect("prepares");
     assert!(!format!("{witness:?}").contains("Alice-secret"));
+    assert!(format!("{witness:?}").contains("urn:test:method:m"));
     let presentation = method.prove(witness).expect("fixture proves nothing");
     let claim = method
         .verify("request", &admission, &presentation, &())
@@ -634,6 +679,10 @@ fn mock_method_round_trip_preserves_claim_metadata() {
     assert_eq!(claim.scope().authority, ScopeAuthority::HolderDeclared);
     assert_eq!(claim.scope().source_evidence, SourceEvidence::IssuerAuthenticated);
     assert_eq!(claim.scope().completeness, Completeness::None);
+    assert_eq!(
+        claim.obligations().iter().map(|(o, _)| *o).collect::<Vec<_>>(),
+        Obligation::ALL
+    );
     assert_eq!(
         claim.outcome(Obligation::Status),
         &ObligationOutcome::Established(relation("r"))

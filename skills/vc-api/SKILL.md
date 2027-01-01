@@ -86,6 +86,11 @@ the pinned suite's bare SHA-256 digest encoded with `u`. The optional
 the startup cache. The staged credentials-v2 fixture uses the GitHub context's
 exact bytes; the npm copy has identical JSON-LD content but different digest bytes.
 
+A term typed `@json`, such as `jsonSchema` of the v2 context, holds data: `@type`,
+`@direction` and other such names in it are signed as written. `validFrom` and
+`validUntil` accept every `xsd:dateTimeStamp`, also `24:00:00` and years beyond 9999. A
+credential with the v1 context needs an `issuanceDate`.
+
 The service converts both the expanded credential and the proof configuration
 with `sparq_jsonld::quads::to_quads` before RDFC-1.0 canonicalization. This step
 loads no contexts. JSON numbers follow JSON-LD double rounding, which can affect
@@ -96,7 +101,8 @@ context processing algorithm, matching jsonld.js 9.0.0. An inline context-array
 entry containing `@context` is replaced once by that key's object value;
 sibling keys are ignored. A wrapped string, array, null or other non-object entry
 is an error. A direct local context wrapper is resolved first, so its value can
-instead be an object, a context URL or an array. The same processing covers nested
+instead be an object, a context URL or an array. A document that has such a wrapped
+context and also a JSON literal with a member `@context` is refused. The same processing covers nested
 and scoped contexts and documents loaded from the offline cache. Hashing uses the
 processed contexts; the issued document retains the submitted context spelling.
 

@@ -200,19 +200,26 @@ fn delegated_noir() -> String {
 
 #[test]
 fn the_examples_for_the_circuits_are_current() {
-    let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zk/compose/compose_core/src");
-    for (name, expected) in [
-        ("unlinkable_example.nr", noir()),
-        ("delegated_example.nr", delegated_noir()),
+    // Whole paths, so that `scripts/ci_audit_inputs.py` sees which files this test reads.
+    for (path, expected) in [
+        (
+            "../../zk/compose/compose_core/src/unlinkable_example.nr",
+            noir(),
+        ),
+        (
+            "../../zk/compose/compose_core/src/delegated_example.nr",
+            delegated_noir(),
+        ),
     ] {
-        let path = sources.join(name);
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
         if std::env::var_os("SPARQ_UNLINKABLE_REGENERATE").is_some() {
             std::fs::write(&path, &expected).unwrap();
         }
         let found = std::fs::read_to_string(&path).unwrap();
         assert!(
             found == expected,
-            "{name} is out of date, see the top of this file"
+            "{} is out of date, see the top of this file",
+            path.display()
         );
     }
 }

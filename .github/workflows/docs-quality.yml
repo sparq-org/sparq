@@ -139,6 +139,7 @@ jobs:
           python3 scripts/check-skill-frontmatter.py
           python3 scripts/check-no-dyn-dispatch.py
           python3 scripts/check-advisory-registry.py
+          python3 scripts/model_tags.py --check
           python3 bench/zk-compose/scripts/constraint_pack.py --check
           python3 site/scripts/gen-vcq-requirements.py --check
           python3 site/scripts/check-vcq-methods.py
@@ -159,6 +160,7 @@ jobs:
           python3 scripts/tests/test_raw_commitment_signers.py
           python3 scripts/tests/test_banned_terminology.py
           python3 scripts/check-terminology.py --self-test
+          python3 scripts/tests/test_model_tags.py
 
           # Shell scripts and run steps, including composite actions outside .github.
           # needs: tools **/*.sh **/action.y*ml
@@ -203,8 +205,14 @@ jobs:
           # needs: tools bench/pss-update-set/**
           python3 scripts/tests/test_same_box.py
 
+          # needs: tools bench/jsonld/**
+          python3 scripts/tests/test_jsonld_corpus.py
+
           # needs: tools bench/sp2b/**
           python3 scripts/tests/test_resource_paper.py
+
+          # needs: bench/wasm-compare/** bench/sp2b/** bench/watdiv/**
+          node --test bench/wasm-compare/series.test.mjs bench/wasm-compare/browser/*.test.mjs
 
           # needs: tools crates/*/Cargo.toml
           python3 scripts/tests/test_mutation_sweep.py
@@ -268,6 +276,9 @@ jobs:
           # needs: tools **/package.json
           python3 scripts/tests/test_check_feature_test_execution.py
 
+          # needs: tools crates/**/Cargo.toml
+          python3 scripts/tests/test_feature_docs.py
+
           # needs: tools crates/sparq-kb/**
           python3 scripts/tests/test_yamlld_compile.py
 
@@ -288,6 +299,9 @@ jobs:
 
           # needs: tools deletions **/package-lock.json **/Dockerfile*
           python3 scripts/tests/test_dependabot_coverage.py
+
+          # needs: tools deletions **/package-lock.json supply-chain/npm-advisories.md
+          python3 scripts/tests/test_npm_audit_scope.py
 
           # The checks of the Rust dependencies, against every lock.
           # needs: tools deletions dependencies vendor/zk-sdk/UPSTREAM.json
@@ -368,6 +382,7 @@ jobs:
           python3 scripts/coverage-gate.py --self-test
           python3 scripts/tests/test_nightly_alerts.py
           python3 scripts/tests/test_retry_unstarted.py
+          python3 scripts/tests/test_release_clock.py
           python3 scripts/bench-triage.py --self-test
           python3 scripts/bench_hardzone.py --self-test
           python3 scripts/tests/test_bench_hardzone_wiring.py

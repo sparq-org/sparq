@@ -4,7 +4,7 @@
 > `publish = false` — dev-only overhead driver for the AC-query benchmark (bead sq-hmd7l.44).
 
 Measures what ODRL enforcement **costs**: the sibling `bench/ac/` (oracle) + `bench/ac/live/`
-(live WAC/ACP) drivers are correctness/decision-agreement; this driver compares **gated vs
+(live WAC/ACP/ODRL) drivers are correctness/decision-agreement; this driver compares **gated vs
 unguarded latency**, fail-closed on any correctness disagreement while timing.
 
 - **Lane A** — policy-materialization cost sweep (kind × count: bare permission,
@@ -23,9 +23,9 @@ unguarded latency**, fail-closed on any correctness disagreement while timing.
 (CSS enforces WAC/ACP at HTTP level; ODRE is PDP decision throughput, not result-set
 filtering); the HTTP-level same-box lane composes with sq-lrtc3.1.
 
-Run: `bench/ac/run.sh --overhead --smoke`, or `cargo run --release -- --smoke [--out FILE]`
-from this directory. Work-box numbers are advisory + NON-CANONICAL (`bench/CATALOG.md`
-QUIET-BOX); canonical envelopes are EC2-gated. No number is committed to markdown.
+From the repository root, `bench/ac/run.sh --overhead --smoke` adds these lanes after
+the oracle and live drivers. For file output, run `cargo run --release -- --smoke --out /tmp/overhead.json`
+from this directory. The driver always marks its envelope `non_canonical`. No number is committed to markdown.
 
 ## License
 

@@ -3,12 +3,14 @@
 #
 # Node lives ONLY here (and in any CI drift lane that calls this) — never in
 # `cargo build` or the test suite. The generated .rs artifacts, the vendored
-# grammar, and the provenance pins are committed together; the pure-Rust
-# tests/provenance_drift.rs test keeps them from drifting apart.
+# grammar, and the provenance pins are committed together; pure-Rust tests keep them
+# from drifting apart (sparq-shaclc: tests/provenance_drift.rs, sparq-reason:
+# tests/n3_shuttle.rs).
 #
-# The grammar in crates/sparq-shaclc/grammar/ is the source; rdf-shuttle supplies
-# the generator, with grammar/gen-rs.patch applied until the change is upstream.
-# Edit the grammar there, then run this script.
+# The grammars are the source: crates/sparq-shaclc/grammar/ (SHACL Compact Syntax) and
+# crates/sparq-reason/grammar/ (N3, feature `n3-shuttle`). rdf-shuttle supplies the
+# generator, with crates/sparq-shaclc/grammar/gen-rs.patch applied until the change is
+# upstream. Edit a grammar there, then run this script.
 #
 # usage: scripts/regen-shuttle-parsers.sh [rdf-shuttle repository, path or URL]
 #   (default: https://github.com/jeswr/rdf-shuttle.git; always works on a fresh clone)
@@ -52,5 +54,22 @@ pub const REGEN_COMMANDS: &[&str] = &[
 ];
 EOF
 
-echo "regenerated from rdf-shuttle $COMMIT (grammar sha256 $HASH)"
-echo "now run: cargo test -p sparq-shaclc && cargo clippy -p sparq-shaclc --all-targets -- -D warnings"
+N3=crates/sparq-reason
+node "$GEN" "$N3/grammar/n3.shuttle" -o "$N3/src/n3/generated/raw.rs"
+N3_HASH=$(sha256sum "$N3/grammar/n3.shuttle" | cut -d' ' -f1)
+
+cat > "$N3/src/n3/generated/provenance.rs" <<EOF
+//! Where the generated parser comes from. Written by \`scripts/regen-shuttle-parsers.sh\`,
+//! DO NOT EDIT.
+
+/// The \`jeswr/rdf-shuttle\` commit whose \`gen-rs\` generated the parser, with
+/// \`crates/sparq-shaclc/grammar/gen-rs.patch\` applied.
+pub const RDF_SHUTTLE_COMMIT: &str = "$COMMIT";
+
+/// SHA-256 of \`grammar/n3.shuttle\` at that time.
+pub const GRAMMAR_SHA256: &str = "$N3_HASH";
+EOF
+
+echo "regenerated from rdf-shuttle $COMMIT (grammar sha256 $HASH and $N3_HASH)"
+echo "now run: cargo test -p sparq-shaclc && cargo test -p sparq-reason --features n3-shuttle"
+echo "and cargo clippy for both with --all-targets -- -D warnings"

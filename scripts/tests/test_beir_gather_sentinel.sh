@@ -136,10 +136,12 @@ run_gather() {  # run_gather <provision:yes|no> <cargo_rc> <gc_mode> <logfile> [
     cp "$SANDBOX/venv-python3" "$VENVDIR/bin/python3"
   fi
   if [ -n "${5:-}" ]; then eval "$5"; fi   # per-case sabotage hook (runs after the reset)
+  # Exercise the writable console path without touching the host console.
+  : > "$logf.console"
   set +e
   env HOME="$SANDBOX/home" PATH="$BIN:$PATH" CARGO_HOME="$CARGOHOME" \
       SENTINEL_DIR="$SBROOT" BEIR_VENV_DIR="$VENVDIR" BEIR_DATA_DIR="$SANDBOX/beir-data" \
-      BEIR_CUTS="${STUB_BEIR_CUTS:-scifact}" BEIR_K=100 \
+      BEIR_CONSOLE="$logf.console" BEIR_CUTS="${STUB_BEIR_CUTS:-scifact}" BEIR_K=100 \
       BENCH_RESULTS_S3_URI="${STUB_S3_URI:-}" AWS_STUB_LOG="${AWS_STUB_LOG:-/dev/null}" \
       STUB_GC_MODE="$mode" STUB_CARGO_RC="$cargo_rc" STUB_TOUCH_RC="${STUB_TOUCH_RC:-0}" \
       bash "$REPO/scripts/bench/canonical-beir-gather-instance.sh" 2>&1 | cat > "$logf"
@@ -191,6 +193,7 @@ rc="$(run_gather yes 0 both "$SANDBOX/s4.log")"
 [ -f "$SBROOT/GATHER_DONE" ] && ok || bad "validated success must emit GATHER_DONE"
 [ ! -e "$SBROOT/GATHER_FAILED" ] && ok || bad "validated success must not emit GATHER_FAILED"
 grep -qa "gather complete" "$SANDBOX/s4.log" && ok || bad "success log must say 'gather complete' (launcher greps for it)"
+cmp -s "$SANDBOX/s4.log" "$SANDBOX/s4.log.console" && ok || bad "console must mirror the full success log"
 check_meta "success" "complete" "true"
 # end-to-end recovery: the success console dump round-trips through the extractor
 if [ -f "$EXTRACT" ]; then

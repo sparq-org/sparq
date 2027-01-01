@@ -1,0 +1,17 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "rootDir": "../../..",
+    "types": ["node"],
+    "paths": {
+      "@sparq-org/comunica-compat": ["../dist/index.d.ts"],
+      "@sparq-org/comunica-compat/file": ["../dist/file.d.ts"],
+      "@comunica/types": ["./node_modules/@comunica/types/lib/index.d.ts"],
+      "@rdfjs/types": ["./node_modules/@rdfjs/types/index.d.ts"],
+      "asynciterator": ["./node_modules/asynciterator/dist/asynciterator.d.ts"]
+    }
+  },
+  "include": ["drop-in.ts"],
+  "exclude": []
+}
