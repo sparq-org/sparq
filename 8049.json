@@ -9,7 +9,7 @@
  "reruns": 1,
  "built_with": "",
  "fixes_main": "",
- "note": "main changed one of its crates, so ci-fast was started again.",
+ "note": "NOT MERGED #8049: ci-main is red on main, merge only the fix",
  "side_check_ok": "",
  "requested": [
   53061896945,
