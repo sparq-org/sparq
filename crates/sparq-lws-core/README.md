@@ -59,7 +59,7 @@ Set `SOLID_SERVER_SNAPSHOT_TOKEN` (default unset, nonempty visible ASCII without
 <!-- sq-lmz40: native image contract; distinct from the wasm/npm development host. -->
 
 Release tags publish `ghcr.io/sparq-org/sparq-lws-core` for `linux/amd64` + `linux/arm64`; pin an immutable `X.Y.Z` tag (also `X.Y` / `latest`).
-It binds `0.0.0.0:3000` via `SOLID_SERVER_BIND`, runs as uid/gid **65532**, serves unauthenticated `GET /livez` + `GET /readyz`, and enables no auth bypass or dev escape hatch; other `SOLID_SERVER_*` / `PSS_*` settings pass through. Its `deploy` build feature has every option of the deployment guides: object storage (S3, Azure, Google Cloud), encryption with a local, AWS KMS or Azure Key Vault key, read replicas, shared Redis replay protection and CRDT sync. Each stays off until a setting selects it. For ACP, build the server separately with the `acp` feature.
+It binds `0.0.0.0:3000` via `SOLID_SERVER_BIND`, runs as uid/gid **65532**, serves unauthenticated `GET /livez` + `GET /readyz`, and enables no auth bypass or dev escape hatch; other `SOLID_SERVER_*` / `PSS_*` settings pass through. Its `deploy` build feature has every option of the deployment guides: object storage (S3, Azure, Google Cloud), encryption with a local, AWS KMS or Azure Key Vault key, read replicas and shared Redis replay protection. These options stay off until configured. The image also enables CRDT sync through the `crdt-sync` feature included in `deploy`. Its sync routes need no separate setting. For ACP, build the server separately with the `acp` feature.
 
 ```bash
 VERSION=0.1.0   # the release to deploy

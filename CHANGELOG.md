@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **HTTP and HTTPS `LOAD`** in updates is available with the opt-in `load-http` feature of
+  `sparq-engine` and `sparq-server`. The server (`--load-allow`) and Rust's strict policy
+  (`LoadHttp::new(true, hosts)`) allow only listed hosts. In Rust, `LoadHttp::new(false, hosts)`
+  also allows other hosts with public addresses. Both modes use the address checks of
+  `SERVICE` and limit download size and time (#8083).
+
 - **Solid server image:** the published image `sparq-lws-core` is built with the new `deploy`
   feature: encryption keys from a file, AWS KMS or Azure Key Vault, documents in S3, Google Cloud
   or Azure storage, a shared replay check in Redis, and read replicas. Each stays off until a
@@ -67,10 +73,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the error of `Store.parseShaclCompact` gives the line and column of that name, not of
   what follows it.
 
+- **sparq-engine:** `xsd:string` writes a double or float of a million or more, or below
+  0.000001, as XPath defines it (`1.0E7`, before `10000000`), and `xsd:dateTime` of an
+  `xsd:date` gives its midnight instead of an error.
+
+- **sparq-crdt:** on Unix, opening a journal by bare file name now syncs the current
+  directory. When comparing replicas, `missing_intervals` now scans only the dots of
+  each replica in turn instead of scanning every dot for every replica.
+
 - **sparq-fedplan:** two `StreamJoin`s that run at the same time no longer use the same
   temporary files, so none reads or deletes rows of the other. Values with line breaks or
   control characters come back from such a file as they were, and never make two different
   join keys equal.
+
+- **sparq-lws-core (LWS):** after a change that could not be put back at once, a container listing no longer stays without
+  `Last-Modified` until the next change to the container.
 
 ## [0.2.1] - 2026-12-31
 
@@ -262,6 +279,10 @@ Only container images were published. Use 0.2.1.
   target, assignee or constraint stated for the whole policy, and an inherited policy that is
   not in the document. State these on each rule.
 
+- **sparq-core** keeps less in memory for each term. The cached values of numbers and dates
+  now take one bit and a running count for a term without such a value, where at most a
+  quarter of the terms have one. Until now every term had room for a number (#3189).
+
 - **Workspace Rust callers** now use `p256` 0.14. The JOSE, SAML and SSI helpers
   in `sparq-lws-authn` and its suites use `p256::PublicKey`. The ECDSA helpers in
   `sparq-vc` and `sparq-zk-answers` use `p256::ecdsa::VerifyingKey` and
@@ -269,6 +290,8 @@ Only container images were published. Use 0.2.1.
   keys, signatures and proofs keep their byte formats.
   `sparq_lws_authn::jose::sign_es256` takes a `p256::ecdsa::SigningKey` and
   produces the same deterministic signature as `EcKey::sign`.
+- **sparq-core** takes much less memory for a named graph that a store has on disk and that
+  nobody has read yet. A Solid server has such a graph for every resource after a start.
 - **sparq-reason** now shares one id-level rules kernel across the opt-in
   `compiled-rules`, `datalog` and `rif-core` features. RIF-Core evaluates ordinary
   rules directly and reuses N3's fast path for transitive rules. Newly derived
@@ -531,6 +554,9 @@ Only container images were published. Use 0.2.1.
 
 - **sparq-lws-core:** with the embedded index, the server looks up the record and the access rules of
   a resource directly instead of through SPARQL queries. Reads, writes and pod queries take less time.
+
+- **sparq-lws-core:** in LWS mode, a request for the last bytes of an empty file
+  (`Range: bytes=-500`) gets the empty file instead of `416`.
 
 - **sparq-solid:** a very long list of triple patterns in a pod query is answered instead of
   overflowing the stack.
