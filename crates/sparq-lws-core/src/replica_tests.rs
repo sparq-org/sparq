@@ -153,8 +153,18 @@ fn bootstrap_validates_image_and_role_and_resumes_after_restart() {
             .open_embedded()
             .await
             .is_err());
+        // The writer's snapshot is not in the replica's directory. Its key list stays all the same.
+        let lists = site.objects.0.join("pins");
+        let list = lists.join(image.file_name().unwrap());
+        let id = image.file_name().unwrap().to_str().unwrap();
+        for cfg in [&cfg, &site.config(&data, &[(ENV_SHIP_TOKEN, SECRET)])] {
+            assert!(cfg.forget_snapshot(id).await.is_err());
+            assert!(list.is_file());
+        }
         assert_eq!(role(&data.0.join("index")), "root-replica");
 
+        // A replica deletes no blobs, so it starts without the key lists.
+        fs::write(lists.join("1"), b"damaged").unwrap();
         let replica = site.boot(&cfg, false).await;
         assert_eq!(
             site.live(&replica, "/readyz").await.status(),
@@ -205,6 +215,64 @@ fn revocation_is_immediate_on_every_replica_including_warm_acl_caches() {
             assert_eq!(body(site.read(&server, "/item").await).await, "visible");
             server.stop().await;
         }
+        writer.stop().await;
+    });
+}
+
+/// Under Access Control Policy, a replica that has a document's rules evaluated drops them with the
+/// writer's next change of any document they came from.
+#[cfg(feature = "acp")]
+#[test]
+fn a_replica_follows_every_change_of_an_acr_with_its_views_warm() {
+    let acr = |rules: &str| {
+        format!(
+            "@prefix acp: <http://www.w3.org/ns/solid/acp#>. @prefix acl: <http://www.w3.org/ns/auth/acl#>. \
+             <> acp:accessControl <#c>; acp:memberAccessControl <#c>. \
+             <#owner> acp:allow acl:Read, acl:Write, acl:Control; acp:anyOf [ acp:agent <{WEBID}> ]. \
+             {rules}"
+        )
+    };
+    let owner = acr("<#c> acp:apply <#owner>.");
+    let shared = acr(&format!(
+        "<#c> acp:apply <#owner>, <#friend>. \
+         <#friend> acp:allow acl:Read; acp:anyOf [ acp:agent <{OTHER}> ]."
+    ));
+    let barred = acr(&format!(
+        "<#c> acp:apply <#owner>, <#friend>. \
+         <#friend> acp:deny acl:Read; acp:anyOf [ acp:agent <{OTHER}> ]."
+    ));
+    run(async {
+        let _system = crate::tests::RealEnvVar::set(crate::ENV_ACCESS_CONTROL, Some("acp"));
+        let site = Site::new();
+        let cfg = site.writer(false);
+        let writer = site.boot(&cfg, true).await;
+        CompositeStore::new(writer.index.clone(), cfg.native_blobs(None).unwrap())
+            .write(
+                &format!("{BASE_URL}/.acr"),
+                Bytes::from(owner.clone()),
+                "text/turtle",
+            )
+            .await
+            .unwrap();
+        site.put(&writer, "/item", "visible").await;
+        let (_dir, replica) = site
+            .follow(&site.image(&writer).await, &writer.listener.url, 2000)
+            .await;
+        for (document, rules, status) in [
+            ("/.acr", &owner, StatusCode::FORBIDDEN),
+            ("/.acr", &shared, StatusCode::OK),
+            ("/item.acr", &barred, StatusCode::FORBIDDEN),
+            ("/item.acr", &owner, StatusCode::OK),
+            ("/.acr", &owner, StatusCode::FORBIDDEN),
+        ] {
+            site.upload(&writer, document, "text/turtle", rules).await;
+            for server in [&replica, &replica, &writer] {
+                let reply = site.for_agent(server, "/item", OTHER).await;
+                assert_eq!(reply.status(), status, "{document} {rules}");
+            }
+            assert_eq!(body(site.read(&replica, "/item").await).await, "visible");
+        }
+        replica.stop().await;
         writer.stop().await;
     });
 }

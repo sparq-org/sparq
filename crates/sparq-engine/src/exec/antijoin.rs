@@ -906,28 +906,11 @@ pub(super) fn minus_bindings(mut left: Bindings, right: Bindings) -> Bindings {
     }
 
     // General path: per-row compatibility with a bound-domain-overlap check.
-    let removes = |lrow: &Row, rrow: &Row| -> bool {
-        let mut overlap = false;
-        for &(lc, rc) in &shared {
-            let (a, b) = (lrow[lc], rrow[rc]);
-            if a != NO_ID && b != NO_ID {
-                if a != b {
-                    return false; // incompatible
-                }
-                overlap = true;
-            }
-        }
-        overlap
-    };
+    let pairs = shared.iter().map(|&(lc, rc)| (rc, lc)).collect();
+    let mut keys = partial_keys::PartialKeys::new(&right.rows, pairs);
     // A left row that is dropped because the query must stop is not missed: the caller's next
     // budget check fails.
-    let keep = |lrow: &Row| -> bool {
-        !right
-            .rows
-            .chunks(1024)
-            .any(|part| budget::stop_after(part.len()) || part.iter().any(|rrow| removes(lrow, rrow)))
-    };
-    left.retain_rows(keep);
+    left.retain_rows(|row| !budget::stop_after(1) && !keys.excludes(row));
     left
 }
 

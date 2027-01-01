@@ -24,7 +24,8 @@ export const UNSUPPORTED_ARCHIVE_ERROR =
 
 const siteCodec = (
   codec: DatasetCompressionCodec | undefined,
-): ArchiveCodec | undefined => (codec === "bzip2" ? undefined : codec);
+): ArchiveCodec | undefined =>
+  codec === "gzip" || codec === "zip" || codec === "zstd" ? codec : undefined;
 
 export interface BytesToRdfOptions {
   /** An explicit format picker value; `__auto__` keeps automatic detection enabled. */
@@ -42,7 +43,7 @@ export interface RdfSource {
 
 /**
  * Turns uploaded/fetched bytes into RDF source text and its engine format. Archive detection
- * follows the existing URL contract (container Content-Type, source suffix, then magic bytes),
+ * uses magic first for uploads and container Content-Type, suffix, then magic for URLs,
  * while plain RDF prefers its served media type over the source suffix. gzip/zip stay on the
  * browser-native archive path; zstd lazy-loads its decoder inside `@sparq/client`.
  */
@@ -56,11 +57,11 @@ export async function bytesToRdf(
     explicitFormat && explicitFormat !== "__auto__"
       ? explicitFormat
       : undefined;
-  const signals = [
-    datasetCodecFromContentType(contentType),
-    datasetCodecFromName(sourceName),
-    sniffDatasetCodec(bytes),
-  ];
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const suffix = datasetCodecFromName(sourceName);
+  const magic = sniffDatasetCodec(bytes);
+  const fromUrl = contentType !== undefined || /^https?:\/\//i.test(sourceName);
+  const signals = fromUrl ? [datasetCodecFromContentType(contentType), suffix, magic] : [magic, suffix];
   const archiveCodec = signals.map(siteCodec).find((codec) => codec);
 
   // bzip2 is deliberately not a site import codec. Reject its established signals so a URL
@@ -76,13 +77,13 @@ export async function bytesToRdf(
       archiveCodec,
     );
     return {
-      text: new TextDecoder().decode(decoded),
+      text: decoder.decode(decoded),
       format: selectedFormat ?? guessFormat(innerName ?? sourceName),
     };
   }
 
   return {
-    text: new TextDecoder().decode(bytes),
+    text: decoder.decode(bytes),
     format:
       selectedFormat ??
       formatFromContentType(contentType ?? null) ??

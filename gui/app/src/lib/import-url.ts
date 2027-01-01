@@ -79,6 +79,9 @@ export async function importUrlDocument(
   const label = urlLabel(target);
   const result = await deps.trackIngest(label, async (report) => {
     const document = await fetchDocument(target, report);
+    if (isWebPage(document)) {
+      throw new Error("This address serves a web page, not RDF. Look for a link to the data itself.");
+    }
     return deps.importRdf({
       kind: "url",
       mode: options.mode,
@@ -87,6 +90,7 @@ export async function importUrlDocument(
       format: formatFromContentType(document.contentType) ?? guessFormat(document.effectiveName),
       text: document.text,
       url: target,
+      base: document.url,
     });
   });
 
@@ -102,4 +106,8 @@ export async function importUrlDocument(
     added: result.added,
     storeSize: result.storeSize,
   };
+}
+
+function isWebPage({ contentType, text }: FetchedRdfDocument): boolean {
+  return /^text\/html\b/i.test(contentType ?? "") && /^\s*<(?:!doctype|html|!--)/i.test(text);
 }

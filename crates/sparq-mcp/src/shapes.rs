@@ -22,131 +22,119 @@
 //!   the subject/triple counts behind it — so the client can tell a near-universal
 //!   property from a rare one;
 //! - the **cardinality** the data supports — `min_count: 1` for a predicate **universal**
-//!   to the class (present on every instance, established via the characteristic-set
-//!   table), and `max_count: 1` only when that predicate is **single-valued** across the
-//!   class (never an unsound upper bound — see [`Cardinality`]);
+//!   to the class (present on every instance), and `max_count: 1` only when that predicate
+//!   is **single-valued** across the class (no instance has two values);
 //! - the **object kind** split (IRI / literal / blank / triple-term) and, for literal
 //!   objects, the observed **datatype** distribution — so the client knows whether to
 //!   bind a literal or an IRI and which `xsd:` type to expect;
 //! - the **observed range** (classes of this predicate's IRI objects) for join planning.
 //!
-//! All counts are exact (mined from the store indexes, no sampling), and `rdf:type`
-//! itself is omitted from the property list (it is expressed by the class targeting,
-//! exactly as in `to_shacl`).
+//! Every number is about the instances of `C` alone: what another class does with the same
+//! predicate does not show. All counts are exact (mined from the store indexes, no
+//! sampling), and `rdf:type` itself is omitted from the property list (it is expressed by
+//! the class targeting, exactly as in `to_shacl`).
 
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use oxrdf::{NamedNode, Term};
 use serde_json::{json, Value};
-
-use sparq_introspect::{
-    CharacteristicSet, ClassPredicate, ClassProfile, Introspection, PredicateProfile,
-};
+use sparq_core::dict::Id;
+use sparq_core::Graph;
+use sparq_introspect::{ClassProfile, Introspection};
 
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 
-/// The cardinality a predicate's usage on one class supports — both bounds are the
-/// **data-grounded** bounds (the current graph already satisfies them), never an
-/// aspirational contract.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Cardinality {
-    /// `true` when the predicate is present on **every** instance of the class
-    /// (`min_count = 1`). Established via the characteristic-set table: a predicate
-    /// universal to a set whose subjects are exactly this class's instances occurs at
-    /// least once on each. A predicate that only *some* instances carry has `min_count`
-    /// `0` (`min_count: false`), so a client never over-constrains.
-    pub min_one: bool,
-    /// `true` when the predicate is **single-valued** across the class (`max_count = 1`).
-    /// Emitted only when the data proves it (the per-class triple count equals the
-    /// per-class subject count for the predicate): each instance carries it exactly once.
-    /// Any multi-valued instance leaves this `false` — never an unsound upper bound.
-    pub max_one: bool,
+/// The most classes listed in one `observed_range`, as in the `introspect` tool.
+const MAX_RANGES: usize = 8;
+
+/// The objects that one predicate has on the instances of one class.
+#[derive(Default)]
+struct Objects {
+    iri: u64,
+    literal: u64,
+    blank: u64,
+    triple_term: u64,
+    /// Triples per datatype IRI.
+    datatypes: BTreeMap<String, u64>,
+    /// The distinct IRI objects.
+    iris: HashSet<Id>,
 }
 
-/// Resolve the cardinality of `predicate` on instances of the class described by `cp`,
-/// using the per-class usage (`cp`) plus the characteristic-set table for the universal
-/// (`min_count: 1`) signal.
-fn cardinality_for(
-    cp: &ClassPredicate,
-    class_iri: &str,
-    class_instances: u64,
-    char_sets: &[CharacteristicSet],
-) -> Cardinality {
-    // min_count = 1 iff the predicate is present on EVERY instance of the class. The
-    // per-class `subjects` is the count of instances carrying it; equal to the class's
-    // instance count ⇒ universal. (Coverage == 1.0 says the same, but integer-compare
-    // avoids float fuzz.)
-    let min_one = class_instances > 0 && cp.subjects == class_instances;
-
-    // max_count = 1 iff the predicate is single-valued across the class: total triples
-    // via this predicate (subjects of class C) equals the number of such subjects, so
-    // each carries it at most once. Established directly from the class-scoped counts.
-    let mut max_one = cp.subjects > 0 && cp.triples == cp.subjects;
-
-    // Corroborate single-valuedness against the characteristic-set table when a set is
-    // universal to this exact class (every subject in the set is typed C and the set
-    // covers all of C's instances): the set's per-predicate occurrence total equalling
-    // its subject count is the same "exactly one per subject" proof to_shacl emits. This
-    // never RELAXES the bound — it only confirms it — so an unsound max is impossible.
-    if !max_one {
-        for set in char_sets {
-            let universal_to_class = set
-                .classes
-                .iter()
-                .any(|c| c.iri == class_iri && c.count == set.subjects);
-            if !universal_to_class {
-                continue;
-            }
-            if let Some(idx) = set.predicates.iter().position(|p| p == predicate_of(cp)) {
-                if set.predicate_triples[idx] == set.subjects {
-                    max_one = true;
-                    break;
+/// The [`Objects`] of each predicate on the instances of `class`.
+fn objects_by_predicate(graph: &Graph, rdf_type: Id, class: Id) -> HashMap<Id, Objects> {
+    let store = graph.store();
+    let mut found: HashMap<Id, Objects> = HashMap::new();
+    let instances = store.scan(&[None, Some(rdf_type), Some(class)]);
+    for row in instances.rows.iter() {
+        let [subject, ..] = instances.to_spo(row);
+        let scan = store.scan(&[Some(subject), None, None]);
+        for row in scan.rows.iter() {
+            let [_, predicate, object] = scan.to_spo(row);
+            let objects = found.entry(predicate).or_default();
+            match graph.dict().term(object) {
+                Term::NamedNode(_) => {
+                    objects.iri += 1;
+                    objects.iris.insert(object);
+                }
+                Term::BlankNode(_) => objects.blank += 1,
+                Term::Triple(_) => objects.triple_term += 1,
+                Term::Literal(literal) => {
+                    objects.literal += 1;
+                    let datatype = literal.datatype().as_str().to_owned();
+                    *objects.datatypes.entry(datatype).or_default() += 1;
                 }
             }
         }
     }
-
-    Cardinality { min_one, max_one }
+    found
 }
 
-/// The predicate IRI a [`ClassPredicate`] is about (tiny helper so the borrow above reads
-/// cleanly).
-fn predicate_of(cp: &ClassPredicate) -> &str {
-    &cp.predicate
+/// Most frequent first, then by IRI.
+fn ranked(counts: BTreeMap<String, u64>) -> Vec<(String, u64)> {
+    let mut ranked: Vec<_> = counts.into_iter().collect();
+    ranked.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    ranked
 }
 
-/// Render the literal-object **datatype** distribution + object-kind split for `predicate`
-/// from its global [`PredicateProfile`], as a JSON object. Returns an empty object when
-/// the predicate has no global profile (it should always have one if it appears on a
-/// class, but we degrade gracefully rather than panic).
-fn datatype_facets(profile: Option<&PredicateProfile>) -> Value {
-    let Some(p) = profile else {
-        return json!({});
-    };
-    let datatypes: Vec<Value> = p
-        .datatypes
-        .iter()
-        .map(|d| json!({ "datatype": d.iri, "triples": d.count }))
-        .collect();
-    let ranges: Vec<Value> = p
-        .inferred_ranges
-        .iter()
-        .map(|r| json!({ "class": r.iri, "objects": r.count }))
-        .collect();
-    json!({
-        "object_kinds": {
-            "iri": p.objects.iri,
-            "literal": p.objects.literal,
-            "blank": p.objects.blank,
-            "triple_term": p.objects.triple_term,
-        },
-        "literal_fraction": p.literal_fraction,
-        "datatypes": datatypes,
-        "observed_range": ranges,
-    })
+impl Objects {
+    /// The object-kind split, the literal datatypes and the observed range, as a JSON object.
+    fn facets(self, graph: &Graph, rdf_type: Id) -> Value {
+        let mut ranges: BTreeMap<String, u64> = BTreeMap::new();
+        for object in &self.iris {
+            let types = graph.store().scan(&[Some(*object), Some(rdf_type), None]);
+            for row in types.rows.iter() {
+                if let Term::NamedNode(class) = graph.dict().term(types.to_spo(row)[2]) {
+                    *ranges.entry(class.into_string()).or_default() += 1;
+                }
+            }
+        }
+        let ranges = ranked(ranges).into_iter().take(MAX_RANGES);
+        let ranges: Vec<Value> = ranges
+            .map(|(class, objects)| json!({ "class": class, "objects": objects }))
+            .collect();
+        let datatypes: Vec<Value> = ranked(self.datatypes)
+            .into_iter()
+            .map(|(datatype, triples)| json!({ "datatype": datatype, "triples": triples }))
+            .collect();
+        let triples = self.iri + self.literal + self.blank + self.triple_term;
+        json!({
+            "object_kinds": {
+                "iri": self.iri,
+                "literal": self.literal,
+                "blank": self.blank,
+                "triple_term": self.triple_term,
+            },
+            "literal_fraction": self.literal as f64 / triples.max(1) as f64,
+            "datatypes": datatypes,
+            "observed_range": ranges,
+        })
+    }
 }
 
-/// Build the structured shape for one class IRI from a prebuilt [`Introspection`].
+/// Build the structured shape for one class IRI from the data of `graph`.
 ///
-/// Returns `Ok(json)` with the per-predicate constraints when the class is present in the
-/// introspected schema, or `Err(message)` (an MCP **tool error** string, not a panic) when
+/// Returns `Ok(json)` with the per-predicate constraints when the class has instances
+/// there, or `Err(message)` (an MCP **tool error** string, not a panic) when
 /// the IRI names no class the data actually uses — the error lists the classes that DO
 /// exist so the client can correct the IRI.
 ///
@@ -175,19 +163,18 @@ fn datatype_facets(profile: Option<&PredicateProfile>) -> Value {
 ///
 /// `min_count` / `max_count` are present **only** when the data proves the bound (`1`);
 /// an unconstrained bound is simply absent, so a client never reads a fabricated `0`/`∞`.
-pub fn class_shape(ix: &Introspection, class_iri: &str) -> Result<Value, String> {
+pub fn class_shape(graph: &Graph, class_iri: &str) -> Result<Value, String> {
+    let ix = Introspection::build(graph);
     let profile: &ClassProfile = ix
         .classes
         .iter()
         .find(|c| c.class == class_iri)
-        .ok_or_else(|| unknown_class_error(ix, class_iri))?;
+        .ok_or_else(|| unknown_class_error(&ix, class_iri))?;
 
-    // Index the global predicate profiles by IRI for the datatype/range lookup.
-    let global: std::collections::HashMap<&str, &PredicateProfile> = ix
-        .predicates
-        .iter()
-        .map(|p| (p.predicate.as_str(), p))
-        .collect();
+    let id_of = |iri: &str| graph.id_of(&Term::NamedNode(NamedNode::new_unchecked(iri)));
+    let rdf_type = id_of(RDF_TYPE).expect("a class has instances");
+    let class = id_of(class_iri).expect("the class is in the graph");
+    let mut objects = objects_by_predicate(graph, rdf_type, class);
 
     let mut predicates: Vec<Value> = Vec::new();
     for cp in &profile.predicates {
@@ -196,36 +183,20 @@ pub fn class_shape(ix: &Introspection, class_iri: &str) -> Result<Value, String>
         if cp.predicate == RDF_TYPE {
             continue;
         }
-        let card = cardinality_for(
-            cp,
-            class_iri,
-            profile.instances,
-            &ix.characteristic_sets.sets,
-        );
-        let facets = datatype_facets(global.get(cp.predicate.as_str()).copied());
-
-        let mut entry = json!({
-            "predicate": cp.predicate,
-            "coverage": cp.coverage,
-            "subjects": cp.subjects,
-            "triples": cp.triples,
-            "samples": cp.samples,
-        });
-        // Merge the datatype/object-kind facets in.
-        if let (Some(obj), Some(facet_obj)) = (entry.as_object_mut(), facets.as_object()) {
-            for (k, v) in facet_obj {
-                obj.insert(k.clone(), v.clone());
-            }
-        }
+        let used = id_of(&cp.predicate).and_then(|predicate| objects.remove(&predicate));
+        let mut entry = used.unwrap_or_default().facets(graph, rdf_type);
+        entry["predicate"] = json!(cp.predicate);
+        entry["coverage"] = json!(cp.coverage);
+        entry["subjects"] = json!(cp.subjects);
+        entry["triples"] = json!(cp.triples);
+        entry["samples"] = json!(cp.samples);
         // Emit a cardinality bound ONLY when the data proves it (1); an absent bound means
         // "unconstrained", never a fabricated 0 or ∞.
-        if let Some(obj) = entry.as_object_mut() {
-            if card.min_one {
-                obj.insert("min_count".to_string(), json!(1));
-            }
-            if card.max_one {
-                obj.insert("max_count".to_string(), json!(1));
-            }
+        if cp.subjects == profile.instances {
+            entry["min_count"] = json!(1);
+        }
+        if cp.triples == cp.subjects {
+            entry["max_count"] = json!(1);
         }
         predicates.push(entry);
     }
@@ -288,14 +259,18 @@ ex:bob rdf:type ex:Person ;
     ex:name "Bob" .
 "#;
 
-    fn ix() -> Introspection {
-        let g = Graph::load_str(TTL, "turtle").expect("load turtle");
-        Introspection::build(&g)
+    fn graph() -> Graph {
+        Graph::load_str(TTL, "turtle").expect("load turtle")
+    }
+
+    fn predicate<'a>(shape: &'a Value, iri: &str) -> &'a Value {
+        let predicates = shape["predicates"].as_array().unwrap();
+        predicates.iter().find(|p| p["predicate"] == iri).unwrap()
     }
 
     #[test]
     fn shape_lists_the_right_predicates_for_a_known_class() {
-        let shape = class_shape(&ix(), "http://ex/Person").expect("Person is a class");
+        let shape = class_shape(&graph(), "http://ex/Person").expect("Person is a class");
         assert_eq!(shape["class"], "http://ex/Person");
         assert_eq!(shape["instances"], 2);
 
@@ -317,25 +292,15 @@ ex:bob rdf:type ex:Person ;
 
     #[test]
     fn cardinality_is_data_grounded_not_aspirational() {
-        let shape = class_shape(&ix(), "http://ex/Person").unwrap();
-        let by_pred = |p: &str| -> Value {
-            shape["predicates"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|e| e["predicate"] == p)
-                .cloned()
-                .unwrap()
-        };
-
+        let shape = class_shape(&graph(), "http://ex/Person").unwrap();
         // name: on BOTH instances, exactly once each ⇒ min 1, max 1.
-        let name = by_pred("http://ex/name");
+        let name = predicate(&shape, "http://ex/name");
         assert_eq!(name["min_count"], 1, "name is universal: {name}");
         assert_eq!(name["max_count"], 1, "name is single-valued: {name}");
         assert_eq!(name["coverage"], 1.0);
 
         // knows: only alice has it ⇒ NOT min 1 (absent), still single-valued (max 1).
-        let knows = by_pred("http://ex/knows");
+        let knows = predicate(&shape, "http://ex/knows");
         assert!(
             knows.get("min_count").is_none(),
             "knows is on only 1/2 instances; min_count must be ABSENT, not a fabricated bound: {knows}"
@@ -349,19 +314,9 @@ ex:bob rdf:type ex:Person ;
 
     #[test]
     fn datatype_facets_distinguish_literal_from_iri_objects() {
-        let shape = class_shape(&ix(), "http://ex/Person").unwrap();
-        let by_pred = |p: &str| -> Value {
-            shape["predicates"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|e| e["predicate"] == p)
-                .cloned()
-                .unwrap()
-        };
-
+        let shape = class_shape(&graph(), "http://ex/Person").unwrap();
         // age: a literal integer object.
-        let age = by_pred("http://ex/age");
+        let age = predicate(&shape, "http://ex/age");
         assert_eq!(age["object_kinds"]["literal"], 1);
         assert_eq!(age["object_kinds"]["iri"], 0);
         let dts: Vec<&str> = age["datatypes"]
@@ -376,14 +331,68 @@ ex:bob rdf:type ex:Person ;
         );
 
         // knows: an IRI object, not a literal.
-        let knows = by_pred("http://ex/knows");
+        let knows = predicate(&shape, "http://ex/knows");
         assert_eq!(knows["object_kinds"]["iri"], 1);
         assert_eq!(knows["object_kinds"]["literal"], 0);
     }
 
+    // bob has two names. That alice, with her email, has one does not bound the class.
+    #[test]
+    fn an_instance_with_two_values_leaves_the_predicate_unbounded() {
+        let data = r#"@prefix ex: <http://ex/> .
+ex:alice a ex:Person ; ex:name "Alice" ; ex:email "alice@ex" .
+ex:bob a ex:Person ; ex:name "Bob", "Bobby" .
+"#;
+        let graph = Graph::load_str(data, "turtle").unwrap();
+        let shape = class_shape(&graph, "http://ex/Person").unwrap();
+        let name = predicate(&shape, "http://ex/name");
+        assert_eq!(name["min_count"], 1, "{name}");
+        assert_eq!(name["max_count"], Value::Null, "{name}");
+        assert_eq!(predicate(&shape, "http://ex/email")["max_count"], 1);
+    }
+
+    #[test]
+    fn a_shape_counts_the_objects_of_its_own_instances_only() {
+        let data = r#"@prefix ex: <http://ex/> .
+ex:alice a ex:Person ; ex:value "a", "b"@en, "c" ; ex:part ex:hand, ex:foot, ex:hat, [] .
+ex:bob a ex:Person ; ex:part ex:hand, <<( ex:a ex:b ex:c )>> .
+ex:hand a ex:Limb . ex:foot a ex:Limb . ex:hat a ex:Cap, [] .
+ex:sensor a ex:Sensor ; ex:value 12 ; ex:part ex:chip, "text" . ex:chip a ex:Chip .
+"#;
+        let graph = Graph::load_str(data, "turtle").unwrap();
+        let shape = class_shape(&graph, "http://ex/Person").unwrap();
+        let value = predicate(&shape, "http://ex/value");
+        assert_eq!(
+            value["datatypes"],
+            json!([
+                {"datatype": "http://www.w3.org/2001/XMLSchema#string", "triples": 2},
+                {"datatype": "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString", "triples": 1},
+            ])
+        );
+        assert_eq!(value["literal_fraction"], 1.0);
+        let part = predicate(&shape, "http://ex/part");
+        assert_eq!(
+            part["object_kinds"],
+            json!({"iri": 4, "literal": 0, "blank": 1, "triple_term": 1})
+        );
+        assert_eq!(part["literal_fraction"], 0.0);
+        // Both hands are one object, and a blank node is not a class.
+        assert_eq!(
+            part["observed_range"],
+            json!([
+                {"class": "http://ex/Limb", "objects": 2},
+                {"class": "http://ex/Cap", "objects": 1},
+            ])
+        );
+        let sensor = class_shape(&graph, "http://ex/Sensor").unwrap();
+        let part = predicate(&sensor, "http://ex/part");
+        assert_eq!(part["literal_fraction"], 0.5);
+        assert_eq!(part["object_kinds"]["literal"], 1);
+    }
+
     #[test]
     fn unknown_class_is_a_helpful_tool_error_not_a_panic() {
-        let err = class_shape(&ix(), "http://ex/Nonexistent").unwrap_err();
+        let err = class_shape(&graph(), "http://ex/Nonexistent").unwrap_err();
         assert!(err.contains("no class"), "{err}");
         // It lists the classes that DO exist so the client can self-correct.
         assert!(err.contains("http://ex/Person"), "{err}");
@@ -392,8 +401,7 @@ ex:bob rdf:type ex:Person ;
     #[test]
     fn empty_or_untyped_graph_reports_no_classes() {
         let g = Graph::load_str("<http://a> <http://b> <http://c> .", "ntriples").unwrap();
-        let ix = Introspection::build(&g);
-        let err = class_shape(&ix, "http://ex/Person").unwrap_err();
+        let err = class_shape(&g, "http://ex/Person").unwrap_err();
         assert!(err.contains("no rdf:type"), "{err}");
     }
 }

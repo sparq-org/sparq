@@ -3,12 +3,12 @@
 //! truncated, padded, or reordered block set must produce.
 
 use sparq_e2ee_ng::cbor::{enc_array, enc_bytes, enc_map, enc_uint, Limits};
-use sparq_e2ee_ng::envelope::{seal_block, BlockContext, BlockEnvelope, ObjectKind};
+use sparq_e2ee_ng::envelope::{seal_block, BlockContext, BlockEnvelope, ObjectKind, PAD_CLASSES};
 use sparq_e2ee_ng::error::Error;
 use sparq_e2ee_ng::ids::{BlockId, BranchId, Epoch, ObjectId, RepoId, Secret32};
 use sparq_e2ee_ng::object::{
     open_object, open_object_to, seal_object, seal_object_with, BlockStore, ObjectLayout,
-    ObjectLimits, SealedObject, ROOT_CHUNK_INDEX,
+    ObjectLimits, SealedObject, MAX_ARITY, ROOT_CHUNK_INDEX,
 };
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -645,6 +645,24 @@ fn object_layout_is_validated() {
         Err(Error::LimitExceeded(_))
     ));
     ObjectLayout::default().validate().unwrap();
+    // The default fills its blocks: a root and two leaves of 64 KiB.
+    let two = vec![0; 2 * (65_536 - 4)];
+    let two = seal_object(&key(), &ctx(), &ObjectId::random(), &two).unwrap();
+    let classes: Vec<u64> = two.blocks.iter().map(|b| b.pad_class).collect();
+    assert_eq!(classes[1..], [65_536; 2]);
+
+    // A chunk goes into its block with a length of four bytes.
+    let largest = PAD_CLASSES.last().unwrap() - 4;
+    let layout = |chunk_size, arity| ObjectLayout { chunk_size, arity }.validate();
+    for (chunk_size, arity) in [(1, 2), (largest, MAX_ARITY)] {
+        layout(chunk_size, arity).unwrap();
+    }
+    for (chunk_size, arity) in [(largest + 1, 2), (1, MAX_ARITY + 1)] {
+        assert!(matches!(
+            layout(chunk_size, arity),
+            Err(Error::LimitExceeded(_))
+        ));
+    }
 }
 
 #[test]
@@ -697,8 +715,31 @@ fn object_limits_are_enforced() {
         ));
     }
 
-    // The honest layout is accepted under the defaults.
-    open_object(&k, &c, root, &sealed.blocks, ObjectLimits::default()).unwrap();
+    // The honest layout is accepted under the defaults, and under limits that it
+    // just meets.
+    let plaintext = open_object(&k, &c, root, &sealed.blocks, ObjectLimits::default()).unwrap();
+    let exact = ObjectLimits {
+        max_blocks: sealed.blocks.len() as u64,
+        max_plaintext_len: plaintext.len(),
+        max_padded_len: size,
+        max_level: 6,
+        cbor: Limits::default(),
+    };
+    open_object(&k, &c, root, &sealed.blocks, exact).unwrap();
+    let changes: [fn(&mut ObjectLimits); 4] = [
+        |l| l.max_blocks -= 1,
+        |l| l.max_plaintext_len -= 1,
+        |l| l.max_padded_len -= 1,
+        |l| l.max_level -= 1,
+    ];
+    for change in changes {
+        let mut limits = exact;
+        change(&mut limits);
+        assert!(matches!(
+            open_object(&k, &c, root, &sealed.blocks, limits),
+            Err(Error::LimitExceeded(_))
+        ));
+    }
 }
 
 // ============================================================================

@@ -314,6 +314,13 @@ SELECT/ASK entry points (each has `_prepared`, `_with_budget`, and `_view` varia
   Returning `std::ops::ControlFlow::Break(())` stops delivery and further probe work.
   A budget failure returns `Err` and leaves any partial document unclosed. A plan
   that might be retried under a cap finishes evaluation before it sends a chunk.
+- `query_json_part_prepared_with_budget(&Graph, &PreparedQuery, &QueryBudget, after: Position,
+  max_rows: Option<usize>, close, sink) -> Result<AnswerPart, String>` — one part of a SELECT
+  answer. A budget that runs out after the first row ends the part with `PartEnd::Stopped { reason,
+  next }` instead of an error. Pass `next` as `after` for the next part, and `Position::default()`
+  for the first. `PartEnd::Moved` means that the earlier rows are not the same any more. `close`
+  returns the text after the last row, at least `]}}`. This is the engine side of the server's
+  `partial=true`.
 - `ask(&Graph, &str) -> Result<bool, String>` — requires an ASK query.
 - `count(&Graph, &str) -> Result<usize, String>` — solution count without materialising terms.
 
@@ -365,8 +372,8 @@ An empty pair of templates prints as `INSERT { }` before `WHERE` or `USING`.
 - `update_in_place_capturing(&mut Graph, &str, &QueryBudget) -> Result<Vec<UpdateEffect>, String>`
   + `apply_effects(&mut Graph, &[UpdateEffect])` — apply once, capturing the RESOLVED delta, then
   replay it onto a second (e.g. durable mirror) graph WITHOUT re-executing the text. Use this when
-  mirroring a sequence of updates so non-deterministic functions (`NOW()`/`RAND()`/`UUID()`/`BNODE()`)
-  and `LOAD <remote>` are not re-rolled on the second graph (the server's `--persist` path uses it).
+  mirroring a sequence of updates so the mirror does not repeat `LOAD` reads from `file://`
+  or re-evaluate `NOW()`, `RAND()`, `UUID()` or `BNODE()`. The server uses this with `--persist`.
   Durable application syncs one journal frame, with graph creations and removals, before materialization and calls `finish_txn()`;
   WALs and named layout are flushed at checkpoint before retained frames are discarded.
   A failure after that commit point requires reopen and may recover the entire update.
@@ -554,7 +561,10 @@ subtype facets, including `xsd:byte` range, separately from arithmetic capacity.
 A huge valid integer can be numeric while an operation exceeds the existing
 `i64`/`i128` value tower. Integer casts use the existing `i64` output range and
 truncate toward zero; out-of-range casts become expression errors (unbound BIND
-or projected cells, excluded FILTER rows). `SUBSTR` requires valid integer or derived
+or projected cells, excluded FILTER rows). `xsd:string` of a double or float has plain
+digits from 0.000001 up to below 1000000 (`xsd:string(1.5e2)` is `"150"`) and the
+canonical form otherwise (`"1.0E7"`); `STR` keeps the form of the literal. `xsd:dateTime`
+of an `xsd:date` is its midnight. `SUBSTR` requires valid integer or derived
 integer start/length operands, rejecting decimal, float, double and invalid facets.
 This follows SPARQL's declared integer argument signature; the linked XPath
 `substring` function has a wider numeric signature, so this is an explicit
@@ -958,6 +968,22 @@ let v = DatasetView { base: &store, named: visible, default: DefaultGraphMode::S
 let r = query_view(&v, "SELECT ?s WHERE { GRAPH ?g { ?s ?p ?o } }").unwrap(); // only g1 visible
 ```
 
+To learn which graphs a query read, for example to tell a user which sources an
+answer rests on, enable the `read-trace` feature:
+
+```rust
+use sparq_engine::{query, with_read_trace, ReadTrace};
+
+let trace = ReadTrace::new(100); // keeps at most 100 graph names
+let r = with_read_trace(&trace, || query(&store, "SELECT ?s WHERE { GRAPH ?g { ?s ?p ?o } }"))?;
+let reads = trace.reads(); // GraphReads { default_graph, named, truncated }
+```
+
+A graph that is not listed did not influence the answer, unless `truncated` is
+set. A listed graph was read, which does not mean that it contributed a solution:
+`GRAPH ?g` reads every graph it tries. Graphs that a `DatasetView` hides are never
+listed. What an update or a remote `SERVICE` reads is not recorded.
+
 Nested `GRAPH` patterns preserve the query's active dataset catalog while
 switching the active graph. Constant and variable graph names can select another
 named graph from that catalog, including an empty graph. `FROM NAMED` restrictions
@@ -1023,7 +1049,8 @@ SPARQL Update `USING` identity behavior.
   `…SERVICE_EGRESS_REFUSED_MARKER` / `…allowlist_entry_permits` paths below are unchanged and remain
   the supported surface. The XML results reader matches elements by namespace as well as name: an
   element in another namespace (or with an undeclared prefix) is ignored, and a response with no
-  `xmlns` at all is still read as results XML.
+  `xmlns` at all is still read as results XML. A response that ends early or
+  holds no `<results>` (an HTML page) is an error, not a shorter or empty answer.
   When enabled, outbound `SERVICE` fetches go through a **default-deny SSRF egress filter**:
   an endpoint that resolves to a loopback / RFC1918 / link-local (incl. the `169.254.169.254`
   cloud-metadata IP) / unique-local / unspecified address is refused (checked on the *resolved* IP,
@@ -1801,15 +1828,14 @@ SPARQL Update `USING` identity behavior.
   elided). Honest v1 boundaries — **no numeric narrowing** (`42^^xsd:integer` is the string `"42"`
   + a datatype field, not an `Int64`; a typed-column view is a follow-up) and **triple terms are
   stringified** to N-Triples in `value`. Import rejects malformed schemas, term kinds, and
-  incompatible field combinations instead of guessing. The intended on-ramp into
-  Polars/DuckDB/pandas; a
-  `sparq-py` `Graph.query_arrow() -> pyarrow.Table` PyO3 binding is a follow-up (bead `sq-lt1ml`).
+  incompatible field combinations instead of guessing. With the `arrow` feature on `sparq-py` and `pyarrow` installed,
+  `Graph.query_arrow(sparql)` returns a `pyarrow.Table`.
 
 ## See also
 
 - `rust-parallel-parsing` / `fused-decompress-parse` — fast/compressed RDF ingest into a `Graph`.
 - `hdt-format` — loading `.hdt` archives into a `Graph` (`sparq-hdt`).
-- `sparq-arrow` — opt-in Apache Arrow columnar import/export between a SELECT `QueryResult`
+- [`arrow-columnar`](../arrow-columnar/SKILL.md) — opt-in Apache Arrow columnar import/export between a SELECT `QueryResult`
   and a `RecordBatch` (one struct column per variable) for dataframe interoperability.
 - `sparql-formal-semantics` — the algebra/semantics reference for the SPARQL fragment.
 - `noir-circuit-patterns` / `verifiable-credentials-zk` / `mpc-protocols` — the ZK/MPC estate built

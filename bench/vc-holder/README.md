@@ -40,11 +40,12 @@ without a reasoner, over what the issuers signed. Issuer IRIs name the issuing o
 an entity the credential describes, and within a wallet every credential has its own issuer.
 
 A holder profile (LUBM: graduate student, department chair, assistant professor,
-undergraduate; WatDiv: user) holds one to four credentials. The script picks, per profile, the
+undergraduate; WatDiv: user) holds one or four credentials. The script picks, per profile, the
 holder whose credentials answer the most of the profile's queries (ties: keeps the most of the
-benchmark's constants, then the first IRI), among holders whose credentials have at most 64
-statements each (the circuit method's per-credential bound). Credential set `n1` is the one
-credential a query reads; `n4` is the holder's whole wallet.
+benchmark's constants, then the first IRI). It considers the first 400 undergraduate IRIs
+in sorted order and requires distinct issuers. Each credential may have at most 64
+statements (the circuit method's bound). `n1` is present when a single primary credential
+answers the query. `n4` is present only for a four-credential wallet.
 
 ## Queries
 
@@ -64,20 +65,28 @@ products' actors and languages) and C2 (vote counts on third-party reviews).
 
 ## Run
 
+`credentialise.py` requires `pyoxigraph`. It writes `fixture.json`, credential `.nt` files
+and query `.rq` files. Run from the repository root with `OUT` pointing outside the tree.
+
 ```sh
-python3 bench/vc-holder/credentialise.py lubm LUBM.nt UNIV-BENCH.nt OUT/lubm
-python3 bench/vc-holder/credentialise.py watdiv WATDIV.nt OUT/watdiv
+OUT=$(mktemp -d)
+python3 bench/vc-holder/credentialise.py lubm LUBM.nt UNIV-BENCH.nt "$OUT/lubm"
+python3 bench/vc-holder/credentialise.py watdiv WATDIV.nt "$OUT/watdiv"
 REPS=21 cargo run --locked --release --manifest-path proof-methods/Cargo.toml \
-  -p sparq-zk-answers --example bench_holder -- OUT/lubm/fixture.json OUT/watdiv/fixture.json
-python3 bench/vc-holder/baseline.py holder OUT/*/fixture.json            # Oxigraph, same data
-CARGO_TARGET_DIR=target python3 bench/vc-holder/circuit.py OUT/*/fixture.json --reps 5
+  -p sparq-zk-answers --example bench_holder -- "$OUT/lubm/fixture.json" "$OUT/watdiv/fixture.json"
+python3 bench/vc-holder/baseline.py holder "$OUT"/*/fixture.json            # Oxigraph, same data
+export CARGO_TARGET_DIR="$PWD/target"
+cargo build --release -p sparq-zk-acir --example campaign
+python3 bench/vc-holder/circuit.py "$OUT"/*/fixture.json --reps 5
 python3 bench/vc-holder/baseline.py dataset lubm CLOSURE.nt bench/lubm/queries-*   # whole dataset
 ```
 
-`bench_holder` (`REPS=0` for admission only) reports every method's admission and, when
+`bench_holder` (`REPS=0` for admission with one proof and verification) reports every method's admission and, when
 timed, issuer, holder and verifier times and presentation bytes; the TEE method's in-enclave
 evaluation natively (no attestation); zkVM admission (the guest relation executed natively, no
 receipt); the circuit planner's admission; and sparq's engine on the same statements.
-`circuit.py` needs the `sparq-zk-acir` campaign example, pinned `nargo` and `bb`.
-`baseline.py` needs `pyoxigraph`, and Docker for QLever and Virtuoso. All print
+For `circuit.py`, use an absolute target directory, Python 3.11+, msgpack, pinned
+`nargo` and `bb`, and the [Nargo and CRS caches](../../crates/sparq-zk-acir/README.md).
+`baseline.py` needs `pyoxigraph`. Dataset mode also defaults to
+`target/release/sparq-cli` (override with `--sparq-cli`) and Docker for QLever and Virtuoso. All print
 `SPARQ-BENCH-RESULT <json>` lines. Generated data, fixtures and results stay outside the tree.

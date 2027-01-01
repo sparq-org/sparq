@@ -93,13 +93,26 @@ impl WindowReport {
         self.checked > 0 && self.pass == self.checked
     }
 
+    fn record_verdicts(&mut self, outcome: &SeedOutcome, out: &mut dyn Write) -> io::Result<()> {
+        for (oracle, verdict) in [("tlp", &outcome.tlp), ("norec", &outcome.norec)] {
+            match verdict {
+                Verdict::Pass { .. } => continue,
+                Verdict::Violation(_) if oracle == "tlp" => self.tlp_violations += 1,
+                Verdict::Violation(_) => self.norec_violations += 1,
+                Verdict::EngineFailure(_) => self.engine_failures += 1,
+            }
+            writeln!(out, "{}", verdict_line(oracle, outcome.case.seed, verdict).unwrap())?;
+        }
+        Ok(())
+    }
+
     /// The one-line machine-readable summary the workflow log ends with (parsed by
     /// `scripts/ci_report_finding.py`).
     pub fn summary_line(&self) -> String {
         format!(
             "metamorph seeds {}..{}: checked={} pass={} tlp-violation={} norec-violation={} engine-failure={}",
             self.start,
-            self.start + self.checked,
+            u128::from(self.start) + u128::from(self.checked),
             self.checked,
             self.pass,
             self.tlp_violations,
@@ -156,12 +169,13 @@ fn verdict_line(oracle: &str, seed: u64, verdict: &Verdict) -> Option<String> {
 
 /// Render the complete deterministic repro block for the first failing seed:
 /// replayable command, verdict detail, every oracle query, and the graph.
-fn first_failing_case_block(outcome: &SeedOutcome) -> String {
+fn first_failing_case_block(outcome: &SeedOutcome, inject: bool) -> String {
     let seed = outcome.case.seed;
     let mut block = String::from("FIRST FAILING CASE:\n");
     block.push_str(&format!("seed={seed}\n"));
+    let flag = if inject { " --inject-filter-drops-row" } else { "" };
     block.push_str(&format!(
-        "replay: cargo run -p sparq-metamorph --bin metamorph-driver -- {seed} 1\n"
+        "replay: cargo run -p sparq-metamorph --bin metamorph-driver -- {seed} 1{flag}\n"
     ));
     for (oracle, verdict) in [("tlp", &outcome.tlp), ("norec", &outcome.norec)] {
         if let Some(line) = verdict_line(oracle, seed, verdict) {
@@ -192,7 +206,8 @@ fn first_failing_case_block(outcome: &SeedOutcome) -> String {
 /// repro line per non-Pass verdict to `out`, then the `FIRST FAILING CASE:` block
 /// (if any) and the one-line summary. Returns the [`WindowReport`]; the caller
 /// (the `metamorph-driver` binary) turns [`WindowReport::all_pass`] into the exit
-/// code. Deterministic: same window + same switch, byte-identical output, forever.
+/// code. A window extending past the last seed returns `InvalidInput`.
+/// Deterministic: same window + same switch, byte-identical output, forever.
 pub fn run_window(
     start: u64,
     count: u64,
@@ -204,30 +219,19 @@ pub fn run_window(
         ..WindowReport::default()
     };
     let mut first_failure: Option<String> = None;
-    for seed in start..start + count {
+    if start.checked_add(count.saturating_sub(1)).is_none() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "seed window exceeds u64"));
+    }
+    for offset in 0..count {
+        let seed = start + offset;
         let outcome = check_seed(seed, inject_filter_drops_row);
         report.checked += 1;
         if outcome.is_pass() {
             report.pass += 1;
         } else if first_failure.is_none() {
-            first_failure = Some(first_failing_case_block(&outcome));
+            first_failure = Some(first_failing_case_block(&outcome, inject_filter_drops_row));
         }
-        for (oracle, verdict) in [("tlp", &outcome.tlp), ("norec", &outcome.norec)] {
-            match verdict {
-                Verdict::Pass { .. } => {}
-                Verdict::Violation(_) => {
-                    match oracle {
-                        "tlp" => report.tlp_violations += 1,
-                        _ => report.norec_violations += 1,
-                    }
-                    writeln!(out, "{}", verdict_line(oracle, seed, verdict).unwrap())?;
-                }
-                Verdict::EngineFailure(_) => {
-                    report.engine_failures += 1;
-                    writeln!(out, "{}", verdict_line(oracle, seed, verdict).unwrap())?;
-                }
-            }
-        }
+        report.record_verdicts(&outcome, out)?;
     }
     if let Some(block) = &first_failure {
         writeln!(out, "\n{block}")?;
@@ -239,6 +243,28 @@ pub fn run_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_load_failure_is_counted_and_logged_for_both_oracles() {
+        let failure = Verdict::EngineFailure(crate::EngineFailure {
+            engine: "fixture".into(),
+            query: String::new(),
+            kind: crate::FailureKind::Load,
+            message: "bad input".into(),
+        });
+        let outcome = SeedOutcome {
+            case: generate_case(13),
+            tlp: failure.clone(),
+            norec: failure,
+        };
+        let mut report = WindowReport::default();
+        let mut out = Vec::new();
+        report.record_verdicts(&outcome, &mut out).unwrap();
+        assert_eq!(report.engine_failures, 2);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("ENGINE-FAILURE seed=13 oracle=tlp"));
+        assert!(text.contains("ENGINE-FAILURE seed=13 oracle=norec"));
+    }
 
     #[test]
     fn check_seed_passes_both_oracles_on_the_real_engine() {

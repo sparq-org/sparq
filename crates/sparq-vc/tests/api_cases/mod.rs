@@ -1335,3 +1335,112 @@ async fn terminal_controller_policy_rejects_notary_and_cosigner_shapes() {
         }
     }
 }
+
+fn schema_credential(schema: Value) -> Value {
+    json!({"@context": ["https://www.w3.org/ns/credentials/v2"],
+        "type": ["VerifiableCredential", "JsonSchemaCredential"],
+        "credentialSubject": {"id": "https://schema.example/a", "type": "JsonSchema",
+            "jsonSchema": schema}})
+}
+
+/// A JSON literal is data: names that JSON-LD gives a meaning elsewhere have none inside.
+#[tokio::test]
+async fn json_literals_are_signed_as_written() {
+    let app = app();
+    let signer = TestSigner::new();
+    for schema in [
+        json!({"type": "object", "properties": {"@context": {"type": "array"}}}),
+        json!({"@direction": "rtl", "@language": "EN"}),
+        json!({"@type": 5}),
+        json!([null, {"@type": "@json", "@value": {"@type": []}}]),
+        json!("a"),
+        json!(null),
+    ] {
+        let mut vc = schema_credential(schema.clone());
+        issue(&app, vc.clone()).await;
+        vc["issuer"] = signer.did.clone().into();
+        vc["proof"] = signer.sign(&vc, signer.proof("assertionMethod"));
+        let verify = async |vc: &Value| {
+            let request = json!({"verifiableCredential": vc});
+            post(&app, "/credentials/verify", request).await
+        };
+        let (status, body) = verify(&vc).await;
+        assert_eq!(status, StatusCode::OK, "{schema}: {body}");
+        for changed in [
+            json!({"@type": "https://www.w3.org/ns/i18n#en_rtl"}),
+            json!({"@type": 6}),
+        ] {
+            vc["credentialSubject"]["jsonSchema"] = changed;
+            let (status, body) = verify(&vc).await;
+            rejected(status, &body);
+            assert_eq!(body["message"], "proof verification failed", "{schema}");
+        }
+    }
+}
+
+/// Contexts are unwrapped before the terms are known, so also inside of a JSON literal.
+#[tokio::test]
+async fn an_unwrapped_context_does_not_change_a_json_literal() {
+    let app = app();
+    let wrapped = json!({"@context": {"@context": {"a": "urn:a"}}});
+    let (status, body) = post(
+        &app,
+        "/credentials/issue",
+        json!({"credential": schema_credential(wrapped)}),
+    )
+    .await;
+    rejected(status, &body);
+    assert_eq!(
+        body["message"],
+        "a JSON literal with @context cannot stand beside a wrapped context"
+    );
+    let mut vc = schema_credential(json!({"type": "object"}));
+    let contexts = vc["@context"].as_array_mut().unwrap();
+    contexts.push(json!({"@context": {"a": "urn:a"}}));
+    issue(&app, vc).await;
+}
+
+/// `xsd:dateTimeStamp` allows more than RFC 3339, and any number of fraction digits.
+#[tokio::test]
+async fn validity_periods_compare_every_date_time_stamp() {
+    let app = app();
+    let period = |from: &str, until: &str| {
+        let mut vc = credential();
+        vc["validFrom"] = from.into();
+        vc["validUntil"] = until.into();
+        vc
+    };
+    for (from, until) in [
+        ("2025-01-01T24:00:00Z", "2025-01-02T00:00:00Z"),
+        ("-0044-03-15T12:00:00Z", "0000-01-01T00:00:00Z"),
+        ("9999-12-31T23:59:59Z", "12026-01-01T00:00:00+14:00"),
+        (
+            "2025-01-01T00:00:00.0000000001Z",
+            "2025-01-01T00:00:00.00000000010Z",
+        ),
+    ] {
+        issue(&app, period(from, until)).await;
+    }
+    for (from, until, message) in [
+        (
+            "2025-01-02T00:00:00.0000000002Z",
+            "2025-01-01T24:00:00.0Z",
+            "validUntil precedes validFrom",
+        ),
+        (
+            "2025-01-01T00:00:00",
+            "2025-01-02T00:00:00Z",
+            "validFrom must be an xsd:dateTimeStamp",
+        ),
+        (
+            "2025-01-01T00:00:00Z",
+            "2025-01-01T24:00:01Z",
+            "validUntil must be an xsd:dateTimeStamp",
+        ),
+    ] {
+        let request = json!({"credential": period(from, until)});
+        let (status, body) = post(&app, "/credentials/issue", request).await;
+        rejected(status, &body);
+        assert_eq!(body["message"], message);
+    }
+}

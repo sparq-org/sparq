@@ -302,3 +302,139 @@ fn disjoint_classes_can_have_different_members() {
     );
     assert_eq!(report.pruned_disjoint, 0);
 }
+
+#[test]
+fn disjointness_after_inclusion_is_counted_once() {
+    let facts = Known {
+        concepts: vec![(class("A"), class("B")), (class("D"), class("C"))],
+        consistent: true,
+        ..Known::default()
+    };
+    let report = check(
+        ":B owl:disjointWith :C . :x a :A, :B . :y a :C, :D .",
+        "SELECT ?x { { ?x a :A, :C } UNION { ?x a :B, :D } }",
+        Some(&facts),
+        &[],
+    );
+    // Inclusion pruning stops when only one alternative remains.
+    assert_eq!((report.pruned_disjoint, report.disjuncts), (1, 1));
+}
+
+#[test]
+fn role_inclusion_alone_can_cover_a_branch() {
+    let facts = Known {
+        roles: vec![(role("p"), role("q"))],
+        ..Known::default()
+    };
+    let report = check(
+        ":x :p :y ; :q :y, :z .",
+        "SELECT ?x ?y { { ?x :p ?y } UNION { ?x :q ?y } }",
+        Some(&facts),
+        &["<urn:ex:x> <urn:ex:y>", "<urn:ex:x> <urn:ex:z>"],
+    );
+    assert_eq!(report.pruned_inclusion, 1);
+}
+
+fn pruning_report(body: &str, schema: &TBox, facts: &dyn DataFacts) -> RewriteReport {
+    let q = SparqlParser::new()
+        .parse_query(&format!("PREFIX : <urn:ex:> ASK {{ {body} }}"))
+        .unwrap();
+    rewrite_with_data(&q, schema, facts).unwrap().report
+}
+
+#[test]
+fn a_single_branch_needs_no_dependency_probes() {
+    struct NoProbes;
+    impl DataFacts for NoProbes {
+        fn concept_included(&self, _: &Basic, _: &Basic) -> bool {
+            panic!("no competing disjunct");
+        }
+    }
+    let report = pruning_report("?x a :A, :B", &TBox::default(), &NoProbes);
+    assert_eq!(report.disjuncts, 1);
+}
+
+fn disjoint_pairs(n: usize) -> TBox {
+    let triples = (0..n)
+        .map(|i| {
+            format!("<urn:ex:A> <http://www.w3.org/2002/07/owl#disjointWith> <urn:ex:C{i}> .")
+                .parse()
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    TBox::extract(&triples)
+}
+
+#[test]
+fn expensive_disjointness_checks_keep_the_branch() {
+    let facts = Known {
+        consistent: true,
+        ..Known::default()
+    };
+    for (atoms, pairs, pruned) in [(128, 1, 1), (129, 1, 0), (128, 13, 0)] {
+        let classes = (0..atoms - 1)
+            .map(|i| format!(", :C{i}"))
+            .collect::<String>();
+        let report = pruning_report(
+            &format!("?x a :A {classes}"),
+            &disjoint_pairs(pairs),
+            &facts,
+        );
+        assert_eq!(report.pruned_disjoint, pruned, "{atoms}, {pairs}");
+    }
+}
+
+#[test]
+fn inclusion_requires_a_complete_probe_and_closure() {
+    let facts = Known {
+        concepts: vec![(class("B"), class("A"))],
+        ..Known::default()
+    };
+    for (count, distinct_classes, pruned) in [
+        (64, true, 1),
+        (65, true, 0),
+        (128, false, 1),
+        (129, false, 0),
+    ] {
+        // Vary vocabulary size independently of the number of inferred atoms.
+        let extra = (2..count)
+            .map(|i| {
+                if distinct_classes {
+                    format!(":s a :C{i} . ")
+                } else {
+                    format!(":s{i} a :C . ")
+                }
+            })
+            .collect::<String>();
+        let body = format!("{{ ?x a :A }} UNION {{ ?x a :B . {extra} }}");
+        let report = pruning_report(&body, &TBox::default(), &facts);
+        assert_eq!(report.pruned_inclusion, pruned, "{count}");
+    }
+}
+
+#[test]
+fn large_unrelated_branches_share_the_pruning_budget() {
+    let facts = Known {
+        concepts: vec![
+            (class("B"), class("A")),
+            (class("Y"), class("Z")),
+            (class("Z"), class("Y")),
+        ],
+        consistent: true,
+        ..Known::default()
+    };
+    // Each large branch already contains both sides of the dependency.
+    // Rechecking disjointness on unchanged bodies would exhaust the budget.
+    for (branches, pairs, pruned) in [(5, 1, 1), (13, 0, 0)] {
+        let mut body = "{ ?x a :A } UNION { ?x a :B }".to_string();
+        for j in 0..branches {
+            body.push_str(" UNION { ");
+            for i in 0..64 {
+                body.push_str(&format!(":s{j}_{i} a :Y, :Z . "));
+            }
+            body.push('}');
+        }
+        let report = pruning_report(&body, &disjoint_pairs(pairs), &facts);
+        assert_eq!(report.pruned_inclusion, pruned, "{branches}");
+    }
+}
