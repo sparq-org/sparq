@@ -5,15 +5,15 @@
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGX6rERL2sndo3byws5Axapj",
  "joined": "2026-12-31T04:53:10.418650+00:00",
- "hold_from": "2026-12-31T23:35:28.645109+00:00",
- "reruns": 2,
+ "hold_from": "2027-01-01T11:21:45.880652+00:00",
+ "reruns": 3,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #8325, which is before it: both change crates/sparq-reason-wasm/ crates/sparq-reason/",
+ "note": "main changed one of its crates, so ci-fast was started again.",
  "side_check_ok": "",
  "state": "waiting",
  "requested": [
   52904483743,
-  2
+  3
  ]
 }
