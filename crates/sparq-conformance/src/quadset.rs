@@ -94,73 +94,30 @@ pub enum SetCompare {
 ///
 /// Fast path: exact-string set equality (labelled blank nodes usually carry the
 /// SAME label through both parsers, so most agreeing inputs never reach the search).
-/// Slow path: cancel the exactly-equal quads, then run a budgeted backtracking
-/// bijection search over the remainder (the `turtle_suite` isomorphism generalised to
-/// 4 positions — graph names can be blank nodes too).
+/// Only ground quads can be cancelled before matching. A shared label
+/// may constrain the bijection even when the entire quad looks identical.
 pub fn compare_quad_sets(a: &[[String; 4]], b: &[[String; 4]]) -> SetCompare {
-    // Set fast path (sort + dedup = the post-render set).
-    let mut sa = a.to_vec();
-    let mut sb = b.to_vec();
-    sa.sort();
-    sa.dedup();
-    sb.sort();
-    sb.dedup();
+    use std::collections::BTreeSet;
+    let sa: BTreeSet<_> = a.iter().collect();
+    let sb: BTreeSet<_> = b.iter().collect();
     if sa == sb {
         return SetCompare::Equal;
     }
-    // Cancel exact matches; only the remainder needs the bijection search. NOTE: this
-    // cancellation is exact-string, which can in principle strand a valid bijection
-    // that maps label X to label Y while X also appears verbatim on both sides — so a
-    // failed search on the REMAINDER falls back to a search over the FULL sets before
-    // declaring a difference (bounded by the same budget).
-    let (ra, rb) = cancel_exact(&sa, &sb);
-    if ra.len() != rb.len() {
-        return SetCompare::Different {
-            only_a: sample(&ra),
-            only_b: sample(&rb),
-        };
+    let different = || SetCompare::Different {
+        only_a: sa.difference(&sb).take(8).copied().cloned().collect(),
+        only_b: sb.difference(&sa).take(8).copied().cloned().collect(),
+    };
+    let has_blank = |q: &&[String; 4]| q.iter().any(|s| is_bnode(s) || s.starts_with("<<("));
+    if sa.len() != sb.len() || sa.symmetric_difference(&sb).any(|q| !has_blank(q)) {
+        return different();
     }
+    let ra: Vec<_> = sa.iter().copied().filter(has_blank).cloned().collect();
+    let rb: Vec<_> = sb.iter().copied().filter(has_blank).cloned().collect();
     match iso4(&ra, &rb) {
         Some(true) => SetCompare::Equal,
-        Some(false) => match iso4(&sa, &sb) {
-            Some(true) => SetCompare::Equal,
-            Some(false) => SetCompare::Different {
-                only_a: sample(&ra),
-                only_b: sample(&rb),
-            },
-            None => SetCompare::Unverified,
-        },
+        Some(false) => different(),
         None => SetCompare::Unverified,
     }
-}
-
-fn sample(quads: &[[String; 4]]) -> Vec<[String; 4]> {
-    quads.iter().take(8).cloned().collect()
-}
-
-fn cancel_exact(sa: &[[String; 4]], sb: &[[String; 4]]) -> (Vec<[String; 4]>, Vec<[String; 4]>) {
-    // Both inputs are sorted + deduped: a two-pointer set difference.
-    let (mut i, mut j) = (0usize, 0usize);
-    let (mut ra, mut rb) = (Vec::new(), Vec::new());
-    while i < sa.len() && j < sb.len() {
-        match sa[i].cmp(&sb[j]) {
-            std::cmp::Ordering::Equal => {
-                i += 1;
-                j += 1;
-            }
-            std::cmp::Ordering::Less => {
-                ra.push(sa[i].clone());
-                i += 1;
-            }
-            std::cmp::Ordering::Greater => {
-                rb.push(sb[j].clone());
-                j += 1;
-            }
-        }
-    }
-    ra.extend_from_slice(&sa[i..]);
-    rb.extend_from_slice(&sb[j..]);
-    (ra, rb)
 }
 
 fn is_bnode(s: &str) -> bool {
@@ -249,6 +206,14 @@ fn pos_match(
     rev: &mut FxHashMap<String, String>,
     trail: &mut Vec<String>,
 ) -> bool {
+    if x.starts_with("<<(") && y.starts_with("<<(") {
+        let (Ok(Term::Triple(a)), Ok(Term::Triple(b))) = (x.parse(), y.parse()) else {
+            return false;
+        };
+        return a.predicate == b.predicate
+            && pos_match(&nob_str(&a.subject), &nob_str(&b.subject), fwd, rev, trail)
+            && pos_match(&term_str(&a.object), &term_str(&b.object), fwd, rev, trail);
+    }
     match (is_bnode(x), is_bnode(y)) {
         (true, true) => match (fwd.get(x), rev.get(y)) {
             (Some(mx), Some(my)) => mx == y && my == x,
@@ -271,6 +236,41 @@ mod tests {
 
     fn q(s: &str, p: &str, o: &str, g: &str) -> [String; 4] {
         [s.to_string(), p.to_string(), o.to_string(), g.to_string()]
+    }
+
+    #[test]
+    fn common_quad_constrains_the_entire_bijection() {
+        let common = q("_:x", "<p>", "<o>", "");
+        let a = [common.clone(), q("<s>", "<p>", "<o>", "_:x")];
+        let b = [common, q("<s>", "<p>", "<o>", "_:y")];
+        assert!(matches!(
+            compare_quad_sets(&a, &b),
+            SetCompare::Different { .. }
+        ));
+    }
+
+    #[test]
+    fn shared_subject_cannot_split_across_quads() {
+        let a = [q("_:x", "<p>", "1", ""), q("_:x", "<q>", "2", "")];
+        let b = [a[0].clone(), q("_:y", "<q>", "2", "")];
+        assert!(matches!(
+            compare_quad_sets(&a, &b),
+            SetCompare::Different { .. }
+        ));
+    }
+
+    #[test]
+    fn triple_terms_share_blank_nodes_with_the_outer_quad() {
+        let quad = |x: &str, y: &str| q(x, "<urn:p>", &format!("<<( {y} <urn:p> <urn:o> )>>"), "");
+        let a = [quad("_:a", "_:a")];
+        assert_eq!(
+            compare_quad_sets(&a, &[quad("_:b", "_:b")]),
+            SetCompare::Equal
+        );
+        assert!(matches!(
+            compare_quad_sets(&a, &[quad("_:b", "_:a")]),
+            SetCompare::Different { .. }
+        ));
     }
 
     #[test]
@@ -320,5 +320,65 @@ mod tests {
                 q("<http://ex/s>", "<http://ex/p>", "<http://ex/o>", ""),
             ]
         );
+    }
+
+    #[test]
+    fn quad_matching_retries_a_locally_valid_pair() {
+        let a = [
+            q("_:a", "<p>", "<o>", ""),
+            q("_:b", "<p>", "<o>", ""),
+            q("_:b", "<q>", "<o>", ""),
+        ];
+        let b = [
+            q("_:x", "<p>", "<o>", ""),
+            q("_:x", "<q>", "<o>", ""),
+            q("_:y", "<p>", "<o>", ""),
+        ];
+        assert_eq!(compare_quad_sets(&a, &b), SetCompare::Equal);
+        assert!(matches!(
+            compare_quad_sets(&a, &b[..2]),
+            SetCompare::Different { .. }
+        ));
+    }
+
+    #[test]
+    fn embedded_predicates_and_objects_are_significant() {
+        let triple = |p: &str, o: &str| {
+            q(
+                "_:a",
+                "<urn:p>",
+                &format!("<<( _:a <urn:{p}> <urn:{o}> )>>"),
+                "",
+            )
+        };
+        let a = [triple("p", "o")];
+        for wrong in [triple("q", "o"), triple("p", "x")] {
+            assert!(matches!(
+                compare_quad_sets(&a, &[wrong]),
+                SetCompare::Different { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn search_budget_allows_one_last_candidate() {
+        let a = [q("_:a", "<p>", "<o>", "")];
+        let b = [q("_:b", "<p>", "<o>", "")];
+        for (mut steps, allowed) in [(1_999_999, true), (2_000_000, false)] {
+            let mut exhausted = false;
+            let matched = iso_search(
+                0,
+                &a,
+                &b,
+                &mut [false],
+                &mut FxHashMap::default(),
+                &mut FxHashMap::default(),
+                &mut Vec::new(),
+                &mut steps,
+                &mut exhausted,
+            );
+            assert_eq!(matched, allowed);
+            assert_eq!(exhausted, !allowed);
+        }
     }
 }

@@ -823,12 +823,22 @@ async fn listing_lock<S: Store + 'static>(
 /// listing shared ([`listing_guard`]): a conditional create there sees no touch between its
 /// check and its create.
 pub(crate) async fn touch_container<S: Store + 'static>(state: &LwsState<S>, container: &str) {
+    // The intents of kept changes waiting on a touch are taken before it starts, so only those
+    // committed before it began are cleared by it.
+    let owed = state.take_owed_touches(container);
+    touch_clearing(state, container, owed).await;
+}
+
+/// [`touch_container`], clearing the intents `owed`, which the caller has taken; they go back
+/// when the touch does not land.
+pub(crate) async fn touch_clearing<S: Store + 'static>(
+    state: &LwsState<S>,
+    container: &str,
+    owed: Vec<String>,
+) {
     // Until a touch lands, the container's listing has no Last-Modified (see
     // [`read_container`]): its own time, and its members', may all be from before the change,
     // and an If-Modified-Since would pass on a listing that changed.
-    // The intents of kept changes waiting on a touch are taken before it starts, so only those
-    // committed before it began are cleared by it; they go back when it does not land.
-    let owed = state.take_owed_touches(container);
     let landed = touch(state, container).await;
     state.touched(container, landed);
     if !landed {
@@ -1196,8 +1206,14 @@ fn parse_range(header: &str, len: u64) -> ByteRange {
         let Some(n) = num(hi) else {
             return ByteRange::Ignore;
         };
-        if n == 0 || len == 0 {
+        if n == 0 {
             return ByteRange::Unsatisfiable;
+        }
+        // RFC 9110 section 14.1.2: a suffix longer than the entity asks for all of it, so an empty
+        // entity satisfies it too. No Content-Range can name zero bytes, so the answer is the
+        // whole (empty) entity.
+        if len == 0 {
+            return ByteRange::Ignore;
         }
         return ByteRange::Single(len.saturating_sub(n), len - 1);
     }
@@ -5889,6 +5905,11 @@ mod tests {
         assert_eq!(parse_range("bytes=5-50", 10), Single(5, 9));
         assert_eq!(parse_range("bytes=100-200", 10), Unsatisfiable);
         assert_eq!(parse_range("bytes=-0", 10), Unsatisfiable);
+        assert_eq!(parse_range("bytes=-50", 10), Single(0, 9));
+        // The last bytes of an empty entity are the entity. It has no first byte.
+        assert_eq!(parse_range("bytes=-3", 0), Ignore);
+        assert_eq!(parse_range("bytes=-0", 0), Unsatisfiable);
+        assert_eq!(parse_range("bytes=0-", 0), Unsatisfiable);
         // A multi-range request, another unit or broken syntax is ignored: the whole body is served.
         assert_eq!(parse_range("bytes=0-1,3-4", 10), Ignore);
         assert_eq!(parse_range("bytes=0-1, 100-200", 10), Ignore);

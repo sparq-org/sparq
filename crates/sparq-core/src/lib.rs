@@ -100,11 +100,14 @@ mod ttl;
 // dep — but the surface stays out of the default API).
 #[cfg(feature = "shared")]
 pub mod shared;
+mod sparse_column;
 pub mod store;
 pub mod strdist;
 pub mod temporal;
 #[cfg(feature = "untrusted-rdf")]
 pub mod untrusted;
+#[cfg(test)]
+mod value_cache_tests;
 
 use dict::{Dict, Id};
 use temporal::Temporal;
@@ -123,6 +126,7 @@ use oxrdfxml::RdfXmlParser;
 use oxrdf::vocab::xsd;
 use oxrdf::{Literal, NamedNode, Term};
 use oxttl::{NQuadsParser, NTriplesParser, TriGParser, TurtleParser};
+use sparse_column::SparseColumn;
 use store::{Pattern, TripleStore};
 
 // Semantic cache versions: legacy files may contain values admitted by
@@ -253,7 +257,7 @@ impl NamedGraph {
     /// [`Graph::named_slot_in`], answered without opening an unopened slot.
     fn slot_in(&self, named_dir: &std::path::Path) -> Option<u32> {
         match self.pending() {
-            Some(slot) => slot_of(&slot.dir, named_dir),
+            Some(slot) => (*slot.named_dir == *named_dir).then_some(slot.slot),
             None => self.named_slot_in(named_dir),
         }
     }
@@ -268,10 +272,11 @@ impl NamedGraph {
 
 /// Named graphs that are already open, as stored in [`Graph::named`].
 fn wrap_named(graphs: impl IntoIterator<Item = (Term, Graph)>) -> Vec<(Term, NamedGraph)> {
-    graphs
-        .into_iter()
-        .map(|(name, g)| (name, NamedGraph::new(g)))
-        .collect()
+    let graphs = graphs.into_iter();
+    let mut named = Vec::with_capacity(graphs.size_hint().0);
+    // `collect` would keep the allocation of the source list, whose entries hold whole graphs.
+    named.extend(graphs.map(|(name, g)| (name, NamedGraph::new(g))));
+    named
 }
 
 /// Why a graph refuses every write ([`Graph::check_writable`]).
@@ -346,17 +351,17 @@ const _: fn() = || {
 
 /// Backing storage for the numeric-value cache (`numerics[id-1]` = f64 value of term
 /// `id`, NaN for non-numeric): owned dense in RAM, mmap'd from disk (out-of-core), or
-/// SPARSE — only the numeric terms in a hash map. Most RDF terms are IRIs/strings (NaN),
-/// and small integers inline (carrying their own value, never cached), so the dense
+/// SPARSE — only the numeric terms, beside one bit per term. Most RDF terms are IRIs/strings
+/// (NaN), and small integers inline (carrying their own value, never cached), so the dense
 /// cache is mostly — often entirely — NaN; the sparse form stores only the few real
-/// numeric literals, the right shape for the memory-bound browser store.
+/// numeric literals.
 enum NumData {
     Owned(Vec<f64>),
     /// The mmap'd dense cache, plus a small side map for terms APPENDED after open
     /// (delta-overlay updates) — the mmap'd file cannot grow, the dictionary can.
     #[cfg(feature = "mmap")]
     Mapped(memmap2::Mmap, rustc_hash::FxHashMap<Id, f64>),
-    Sparse(rustc_hash::FxHashMap<Id, f64>),
+    Sparse(SparseColumn<f64>),
     /// A FORKED graph's cache: the base graph's cache SHARED immutably (Arc) plus a
     /// small side map for terms interned after the fork — the in-RAM twin of
     /// `Mapped`'s grow-over-immutable-base shape. Lookup: base first, side map as the
@@ -368,21 +373,23 @@ enum NumData {
 impl NumData {
     /// The cached numeric value of a 1-based dictionary id, or `None` if it is not a
     /// (cached) numeric literal. The engine's O(1) numeric fast path.
-    // Keep the dominant dense-cache probe small enough that LTO reliably places it
+    // Keep the probes of the in-RAM caches small enough that LTO reliably places them
     // inside numeric gather loops; the larger storage-variant dispatch stays outlined.
     #[inline(always)]
     fn lookup(&self, id: Id) -> Option<f64> {
-        if let NumData::Owned(values) = self {
-            let value = *values.get((id - 1) as usize)?;
-            return (!value.is_nan()).then_some(value);
+        match self {
+            NumData::Owned(values) => {
+                let value = *values.get((id - 1) as usize)?;
+                (!value.is_nan()).then_some(value)
+            }
+            NumData::Sparse(column) => column.get((id - 1) as usize),
+            _ => self.lookup_layered(id),
         }
-        self.lookup_non_owned(id)
     }
 
     #[inline(never)]
-    fn lookup_non_owned(&self, id: Id) -> Option<f64> {
+    fn lookup_layered(&self, id: Id) -> Option<f64> {
         match self {
-            NumData::Sparse(m) => m.get(&id).copied(),
             #[cfg(feature = "mmap")]
             NumData::Mapped(_, extra) => match self.as_slice().get((id - 1) as usize) {
                 Some(v) if !v.is_nan() => Some(*v),
@@ -390,7 +397,7 @@ impl NumData {
                 // Beyond the mmap'd dense cache: a term appended after open.
                 None => extra.get(&id).copied(),
             },
-            NumData::Owned(_) => unreachable!("Owned handled by lookup"),
+            NumData::Owned(_) | NumData::Sparse(_) => unreachable!("handled by lookup"),
             NumData::Forked { base, extra } => {
                 base.lookup(id).or_else(|| extra.get(&id).copied())
             }
@@ -398,7 +405,7 @@ impl NumData {
     }
 
     /// Appends cache entries for freshly interned dictionary ids `old_len+1 ..= dict.len()`
-    /// (delta-overlay growth): the dense backing extends in place; the sparse / mmap'd
+    /// (delta-overlay growth): the in-RAM backings extend in place; the mmap'd and forked
     /// backings record only the real numeric values in their side map.
     fn extend_for(&mut self, dict: &Dict, old_len: usize) {
         for i in old_len..dict.len() {
@@ -406,11 +413,7 @@ impl NumData {
             let v = numeric_of(&dict.term(id));
             match self {
                 NumData::Owned(vec) => vec.push(v),
-                NumData::Sparse(m) => {
-                    if !v.is_nan() {
-                        m.insert(id, v);
-                    }
-                }
+                NumData::Sparse(column) => column.push((!v.is_nan()).then_some(v)),
                 #[cfg(feature = "mmap")]
                 NumData::Mapped(_, extra) => {
                     if !v.is_nan() {
@@ -441,8 +444,8 @@ impl NumData {
                 base: std::sync::Arc::new(NumData::Owned(v.clone())),
                 extra: rustc_hash::FxHashMap::default(),
             },
-            NumData::Sparse(m) => NumData::Forked {
-                base: std::sync::Arc::new(NumData::Sparse(m.clone())),
+            NumData::Sparse(column) => NumData::Forked {
+                base: std::sync::Arc::new(NumData::Sparse(column.clone())),
                 extra: rustc_hash::FxHashMap::default(),
             },
             #[cfg(feature = "mmap")]
@@ -472,10 +475,12 @@ impl NumData {
                         }
                         NumData::Owned(dense)
                     }
-                    NumData::Sparse(m) => {
-                        let mut m = m.clone();
-                        m.extend(extra);
-                        NumData::Sparse(m)
+                    NumData::Sparse(column) => {
+                        let mut column = column.clone();
+                        for id in column.rows() as Id + 1..=dict_len as Id {
+                            column.push(extra.get(&id).copied());
+                        }
+                        NumData::Sparse(column)
                     }
                     // `fork` never freezes a Forked or Mapped base (invariant above).
                     _ => unreachable!("a forked numeric cache's base is Owned or Sparse"),
@@ -486,9 +491,7 @@ impl NumData {
         }
     }
 
-    /// The dense f64 slice — valid only for the Owned/Mapped backings (the ones `save`
-    /// persists); the sparse backing is never written to disk. Only the mmap (save /
-    /// mapped-lookup) paths need it.
+    /// The dense f64 slice of an Owned or Mapped backing. Only the mapped paths need it.
     #[cfg(feature = "mmap")]
     #[inline]
     fn as_slice(&self) -> &[f64] {
@@ -516,8 +519,7 @@ impl NumData {
             NumData::Owned(v) => v.capacity() * std::mem::size_of::<f64>(),
             #[cfg(feature = "mmap")]
             NumData::Mapped(_, extra) => extra.capacity() * 17,
-            // hashbrown: ~(8-byte key + 8-byte f64 + 1 control byte) per slot.
-            NumData::Sparse(m) => m.capacity() * 17,
+            NumData::Sparse(column) => column.heap_bytes(),
             // Reachable footprint: the Arc-shared base is counted in full (like the
             // store's Arc-shared permutations), so a compacted graph — whose whole
             // cache lives in the folded base — still reports its memory. Forks that
@@ -528,24 +530,15 @@ impl NumData {
 
     /// Converts a dense cache into the sparse form when it is mostly NaN (≥ 3/4 of terms
     /// non-numeric — almost always true), keeping only the real numeric literals. A no-op
-    /// (kept dense) when numeric values are common enough that the map would not save.
+    /// (kept dense) when numeric values are common enough that the second read for each of
+    /// them would cost more than the space is worth.
     fn into_sparse_if_worthwhile(self) -> NumData {
-        let dense = match &self {
-            NumData::Owned(v) => v,
-            _ => return self, // mmap'd/already-sparse: leave as is
-        };
-        let numeric = dense.iter().filter(|x| !x.is_nan()).count();
-        if numeric * 4 > dense.len() {
-            return self; // numeric-dense: the Vec is the better representation
-        }
-        let mut m: rustc_hash::FxHashMap<Id, f64> = rustc_hash::FxHashMap::default();
-        m.reserve(numeric);
-        for (i, &v) in dense.iter().enumerate() {
-            if !v.is_nan() {
-                m.insert(i as Id + 1, v);
+        match self {
+            NumData::Owned(cells) if mostly_empty(&cells, |v| !v.is_nan()) => {
+                NumData::Sparse(SparseColumn::from_cells(cells.iter().map(|v| (!v.is_nan()).then_some(*v))))
             }
+            other => other,
         }
-        NumData::Sparse(m)
     }
 }
 
@@ -562,7 +555,7 @@ enum TempData {
     /// flag bytes), plus a side map for terms APPENDED after open (delta-overlay growth).
     #[cfg(feature = "mmap")]
     Mapped(memmap2::Mmap, rustc_hash::FxHashMap<Id, Temporal>),
-    Sparse(rustc_hash::FxHashMap<Id, Temporal>),
+    Sparse(SparseColumn<TempCell>),
     /// A FORKED graph's cache — see [`NumData::Forked`]: shared immutable base + a
     /// per-fork side map for terms interned after the fork.
     Forked { base: std::sync::Arc<TempData>, extra: rustc_hash::FxHashMap<Id, Temporal> },
@@ -598,7 +591,7 @@ impl TempData {
         let i = (id - 1) as usize;
         match self {
             TempData::Owned(cells) => cells.get(i).and_then(|c| temp_unflag(c.flag, c.instant)),
-            TempData::Sparse(m) => m.get(&id).copied(),
+            TempData::Sparse(cells) => cells.get(i).and_then(|c| temp_unflag(c.flag, c.instant)),
             TempData::Forked { base, extra } => base.lookup(id).or_else(|| extra.get(&id).copied()),
             #[cfg(feature = "mmap")]
             TempData::Mapped(m, extra) => {
@@ -624,7 +617,7 @@ impl TempData {
                     if matches!(cell.flag, 1..=4) { visit(index as Id + 1); }
                 }
             }
-            TempData::Sparse(cells) => cells.keys().copied().for_each(visit),
+            TempData::Sparse(cells) => cells.present_rows().for_each(|row| visit(row as Id + 1)),
             TempData::Forked { base, extra } => {
                 base.for_each_id(visit);
                 extra.keys().copied().for_each(visit);
@@ -654,15 +647,8 @@ impl TempData {
             let id = i as Id + 1;
             let t = temporal_of_id(dict, id);
             match self {
-                TempData::Owned(cells) => cells.push(match t {
-                    Some(t) => TempCell { instant: t.instant, flag: temp_flag(t) },
-                    None => TempCell { instant: f64::NAN, flag: 0 },
-                }),
-                TempData::Sparse(m) => {
-                    if let Some(t) = t {
-                        m.insert(id, t);
-                    }
-                }
+                TempData::Owned(cells) => cells.push(t.map_or(TempCell::NONE, TempCell::of)),
+                TempData::Sparse(cells) => cells.push(t.map(TempCell::of)),
                 #[cfg(feature = "mmap")]
                 TempData::Mapped(_, extra) => {
                     if let Some(t) = t {
@@ -689,8 +675,8 @@ impl TempData {
                 base: std::sync::Arc::new(TempData::Owned(cells.clone())),
                 extra: rustc_hash::FxHashMap::default(),
             },
-            TempData::Sparse(m) => TempData::Forked {
-                base: std::sync::Arc::new(TempData::Sparse(m.clone())),
+            TempData::Sparse(cells) => TempData::Forked {
+                base: std::sync::Arc::new(TempData::Sparse(cells.clone())),
                 extra: rustc_hash::FxHashMap::default(),
             },
             #[cfg(feature = "mmap")]
@@ -718,16 +704,18 @@ impl TempData {
                 let folded = match &*base {
                     TempData::Owned(cells) => {
                         let mut cells = cells.clone();
-                        cells.resize(dict_len, TempCell { instant: f64::NAN, flag: 0 });
+                        cells.resize(dict_len, TempCell::NONE);
                         for (&id, &t) in &extra {
-                            cells[(id - 1) as usize] = TempCell { instant: t.instant, flag: temp_flag(t) };
+                            cells[(id - 1) as usize] = TempCell::of(t);
                         }
                         TempData::Owned(cells)
                     }
-                    TempData::Sparse(m) => {
-                        let mut m = m.clone();
-                        m.extend(extra);
-                        TempData::Sparse(m)
+                    TempData::Sparse(cells) => {
+                        let mut cells = cells.clone();
+                        for id in cells.rows() as Id + 1..=dict_len as Id {
+                            cells.push(extra.get(&id).copied().map(TempCell::of));
+                        }
+                        TempData::Sparse(cells)
                     }
                     _ => unreachable!("a forked temporal cache's base is Owned or Sparse"),
                 };
@@ -744,8 +732,7 @@ impl TempData {
             TempData::Owned(cells) => cells.capacity() * std::mem::size_of::<TempCell>(),
             #[cfg(feature = "mmap")]
             TempData::Mapped(_, extra) => extra.capacity() * 25,
-            // hashbrown: ~(4-byte key pad to 8 + 16-byte Temporal + control) per slot.
-            TempData::Sparse(m) => m.capacity() * 25,
+            TempData::Sparse(cells) => cells.heap_bytes(),
             // Reachable footprint: the Arc-shared base is counted in full — see the
             // matching NumData::Forked arm (roborev 1945).
             TempData::Forked { base, extra } => base.heap_bytes() + extra.capacity() * 25,
@@ -755,23 +742,18 @@ impl TempData {
     /// Converts a dense cache into the sparse form when it is mostly empty (≥ 3/4 of
     /// terms non-temporal — almost always true), mirroring the numerics cache.
     fn into_sparse_if_worthwhile(self) -> TempData {
-        let cells = match &self {
-            TempData::Owned(c) => c,
-            _ => return self, // mmap'd/already-sparse: leave as is
-        };
-        let temporal = cells.iter().filter(|c| c.flag != 0).count();
-        if temporal * 4 > cells.len() {
-            return self; // temporal-dense: the cells are the better representation
-        }
-        let mut m: rustc_hash::FxHashMap<Id, Temporal> = rustc_hash::FxHashMap::default();
-        m.reserve(temporal);
-        for (i, c) in cells.iter().enumerate() {
-            if let Some(t) = temp_unflag(c.flag, c.instant) {
-                m.insert(i as Id + 1, t);
+        match self {
+            TempData::Owned(cells) if mostly_empty(&cells, |c| c.flag != 0) => {
+                TempData::Sparse(SparseColumn::from_cells(cells.iter().map(|c| (c.flag != 0).then_some(*c))))
             }
+            other => other,
         }
-        TempData::Sparse(m)
     }
+}
+
+/// Whether at most a quarter of a value cache's `cells` hold a value.
+fn mostly_empty<T>(cells: &[T], holds: impl Fn(&T) -> bool) -> bool {
+    cells.iter().filter(|cell| holds(cell)).count() * 4 <= cells.len()
 }
 
 /// The cached temporal value of dictionary term `id`, parsed from its borrowed parts
@@ -791,6 +773,15 @@ struct TempCell {
     flag: u8,
 }
 
+impl TempCell {
+    /// The cell of a term that is not temporal.
+    const NONE: TempCell = TempCell { instant: f64::NAN, flag: 0 };
+
+    fn of(t: Temporal) -> Self {
+        TempCell { instant: t.instant, flag: temp_flag(t) }
+    }
+}
+
 /// How a dictionary's value caches are built: across the Rayon pool (with the `parallel`
 /// feature), or on the calling thread. A deferred slot opens under its slot lock, where waiting
 /// for a pool whose workers may be waiting for that lock would never end.
@@ -804,12 +795,7 @@ enum CacheBuild {
 /// The temporal-value cache cells for a dictionary (see [`TempData::Owned`]).
 fn temporals_of(dict: &Dict, build: CacheBuild) -> Vec<TempCell> {
     let n = dict.len();
-    let cell = |i: usize| -> TempCell {
-        match temporal_of_id(dict, i as Id + 1) {
-            Some(t) => TempCell { instant: t.instant, flag: temp_flag(t) },
-            None => TempCell { instant: f64::NAN, flag: 0 },
-        }
-    };
+    let cell = |i: usize| temporal_of_id(dict, i as Id + 1).map_or(TempCell::NONE, TempCell::of);
     cells_of(n, build, cell)
 }
 
@@ -2321,11 +2307,9 @@ impl Graph {
     fn build(dict: Dict, triples: Vec<[Id; 3]>) -> Graph {
         let store = TripleStore::from_triples(triples);
         let (numerics, gates) = numerics_of(&dict, CacheBuild::Pooled);
-        let numerics = NumData::Owned(numerics);
-        // Unlike the numerics cache (dense f64 = 8 B/term), the dense temporal cells
-        // are 16 B/term — go sparse straight away when temporals are rare (usually:
-        // none at all -> an empty map, zero memory), keeping the load-time memory
-        // metric flat for non-temporal datasets. Temporal-heavy data stays dense.
+        // Numbers and dates are rare in most data: a dense cell for every term (8 and 16
+        // bytes) would be mostly empty. Data full of them stays dense.
+        let numerics = NumData::Owned(numerics).into_sparse_if_worthwhile();
         let temporals =
             TempData::Owned(temporals_of(&dict, CacheBuild::Pooled)).into_sparse_if_worthwhile();
         Graph {
@@ -2603,9 +2587,10 @@ impl Graph {
         let mut out = Vec::new();
         out.try_reserve(manifest.entries.len())
             .map_err(std::io::Error::other)?;
+        let named_dir = std::sync::Arc::from(named_dir);
         for (slot, name) in manifest.entries {
-            let sub_dir = named_dir.join(slot.to_string());
-            out.push((name, NamedGraph::deferred(sub_dir, lock.clone(), writable)));
+            let named_dir = std::sync::Arc::clone(&named_dir);
+            out.push((name, NamedGraph::deferred(named_dir, slot, lock.clone(), writable)));
         }
         Ok((out, manifest.next_slot))
     }
@@ -2627,30 +2612,31 @@ impl Graph {
     /// Rayon pool: its workers may be waiting for that lock ([`CacheBuild::Serial`]).
     #[cfg(feature = "mmap")]
     fn open_deferred_slot(slot: &named_slot::PendingSlot) -> std::io::Result<Graph> {
-        fault_point("open-slot", &slot.dir)?;
-        let source = named_slot_source(&slot.dir)?;
+        let dir = slot.dir();
+        fault_point("open-slot", &dir)?;
+        let source = named_slot_source(&dir)?;
         validate_named_container(&source)?;
         // A frozen store opens a slot without writing to it, its logs replayed in memory, as a
         // frozen store re-opened read-only would be. A poisoned tree still recovers the slot's
         // own logs, as the store's open would have; the slot then refuses writes with the tree.
         let writable = slot.writable && slot.frozen.is_none();
         if !slot.writable {
-            if let Some(why) = needs_writable_open(&slot.dir)? {
+            if let Some(why) = needs_writable_open(&dir)? {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     format!(
                         "{} cannot be opened read-only: {why}. Open the store writable once to \
                          recover it",
-                        slot.dir.display()
+                        dir.display()
                     ),
                 ));
             }
         }
-        let mut g = Self::open_dir_unswept(&slot.dir, slot.lock.clone(), writable, Role::Child)?;
+        let mut g = Self::open_dir_unswept(&dir, slot.lock.clone(), writable, Role::Child)?;
         if writable {
-            g.sweep_undeclared_named(&slot.dir)?;
+            g.sweep_undeclared_named(&dir)?;
         } else {
-            g.replay_logs_in_memory(&slot.dir)?;
+            g.replay_logs_in_memory(&dir)?;
         }
         if let Some(tree) = &slot.tree {
             g.tree = std::sync::Arc::clone(tree);
@@ -3007,7 +2993,10 @@ impl Graph {
             // backward compatible, like the numerics cache.
             _ => TempData::Owned(temporals_of(&dict, build)),
         };
-        Ok((dict, store, numerics, temporals))
+        // Caches read into memory rather than mapped are those of a small graph, and a store can
+        // hold very many of those.
+        let (numerics, gates) = numerics;
+        Ok((dict, store, (numerics.into_sparse_if_worthwhile(), gates), temporals.into_sparse_if_worthwhile()))
     }
 
     /// Replays ordered journal operations through the deferred durable helpers. The
@@ -5184,9 +5173,9 @@ impl Graph {
         if self.dict.is_forked() {
             self.dict = self.dict.compacted();
             let n = self.dict.len();
-            let numerics = std::mem::replace(&mut self.numerics, NumData::Sparse(rustc_hash::FxHashMap::default()));
+            let numerics = std::mem::replace(&mut self.numerics, NumData::Owned(Vec::new()));
             self.numerics = numerics.fold(n);
-            let temporals = std::mem::replace(&mut self.temporals, TempData::Sparse(rustc_hash::FxHashMap::default()));
+            let temporals = std::mem::replace(&mut self.temporals, TempData::Owned(Vec::new()));
             self.temporals = temporals.fold(n);
         }
         // Directory staging serializes the overlay directly. Keep it until publication
@@ -5252,12 +5241,12 @@ impl Graph {
             let n = self.dict.len();
             let numerics = std::mem::replace(
                 &mut self.numerics,
-                NumData::Sparse(rustc_hash::FxHashMap::default()),
+                NumData::Owned(Vec::new()),
             );
             self.numerics = numerics.fold(n);
             let temporals = std::mem::replace(
                 &mut self.temporals,
-                TempData::Sparse(rustc_hash::FxHashMap::default()),
+                TempData::Owned(Vec::new()),
             );
             self.temporals = temporals.fold(n);
         }
@@ -5614,9 +5603,10 @@ impl Graph {
             why: why.to_owned(),
             frozen: true,
         });
+        let shared: std::sync::Arc<str> = why.into();
         for (_, sub) in &mut self.named {
             match sub.pending_mut() {
-                Some(slot) => slot.frozen = Some(why.to_owned()),
+                Some(slot) => slot.frozen = Some(std::sync::Arc::clone(&shared)),
                 None => sub.detach(why),
             }
         }
@@ -16902,11 +16892,8 @@ mod tests {
             )
             .unwrap();
             if sparse {
-                g.numerics = NumData::Sparse(
-                    (1..=g.dict.len() as Id)
-                        .filter_map(|id| g.numerics.lookup(id).map(|value| (id, value)))
-                        .collect(),
-                );
+                let cells = (0..g.dict.len()).map(|row| g.numerics.lookup(row as Id + 1));
+                g.numerics = NumData::Sparse(SparseColumn::from_cells(cells));
             }
             let triple = |s: &str, value: i32| {
                 [
@@ -16954,7 +16941,7 @@ mod tests {
         for sparse in [false, true] {
             let mut g = Graph::load_str("@prefix : <urn:> . :s :p 7 .", "turtle").unwrap();
             if sparse {
-                g.numerics = NumData::Sparse(rustc_hash::FxHashMap::default());
+                g.numerics = NumData::Sparse(SparseColumn::from_cells(vec![None; g.dict.len()].into_iter()));
             }
             assert!(!g.has_decimal_needing_exact_comparison());
             for (lexical, datatype, high_precision) in [
@@ -17004,11 +16991,8 @@ mod tests {
             let mut parent = Graph::load_str("<urn:s> <urn:p> 1.5 .", "turtle").unwrap();
             match storage {
                 "sparse" => {
-                    parent.numerics = NumData::Sparse(
-                        (1..=parent.dict.len() as Id)
-                            .filter_map(|id| parent.numerics.lookup(id).map(|v| (id, v)))
-                            .collect(),
-                    );
+                    let cells = (0..parent.dict.len()).map(|row| parent.numerics.lookup(row as Id + 1));
+                    parent.numerics = NumData::Sparse(SparseColumn::from_cells(cells));
                 }
                 "compressed" => parent = parent.into_compressed(),
                 _ => {}
@@ -21597,9 +21581,7 @@ mod tests {
     // ratchet sees every non-mmap cache shape, not only the dominant owned fast path.
     #[test]
     fn numeric_cache_lookup_covers_outlined_storage_variants() {
-        let mut sparse_values = rustc_hash::FxHashMap::default();
-        sparse_values.insert(2, 2.5);
-        let sparse = NumData::Sparse(sparse_values);
+        let sparse = NumData::Sparse(SparseColumn::from_cells([None, Some(2.5)].into_iter()));
         assert_eq!(sparse.lookup(2), Some(2.5));
         assert_eq!(sparse.lookup(1), None);
 
