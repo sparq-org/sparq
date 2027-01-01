@@ -128,9 +128,13 @@ pub fn close(premise: &[Row], conclusion: &[Row], regime: Regime, d: &Recognized
 
     // Container-membership properties occurring anywhere (finite axiomatic
     // restriction for the infinite rdf:_1, rdf:_2, … axiom family).
+    let mut occupied = FxHashSet::default();
     let mut cmps: FxHashSet<String> = FxHashSet::default();
     for row in premise.iter().chain(conclusion).flat_map(with_triple_terms) {
         for t in &row {
+            if let Term::BlankNode(node) = t {
+                occupied.insert(node.clone());
+            }
             if let Term::NamedNode(n) = t {
                 if n.as_str().starts_with(&format!("{RDF_NS}_")) {
                     cmps.insert(n.as_str().to_string());
@@ -158,10 +162,19 @@ pub fn close(premise: &[Row], conclusion: &[Row], regime: Regime, d: &Recognized
     for cmp in &cmps {
         set.insert([iri(cmp), ty(), property()]);
     }
+    // Both existential rules draw from one sequence. Skip labels from either
+    // input graph, including labels that appear only inside triple terms.
+    let mut next = 0usize;
+    let mut witness = || loop {
+        let node = BlankNode::new_unchecked(format!("witness-{next}"));
+        next += 1;
+        if !occupied.contains(&node) {
+            break Term::BlankNode(node);
+        }
+    };
     // rdfD1a: a recognized datatype has a value.
-    for (i, dt) in d.0.iter().filter(|dt| has_value_mapping(dt)).enumerate() {
-        let value = BlankNode::new_unchecked(format!("rdfD1a-{i}"));
-        set.insert([value.into(), ty(), iri(dt)]);
+    for dt in d.0.iter().filter(|dt| has_value_mapping(dt)) {
+        set.insert([witness(), ty(), iri(dt)]);
     }
 
     if regime == Regime::Rdfs {
@@ -244,8 +257,7 @@ pub fn close(premise: &[Row], conclusion: &[Row], regime: Regime, d: &Recognized
         ];
         set.extend(axioms.iter().cloned());
         // rdfs14a: there is a proposition.
-        let proposition = BlankNode::new_unchecked("rdfs14a").into();
-        set.insert([proposition, ty(), iri(RDFS_PROPOSITION)]);
+        set.insert([witness(), ty(), iri(RDFS_PROPOSITION)]);
         for cmp in &cmps {
             set.insert([
                 iri(cmp),
@@ -1414,6 +1426,51 @@ mod tests {
         ] {
             let judged = entailed(premise, ":s :p :o .", Regime::Rdfs, &recognized);
             assert_eq!(judged.is_some(), consistent, "{premise}");
+        }
+    }
+
+    #[test]
+    fn existential_witnesses_are_fresh_across_both_graphs_and_triple_terms() {
+        let blank = |label: &str| Term::BlankNode(BlankNode::new_unchecked(label));
+        let p = NamedNode::new_unchecked("http://e/p");
+        let nested = Triple::new(
+            BlankNode::new_unchecked("witness-0"),
+            p.clone(),
+            blank("rdfs14a"),
+        );
+        let premise = [
+            [blank("rdfs14a"), p.clone().into(), blank("rdfD1a-0")],
+            [
+                blank("rdfD1a-0"),
+                p.clone().into(),
+                Term::Triple(Box::new(nested)),
+            ],
+        ];
+        let conclusion = [[blank("witness-1"), p.into(), blank("rdfs14a")]];
+        let d = Recognized::with_defaults([format!("{XSD}integer")].into_iter().collect());
+        let closure = close(&premise, &conclusion, Regime::Rdfs, &d);
+        let mut witnesses = FxHashSet::default();
+        for class in
+            d.0.iter()
+                .filter(|dt| has_value_mapping(dt))
+                .map(String::as_str)
+                .chain([RDFS_PROPOSITION])
+        {
+            let subjects: Vec<_> = closure
+                .iter()
+                .filter_map(|[s, pred, object]| {
+                    (matches!(s, Term::BlankNode(_))
+                        && *pred == iri(rdf::TYPE.as_str())
+                        && *object == iri(class))
+                    .then_some(s)
+                })
+                .collect();
+            assert_eq!(subjects.len(), 1, "{class}");
+            let subject = subjects[0];
+            for label in ["rdfD1a-0", "rdfs14a", "witness-0", "witness-1"] {
+                assert_ne!(subject, &blank(label), "{class}");
+            }
+            assert!(witnesses.insert(subject), "shared witness for {class}");
         }
     }
 

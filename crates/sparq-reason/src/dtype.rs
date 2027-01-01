@@ -267,11 +267,15 @@ impl Recognized {
 }
 
 /// Expand `triples` in place with the D-entailment closure for the recognized
-/// datatype map `d`: for every well-formed literal `"l"^^t` whose datatype `t` is
+/// datatype map `d`: for every well-formed, untagged literal `"l"^^t` whose datatype `t` is
 /// recognized AND has a value mapping here, add the rdfD1 typing triple
 /// `("l"^^t rdf:type t)`, also when the literal stands only inside a triple term (RDF 1.2
 /// Semantics, "Patterns of RDF entailment"). Returns the number of NEW triples added.
 /// Idempotent: a second call adds nothing (the typing triples are already present).
+///
+/// The map recognizes `rdf:langString` and `rdf:dirLangString`. This rule skips
+/// language-tagged literals, including directed strings. [`d_value_key`] returns
+/// `None` for both datatypes, so [`d_value_eq`] cannot establish their equality.
 ///
 /// The triple is GENERALIZED — its subject is a literal id — which the regular
 /// triple store cannot index; callers that feed the result to a SPARQL query must

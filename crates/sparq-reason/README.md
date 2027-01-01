@@ -39,13 +39,13 @@ let g = Graph::from_parts(dict, triples);
 - **RDFS entailment** — the non-explosive subset (rdfs2/3/5/7/9/11), materialized to a fixpoint.
 - **OWL 2 RL** — property/class axioms over the same fixpoint engine; use `sparq-reason-el`
   to classify named classes in the supported EL fragment.
-- **D-entailment** (opt-in `d-entail`) — `Profile::D`: rdfD1 datatype-typing rule under a
-  recognized 30-XSD-datatype map (string/normalizedString/token + the
-  language/Name/NCName/NMTOKEN pattern-restricted types, boolean, 13 integer types, decimal,
-  double, float, date/dateTime/dateTimeStamp, anyURI, hexBinary/base64Binary; plus always-on
-  `rdf:langString` and `rdf:dirLangString`) with **correct typed value-space equality** (`"1"^^xsd:integer` =
-  `"1.0"^^xsd:decimal`, never f64). The typing rule skips unmapped datatypes
-  and invalid literals. The map omits `xsd:time`, durations and XML datatypes.
+- **D-entailment** (opt-in `d-entail`) — `Profile::D` applies rdfD1 to valid untagged literals
+  of 30 XSD types (string/normalizedString/token, language/Name/NCName/NMTOKEN, boolean,
+  13 integer types, decimal, double, float, date/dateTime/dateTimeStamp, anyURI, hexBinary/base64Binary).
+  `d_value_eq` compares integers and decimals exactly (`"1"^^xsd:integer` = `"1.0"^^xsd:decimal`).
+  The map recognizes `rdf:langString` and `rdf:dirLangString`. `materialize_d` skips tagged literals
+  and `d_value_key` returns `None` for both types, so `d_value_eq` cannot establish their equality.
+  The map omits `xsd:time`, durations and XML datatypes.
 - **Notation3** — `{ … } => { … }` rules with EYE-validated builtins and shared exact
   decimal arithmetic. A premise-local `@forAll` requires an independent universal from
   the current document or closure. Inline `log:conclusion` and `log:supports` apply outer
