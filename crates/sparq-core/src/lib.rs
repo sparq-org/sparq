@@ -255,7 +255,7 @@ impl NamedGraph {
     /// [`Graph::named_slot_in`], answered without opening an unopened slot.
     fn slot_in(&self, named_dir: &std::path::Path) -> Option<u32> {
         match self.pending() {
-            Some(slot) => slot_of(&slot.dir, named_dir),
+            Some(slot) => (*slot.named_dir == *named_dir).then_some(slot.slot),
             None => self.named_slot_in(named_dir),
         }
     }
@@ -270,10 +270,11 @@ impl NamedGraph {
 
 /// Named graphs that are already open, as stored in [`Graph::named`].
 fn wrap_named(graphs: impl IntoIterator<Item = (Term, Graph)>) -> Vec<(Term, NamedGraph)> {
-    graphs
-        .into_iter()
-        .map(|(name, g)| (name, NamedGraph::new(g)))
-        .collect()
+    let graphs = graphs.into_iter();
+    let mut named = Vec::with_capacity(graphs.size_hint().0);
+    // `collect` would keep the allocation of the source list, whose entries hold whole graphs.
+    named.extend(graphs.map(|(name, g)| (name, NamedGraph::new(g))));
+    named
 }
 
 /// Why a graph refuses every write ([`Graph::check_writable`]).
@@ -2584,9 +2585,10 @@ impl Graph {
         let mut out = Vec::new();
         out.try_reserve(manifest.entries.len())
             .map_err(std::io::Error::other)?;
+        let named_dir = std::sync::Arc::from(named_dir);
         for (slot, name) in manifest.entries {
-            let sub_dir = named_dir.join(slot.to_string());
-            out.push((name, NamedGraph::deferred(sub_dir, lock.clone(), writable)));
+            let named_dir = std::sync::Arc::clone(&named_dir);
+            out.push((name, NamedGraph::deferred(named_dir, slot, lock.clone(), writable)));
         }
         Ok((out, manifest.next_slot))
     }
@@ -2608,30 +2610,31 @@ impl Graph {
     /// Rayon pool: its workers may be waiting for that lock ([`CacheBuild::Serial`]).
     #[cfg(feature = "mmap")]
     fn open_deferred_slot(slot: &named_slot::PendingSlot) -> std::io::Result<Graph> {
-        fault_point("open-slot", &slot.dir)?;
-        let source = named_slot_source(&slot.dir)?;
+        let dir = slot.dir();
+        fault_point("open-slot", &dir)?;
+        let source = named_slot_source(&dir)?;
         validate_named_container(&source)?;
         // A frozen store opens a slot without writing to it, its logs replayed in memory, as a
         // frozen store re-opened read-only would be. A poisoned tree still recovers the slot's
         // own logs, as the store's open would have; the slot then refuses writes with the tree.
         let writable = slot.writable && slot.frozen.is_none();
         if !slot.writable {
-            if let Some(why) = needs_writable_open(&slot.dir)? {
+            if let Some(why) = needs_writable_open(&dir)? {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     format!(
                         "{} cannot be opened read-only: {why}. Open the store writable once to \
                          recover it",
-                        slot.dir.display()
+                        dir.display()
                     ),
                 ));
             }
         }
-        let mut g = Self::open_dir_unswept(&slot.dir, slot.lock.clone(), writable, Role::Child)?;
+        let mut g = Self::open_dir_unswept(&dir, slot.lock.clone(), writable, Role::Child)?;
         if writable {
-            g.sweep_undeclared_named(&slot.dir)?;
+            g.sweep_undeclared_named(&dir)?;
         } else {
-            g.replay_logs_in_memory(&slot.dir)?;
+            g.replay_logs_in_memory(&dir)?;
         }
         if let Some(tree) = &slot.tree {
             g.tree = std::sync::Arc::clone(tree);
@@ -5580,9 +5583,10 @@ impl Graph {
             why: why.to_owned(),
             frozen: true,
         });
+        let shared: std::sync::Arc<str> = why.into();
         for (_, sub) in &mut self.named {
             match sub.pending_mut() {
-                Some(slot) => slot.frozen = Some(why.to_owned()),
+                Some(slot) => slot.frozen = Some(std::sync::Arc::clone(&shared)),
                 None => sub.detach(why),
             }
         }
