@@ -1,0 +1,14 @@
+{
+ "pr": 8485,
+ "sha": "d920ba5e2b2dbe92c947fc3291fb5196b726a1b6",
+ "title": "fix(client): bring the tracked wasm declarations up to date",
+ "message": "The js suite on main compares this copy with the generated file byte by byte. Only\ncomments change.\n\nClaude-Session: https://claude.ai/code/session_01KLrUev7ok1QbZPZcCGpotc\n",
+ "thread": "",
+ "joined": "2027-01-01T15:14:36.790593+00:00",
+ "hold_from": "2027-01-01T15:14:36.790593+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
