@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   query to the entity with that label. If no label matches, it takes the entity nearest to a
   vector that the client sends, from the store in `--terse-vectors` (#3231).
 
+- **sparq-cli:** `ask` (opt-in feature `ask`) answers a question in plain language over a data
+  file or an index directory. A model behind the endpoint in `SPARQ_NLQ_ENDPOINT_URL` writes
+  the SPARQL query, and the answer is printed with it (#2488).
+- **sparq-nlq:** `Nlq::translate` returns the checked query without running it. The error for
+  an endpoint whose reply is not JSON has the HTTP status.
+
 - **sparq-lws-crypt:** `StreamSealer` and `StreamOpener` seal and open bytes of any length in
   constant memory, for objects that are too large for one envelope (format `s1`).
 
