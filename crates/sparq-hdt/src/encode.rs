@@ -6,32 +6,31 @@
 //!
 //! The previous [`crate::save`] path (still available as the differential oracle in
 //! the tests) rendered the whole graph to N-Triples TEXT on disk, then re-parsed it
-//! through [`hdt::Hdt::read_nt`] — which re-interned every term and re-sorted the
+//! through `hdt::Hdt::read_nt` — which re-interned every term and re-sorted the
 //! triples sparq already held. That is a full text decode + re-encode of data sparq
 //! already has in compact id form.
 //!
-//! This encoder feeds the upstream section builders directly from sparq's in-memory
-//! dictionary + triple ids, then writes the sections in the exact order (and via the
-//! exact byte-level writers) [`hdt::Hdt::write`] uses:
+//! This encoder works from sparq's in-memory dictionary + triple ids and writes the
+//! sections in the order that [`hdt::Hdt::write`] uses:
 //!
 //!   1. `ControlInfo::global()`           — the `$HDT` global preamble + CRC16.
 //!   2. `Header` (ntriples body)          — VoID statistics, length-framed.
 //!   3. `FourSectDict`                    — `dictionaryFour` control info + four PFC
-//!      sections (`DictSectPFC::compress` does the front-coding; its `write` emits
+//!      sections (`DictSectPFC::compress_iter` does the front-coding; its `write` emits
 //!      the 3-vbyte preamble, CRC8 over the metadata, the Log64 offset `Sequence`,
 //!      the packed bytes, and the CRC32-C over them — every quirk `decode.rs`
 //!      already reads back).
-//!   4. `TriplesBitmap` (SPO)             — `triplesBitmap` control info + `bitmap_y`,
+//!   4. [`BitmapTriples`] (SPO)           — `triplesBitmap` control info + `bitmap_y`,
 //!      `bitmap_z`, `sequence_y`, `sequence_z`, exactly as the decoder consumes them.
 //!
-//! Because the upstream `Hdt` struct keeps its fields private we cannot build an
-//! `Hdt` and call `Hdt::write`; instead we replay `Hdt::write`'s four steps with the
-//! public section writers. The bytes are byte-for-byte what `Hdt::write` would have
-//! produced for the same dictionary partition + sorted triple-id list — see the
-//! round-trip-vs-oracle and byte-equivalence-vs-old-path tests in
-//! `tests/write_roundtrip.rs`.
+//! The upstream `TriplesBitmap` is not used for step 4: building one also builds the
+//! wavelet matrix and the object index that only queries need. The bytes of steps 3 and 4
+//! are the ones that `Hdt::write` produces for the same graph — see
+//! `direct_encode_matches_upstream_builder` in `tests/write_roundtrip.rs` — apart from the
+//! order of the two properties in the control info of the triples, which upstream leaves to
+//! chance. Here it is fixed, so the same graph always gives the same file.
 //!
-//! ## Dictionary partitioning (mirrors `FourSectDict::read_nt`)
+//! ## Dictionary partitioning
 //!
 //! HDT splits terms into four PFC sections by the POSITIONS a term appears in:
 //!
@@ -40,29 +39,28 @@
 //!   * `objects`    — terms used only as objects (objects ∖ subjects),
 //!   * `predicates` — every distinct predicate term (its own numbering).
 //!
-//! Each section is sorted (a `BTreeSet<&str>`) and `compress`ed; the section a term
-//! lands in, plus its 1-based rank within the section's id space, then resolves the
-//! triple-id mapping via `FourSectDict::string_to_id` — the same numbering
-//! `decode.rs::map_so` inverts on read.
+//! Each section is sorted by the bytes of its terms. The section a term lands in, plus its
+//! 1-based rank there, gives its HDT id — the numbering that `decode.rs::map_so` inverts on
+//! read.
 //!
 //! ## Term rendering (the inverse of `crate::intern_hdt_term`)
 //!
 //! HDT stores dictionary terms WITHOUT the N-Triples wrapping `crate::intern_hdt_term`
 //! strips: IRIs bare (no angle brackets), blank nodes as `_:label`, and literals as
 //! `"lexical"` / `"lexical"@lang` / `"lexical"^^<datatype>` with the lexical form
-//! RAW (NOT N-Triples-escaped). [`hdt_term_string`] produces exactly that from a
+//! RAW (NOT N-Triples-escaped). [`push_hdt_term`] produces exactly that from a
 //! sparq [`Dict`] id, so a term written here re-interns to the identical sparq id.
 
 use crate::Error;
 use hdt::containers::rdf::{Id as HId, Literal as HLiteral, Term as HTerm, Triple as HTriple};
-use hdt::containers::ControlInfo;
+use hdt::containers::vbyte::encode_vbyte;
+use hdt::containers::{ControlInfo, ControlType, Sequence};
 use hdt::dict_sect_pfc::DictSectPFC;
-use hdt::four_sect_dict::{FourSectDict, IdKind};
+use hdt::four_sect_dict::FourSectDict;
 use hdt::header::Header;
-use hdt::triples::{TripleId, TriplesBitmap};
 use sparq_core::dict::{is_inline, Dict, Id, TermParts, INLINE_BASE};
 use sparq_core::Graph;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::io::Write;
 
 /// The PFC block size HDT writers use (hdt-cpp / hdt-java / the `hdt` crate's own
@@ -75,196 +73,184 @@ const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
 
 /// xsd:integer — the datatype of sparq's INLINE-integer ids (ids `>= INLINE_BASE`
 /// encode the integer value directly rather than storing a term, so `term_parts`
-/// does not resolve them; [`hdt_term_string`] decodes them as `xsd:integer` literals,
+/// does not resolve them; [`push_hdt_term`] decodes them as `xsd:integer` literals,
 /// matching `Dict::term`'s canonical reconstruction).
 const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
 
 /// The class that hdt-cpp and hdt-java give the dataset in the header.
 const HDT_DATASET: &str = "http://purl.org/HDT/hdt#Dataset";
 
-/// Renders a sparq dictionary term as its HDT dictionary string — the exact inverse
-/// of [`crate::intern_hdt_term`], so the round trip is the identity on sparq ids.
+/// Appends the HDT dictionary string of a sparq dictionary term to `out` — the exact
+/// inverse of [`crate::intern_hdt_term`], so the round trip is the identity on sparq ids.
 ///
 /// Returns `Err` for an RDF 1.2 triple term (`<< s p o >>`): standard HDT's term
 /// model has no triple-term representation, so such a graph cannot be written to a
-/// spec-conformant `.hdt` (this matches the read side, which never produces one).
-fn hdt_term_string(dict: &Dict, id: Id) -> Result<String, Error> {
+/// spec-conformant `.hdt` (this matches the read side, which never produces one). The
+/// sections end every string with a zero byte, so a term with one is an `Err` too.
+fn push_hdt_term(out: &mut String, dict: &Dict, id: Id) -> Result<(), Error> {
+    let start = out.len();
     // Inline-integer ids encode the value directly and are NOT in the record store, so
     // `term_parts` cannot resolve them. They decode to the canonical `xsd:integer`
     // literal (the same term `Dict::term` reconstructs), whose HDT string the reader's
     // `intern_hdt_term` re-interns to the identical inline id.
     if is_inline(id) {
         let value = id - INLINE_BASE;
-        return Ok(format!("\"{value}\"^^<{XSD_INTEGER}>"));
+        out.extend(["\"", &value.to_string(), "\"^^<", XSD_INTEGER, ">"]);
+        return Ok(());
     }
     match dict.term_parts(id) {
-        TermParts::Iri { prefix, suffix } => {
-            // HDT stores IRIs bare (no angle brackets).
-            let mut s = String::with_capacity(prefix.len() + suffix.len());
-            s.push_str(prefix);
-            s.push_str(suffix);
-            Ok(s)
-        }
-        TermParts::Blank(label) => Ok(format!("_:{label}")),
+        // HDT stores IRIs bare (no angle brackets).
+        TermParts::Iri { prefix, suffix } => out.extend([prefix, suffix]),
+        TermParts::Blank(label) => out.extend(["_:", label]),
+        // The lexical form is stored RAW (the reader does NOT unescape), so it goes
+        // verbatim between the quotes — never N-Triples-escaped.
         TermParts::Lit {
             value,
             datatype,
             lang,
-        } => {
-            // Lexical form is stored RAW (the reader does NOT unescape), so we emit it
-            // verbatim between quotes — never N-Triples-escaped.
-            let mut s = String::with_capacity(value.len() + 16);
-            s.push('"');
-            s.push_str(value);
-            s.push('"');
-            if let Some(slot) = lang {
-                // A language-tagged literal: `"lex"@tag` (the stored slot may carry an
-                // RDF 1.2 `tag--dir` base direction; the reader lowercases the tag and
-                // re-interns to the same slot, so emit it verbatim).
-                s.push('@');
-                s.push_str(slot);
-            } else if datatype != XSD_STRING {
-                // A datatyped (non-string) literal: `"lex"^^<datatype>`.
-                s.push_str("^^<");
-                s.push_str(datatype);
-                s.push('>');
-            }
-            // else: a plain xsd:string literal — no suffix.
-            Ok(s)
+        } => match lang {
+            // The stored slot may carry an RDF 1.2 `tag--dir` base direction; the reader
+            // lowercases the tag and re-interns to the same slot, so emit it verbatim.
+            Some(slot) => out.extend(["\"", value, "\"@", slot]),
+            // A plain literal has no suffix.
+            None if datatype == XSD_STRING => out.extend(["\"", value, "\""]),
+            None => out.extend(["\"", value, "\"^^<", datatype, ">"]),
+        },
+        TermParts::Triple(_) => {
+            return Err(Error::Term(
+                "cannot write an RDF 1.2 triple term to HDT: the standard HDT dictionary has no \
+                 quoted-triple representation"
+                    .to_owned(),
+            ))
         }
-        TermParts::Triple(_) => Err(Error::Term(
-            "cannot write an RDF 1.2 triple term to HDT: the standard HDT dictionary has no \
-             quoted-triple representation"
-                .to_owned(),
-        )),
+    }
+    if out[start..].contains('\0') {
+        return Err(Error::Term(format!(
+            "cannot write a term with the character U+0000 to HDT, which ends every \
+             term with it: {:?}",
+            &out[start..]
+        )));
+    }
+    Ok(())
+}
+
+/// The positions of the triples in which a term comes up, as bits.
+const SUBJECT: u8 = 1;
+const PREDICATE: u8 = 2;
+const OBJECT: u8 = 4;
+
+/// A small number for each term of the graph, to index arrays with: the ids of the
+/// dictionary as they are, then the integers that have no entry there.
+struct Slots {
+    terms: usize,
+    integers: Vec<Id>,
+}
+
+impl Slots {
+    fn new(graph: &Graph, triples: impl Iterator<Item = [Id; 3]>) -> Self {
+        let mut integers: Vec<Id> = triples.flatten().filter(|&id| is_inline(id)).collect();
+        integers.sort_unstable();
+        integers.dedup();
+        Self {
+            terms: graph.dict().len() + 1,
+            integers,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.terms + self.integers.len()
+    }
+
+    #[inline]
+    fn of(&self, id: Id) -> usize {
+        if is_inline(id) {
+            self.terms + self.integers.partition_point(|&other| other < id)
+        } else {
+            id as usize
+        }
+    }
+
+    fn id(&self, slot: usize) -> Id {
+        match slot.checked_sub(self.terms) {
+            Some(integer) => self.integers[integer],
+            None => slot as Id,
+        }
     }
 }
 
-/// One distinct sparq term, rendered to its HDT string, tagged with the positions it
-/// occupies across the graph — so the four PFC sections can be partitioned.
-#[derive(Default)]
-struct Roles {
-    subject: bool,
-    object: bool,
-}
-
-/// Builds the [`FourSectDict`] for `graph` (the dictionary partition + PFC sections)
-/// and returns it alongside the per-triple HDT id list (already SPO, unsorted).
-///
-/// sq-ashy (memory restructure): the encoder needs only (a) the four PFC
-/// dictionary sections — the DISTINCT rendered terms per role — and (b) the SPO
-/// triple-id stream for BitmapTriples. Neither needs all three rendered strings of
-/// every triple held at once, so this no longer materialises an
-/// `O(#triples) Vec<(String,String,String)>`. Instead:
-///   * every DISTINCT sparq id is rendered into the cache ONCE (one owned `String`
-///     per distinct term, not per occurrence), and
-///   * the triples are carried as their cheap sparq id triples (the `scan` rows we
-///     already hold), translated to HDT ids in a second pass via the cache — so peak
-///     extra heap is the distinct-term dictionary, back at the streaming baseline.
-///
-/// The cache is a SINGLE `Id -> String` map shared across all three positions, so a
-/// term appearing as both subject and object (the HDT `shared` section) is rendered
-/// exactly once — the doc claim above now holds for real (was previously three
-/// independent per-position caches, which re-rendered shared terms).
-fn build_dict_and_triples(graph: &Graph) -> Result<(FourSectDict, Vec<TripleId>), Error> {
-    // Scan the default graph once. `scan.rows` already holds the triples as cheap
-    // `[Id; 3]` sparq ids (borrowed or a single owned overlay-merged Vec); we keep
-    // those and never clone a per-triple string tuple out of them.
+/// Builds the dictionary and the triples in the ids of its sections, sorted.
+fn build_dict_and_triples(graph: &Graph) -> Result<(FourSectDict, Vec<[u32; 3]>), Error> {
     let scan = graph.store().scan(&[None, None, None]);
+    let triples = || scan.rows.iter().map(|row| scan.to_spo(row));
 
-    // ONE sparq Id -> rendered HDT string cache, shared across S/P/O positions: each
-    // DISTINCT term is rendered a single time even when it appears in many triples or
-    // in both subject and object position.
-    let mut render_cache: BTreeMap<Id, String> = BTreeMap::new();
-    // Roles per distinct sparq id (subject and/or object). Predicates have their own
-    // HDT id space, so they are tracked by a separate distinct-id set.
-    let mut roles: BTreeMap<Id, Roles> = BTreeMap::new();
-    let mut predicate_ids: BTreeSet<Id> = BTreeSet::new();
+    let slots = Slots::new(graph, triples());
+    let mut positions = vec![0u8; slots.len()];
+    for [s, p, o] in triples() {
+        positions[slots.of(s)] |= SUBJECT;
+        positions[slots.of(p)] |= PREDICATE;
+        positions[slots.of(o)] |= OBJECT;
+    }
 
-    // Resolve (and memoise) the HDT string for a term id, rendering it at most once.
-    let render = |dict: &Dict, cache: &mut BTreeMap<Id, String>, id: Id| -> Result<(), Error> {
-        if let std::collections::btree_map::Entry::Vacant(e) = cache.entry(id) {
-            let term = hdt_term_string(dict, id)?;
-            // The sections end every string with a zero byte, so a term can't contain one.
-            if term.contains('\0') {
-                return Err(Error::Term(format!(
-                    "cannot write a term with the character U+0000 to HDT, which ends every \
-                     term with it: {term:?}"
-                )));
+    // The text of every term, one after the other, and where each of them ends.
+    let mut text = String::new();
+    let mut terms: Vec<(usize, usize)> = Vec::new();
+    for (slot, &positions) in positions.iter().enumerate() {
+        if positions != 0 {
+            push_hdt_term(&mut text, graph.dict(), slots.id(slot))?;
+            terms.push((slot, text.len()));
+        }
+    }
+
+    // One section: the terms that `belongs` picks by their positions, sorted. It writes the
+    // HDT id of each into `ids`, counting on from `before`. Two sparq ids with the same HDT
+    // string (an IRI `_:b` and a blank node `b`) are one term in HDT.
+    let section = |belongs: &dyn Fn(u8) -> bool, before: usize, ids: &mut [u32]| {
+        let mut start = 0;
+        let mut sorted: Vec<(&str, usize)> = Vec::new();
+        for &(slot, end) in &terms {
+            if belongs(positions[slot]) {
+                sorted.push((&text[start..end], slot));
             }
-            e.insert(term);
+            start = end;
         }
-        Ok(())
+        // The dictionary often has runs of sorted terms, which this kind of sort uses.
+        sorted.sort_by(|a, b| a.0.cmp(b.0));
+        let mut count = 0;
+        for (i, &(term, slot)) in sorted.iter().enumerate() {
+            if i == 0 || sorted[i - 1].0 != term {
+                count += 1;
+            }
+            ids[slot] = (before + count) as u32;
+        }
+        sorted.dedup_by_key(|&mut (term, _)| term);
+        DictSectPFC::compress_iter(sorted.iter().map(|&(term, _)| term), count, BLOCK_SIZE)
     };
+    let mut nodes = vec![0u32; slots.len()];
+    let mut predicate_ids = vec![0u32; slots.len()];
+    let is = |positions: u8, position: u8| positions & position != 0;
+    let shared = section(&|p| is(p, SUBJECT) && is(p, OBJECT), 0, &mut nodes);
+    let before = shared.num_strings;
+    let subjects = section(&|p| is(p, SUBJECT) && !is(p, OBJECT), before, &mut nodes);
+    let objects = section(&|p| is(p, OBJECT) && !is(p, SUBJECT), before, &mut nodes);
+    let predicates = section(&|p| is(p, PREDICATE), 0, &mut predicate_ids);
 
-    // First pass: discover the distinct terms + their roles. Render each distinct id
-    // exactly once (the cache guards re-render); record subject/object roles by id and
-    // collect the distinct predicate ids. No per-triple string tuples are kept.
-    for row in scan.rows.iter() {
-        let [s, p, o] = scan.to_spo(row);
-        render(graph.dict(), &mut render_cache, s)?;
-        render(graph.dict(), &mut render_cache, p)?;
-        render(graph.dict(), &mut render_cache, o)?;
-        roles.entry(s).or_default().subject = true;
-        roles.entry(o).or_default().object = true;
-        predicate_ids.insert(p);
-    }
-
-    // Partition by role: shared (S∧O), subject-only (S∖O), object-only (O∖S). HDT
-    // dedupes the dictionary by TERM STRING, so a `BTreeSet<&str>` keyed on the cached
-    // render collapses any two distinct sparq ids that render to the same HDT string
-    // into one section entry (the inverse-of-intern is injective in practice, but this
-    // keeps the partition string-keyed exactly as before — and the sets borrow the
-    // cache's `String`s, so no extra owned copies are made).
-    let mut shared: BTreeSet<&str> = BTreeSet::new();
-    let mut subjects_only: BTreeSet<&str> = BTreeSet::new();
-    let mut objects_only: BTreeSet<&str> = BTreeSet::new();
-    for (id, r) in &roles {
-        // Every id in `roles` was rendered in the first pass, so the cache hit holds.
-        let term = render_cache[id].as_str();
-        match (r.subject, r.object) {
-            (true, true) => shared.insert(term),
-            (true, false) => subjects_only.insert(term),
-            (false, true) => objects_only.insert(term),
-            // A term recorded with neither role cannot occur (every entry is set by a
-            // subject or object insert above); skip defensively.
-            (false, false) => false,
-        };
-    }
-    let predicates: BTreeSet<&str> = predicate_ids
-        .iter()
-        .map(|id| render_cache[id].as_str())
+    let mut encoded: Vec<[u32; 3]> = triples()
+        .map(|[s, p, o]| {
+            [
+                nodes[slots.of(s)],
+                predicate_ids[slots.of(p)],
+                nodes[slots.of(o)],
+            ]
+        })
         .collect();
-
+    encoded.sort_unstable();
+    encoded.dedup();
     let dict = FourSectDict {
-        shared: DictSectPFC::compress(&shared, BLOCK_SIZE),
-        subjects: DictSectPFC::compress(&subjects_only, BLOCK_SIZE),
-        predicates: DictSectPFC::compress(&predicates, BLOCK_SIZE),
-        objects: DictSectPFC::compress(&objects_only, BLOCK_SIZE),
+        shared,
+        subjects,
+        predicates,
+        objects,
     };
-
-    // Second pass: stream the triple ids. Each sparq id resolves to its HDT id via the
-    // cached render string + the freshly-built dictionary — the same `string_to_id`
-    // numbering `decode.rs::map_so` inverts on read. We feed `string_to_id` the cached
-    // `&str` (no clone); the result order does not affect output bytes (the ids are
-    // sorted + deduped before `from_triples`), so the scan order is fine.
-    let mut encoded: Vec<TripleId> = Vec::with_capacity(scan.rows.len());
-    for row in scan.rows.iter() {
-        let [s, p, o] = scan.to_spo(row);
-        let (sr, pr, or) = (&render_cache[&s], &render_cache[&p], &render_cache[&o]);
-        let sid = dict.string_to_id(sr, IdKind::Subject);
-        let pid = dict.string_to_id(pr, IdKind::Predicate);
-        let oid = dict.string_to_id(or, IdKind::Object);
-        let ids = [sid, pid, oid];
-        if ids.contains(&0) {
-            // Should be unreachable: every term was just compressed into the dict.
-            return Err(Error::Term(format!(
-                "term not found in freshly-built HDT dictionary ({sr}, {pr}, {or})",
-            )));
-        }
-        encoded.push(ids);
-    }
-
     Ok((dict, encoded))
 }
 
@@ -334,11 +320,108 @@ fn build_header(dict: &FourSectDict, num_triples: usize) -> Header {
     }
 }
 
+/// The bits of a bitmap section, the lowest bit of each word first.
+#[derive(Default)]
+struct Bits {
+    words: Vec<u64>,
+    len: usize,
+}
+
+impl Bits {
+    fn push(&mut self, bit: bool) {
+        if self.len.is_multiple_of(64) {
+            self.words.push(0);
+        }
+        if bit {
+            self.words[self.len / 64] |= 1 << (self.len % 64);
+        }
+        self.len += 1;
+    }
+
+    /// The section that `decode::read_bitmap_words` reads: type, length and data, with a
+    /// checksum after the length and one after the data.
+    fn write<W: Write>(&self, w: &mut W) -> std::io::Result<()> {
+        let mut head = vec![1u8];
+        head.extend(encode_vbyte(self.len));
+        head.push(crc::Crc::<u8>::new(&crc::CRC_8_SMBUS).checksum(&head));
+        w.write_all(&head)?;
+        let mut data: Vec<u8> = self
+            .words
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+        data.truncate(self.len.div_ceil(8));
+        w.write_all(&data)?;
+        let checksum = crc::Crc::<u32>::new(&crc::CRC_32_ISCSI).checksum(&data);
+        w.write_all(&checksum.to_le_bytes())
+    }
+}
+
+/// The triples as HDT stores them: for each subject its predicates, and for each of those
+/// pairs its objects. A set bit marks the last predicate of a subject and the last object of
+/// a pair.
+struct BitmapTriples {
+    last_predicate: Bits,
+    last_object: Bits,
+    predicates: Vec<u32>,
+    objects: Vec<u32>,
+}
+
+impl BitmapTriples {
+    /// `triples` are sorted, without duplicates, and use every subject from 1 on.
+    fn new(triples: &[[u32; 3]]) -> Self {
+        let mut section = Self {
+            last_predicate: Bits::default(),
+            last_object: Bits::default(),
+            predicates: Vec::new(),
+            objects: Vec::with_capacity(triples.len()),
+        };
+        for (i, &[s, p, o]) in triples.iter().enumerate() {
+            let before = i.checked_sub(1).map(|i| triples[i]);
+            if before.is_none_or(|[subject, predicate, _]| (subject, predicate) != (s, p)) {
+                section.predicates.push(p);
+                if let Some([subject, ..]) = before {
+                    section.last_predicate.push(subject != s);
+                    section.last_object.push(true);
+                }
+            } else {
+                section.last_object.push(false);
+            }
+            section.objects.push(o);
+        }
+        section.last_predicate.push(true);
+        section.last_object.push(true);
+        // The `hdt` crate fills up the last word here, and only here.
+        section.last_predicate.len = section.last_predicate.len.next_multiple_of(64);
+        section
+    }
+
+    fn write<W: Write>(&self, w: &mut W) -> Result<(), Error> {
+        // As `ControlInfo::write`, but with the properties always in the same order.
+        let mut info = b"$HDT".to_vec();
+        info.push(ControlType::Triples as u8);
+        info.extend(b"<http://purl.org/HDT/hdt#triplesBitmap>\0");
+        // Order 1 is SPO.
+        info.extend(format!("numTriples={};order=1;\0", self.objects.len()).bytes());
+        let checksum = crc::Crc::<u16>::new(&crc::CRC_16_ARC).checksum(&info);
+        info.extend(checksum.to_le_bytes());
+        w.write_all(&info)?;
+        self.last_predicate.write(w)?;
+        self.last_object.write(w)?;
+        for ids in [&self.predicates, &self.objects] {
+            Sequence::new_from_u32(ids)
+                .write(w)
+                .map_err(|e| Error::Io(std::io::Error::other(e)))?;
+        }
+        Ok(())
+    }
+}
+
 /// The sections of an HDT archive, ready to be written.
 pub(crate) struct Archive {
     header: Header,
     dict: FourSectDict,
-    triples: TriplesBitmap,
+    triples: BitmapTriples,
 }
 
 impl Archive {
@@ -350,34 +433,25 @@ impl Archive {
     ///
     /// Every term that HDT can't hold is refused here, before anything is written.
     pub(crate) fn encode(graph: &Graph) -> Result<Self, Error> {
-        let (dict, mut encoded) = build_dict_and_triples(graph)?;
-
-        // BitmapTriples requires SPO-sorted, deduped triple ids (the same shape
-        // `Hdt::read_nt` feeds `from_triples`): the id ordering is the section ordering,
-        // so sorting by id == sorting by (S,P,O) term order.
-        encoded.sort_unstable();
-        encoded.dedup();
-        let header = build_header(&dict, encoded.len());
+        let (dict, triples) = build_dict_and_triples(graph)?;
         Ok(Self {
-            header,
+            header: build_header(&dict, triples.len()),
             dict,
-            triples: TriplesBitmap::from_triples(&encoded),
+            triples: BitmapTriples::new(&triples),
         })
     }
 
-    /// Writes the archive to `w`, bare (uncompressed). Section order + byte layout match
-    /// [`hdt::Hdt::write`] exactly.
+    /// Writes the archive to `w`, bare (uncompressed), in the section order of
+    /// [`hdt::Hdt::write`].
     pub(crate) fn write<W: Write>(&self, w: &mut W) -> Result<(), Error> {
-        // Replay `Hdt::write`'s four steps with the public section writers (the `Hdt`
-        // struct's fields are private, so we cannot build one and call `Hdt::write`).
-        // Every section writer returns a module-local error that is a `#[from]` variant
-        // of `hdt::hdt::Error`, which `crate::Error` converts via its existing `From`.
+        // The errors of the upstream writers are `#[from]` variants of `hdt::hdt::Error`,
+        // which `crate::Error` converts.
         ControlInfo::global()
             .write(w)
             .map_err(hdt::hdt::Error::from)?;
         self.header.write(w).map_err(hdt::hdt::Error::from)?;
         self.dict.write(w).map_err(hdt::hdt::Error::from)?;
-        self.triples.write(w).map_err(hdt::hdt::Error::from)?;
+        self.triples.write(w)?;
         w.flush()?;
         Ok(())
     }

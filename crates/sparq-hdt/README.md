@@ -49,9 +49,10 @@ export direction over `save` (sq-8ju74).
   the `hdt` crate — `FourSectionDictionary` (PFC) + `BitmapTriples`, SPO order. Exotic
   layouts from the W3C member submission that no mainstream tool emits (triples lists,
   alternate dictionary implementations) are rejected with an error by the direct decoder.
-- **Dictionary translation**: each section decodes once into a partial dictionary.
-  The decoder merges these dictionaries and remaps the per-section id tables.
-  Subjects and objects use the same table for shared terms.
+- **Single-pass translation.** The decoder interns terms directly into one sparq dictionary,
+  processing shared terms, subjects, objects and predicates in that order. It decodes each
+  HDT dictionary entry once and records its sparq ID in a flat table for that section.
+  Subjects and objects reuse the same ID for a shared term.
 - HDT covers IRIs, blank nodes, plain and typed literals, and language-tagged literals (tags lowercased as in other loaders).
   Stores saved from HDT by earlier versions keep `rdf:langString` for literals with a base direction. Convert the HDT file again if it contains such literals.
 - **Compressed containers** (`.hdt.gz` / `.hdt.zst` / `.hdt.bz2`): detected by magic bytes

@@ -23,12 +23,10 @@ readme = "README.md"
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
-# sq-2te / sq-2l1: HDT WRITE support (`save`: sparq `Graph` ->
-# `.hdt`). Opt-in because the upstream crate gates `Hdt::read_nt` (N-Triples ->
-# FourSectDict PFC + BitmapTriples) behind its experimental `nt` feature. Reading
-# stays default and N-Triples-parser-free; only writers pay for it.
+# sq-2te: HDT WRITE support (`save`: sparq `Graph` -> `.hdt`), opt-in for code size: most
+# users only read. It needs no further dependency.
 [features]
-write = ["hdt/nt"]
+write = []
 # sq-lsp7k.24: opt-in triple-pattern filtering at the one-shot HDT
 # decode seam. `oxrdf` is already present through `sparq-core`; naming it as an
 # optional direct dependency exposes the RDF term types without changing the
@@ -60,9 +58,8 @@ zlib-ng = ["sparq-codec/zlib-ng"]
 # (required to publish — crates.io strips `path`).
 sparq-core = { path = "../sparq-core", version = "0.2.1" }
 oxrdf = { workspace = true, optional = true }
-# Read path uses NO features (id-level translation, no sophia adapter). The `write`
-# feature (above) turns on `hdt/nt` to reach `Hdt::read_nt`; `Hdt::write` is
-# available on the lean read path too.
+# Reading and writing use NO features (id-level translation, no sophia adapter, no
+# N-Triples parser).
 hdt = { version = "0.7", default-features = false }
 # Compressed containers (`.hdt.gz` / `.hdt.zst` / `.hdt.bz2`): streaming decode, detected by
 # magic bytes, and the matching writers for `save`.
@@ -71,13 +68,6 @@ sparq-codec = { path = "../sparq-codec", version = "0.2.1" }
 # crate (and the same CRC params) the wrapped `hdt` reader uses for the bitmap /
 # sequence sections, so the direct path validates byte-for-byte identically.
 crc = "3"
-# sq-s506 (lever H6): decode the four PFC dictionary sections
-# (shared / subjects / objects / predicates) concurrently on the rayon pool. Native
-# only — sparq-hdt is never in the sparq-wasm graph (`cargo tree -p sparq-wasm` shows
-# no sparq-hdt), so this can never reach the wasm bundle. Always-on (not feature
-# gated): the read path here already spawns threads in the wrapped reader and the use
-# case is bulk ingest, so unlike sparq-core there is no single-threaded build to keep.
-rayon = { workspace = true }
 
 [dev-dependencies]
 # The `nt` feature provides hdt's (experimental) N-Triples -> HDT writer
@@ -97,8 +87,9 @@ zstd.workspace = true
 # unique directory (auto-removed on drop), so no two tests can ever collide.
 tempfile = "3"
 # sq-agrtc: generate bounded, duplicate-heavy RDF fixtures that witness
-# HDT dictionary decode equivalence across explicit rayon thread counts.
+# HDT decode equivalence across explicit rayon thread counts.
 proptest = "1"
+rayon = { workspace = true }
 # (sq-cxji) Test-only: PARSE the `examples/bench_load.rs` `--json` emit back
 # to assert it is valid, well-shaped JSON. The emit itself stays serde-free (hand-built
 # `format!`, mirroring `mpc_net_bench::cell_json`); serde_json is a dev-dependency so it

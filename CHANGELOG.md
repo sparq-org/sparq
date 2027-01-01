@@ -28,6 +28,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **sparq-lws-crypt:** `StreamSealer` and `StreamOpener` seal and open bytes of any length in
   constant memory, for objects that are too large for one envelope (format `s1`).
 
+### Changed
+
+- **sparq-hdt:** loading an HDT file is faster, because each term goes into the graph's
+  dictionary once instead of twice. The ids stay the same. `StageTimings`, which only
+  benchmarks use, no longer has `dict_merge`. (#3517)
+
+- **sparq-hdt:** `save` (feature `write`) is many times faster. It no longer searches the
+  finished dictionary for every triple, nor builds an index that the file does not contain.
+  The same graph now always gives the same bytes; two properties used to change places at
+  random. The feature adds no dependency any more.
+
 ### Fixed
 
 - **sparq-server:** requests that the SPARQL Protocol and the Graph Store HTTP Protocol describe
