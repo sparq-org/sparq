@@ -940,15 +940,19 @@ mod tests {
                 refused_policy(&bad, &c, skeleton, "IRI");
             }
         }
-        for spelling in [
-            format!("0x{}", key.as_str().unwrap()),
-            key.as_str().unwrap().to_uppercase(),
-            format!("{}00", key.as_str().unwrap()),
+        let noncanonical = "noncanonical trust member key";
+        for (spelling, expected) in [
+            (format!("0x{}", key.as_str().unwrap()), noncanonical),
+            (key.as_str().unwrap().to_uppercase(), noncanonical),
+            (
+                format!("{}00", key.as_str().unwrap()),
+                "invalid trust member key",
+            ),
         ] {
             let mut bad = valid.clone();
             bad.as_object_mut().unwrap().remove("trustedIssuers");
             bad["trustMembers"][0]["publicKey"] = json!(spelling);
-            refused_policy(&bad, &c, skeleton, "noncanonical trust member key");
+            refused_policy(&bad, &c, skeleton, expected);
         }
         let mut bad = valid.clone();
         bad["trustMembers"][0]["publicKey"] = json!("invalid");
