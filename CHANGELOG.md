@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   query to the entity with that label. If no label matches, it takes the entity nearest to a
   vector that the client sends, from the store in `--terse-vectors` (#3231).
 
+- **sparq-cli:** `ask` (opt-in feature `ask`) answers a question in plain language over a data
+  file or an index directory. A model behind the endpoint in `SPARQ_NLQ_ENDPOINT_URL` writes
+  the SPARQL query, and the answer is printed with it (#2488).
+- **sparq-nlq:** `Nlq::translate` returns the checked query without running it. The error for
+  an endpoint whose reply is not JSON has the HTTP status.
+
 - **sparq-lws-crypt:** `StreamSealer` and `StreamOpener` seal and open bytes of any length in
   constant memory, for objects that are too large for one envelope (format `s1`).
 
@@ -540,6 +546,10 @@ Only container images were published. Use 0.2.1.
   no pairs says that the requester is in none. A node of class `odrl:Duty` linked as a rule is refused.
 
 - **sparq-engine:** `MIN` and `MAX` over very long values stop at the query's deadline.
+
+- **sparq-engine:** durations, `xsd:time` and the Gregorian datatypes such as `xsd:gYear` compare by value in filters, joins,
+  `ORDER BY`, `MIN` and `MAX`. They compared by their text, so `"PT60M"^^xsd:duration` was not equal to `"PT1H"^^xsd:duration`
+  and came after it. Two values without an order, such as `P1M` and `P30D`, are now an error in `<`.
 
 - **sparq-lws-core (`odrl-authz`):** an attached policy that prohibits reading a document also closes its old versions and its
   trashed copy.
