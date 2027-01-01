@@ -9,6 +9,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **sparq-fedclient:** `Federation::query` answers a whole SELECT, ASK or CONSTRUCT over
+  several sources as if their data were one graph: OPTIONAL, UNION, MINUS, EXISTS, VALUES,
+  BIND, subqueries, aggregates and property paths (feature `federate`). Joins on blank
+  nodes work, also where several sources have the pattern. A triple that several sources
+  have now counts once, also in `Select::stream` (#8075).
+  Join plans that cannot match blank nodes across answers now return `FedError::BlankNode`
+  instead of `FedError::Unsupported` (#7985).
+- **sparq-fedclient:** `Federation::query_partial` goes on without the sources that fail or
+  miss a deadline, and reports what came from each. It gives no answer where missing data
+  could make a solution wrong, such as a count. Pattern probes now run at the same time, so
+  `Fetcher` implementations must be `Sync` (#2948).
+- **sparq-fedclient:** queries over several sources read less data. Filters, limits, sort
+  orders and DISTINCT go to every source of a pattern and into the parts of the query,
+  and only variables that are needed are asked for. LIMIT now also goes to endpoints that
+  don't describe themselves. A join on known values asks all its sources at the same time,
+  as far as `StreamOptions::workers` allows (#8075).
+- **sparq-fedclient:** `Federation::query` also answers DESCRIBE, `GRAPH`, `FROM` and
+  `FROM NAMED` over several sources, and `SERVICE` for the members of the federation. Graphs
+  with the same name are merged (#8075).
+- **sparq-fedclient:** `Federation::query` answers patterns with triple terms. A source
+  whose service description names only versions of SPARQL without them isn't asked
+  (`Capability::triple_terms`, #8075).
+- **sparq-fedclient:** where `Federation::query` joins on blank nodes, such as the address of
+  a person, each source now joins its own part. Before, each source sent all matching triples
+  with blank nodes. Endpoints that evaluate no FILTER can take part in such joins (#8075).
+- **sparq-fedclient:** `Federation::explain` lists the steps and requests of a query without
+  asking a source. **Federated plan** in the workbench uses it, so it now plans every query
+  that `Federation::query` answers, not only one basic graph pattern (#8075).
+- **sparq-fedclient:** with `Federation::probing`, probes also find out which endpoints have
+  triples for a pattern in a GRAPH, or in a query with FROM. Before, each endpoint was asked
+  for all of them.
+- **sparq-fedclient:** if an endpoint returns only its first solutions and says so, as Virtuoso
+  does at 10,000, `Federation::query` and `Select::stream` ask for the others in smaller parts.
+  If that fails, and for answers cut off by a timeout, the result is an error. Before, the
+  missing solutions went unnoticed (#8321).
+- **sparq-cli:** `federate --source <url> --source <url> <sparql>` (feature `federate`, off by
+  default) answers a query over several SPARQL endpoints. `--explain` prints the requests, and
+  `--partial` goes on without the sources that fail.
+
 - **HTTP and HTTPS `LOAD`** in updates is available with the opt-in `load-http` feature of
   `sparq-engine` and `sparq-server`. The server (`--load-allow`) and Rust's strict policy
   (`LoadHttp::new(true, hosts)`) allow only listed hosts. In Rust, `LoadHttp::new(false, hosts)`
@@ -35,6 +74,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   frequent. The benchmark now compares it with the same counts in SPARQL (#2708).
 
 ### Fixed
+
+- **sparq-fedclient:** unsupported operators such as LATERAL now give the same error even
+  when a disjoint MINUS or an empty left side of OPTIONAL would skip them (#8075).
 
 - **sparq-server:** requests that the SPARQL Protocol and the Graph Store HTTP Protocol describe
   and the server got wrong. The W3C's protocol tests now run against it. (#2874)

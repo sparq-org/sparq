@@ -112,10 +112,7 @@ type Rows = Vec<Vec<String>>;
 /// The solutions with `_` for each blank node, or `None` if the query was refused.
 fn rows(answer: Result<Relation, InterpError>) -> Option<Rows> {
     let answer = match answer {
-        Err(InterpError::Source(FedError::Unsupported(why))) => {
-            assert!(why.contains("blank node"), "{why}");
-            return None;
-        }
+        Err(InterpError::Source(FedError::BlankNode)) => return None,
         other => other.unwrap(),
     };
     let mut columns: Vec<usize> = (0..answer.vars.len()).collect();
