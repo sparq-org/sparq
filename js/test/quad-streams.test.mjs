@@ -230,3 +230,56 @@ test('an error in the data stops a change, also when others read the stream', as
   assert.match(error.message, /cut off/);
   assert.equal(source.store.size, 0);
 });
+
+for (const method of ['import', 'remove', 'removeMatches', 'deleteGraph']) {
+  for (const error of [undefined, new Error('reader stopped')]) {
+    test(`${method} reports only its outcome after destroy(${error ? 'error' : ''})`, async () => {
+      const inserting = method === 'import';
+      const target = await SparqStore.fromQuads(inserting ? [] : [quads[0]]);
+      const source = target.asSource();
+      const input = new EventEmitter();
+      const change = method === 'deleteGraph' ? source.deleteGraph('')
+        : method === 'removeMatches' ? source.removeMatches() : source[method](input);
+      const events = [];
+      change.on('end', () => events.push(target.size)).on('error', error => events.push(error));
+      change.destroy(error);
+      input.emit('data', quads[0]);
+      input.emit('end');
+      await Promise.resolve();
+      change.destroy();
+      assert.deepEqual(events, [inserting ? 1 : 0]);
+      target.free();
+    });
+  }
+}
+
+test('the input cannot apply or report a second outcome after end', async () => {
+  const target = await SparqStore.empty();
+  const input = new EventEmitter();
+  const change = target.asSource().import(input, { chunkSize: 1 });
+  const events = [];
+  change.on('end', () => events.push('end')).on('error', error => events.push(error));
+  input.emit('end');
+  input.emit('data', quads[0]);
+  input.emit('end');
+  input.emit('error', new Error('late'));
+  assert.deepEqual(events, ['end']);
+  assert.equal(target.size, 0);
+  target.free();
+});
+
+test('destroying a pending notification cannot hide the input failure', async () => {
+  const target = await SparqStore.empty();
+  const input = new EventEmitter();
+  const change = target.asSource().import(input, { chunkSize: 0 });
+  const events = [];
+  change.on('end', () => events.push('end')).on('error', error => events.push(error));
+  input.emit('data', quads[0]);
+  change.destroy(new Error('reader stopped'));
+  const failure = new Error('input failed');
+  input.emit('error', failure);
+  input.emit('end');
+  assert.deepEqual(events, [failure]);
+  assert.equal(target.size, 0);
+  target.free();
+});

@@ -204,7 +204,9 @@ export class ResultStream<T> implements SparqResultStream<T> {
 
   /** Closes an abandoned cursor immediately, then emits `end` (or the supplied `error`). */
   destroy(error?: Error): this {
-    if (this.#terminal) return this;
+    // A mutation notification has no reader to close. Only the producer knows
+    // whether its pending writes succeed, even if a caller supplies an error.
+    if (!this.#source || this.#terminal) return this;
     try {
       this.#iterator?.return?.();
     } catch (closeError) {

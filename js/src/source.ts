@@ -236,18 +236,18 @@ export class SparqSource implements RDF.Store<RDF.Quad> {
     const out = QuadStream.pending();
     const chunkSize = normalizeChunkSize(options.chunkSize, this.#chunkSize);
     let buffered: RDF.Quad[] = [];
-    let failed = false;
+    let settled = false;
 
     /** Terminates the consume with `error`, once — no `end` follows, and no further applies. */
     const fail = (err: unknown): void => {
-      if (failed) return;
-      failed = true;
+      if (settled) return;
+      settled = true;
       buffered = [];
       out.emit('error', toError(err));
     };
 
     stream.on('data', (quad: RDF.Quad) => {
-      if (failed) return;
+      if (settled) return;
       buffered.push(quad);
       if (chunkSize === 0 || buffered.length < chunkSize) return;
       const chunk = buffered;
@@ -260,13 +260,16 @@ export class SparqSource implements RDF.Store<RDF.Quad> {
     });
     stream.on('error', (err: Error) => fail(err));
     stream.on('end', () => {
-      if (failed) return;
-      try {
-        if (buffered.length > 0) apply(buffered);
-      } catch (err) {
-        return fail(err);
-      }
+      if (settled) return;
+      settled = true;
+      const last = buffered;
       buffered = [];
+      try {
+        if (last.length > 0) apply(last);
+      } catch (err) {
+        out.emit('error', toError(err));
+        return;
+      }
       out.emit('end');
     });
     return out;
