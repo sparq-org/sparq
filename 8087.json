@@ -1,23 +1,14 @@
 {
  "pr": 8087,
- "sha": "4250290beba4099ea58b567732435d3d80d0cc08",
+ "sha": "737002fec13d54ed3f554a7966f53ace6110bb84",
  "title": "feat(cli): answer a question in plain language with ask",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGG78DbmPZBSmit8y7Npk7jP",
  "joined": "2026-12-30T23:11:17.559357+00:00",
- "hold_from": "2026-12-31T23:26:03.923745+00:00",
- "reruns": 1,
+ "hold_from": "2027-01-01T00:00:26.292151+00:00",
+ "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "head moved, get the new head reviewed and add it again",
- "side_check_ok": "",
- "requested": [
-  53051926384,
-  1
- ],
- "requested_docs": [
-  53051926447,
-  1
- ],
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
