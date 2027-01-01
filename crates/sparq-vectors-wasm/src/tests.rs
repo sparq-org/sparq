@@ -268,3 +268,43 @@ fn label_limit_counts_all_distinct_subjects_and_offers_alternatives() {
         assert!(error.contains(detail), "{error}");
     }
 }
+
+#[test]
+fn tiny_json_vectors_keep_their_nearest_match() {
+    let mut dataset = VectorDataset::load(DATA, "turtle").unwrap();
+    for seed in ["1e-45,2e-45", "1e-80,2e-80"] {
+        let input = format!(r#"{{"urn:x":[{seed}],"urn:a":[1,1],"urn:z":[1,2]}}"#);
+        dataset.replace(&input).unwrap();
+        let best = &dataset.neighbours("urn:x", 1.0).unwrap()[0];
+        assert_eq!(best.iri, "urn:z");
+        assert!((best.score - 1.0).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn blank_labels_alone_leave_an_empty_search() {
+    let mut data = VectorDataset::load(
+        r#"_:b <http://www.w3.org/2000/01/rdf-schema#label> "Alpha" ."#,
+        "turtle",
+    )
+    .unwrap();
+    assert_eq!(data.embed(2.0).unwrap(), 0);
+    assert_eq!(
+        data.run(r#"ASK { ?s <http://sparq.dev/vec#nearest> ("1,0" 1) }"#)
+            .unwrap(),
+        r#"{"head":{},"boolean":false}"#
+    );
+}
+
+#[test]
+fn vector_input_describes_the_expected_mapping() {
+    let mut data = VectorDataset::load(DATA, "turtle").unwrap();
+    let error = data.replace("[1,2]").unwrap_err();
+    assert!(error.contains("object mapping IRIs"), "{error}");
+}
+
+#[test]
+fn label_embeddings_can_fill_the_component_limit() {
+    let mut data = VectorDataset::load(DATA, "turtle").unwrap();
+    assert_eq!(data.embed(2_097_152.0).unwrap(), 2);
+}

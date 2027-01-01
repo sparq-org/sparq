@@ -194,10 +194,16 @@ fn real_invoke_then_audit_records_on_behalf_of_and_the_conferred_grant() {
         has(g, AI_AGENT, write(), Term::NamedNode(iri(DOCS))),
         "write grant rendered (the chain confers it here)"
     );
-    // the activity is associated with the AI agent and timestamped.
-    assert!(g
-        .iter()
-        .any(|t| t.predicate.as_str() == format!("{}atTime", PROV_NS)));
+    let time =
+        oxrdf::Literal::new_typed_literal("2023-11-14T22:13:20Z", oxrdf::vocab::xsd::DATE_TIME);
+    for property in ["startedAtTime", "endedAtTime"] {
+        assert!(g.contains(&Triple::new(
+            audit.activity().clone(),
+            prov(property),
+            time.clone()
+        )));
+    }
+    assert!(!g.iter().any(|t| t.predicate == prov("atTime")));
 }
 
 // --- the load-bearing safety invariant: audit never exceeds the gate --------
@@ -278,4 +284,75 @@ fn deterministic_node_iris_for_replayability() {
         a2.grant_entity(),
         "grant-entity IRI is deterministic"
     );
+}
+
+#[test]
+fn changing_the_grant_target_preserves_the_activity_but_changes_the_entity() {
+    let (chain, roots, ai) = human_to_ai_chain();
+    let grant = invoke(&chain, &roots, &invocation(&ai), &iri(DOC_X)).unwrap();
+    let scoped = effective_against_current(&grant, &cap(vec![read(), write()], DOC_X)).unwrap();
+    let config = AuditConfig::default();
+    let whole = audit_invocation(&chain, &grant, &config);
+    let single = audit_invocation(&chain, &scoped, &config);
+    assert_eq!(whole.activity(), single.activity());
+    assert_ne!(whole.grant_entity(), single.grant_entity());
+}
+
+#[cfg(feature = "status-list")]
+#[test]
+fn audit_activities_are_disjoint_from_entities_and_instantaneous_events() {
+    use sparq_trust::status_list::{
+        justify_status_decision, LiveStatus, StatusListEntry, StatusPurpose,
+    };
+    use std::collections::HashSet;
+
+    let (chain, roots, ai) = human_to_ai_chain();
+    let grant = invoke(&chain, &roots, &invocation(&ai), &iri(DOC_X)).unwrap();
+    let cfg = AuditConfig {
+        at_time_unix_secs: Some(NOW),
+        ..Default::default()
+    };
+    let invocation = audit_invocation(&chain, &grant, &cfg);
+    let entry = StatusListEntry {
+        status_list_credential: iri("urn:status"),
+        status_list_index: 7,
+        purpose: StatusPurpose::Revocation,
+    };
+    let read_grant = Triple::new(iri(AI_AGENT), read(), iri(DOCS));
+    let status = justify_status_decision(&read_grant, &entry, LiveStatus::Live, Some(NOW));
+
+    // Include the classes implied by the audit predicates.
+    let mut activities = HashSet::new();
+    let mut entities = HashSet::new();
+    let mut events = HashSet::new();
+    for t in invocation.graph().iter().chain(status.triples()) {
+        let subject = Term::from(t.subject.clone());
+        if t.predicate == oxrdf::vocab::rdf::TYPE {
+            if t.object == Term::NamedNode(prov("Activity")) {
+                activities.insert(subject);
+            } else if t.object == Term::NamedNode(prov("Entity")) {
+                entities.insert(subject);
+            } else if t.object == Term::NamedNode(prov("InstantaneousEvent")) {
+                events.insert(subject);
+            }
+        } else if t.predicate == prov("atTime") {
+            events.insert(subject);
+        } else if t.predicate == prov("used") || t.predicate == prov("generated") {
+            activities.insert(subject);
+            entities.insert(t.object.clone());
+        } else if t.predicate == prov("wasGeneratedBy") {
+            entities.insert(subject);
+            activities.insert(t.object.clone());
+        } else if t.predicate == prov("wasAttributedTo") {
+            entities.insert(subject);
+        } else if t.predicate == prov("startedAtTime")
+            || t.predicate == prov("endedAtTime")
+            || t.predicate == prov("wasAssociatedWith")
+        {
+            activities.insert(subject);
+        }
+    }
+    assert_eq!(activities.len(), 2);
+    assert!(activities.is_disjoint(&events));
+    assert!(activities.is_disjoint(&entities));
 }

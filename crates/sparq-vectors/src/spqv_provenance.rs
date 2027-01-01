@@ -1,8 +1,7 @@
 //! (sq-lhcot.1) **Embedding provenance** for the `.spqv` v3 store: the identity of the
 //! embedding pipeline a store was built with — model identifier, model/content version, similarity
-//! **metric**, vector **normalization**, **dimension**, and **verbalization regime** — plus a
-//! **mandatory compatibility check** so a query issued with an incompatible embedder is REJECTED
-//! rather than silently returning meaningless neighbours.
+//! **metric**, vector **normalization** and **verbalization regime**. Call
+//! [`crate::VectorStore::check_provenance`] explicitly before searching.
 //!
 //! # The foot-gun this closes (review gap 1; spec estate `sq-rvgr2.4`)
 //!
@@ -11,10 +10,8 @@
 //! different normalization, or a different verbalization of the entity text, lands in a DIFFERENT
 //! space — its cosine against the stored vectors is arithmetically well-defined but semantically
 //! meaningless, and the search returns plausible-looking but WRONG neighbours with no error. The v2
-//! `.spqv` container persisted only the dimension and a graph fingerprint (which catches a shifted
-//! dictionary, not a shifted embedding space). This module records the embedding provenance in the
-//! v3 header and makes an incompatible query a hard, descriptive error — the reproducibility
-//! obligation revision 2 of the vector spec normatively requires.
+//! `.spqv` container persisted only the dimension and a graph fingerprint. The v3
+//! header adds the provenance used by the compatibility check.
 //!
 //! # What is recorded (the compatibility axes)
 //!
@@ -24,9 +21,10 @@
 //! | [`model_version`](EmbeddingProvenance::model_version) | a model revision can shift the space |
 //! | [`content_version`](EmbeddingProvenance::content_version) | the graph→text revision (verbaliser template etc.) can change what was embedded |
 //! | [`metric`](Metric) | cosine vs dot vs L2 rank differently |
-//! | [`normalization`](Normalization) | an un-normalized query against L2-normalized stored vectors mis-ranks |
-//! | dimension | already in the header; a mismatch is a hard error |
+//! | [`normalization`](Normalization) | scaling can affect dot products and distances |
 //! | [`verbalization`](EmbeddingProvenance::verbalization) | the regime that turned an entity into text |
+//!
+//! Check the dimension separately against [`crate::VectorStore::dim`].
 //!
 //! Each string field is a caller-supplied opaque token — this crate does **not** define or
 //! privilege any encoder, model, or verbaliser; it records what the caller declares and rejects a
@@ -57,11 +55,8 @@
 
 use std::fmt;
 
-/// The similarity **metric** an embedding store's vectors are ranked under. A query vector produced
-/// for one metric mis-ranks against a store built for another (dot-product and cosine agree only on
-/// L2-normalized vectors; L2 distance ranks inversely). Recorded so an incompatible query is
-/// rejected. This crate does not *apply* the metric here — the searchers use cosine — the field
-/// records the embedding pipeline's intended metric for the compatibility check.
+/// The embedding pipeline's intended metric for the compatibility check.
+/// Search uses cosine regardless of this field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Metric {
     /// Cosine similarity.

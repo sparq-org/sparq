@@ -41,8 +41,7 @@ use spargebra::algebra::GraphPattern;
 #[cfg(feature = "experimental")]
 use spargebra::Query;
 
-/// The outcome of [`rewrite`]: either the rewritten UCQ query plus a [`RewriteReport`], or an
-/// honest reason the input was out of QL rewriting scope.
+/// A successful rewriting and its [`RewriteReport`].
 #[cfg(feature = "experimental")]
 #[derive(Clone, Debug)]
 pub struct Rewritten {
@@ -57,7 +56,8 @@ pub struct Rewritten {
 #[cfg(feature = "experimental")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RewriteReport {
-    /// Number of disjuncts emitted, possibly zero after data-aware pruning.
+    /// Number of emitted disjuncts. This can be zero after pruning or when every
+    /// branch would require a literal subject.
     pub disjuncts: usize,
     /// TBox axioms outside the rewriting fragment. See [`TBox::skipped`].
     pub skipped_axioms: usize,
@@ -77,6 +77,7 @@ pub struct RewriteReport {
 /// inconsistent graph entails every tuple.
 ///
 /// The [gate](as_ucq) rejects unsupported queries with [`CqError::OutOfScope`].
+/// Rewriting also rejects `rdf:type` patterns without a named class as object.
 /// All rewriting entry points return [`CqError::TooLarge`] if saturation would
 /// exceed [`MAX_REWRITING_CQS`] across the query, before minimisation or pruning.
 /// Each branch can have its own fully bound VALUES and stable FILTERs over projected

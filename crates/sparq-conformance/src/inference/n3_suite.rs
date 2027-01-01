@@ -98,6 +98,10 @@ pub fn run_suite_with_ids(n3_root: &Path) -> Result<Vec<(String, TestResult)>, S
             tests.display()
         ));
     }
+    // Match the absolute paths returned by manifest traversal.
+    let tests = tests
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", tests.display()))?;
     for (suite, manifest) in [
         ("n3/reasoner", "N3Tests/manifest-reasoner.ttl"),
         ("n3/parser", "N3Tests/manifest-parser.ttl"),
@@ -115,13 +119,29 @@ fn run_manifest(
     tests_root: &Path,
     out: &mut Vec<(String, TestResult)>,
 ) -> Result<(), String> {
-    let g = MiniGraph::load(path)?;
     let start = out.len();
+    let mut seen = out.iter().map(|(id, _)| id.clone()).collect();
+    for (_, g) in crate::manifest::documents(path)? {
+        run_document(&g, suite, tests_root, out, &mut seen)?;
+    }
+    if out.len() == start {
+        return Err("manifest has no active entries".into());
+    }
+    Ok(())
+}
+
+fn run_document(
+    g: &MiniGraph,
+    suite: &str,
+    tests_root: &Path,
+    out: &mut Vec<(String, TestResult)>,
+    seen: &mut std::collections::HashSet<String>,
+) -> Result<(), String> {
     // Preserve typed-test discovery alongside listed entries, so an incomplete
     // entries list cannot hide a declared test.
     let mut candidates = Vec::new();
     for m in g.subjects_with_type(&format!("{MF}Manifest")) {
-        if let Some(head) = g.object(&m, &format!("{MF}entries")) {
+        for head in g.objects(&m, &format!("{MF}entries")) {
             for entry in g.checked_list(head)? {
                 candidates.push(as_node(&entry).ok_or("manifest entry is not a resource")?);
             }
@@ -137,11 +157,7 @@ fn run_manifest(
             })
             .map(|t| t.subject.clone()),
     );
-    let mut seen = std::collections::HashSet::new();
     for node in candidates {
-        if !seen.insert(node.clone()) {
-            continue;
-        }
         let types = g.types_of(&node);
         let kind = types
             .iter()
@@ -179,6 +195,10 @@ fn run_manifest(
         if rejected {
             continue;
         }
+        let id = crate::rdf::published_iri(id.as_str(), tests_root, CANONICAL_BASE);
+        if !seen.insert(id.clone()) {
+            continue;
+        }
         let mut outcome = if let Some(action) = action {
             match kind {
                 "TestN3PositiveSyntax" => syntax_test(&action, tests_root, true, false),
@@ -190,7 +210,7 @@ fn run_manifest(
                 "TurtleNegativeEval" => {
                     eval_test_turtle(&action, result.as_deref(), tests_root, false)
                 }
-                "TestN3Reason" => reason_test(&g, &node, &action, result.as_deref(), tests_root),
+                "TestN3Reason" => reason_test(g, &node, &action, result.as_deref(), tests_root),
                 other => Outcome::Fail(format!("unhandled test type {other}")),
             }
         } else {
@@ -202,16 +222,13 @@ fn run_manifest(
             }
         }
         out.push((
-            crate::rdf::published_iri(id.as_str(), tests_root, CANONICAL_BASE),
+            id,
             TestResult {
                 suite: suite.to_string(),
                 name,
                 outcome,
             },
         ));
-    }
-    if out.len() == start {
-        return Err("manifest has no active entries".into());
     }
     Ok(())
 }
@@ -554,10 +571,7 @@ fn entry_id(node: &oxrdf::NamedOrBlankNode) -> String {
     }
 }
 
-/// The documented rationale for a FAIL, if the failure is a known, accepted
-/// divergence. A [`SCOPED_DIVERGENCES`] entry matches only its own manifest
-/// (suite label) and entry id, and only when the failure is the documented one;
-/// a [`DOCUMENTED_DIVERGENCES`] entry matches by name.
+/// Match the documented failure as well as the test identity.
 fn documented_divergence(
     suite: &str,
     entry_id: &str,
@@ -573,7 +587,18 @@ fn documented_divergence(
         .or_else(|| {
             DOCUMENTED_DIVERGENCES
                 .iter()
-                .find(|(n, _, _)| *n == name)
+                .find(|(n, _, _)| {
+                    *n == name
+                        && match *n {
+                            "bad_prefix2" => {
+                                failure == "negative syntax: parser accepted an invalid document"
+                            }
+                            "numbers.n3" => {
+                                failure == "parsed statements not isomorphic to the reference"
+                            }
+                            _ => failure.starts_with("output not isomorphic to the reference ("),
+                        }
+                })
                 .map(|(_, _, detail)| *detail)
         })
 }
@@ -904,18 +929,22 @@ fn term_iso(a: &NTerm, b: &NTerm, bij: &mut Bij, steps: &mut usize) -> bool {
         // and the engine may format the same number differently: 0.0e0 = 0e0,
         // 4.0 = 4.00).
         (NTerm::Lit(x, dtx, None), NTerm::Lit(y, dty, None)) if dtx == dty => {
-            x == y
-                || (is_numeric_dt(dtx) && num_lex(x).zip(num_lex(y)).is_some_and(|(a, b)| a == b))
+            x == y || numeric_equal(x, y, dtx)
         }
         _ => a == b,
     }
 }
 
-fn is_numeric_dt(dt: &str) -> bool {
-    matches!(
-        dt.strip_prefix("http://www.w3.org/2001/XMLSchema#"),
-        Some("integer" | "decimal" | "double" | "float")
-    )
+fn numeric_equal(x: &str, y: &str, dt: &str) -> bool {
+    use super::entail::canon_decimal;
+    match dt.strip_prefix("http://www.w3.org/2001/XMLSchema#") {
+        Some("integer") if x.contains('.') || y.contains('.') => false,
+        Some("decimal" | "integer") => canon_decimal(x)
+            .zip(canon_decimal(y))
+            .is_some_and(|(a, b)| a == b),
+        Some("double" | "float") => num_lex(x).zip(num_lex(y)).is_some_and(|(a, b)| a == b),
+        _ => false,
+    }
 }
 
 fn num_lex(s: &str) -> Option<f64> {
@@ -932,6 +961,36 @@ mod divergence_tests {
 
     const ID: &str = "cwm_syntax_too-nested.n3";
     const NAME: &str = "too-nested.n3";
+
+    #[test]
+    fn known_differences_do_not_excuse_unreadable_inputs() {
+        assert_eq!(
+            documented_divergence(
+                "n3/parser",
+                "bad_prefix2",
+                "bad_prefix2",
+                "read input: missing"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn distinct_large_integers_are_not_isomorphic() {
+        let lit = |s: &str| {
+            super::NTerm::Lit(
+                s.into(),
+                "http://www.w3.org/2001/XMLSchema#integer".into(),
+                None,
+            )
+        };
+        let triple = |s| [lit("1"), lit("2"), lit(s)];
+        assert!(!super::n3_iso(
+            &[triple("9007199254740992")],
+            &[triple("9007199254740993")]
+        ));
+        assert!(super::n3_iso(&[triple("01")], &[triple("1")]));
+    }
 
     #[test]
     fn too_nested_depth_refusal_is_the_documented_divergence() {

@@ -960,8 +960,7 @@ impl ParPhaseStats {
     /// Share of measured saturation time spent in the SEQUENTIAL apply phase, in `0.0..=1.0`.
     /// This is the decision metric: a fraction near 1 means parallelising compute alone is
     /// Amdahl-bound and an apply-phase refinement is worth its determinism risk; a small
-    /// fraction means it is not. Returns `0.0` when neither phase was measured (an empty
-    /// ontology derives nothing, so both timers stay at zero).
+    /// fraction means it is not. Returns `0.0` when both timers are zero.
     ///
     /// The fields are public, so both timers may hold `u64::MAX`; the denominator is summed
     /// in `u128` so the result stays in range instead of panicking (debug) or wrapping to a

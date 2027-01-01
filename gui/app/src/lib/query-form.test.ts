@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { classifyQuery, graphViewRefusal } from "./query-form.js";
+import { blankLiteralsCommentsAndIris, classifyQuery, graphOutcome, graphViewRefusal } from "./query-form.js";
 
 test("classifyQuery: forms, past PREFIX/BASE and comments", () => {
   assert.equal(classifyQuery("CONSTRUCT WHERE { ?s ?p ?o }"), "construct");
@@ -77,4 +77,34 @@ test("graphViewRefusal: an UPDATE is refused before it can run (#5783)", () => {
 test("graphViewRefusal: SELECT and ASK are refused as non-graph forms", () => {
   assert.match(graphViewRefusal("SELECT * WHERE { ?s ?p ?o }") ?? "", /SELECT query/);
   assert.match(graphViewRefusal("ASK { ?s ?p ?o }") ?? "", /ASK query/);
+});
+
+test("WITH starts an update even when the graph name contains a query keyword", () => {
+  const query = "PREFIX g: <urn:graph:> WITH g:select DELETE { ?s ?p ?o } WHERE { ?s ?p ?o }";
+  assert.equal(classifyQuery(query), "update");
+  assert.match(graphViewRefusal(query) ?? "", /UPDATE/);
+});
+
+test("blanking preserves offsets and hides words in IRIs with nonbreaking spaces", () => {
+  const query = 'SELECT * { ?s <urn:a\u00a0/SERVICE> "😀" . FILTER(?x < 5) }';
+  const blank = blankLiteralsCommentsAndIris(query);
+  assert.equal(blank.includes("SERVICE"), false);
+  assert.equal(blank.indexOf("FILTER"), query.indexOf("FILTER"));
+  assert.ok(blank.includes("?x < 5"));
+});
+
+test("graph results count triples across line endings and ignore comment lines", () => {
+  const text = ' # heading\r<urn:s> <urn:p> "#a" .\r<urn:s> <urn:p> "b" . # end\r\n\n';
+  assert.deepEqual(graphOutcome(text), { kind: "graph", ntriples: text, tripleCount: 2 });
+  assert.equal(graphOutcome("# empty\n").tripleCount, 0);
+});
+
+test("version declarations, comments and an escaped quote preserve the body offsets", () => {
+  const text = String.raw`VERSION "1.2" PREFIX : <urn:select:> # ASK
+CONSTRUCT WHERE { ?s :it\'s ?o } LIMIT 1`;
+  assert.equal(classifyQuery(text), "construct");
+  const blank = blankLiteralsCommentsAndIris(text);
+  assert.equal(blank.length, text.length);
+  assert.equal(blank.indexOf("LIMIT"), text.indexOf("LIMIT"));
+  assert.doesNotMatch(blank, /ASK|select/);
 });

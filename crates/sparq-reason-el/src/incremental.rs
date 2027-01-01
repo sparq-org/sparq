@@ -41,8 +41,7 @@ use sparq_core::dict::{Dict, Id};
 /// whether the edit was actually handled incrementally.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditDisposition {
-    /// The edit changed nothing: every added triple was already present and every removed one
-    /// absent. No re-classification of any kind ran.
+    /// The net change was empty. No reclassification ran.
     NoOp,
     /// The live saturation was repaired: extended with the axioms the edit added, and recomputed
     /// where an axiom it dropped may have contributed.
@@ -70,8 +69,8 @@ pub enum FullReason {
     /// concepts are minted by a whole-graph pre-pass whose node-to-concept map the delta path
     /// cannot reconstruct, so every edit on such a graph takes the full path.
     ConcreteDomain,
-    /// Earlier edits left so many concepts behind that the concept index has more than doubled
-    /// since it was last built, so it was rebuilt without them.
+    /// During repair the concept count exceeded twice its size at the last full build
+    /// plus 1024, so the classifier rebuilt the index.
     Compaction,
 }
 
@@ -82,7 +81,7 @@ pub struct IncrementalReport {
     pub disposition: EditDisposition,
     /// Triples in `added` that were genuinely new (already-present ones are ignored).
     pub added_triples: usize,
-    /// Triples in `removed` that were genuinely present (absent ones are ignored).
+    /// Distinct present triples removed, excluding any also in `added`.
     pub removed_triples: usize,
     /// Normal-form axioms the edit contributed. `0` on a full re-classification (which re-derives
     /// the whole axiom set rather than a delta) and on a no-op.
@@ -225,8 +224,8 @@ impl IncrementalClassifier {
     /// yields the post-edit lattice, which equals a full re-classification of the edited graph on
     /// either path.
     ///
-    /// Already-present additions and absent removals are ignored (they change nothing), so a
-    /// re-applied edit is a [`EditDisposition::NoOp`] rather than a duplicated axiom.
+    /// Removals precede additions, so a triple in both lists stays present. Repeated
+    /// entries count once. Reapplying the edit yields [`EditDisposition::NoOp`].
     pub fn apply_edits(
         &mut self,
         dict: &Dict,

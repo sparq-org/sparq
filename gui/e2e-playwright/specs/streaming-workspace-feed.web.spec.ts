@@ -116,7 +116,7 @@ test.describe("streaming-tool workspace feed", () => {
     // Exact aggregate (xsd:decimal → "20.0"): proves the value came from the live engine fed
     // by workspace updates, not a stub. The reading @2 (50) is in the OPEN [2,4) window and
     // must NOT contaminate the closed one.
-    await expect(windowItem.locator("td")).toHaveText(/^20(\.0)?$/);
+    await expect(windowItem.locator("td")).toHaveText(/^"20(\.0)?"\^\^/);
     await expect(page.locator("[data-rsp-feed-status]")).toContainText("4 triples streamed");
   });
 
@@ -163,7 +163,7 @@ test.describe("streaming-tool workspace feed", () => {
     await chip.getByRole("button", { name: /^Open the Streaming tool, stream:/ }).click();
     await expect(page.locator("[data-rsp-config-sparql]")).toHaveValue(/COUNT/);
     await expect(page.locator("[data-rsp-window-item]")).toHaveCount(1);
-    await expect(page.locator("[data-rsp-window-item] td")).toHaveText("2");
+    await expect(page.locator("[data-rsp-window-item] td")).toHaveText('"2"^^xsd:integer');
 
     await closeStreamingTab(page);
     await chip.getByRole("button", { name: "Stop the workspace stream" }).click();
@@ -198,7 +198,7 @@ test.describe("streaming-tool workspace feed", () => {
     await page.locator('[data-tool="streaming"]').click();
     await expect(page.locator("[data-rsp-feed-status]")).toHaveText("tick 2 · 12,001 triples streamed");
     // The window holds the whole import and nothing of the update that followed it.
-    await expect(page.locator("[data-rsp-window-item] td")).toHaveText(String(readings));
+    await expect(page.locator("[data-rsp-window-item] td")).toHaveText(`"${readings}"^^xsd:integer`);
   });
 
   test("the status bar keeps its figures in view next to a stream and an import", async ({

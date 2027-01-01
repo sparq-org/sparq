@@ -802,6 +802,7 @@ fn envelope_key(key: &str) -> bool {
         .starts_with("e1-")
 }
 
+#[deny(clippy::missing_trait_methods)]
 #[async_trait]
 impl<B: BlobStore, K: KeyProvider> BlobStore for EncryptingBlobStore<B, K> {
     fn key_admin(&self) -> Option<&dyn KeyAdmin> {

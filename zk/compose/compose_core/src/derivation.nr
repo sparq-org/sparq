@@ -69,11 +69,17 @@
 //! equality SEMANTICS come only from `sameas.nr`'s canonicalisation.
 //!
 //! # HONEST STATUS (sq-qhy4)
-//! Research-grade, NOT externally audited. This is the in-circuit RELATION; the
-//! off-circuit witness generator (the `sparq-reason explain` ProofTree -> slot
-//! mapper) and the compiled bin-package monomorphisation + `bb gates` cost
-//! measurement are follow-ups. NO cost claim is made here (repo policy forbids
-//! unmeasured numbers; `bb gates` MUST confirm the per-node figure first).
+//! Research-grade, NOT externally audited. This is the in-circuit RELATION,
+//! with compiled `derivation_k{K}_n{N}_m{M}` members (gate counts:
+//! `bench/zk-compose/CONSTRAINT_COUNTS.md`; real proofs:
+//! `crates/sparq-zk-compose/tests/inference_circuits.rs`). Making the inputs
+//! from a ProofTree of `sparq-reason explain` is the work of a host crate, and
+//! the `verify_manifest` dispatch is a follow-up.
+//!
+//! One rule application is the case M=3: two leaves and one firing. A separate
+//! circuit for it (`entail.nr`, two rules, with the rule and the source graphs
+//! public) was removed in favour of this one.
+//!
 //! This relation states SOUNDNESS of derivation ("every disclosed derived row IS
 //! entailed"). COMPLETENESS under entailment ("no entailed answer is MISSING") is
 //! the OTHER, DISTINCT obligation (`sq-rsd3v.7`, design sec 3.7) and is explicitly
@@ -108,7 +114,7 @@ global SCHEMA_RANGE: u32 = 4; // rdfs:range
 
 /// Term-encoding-triple equality (a term-encoding equality IS a term equality
 /// over the salt-independent encoding, so this is a sound triple equality).
-fn triple_eq(a: [Field; 3], b: [Field; 3]) -> bool {
+pub(crate) fn triple_eq(a: [Field; 3], b: [Field; 3]) -> bool {
     (a[0] == b[0]) & (a[1] == b[1]) & (a[2] == b[2])
 }
 
@@ -116,7 +122,7 @@ fn triple_eq(a: [Field; 3], b: [Field; 3]) -> bool {
 /// `scan.nr` / `join.nr` present-in-graph discipline (whole graph in-circuit;
 /// membership is equality against witnessed slots, no Merkle machinery). This
 /// is the leaf-anchoring primitive of design sec 3.3 step 3.
-fn row_present_in<let N: u32>(enc: [[Field; 3]; N], count: u32, row: [Field; 3]) -> bool {
+pub(crate) fn row_present_in<let N: u32>(enc: [[Field; 3]; N], count: u32, row: [Field; 3]) -> bool {
     let mut present = false;
     for i in 0..N {
         let slot_active = i < count;
@@ -131,7 +137,7 @@ fn row_present_in<let N: u32>(enc: [[Field; 3]; N], count: u32, row: [Field; 3])
 /// EXACTLY (single source of truth for the shapes). Exactly one tag-branch can
 /// match (the tags are distinct), so the OR selects that rule's check; an
 /// unknown tag matches none and yields `false` (fail-closed).
-fn rule_shape_ok(
+pub(crate) fn rule_shape_ok(
     tag: u32,
     prem0: [Field; 3],
     prem1: [Field; 3],
@@ -197,8 +203,8 @@ fn rule_shape_ok(
         | ((tag == RULE_RDFS11) & s11)
 }
 
-/// The generic RDFS derivation relation; a `derivation_k{K}_n{N}_m{M}` bin
-/// package would be one monomorphisation (K graphs, N slots/graph, M DAG
+/// The generic RDFS derivation relation; each `derivation_k{K}_n{N}_m{M}` bin
+/// package is one monomorphisation (K graphs, N slots/graph, M DAG
 /// nodes). See module docs for the full statement and public/private split.
 ///
 /// `commitments` (PUBLIC) MUST byte-equal the scan sub-proofs' `commitments[g]`
@@ -267,8 +273,8 @@ pub fn derivation_check<let K: u32, let N: u32, let M: u32>(
         for k in 0..2 {
             let mut chained = false;
             for j in 0..M {
-                let earlier = (j < i) & (j < node_count);
-                chained |= earlier & triple_eq(prem[i][k], concl[j]);
+                // An active node only has active nodes before it.
+                chained |= (j < i) & triple_eq(prem[i][k], concl[j]);
             }
             assert(
                 !active | is_leaf | chained,

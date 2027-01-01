@@ -339,6 +339,108 @@ mod tests {
         assert_eq!(format(UNIX_EPOCH - Duration::from_secs(1)), None);
     }
 
+    /// Every day of 800 years, counted from the lengths of the months alone, so the two
+    /// conversions are not only each other's inverse.
+    #[test]
+    fn the_calendar_agrees_with_counting_the_days() {
+        let first = days_from_civil(-400, 1, 1);
+        // Two whole cycles of 400 years before the year 400, which is 573,461 days before 1970.
+        assert_eq!(first, -719_528 - 146_097);
+        let (mut year, mut month, mut day) = (-400, 1, 1);
+        for days in first..first + 2 * 146_097 {
+            assert_eq!(days_from_civil(year, month, day), days);
+            assert_eq!(civil_from_days(days), (year, month, day));
+            day += 1;
+            if day > days_in_month(year, month) {
+                (month, day) = (month + 1, 1);
+            }
+            if month > 12 {
+                (year, month) = (year + 1, 1);
+            }
+        }
+        assert_eq!((year, month, day), (400, 1, 1));
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(days_in_month(2026, 13), 0);
+    }
+
+    #[test]
+    fn every_day_and_month_name_is_read_in_all_three_forms() {
+        let now = at(1_800_000_000);
+        const LONG: [&str; 7] = [
+            "Thursday",
+            "Friday",
+            "Saturday",
+            "Sunday",
+            "Monday",
+            "Tuesday",
+            "Wednesday",
+        ];
+        // Each month of 2025 and each day of a week in it.
+        for days in (20_089..20_089 + 365).step_by(4) {
+            let secs = days * 86_400 + 45_296;
+            let imf = format(at(secs)).unwrap();
+            let long = LONG[(days % 7) as usize];
+            let (day, month, year, time) = (&imf[5..7], &imf[8..11], &imf[12..16], &imf[17..25]);
+            assert_eq!(time, "12:34:56");
+            let rfc850 = format!("{long}, {day}-{month}-{} {time} GMT", &year[2..]);
+            let asctime = format!("{} {month} {day} {time} {year}", &long[..3]);
+            for v in [&imf, &rfc850, &asctime] {
+                assert_eq!(parse(v, now), Some(secs as i64), "{v}");
+            }
+        }
+    }
+
+    /// Each fixed character of each form at its place, and a digit at every place that has one.
+    #[test]
+    fn a_wrong_character_anywhere_is_refused() {
+        let now = at(1_800_000_000);
+        for v in [
+            "Sun, 06 Nov 1994 08:49:37 GMT",
+            "Sunday, 06-Nov-94 08:49:37 GMT",
+            "Sun Nov  6 08:49:37 1994",
+            "Sun Nov 13 08:49:37 1994",
+        ] {
+            assert!(parse(v, now).is_some(), "{v}");
+            for at in 0..v.len() {
+                // A colon follows the last digit, and a slash comes before the first one.
+                for wrong in ["/", ":", "x"].into_iter().filter(|w| *w != &v[at..=at]) {
+                    let bad = format!("{}{wrong}{}", &v[..at], &v[at + 1..]);
+                    assert_eq!(parse(&bad, now), None, "{bad}");
+                }
+            }
+            for bad in [format!("{v}x"), v[..v.len() - 1].to_owned()] {
+                assert_eq!(parse(&bad, now), None, "{bad}");
+            }
+        }
+        // Spaces around the value don't count.
+        assert_eq!(
+            parse(" Sun, 06 Nov 1994 08:49:37 GMT ", now),
+            Some(784_111_777)
+        );
+    }
+
+    #[test]
+    fn a_time_past_the_end_of_its_field_is_refused() {
+        let now = at(1_800_000_000);
+        for (v, read) in [
+            ("Sun, 06 Nov 1994 23:59:59 GMT", true),
+            ("Sun, 06 Nov 1994 24:00:00 GMT", false),
+            ("Sun, 06 Nov 1994 08:60:00 GMT", false),
+            ("Sun, 06 Nov 1994 08:49:60 GMT", false),
+            ("Sun, 06 Nov 1994 23:49:60 GMT", false),
+            ("Sun, 06 Nov 1994 08:59:60 GMT", false),
+            ("Mon, 01 Jan 1900 00:00:00 GMT", true),
+            ("Sun, 31 Dec 1899 00:00:00 GMT", false),
+            ("Wed, 00 Nov 1994 08:49:37 GMT", false),
+            ("Mon, 31 Oct 1994 08:49:37 GMT", true),
+            ("Tue, 29 Feb 2000 00:00:00 GMT", true),
+            ("Mon, 29 Feb 2100 00:00:00 GMT", false),
+            ("Thu, 29 Feb 2024 00:00:00 GMT", true),
+        ] {
+            assert_eq!(parse(v, now).is_some(), read, "{v}");
+        }
+    }
+
     #[test]
     fn only_a_single_field_line_is_a_date() {
         let mut headers = HeaderMap::new();
@@ -416,6 +518,12 @@ mod tests {
         assert_eq!(
             date("Thursday, 14-Oct-76 10:00:01 GMT"),
             parse_imf_fixdate("Thu, 14 Oct 1976 10:00:01 GMT")
+        );
+        // Fifty years after 29 February 2024 is the last day of February 2074.
+        let leap_day = at(1_709_164_800);
+        assert_eq!(
+            parse("Thursday, 28-Feb-74 12:00:00 GMT", leap_day),
+            parse_imf_fixdate("Thu, 28 Feb 1974 12:00:00 GMT")
         );
     }
 

@@ -5,9 +5,8 @@
  * A forward-only cursor over the N-Triples lines of a CONSTRUCT/DESCRIBE result graph
  * (see [`Store::query_quads_chunks`]): each [`next`](Self::next) yields the next batch of
  * up to `batch_size` triples as an N-Triples fragment (which is also valid Turtle —
- * N-Triples ⊂ Turtle). Concatenating every batch reproduces [`Store::query_quads`]'s full
- * document. The graph is materialised once inside wasm, but each batch string is built on
- * demand and not retained, so the JS-side copy is bounded to one batch at a time.
+ * N-Triples ⊂ Turtle). The cursor holds all serialised batches in wasm up front
+ * and transfers one to JS per call. An empty graph yields no batches.
  */
 export class QuadChunks {
     private constructor();
@@ -21,7 +20,7 @@ export class QuadChunks {
 
 /**
  * The ordered chunk sequence of one query result (see [`Store::query_chunks`]):
- * concatenating every chunk yields exactly [`Store::query`]'s JSON string. Chunks
+ * concatenating the chunks gives one JSON document in [`Store::query`]'s format. Chunks
  * split only at solution-row boundaries (~64 KiB flushes), so a consumer can parse
  * rows incrementally without ever holding the whole result as one JS string.
  */
@@ -36,13 +35,13 @@ export class QueryChunks {
 }
 
 /**
- * A forward-only **cursor over a SELECT result's solution rows** (see
+ * A forward-only cursor over SELECT or ASK solution rows (see
  * [`Store::query_cursor`]): each [`next`](Self::next) yields the next *batch* of up to
  * `batch_size` solutions as a **self-contained** SPARQL 1.1 JSON document — vars in
  * `head`, just that batch's rows in `results.bindings` — so the consumer can `JSON.parse`
  * each batch on its own and process (then drop) it before pulling the next. Unlike
- * [`QueryChunks`], whose chunks are arbitrary byte-cuts of one big JSON string that must
- * be re-joined before parsing, every cursor batch is independently valid. The result is
+ * [`QueryChunks`], which splits a single JSON document at row boundaries,
+ * every cursor batch is independently valid. The result is
  * materialised once inside wasm (the engine has no lazy solution iterator at this layer),
  * but each batch's JSON string is built lazily on demand and never retained, so the heavy
  * JS-side string copy is bounded to one batch at a time — never the whole result at once.
@@ -73,26 +72,25 @@ export class SolutionCursor {
 }
 
 /**
- * An immutable, dictionary-encoded RDF store queryable with SPARQL.
+ * A mutable, dictionary-encoded RDF store queryable with SPARQL.
  */
 export class Store {
     free(): void;
     [Symbol.dispose](): void;
     /**
-     * Incremental quad-level delta, mirroring `Graph::apply_delta`: parses
+     * Applies a quad-level delta with `Graph::apply_delta_nquads`. Parses
      * `inserts` and `deletes` as N-Quads (N-Triples for default-graph data) and
      * applies them as ONE batch — deletes first, then inserts, routed per graph
-     * (named graphs auto-created on first insert) — through the delta overlay:
-     * O(batch), no rebuild. Blank nodes denote concrete nodes BY LABEL, so bnode
-     * triples CAN be retracted (impossible via SPARQL `DELETE DATA`).
+     * (named graphs auto-created on first insert). Duplicate inserts and deletes of
+     * absent triples have no effect. Blank nodes denote concrete nodes by label, so
+     * triples with blank nodes can be retracted (unlike SPARQL `DELETE DATA`).
      */
     applyDelta(inserts: string, deletes: string): void;
     /**
      * Answers an **ASK** query as a plain `boolean`, evaluated through the engine's
-     * NATIVE ask path ([`sparq_engine::ask`]): the pattern is evaluated under an
-     * implicit `LIMIT 1`, so the scan/join **early-exits at the first solution** and
-     * nothing is materialised — no SELECT result is built, no SPARQL-JSON string is
-     * serialised, and no boolean is parsed back out on the JS side. This is the
+     * native ask path ([`sparq_engine::ask`]). The engine can answer from an index
+     * count or evaluate with `LIMIT 1`. Intermediate results may still be materialised.
+     * No JSON string crosses the boundary. This is the
      * right entry point for an existence check on a memory-constrained device: prefer
      * it over routing an ASK through [`query`](Self::query) (which would build and
      * serialise the boolean results document) or, worse, rewriting it to a counted
@@ -101,21 +99,17 @@ export class Store {
      */
     ask(sparql: string): boolean;
     /**
-     * Like [`ask`](Self::ask) but under a cooperative working-set budget: any
-     * intermediate or final materialised result exceeding `maxRows` rows aborts the
-     * query with a `"query budget exceeded (max-rows)"` error rather than running to
-     * completion. Use it to bound the worst-case memory an adversarial / accidentally
-     * huge ASK pattern can take in the browser tab. The early-exit still applies, so a
-     * pattern that finds a solution quickly never approaches the cap. (The engine's
-     * other budget dimension, a wall-clock deadline, is native-only — `std::time::Instant`
-     * is unusable on `wasm32` — so only the portable row cap is exposed here.)
+     * Like [`ask`](Self::ask) with a cooperative row limit. A checked result over
+     * `maxRows` raises `"query budget exceeded (max-rows)"`. The limit counts rows,
+     * not bytes. An index count can answer ASK without materialising any rows, even
+     * with `maxRows` set to zero.
      */
     askWithMaxRows(sparql: string, max_rows: number): boolean;
     /**
      * Rebuilds the store in place without the space that deleted triples still take.
      *
-     * `updateInPlace` and `applyDelta` mask deleted triples and never remove a term, so a
-     * store under steady writes grows until it is rebuilt. `compact()` merges the pending
+     * `updateInPlace` and `applyDelta` can leave unused terms and masked base
+     * triples in the store. `compact()` merges the pending
      * changes into fresh indexes and drops every term that no triple uses, in the default
      * graph and in each named graph. Queries keep their solutions, blank node labels
      * included, though rows without an `ORDER BY` may come in another order. A store
@@ -123,7 +117,7 @@ export class Store {
      * left as it is.
      *
      * **WebAssembly memory never shrinks.** The freed space goes back to this module's
-     * allocator, so later writes reuse it and `heapBytes()` falls, but the tab keeps the
+     * allocator, so later writes can reuse it and `heapBytes()` may fall, but the tab keeps the
      * pages it has already grown to. To return those, drop the whole wasm instance.
      *
      * The rebuild is O(store) and holds the old and new forms of one graph at a time, so
@@ -131,10 +125,8 @@ export class Store {
      */
     compact(): void;
     /**
-     * Counts the solutions of a SELECT query *without* materialising them — for a
-     * single-pattern scan or a two-pattern join the count is read straight from
-     * the index (no result rows built). Ideal for "how many?" UI queries on a
-     * memory-constrained device.
+     * Counts SELECT solution rows or returns 1 for true and 0 for false on ASK.
+     * The engine uses index counts when possible and otherwise may materialise rows.
      */
     count(sparql: string): number;
     /**
@@ -144,9 +136,9 @@ export class Store {
      * `data` / `shapes` are RDF documents in `format` (the syntaxes
      * [`Store::load`] accepts; named graphs are preserved dataset-style).
      * `focus` is an absolute IRI or a `_:`-prefixed blank-node label.
-     * `options_json` is the snake_case `{"mode": "edit"|"view", "shape"?: …}`
-     * object. Stateless one-shot: the receiver's
-     * stored triples are not consulted.
+     * `options_json` accepts `mode` (`"edit"` by default or `"view"`), `shape` and
+     * `blank_nodes` (`"renamed"` by default or `"source"`). Setting `validate` to
+     * `true` throws. The receiver's stored triples are not consulted.
      *
      * Returns the derived `FormDescription` as its serde JSON string, verbatim
      * (`JSON.parse` it on the JS side; the frontend must not reconstruct keys,
@@ -188,7 +180,9 @@ export class Store {
      * STRUCTURED `EXPLAIN ANALYZE` — executes the query (SELECT / ASK only) and
      * returns the typed plan tree as camelCase JSON with each operator's `actual`
      * output rows, wall `nanos` (0 on `wasm32` — no monotonic clock), and `qError`
-     * (= max(est/actual, actual/est)) filled in.
+     * (the larger of estimate/actual and actual/estimate). `qError` is `null` for
+     * missing or zero counts and for joins marked as stopped at a cap. An empty
+     * execution trace raises an error.
      *
      * A CONSTRUCT / DESCRIBE / UPDATE query is rejected with a clear error — use
      * [`explainPlanJson`](Self::explain_plan_json) for the graph-valued forms.
@@ -205,7 +199,8 @@ export class Store {
      */
     explainPlanJson(sparql: string): string;
     /**
-     * A rough estimate of the store's in-memory footprint, in bytes.
+     * Estimated bytes for the default graph and the named graph index. Excludes the
+     * individual named graphs' stores.
      */
     heapBytes(): number;
     /**
@@ -224,15 +219,13 @@ export class Store {
      * Pass the `Uint8Array` you already hold — e.g. `new Uint8Array(await
      * response.arrayBuffer())` or `new Uint8Array(await file.arrayBuffer())`. The bytes
      * are copied ONCE into wasm linear memory (no intermediate UTF-16 JS string), then
-     * validated as UTF-8 and parsed through the exact same path as [`load`](Self::load),
-     * so the resulting store is identical to `Store.load(new TextDecoder().decode(bytes),
-     * format)`. `format` is the same set [`load`](Self::load) accepts (`"turtle"` |
+     * validated as UTF-8 and parsed through the same path as [`load`](Self::load).
+     * `format` is the same set [`load`](Self::load) accepts (`"turtle"` |
      * `"ntriples"` | `"nquads"` | `"trig"` | `"jsonld"` with the opt-in `jsonld` feature).
      * Named graphs are folded into the default graph (as [`load`](Self::load)).
      *
-     * Invalid UTF-8 is rejected **fail-closed** with a `JsError` (a `try { … } catch` on
-     * the JS side), the same error surface as a malformed document to [`load`](Self::load)
-     * — never a panic, abort, or lossy decode.
+     * Invalid UTF-8 throws a `JsError` in wasm without replacing malformed bytes.
+     * On native targets, constructing that error can panic.
      */
     static loadBytes(data: Uint8Array, format: string): Store;
     /**
@@ -242,9 +235,8 @@ export class Store {
      *
      * Identical semantics to [`loadWithBase`](Self::load_with_base) (a document-level
      * `@base` still overrides the supplied `base`; the line-based formats
-     * `"ntriples"` / `"nquads"` allow only absolute IRIs so `base` has no effect on them;
-     * an invalid `base` is rejected with a `JsError`), only reading bytes instead of a JS
-     * string. Invalid UTF-8 is rejected fail-closed exactly as in
+     * `"ntriples"` / `"nquads"` ignore `base`, while formats that use it reject an
+     * invalid IRI with a `JsError`). Invalid UTF-8 is rejected exactly as in
      * [`loadBytes`](Self::load_bytes).
      */
     static loadBytesWithBase(data: Uint8Array, format: string, base: string): Store;
@@ -264,8 +256,8 @@ export class Store {
      * `FROM` / `FROM NAMED` dataset clauses, and SPARQL Updates with `GRAPH`
      * blocks (including `CLEAR GRAPH` / `DROP GRAPH`) all see the dataset.
      * Formats without named graphs ("turtle" / "ntriples") load as [`load`](Self::load).
-     * [`size`](Self::size) / [`heapBytes`](Self::heap_bytes) report the DEFAULT
-     * graph only (count the dataset with `GRAPH ?g` queries).
+     * [`size`](Self::size) counts only default graph triples. Use `GRAPH ?g` to query
+     * named graphs separately.
      */
     static loadDataset(text: string, format: string): Store;
     /**
@@ -294,9 +286,9 @@ export class Store {
      * carry is an `Err` (`JsError`) naming that URL — the module has no network, so it
      * cannot and does not go and get it. The supplied map is the whole allowlist.
      * Consequently this method never performs I/O; it is the *parse* half of a
-     * fetch-then-parse split forced by a synchronous `DocumentLoader`
-     * (see the module docs). A malformed `contexts` element (not a 2-string array) also
-     * throws rather than being skipped.
+     * fetch-then-parse split forced by a synchronous `DocumentLoader`.
+     * Each entry must be an array starting with two strings. Extra elements are
+     * ignored. For duplicate URLs the last document wins.
      *
      * This folds named graphs into the default graph, like [`load`](Self::load).
      * Use [`loadDatasetWithContexts`](Self::load_dataset_with_contexts) to keep them.
@@ -316,28 +308,21 @@ export class Store {
      * "http://example.org/dir/")` interns `<http://example.org/dir/a>` etc. A document-level
      * `@base` directive still overrides the supplied `base` (standard Turtle/TriG scoping).
      * The line-based formats (`"ntriples"` / `"nquads"`) allow only absolute IRIs, so `base`
-     * has no effect on them. An invalid `base` (not a syntactically valid IRI) is rejected
-     * with a `JsError`. Calls straight through to `sparq_core::Graph::load_str_with_base`,
+     * is ignored for both. Formats that use `base` reject an invalid IRI with a
+     * `JsError`. Calls straight through to `sparq_core::Graph::load_str_with_base`,
      * so the resolution is byte-identical to the native loader. Named graphs are folded into
-     * the default graph (as [`load`](Self::load)); there is no dataset-preserving base
-     * variant at this layer yet.
+     * the default graph as in [`load`](Self::load). To keep TriG named graphs with a
+     * base, use `new StoreLoader("trig", base, true)` with the `stream-ingest` feature.
      */
     static loadWithBase(text: string, format: string, base: string): Store;
     /**
-     * sq-ty78o (#1114): a public **empty, mutable** store — the ergonomic
-     * `new Store()` constructor.
-     *
-     * Until now the only way to obtain a `Store` was a static [`load`](Self::load) /
-     * [`loadDataset`](Self::load_dataset) / [`loadCompressed`](Self::load_compressed)
-     * factory, so a JS caller who wanted to start from nothing and build the graph up with
-     * [`updateInPlace`](Self::update_in_place) / [`applyDelta`](Self::apply_delta) had to
-     * reach for `Store.load("", "turtle")`. This exposes the natural `new Store()` spelling,
-     * returning an empty graph that is immediately mutable through the engine's delta overlay.
+     * Creates an empty, mutable store. Use [`updateInPlace`](Self::update_in_place)
+     * or [`applyDelta`](Self::apply_delta) to add data.
      *
      * **Named graphs work out of the box.** The overlay creates a named graph on the first
      * insert that targets it, so `new Store()` then
-     * `updateInPlace("INSERT DATA { GRAPH <g> { … } }")` followed by a `GRAPH ?g { … }`
-     * query returns the inserted rows — no dataset-mode flag is required for an *empty*
+     * `updateInPlace("INSERT DATA { GRAPH <urn:g> { <urn:s> <urn:p> 1 } }")` followed by
+     * a `GRAPH ?g { … }` query returns the inserted row. No dataset flag is needed for an empty
      * store. (Dataset mode matters only when *loading* an existing document whose named
      * graphs would otherwise be folded into the default graph — use
      * [`loadDataset`](Self::load_dataset) for that.) Equivalent to `Store.load("", "turtle")`,
@@ -377,12 +362,8 @@ export class Store {
      */
     parseShaclCompact(text: string, base?: string | null): string;
     /**
-     * Runs a SELECT query and returns the results as a SPARQL 1.1 JSON string
-     * (`application/sparql-results+json`). Benefits from the engine's streaming
-     * optimisations: LIMIT stops the scan early, numeric FILTERs are pushed into
-     * the scan, OPTIONAL uses a sort-merge join, and COUNT(*) is computed from the
-     * index without materialising — all of which matter even more in the browser,
-     * where memory and main-thread time are scarce.
+     * Runs SELECT or ASK and returns a SPARQL 1.1 JSON string (`application/sparql-results+json`)
+     * with solution bindings or a `boolean`, respectively. Other query forms throw.
      */
     query(sparql: string): string;
     /**
@@ -398,12 +379,9 @@ export class Store {
     /**
      * Runs a SELECT (or ASK) query and returns a [`SolutionCursor`] that yields the
      * solutions in batches of at most `batchSize` rows, each batch a self-contained
-     * SPARQL 1.1 JSON document the caller can `JSON.parse` on its own. This is the
-     * row-oriented streaming entry point: pull a batch, surface/drop its rows, pull the
-     * next — the consumer never holds more than one batch, so peak JS memory is bounded
-     * by `batchSize` rather than by the whole result. (`queryChunks` streams the *bytes*
-     * of one JSON string at fixed ~64 KiB cuts that must be re-joined before parsing;
-     * `queryCursor` streams *parseable solution batches*.) `batchSize` is clamped to at
+     * SPARQL 1.1 JSON document the caller can `JSON.parse` on its own. ASK yields
+     * one empty binding for true and no bindings for false, with no projected variables.
+     * Use [`query`](Self::query) for a JSON `boolean`. `batchSize` is clamped to at
      * least 1. Caveat: the engine materialises the full result inside wasm before the
      * first batch — there is no lazy engine-level solution iterator at this layer — so the
      * bound is on the JS-side string copy, not on wasm working set.
@@ -413,9 +391,8 @@ export class Store {
      * Runs a **CONSTRUCT or DESCRIBE** query and returns the resulting RDF graph
      * serialised as **N-Triples** (one `s p o .` line per triple). N-Triples is a
      * syntactic subset of Turtle, so the returned string is also a valid `text/turtle`
-     * document. This is the quad-returning entry point: where [`query`](Self::query)
-     * answers SELECT/ASK with a solution table, `queryQuads` answers the graph-valued
-     * query forms with their constructed graph. CONSTRUCT instantiates its template once
+     * document. Each distinct triple appears once, without a graph name.
+     * CONSTRUCT instantiates its template once
      * per WHERE solution (template blank nodes are freshened per solution, and triples
      * with unbound or RDF-illegal terms are dropped per SPARQL §16.2); DESCRIBE returns
      * the concise bounded description of each described resource. A SELECT/ASK query is
@@ -426,10 +403,10 @@ export class Store {
      * Like [`queryQuads`](Self::query_quads) but returns a [`QuadChunks`] cursor that
      * yields the constructed graph in batches of at most `batchSize` triples (each an
      * N-Triples fragment), so a large constructed/described graph crosses the wasm
-     * boundary piecewise and the caller holds at most one batch at a time. Concatenating
-     * every batch reproduces `queryQuads`'s document exactly. `batchSize` is clamped to at
-     * least 1. Caveat: as with [`queryQuads`](Self::query_quads) the full graph is
-     * materialised inside wasm before the first batch; the bound is on the JS-side copy.
+     * boundary piecewise. The cursor builds all fragments in wasm up front.
+     * Concatenate them to get the document for this execution. A separate call to
+     * `queryQuads` may generate different blank node labels. `batchSize` is clamped
+     * to at least 1.
      */
     queryQuadsChunks(sparql: string, batch_size: number): QuadChunks;
     /**
@@ -443,7 +420,8 @@ export class Store {
      * * `"jsonld"` / `"json-ld"` / `"application/ld+json"` — JSON-LD 1.1, **expanded**
      *   form by default; `"jsonld-expanded"` / `"jsonld-flattened"` /
      *   `"jsonld-compacted"` pick the form explicitly (`json-ld-…` accepted too).
-     *   JSON-LD always emits the whole dataset.
+     *   JSON-LD includes named graphs. RDF 1.2 triple terms become opaque `@id`
+     *   strings and cannot round-trip through JSON-LD.
      *
      * When `pretty` is `true` the output is indented: Turtle/TriG use the
      * blank-line-separated, **sorted** (emission-order-independent) `prettyTurtle`
@@ -464,9 +442,9 @@ export class Store {
      * supplied, those prefixes drive Turtle/TriG `@prefix` compaction and the JSON-LD
      * compacted `@context` instead, so a caller can match its OWN prefix policy (the
      * site's `COMMON_PREFIXES` with `https://schema.org/` + `dcterms`/`prov`/`geo`/`void`/
-     * `ex`, or a query's declared `PREFIX` lines) and get byte-parity output. A malformed
-     * entry (not a two-string array) is rejected with a `JsError`. Only used for
-     * compaction (Turtle/TriG with `abbreviate=true`, JSON-LD `jsonld-compacted`).
+     * `ex`, or a query's declared `PREFIX` lines) and get byte-parity output. Each
+     * entry must be an array starting with two strings, even when compaction is off.
+     * Extra elements are ignored. The last mapping for each prefix wins.
      *
      * This is the document-export counterpart to [`query_quads`](Self::query_quads),
      * which returns a CONSTRUCT/DESCRIBE *result graph* as flat N-Triples: `serialize`
@@ -494,23 +472,17 @@ export class Store {
      * active context. The whole dataset is emitted (named graphs as nested `@graph` nodes).
      *
      * `context` is the `@context` **JSON text** — e.g. `'{"@vocab":"http://schema.org/"}'`
-     * or `'{"name":"http://xmlns.com/foaf/0.1/name"}'`. It must be a JSON **object** (a
-     * JSON-LD `@context` value); an empty `{}` yields an expanded-shaped document with no
-     * abbreviation. A non-object or malformed JSON is rejected with a `JsError` (never a
-     * silently-wrong document).
+     * or `'{"name":"http://xmlns.com/foaf/0.1/name"}'`. Malformed JSON and
+     * non-object values throw a `JsError`. If the processor rejects the context
+     * object, the writer returns expanded JSON-LD instead.
      *
      * `pretty` selects the indented multi-line shape (whitespace-only re-indentation of the
      * minified document); `indent` is the indent unit (`undefined`/`null` ⇒ two spaces,
      * ignored when `pretty` is `false`).
      *
-     * The compaction is **lossless** — every coercion it applies is invertible against the
-     * same `@context`, so a JSON-LD-to-RDF round-trip of the output reconstructs the original
-     * triples. Routes through the SAME engine writer
-     * (`sparq_engine::serialize::graph_to_jsonld_compact`) the native CLI surface uses, so
-     * the bytes match. Still **dependency-free** (a hand-rolled `Json` AST — no `serde_json`,
-     * no json-ld crate). Available only when the crate is built with the OPT-IN
-     * `serialize-rdf` feature (the JSON-LD *serialise-out* path needs no `jsonld` feature —
-     * that one is INGEST-only); on the lean default bundle this method is absent.
+     * The `sparq-jsonld` writer represents RDF 1.2 triple terms as opaque `@id`
+     * strings. These terms cannot round-trip through JSON-LD. Requires `serialize-rdf`
+     * only. The `jsonld` feature controls input.
      */
     serializeCompact(context: string, pretty: boolean, indent?: string | null): string;
     /**
@@ -523,8 +495,8 @@ export class Store {
      * graphs merged. `pretty` and `indent` work as in
      * [`serializeCompact`](Self::serialize_compact).
      *
-     * A frame or context the processor rejects throws an error that starts with the
-     * specification's error code, such as `invalid frame`. No other form is returned instead.
+     * Malformed JSON and non-object frames throw before processing. Processor errors
+     * start with the specification's error code, such as `invalid frame`.
      *
      * **Remote contexts.** This module never fetches. A frame that names a context by URL
      * throws unless `documentLoader` is given: a **synchronous** function that takes the URL
@@ -535,41 +507,38 @@ export class Store {
      */
     serializeFramed(frame: string, pretty: boolean, indent?: string | null, documentLoader?: Function | null): string;
     /**
-     * Applies a SPARQL 1.1 Update (`INSERT DATA`, `DELETE DATA`, `CLEAR`,
-     * `DELETE/INSERT … WHERE` on the default graph) and returns the **new** store —
-     * the receiver is immutable and remains valid. Mirrors `sparq_engine::update`'s
-     * rebuild semantics. Prefer [`updateInPlace`](Self::update_in_place), which is
-     * O(batch) instead of O(store) for the data operations.
+     * Applies a SPARQL 1.1 Update to the default or named graphs and returns a **new**
+     * store. The receiver is unchanged even on error. For in-place changes without a
+     * full rebuild, use [`updateInPlace`](Self::update_in_place).
      */
     update(sparql: string): Store;
     /**
      * Applies a SPARQL 1.1 Update IN PLACE through the store's delta overlay
-     * (`sparq_engine::update_in_place`): data operations are O(batch) per target
-     * graph — no index rebuild — and `GRAPH` blocks / graph templates / `CLEAR` /
+     * (`sparq_engine::update_in_place`). Data operations avoid an index rebuild.
+     * `GRAPH` blocks / graph templates / `CLEAR` /
      * `DROP` / `CREATE` address named graphs. The dictionary grows append-only,
-     * so existing term ids stay valid.
+     * so existing term ids stay valid. If a later operation fails, earlier operations
+     * in the same request remain applied.
      */
     updateInPlace(sparql: string): void;
     /**
      * sq-yqi1 (#162): validates an RDF **data graph** against a SHACL
      * **shapes graph**, returning a SHACL validation report as a JSON string.
      *
-     * Both arguments are RDF documents in the same syntaxes [`Store::load`]
-     * accepts (`"turtle"` | `"ntriples"` | `"nquads"` | `"trig"`); they are
-     * parsed identically (named graphs folded into the default graph). This is a
-     * stateless one-shot — it does not consult the receiver's stored triples —
-     * so it is the drop-in replacement for `rdf-validate-shacl`'s
-     * `validate(dataDataset, { shapes })`: validation runs through
-     * `sparq-shacl`'s SHACL Core + SHACL-SPARQL (`sh:sparql`, §5.2) engine. To
+     * `data` and `shapes` use the same `format`, any syntax [`Store::load`] accepts,
+     * including JSON-LD with the `jsonld` feature. Both loads fold named graphs into
+     * the default graph. This stateless call ignores the receiver's stored triples and
+     * uses `sparq-shacl`'s SHACL Core + SHACL-SPARQL (`sh:sparql`, §5.2) engine. To
      * validate the triples the store already holds instead, use
      * [`validate_store`](Self::validate_store) (`validateStore`).
      *
-     * Returns a JSON object `{ conforms: boolean, results: [...] }`; each result
+     * Returns a JSON string encoding `{ conforms: boolean, results: [...] }`. Each result
      * has `focusNode`, `path`, `value`, `sourceShape`,
-     * `sourceConstraintComponent`, `severity` and `message` (see the module
-     * docs for the exact shape). `JSON.parse` it on the JS side. `sh:conforms`
-     * counts EVERY result regardless of severity (the W3C-suite notion); filter
-     * `results` by `severity` for a violations-only gate.
+     * `sourceConstraintComponent`, `severity` and `message`. `path` and `value` can
+     * be `null`. A result fails conformance if its severity is in `sh:conformanceDisallows`,
+     * which defaults to `sh:Violation`, `sh:Warning` and `sh:Info`. An incomplete
+     * shapes model can also give `conforms: false` with no results. This JSON omits
+     * diagnostics, including rule failures with `shacl-af`.
      *
      * Errors only if a graph fails to parse (a `JsError` carrying the parse
      * error) — malformed shapes are skipped by the engine, never surfaced as an
@@ -577,8 +546,7 @@ export class Store {
      * the wasm linear-memory ceiling; very large data graphs should use the
      * server-side HTTP `validate` path instead (#162 path (c)).
      *
-     * The `data`/`shapes` arguments take ownership of two parameters; both
-     * graphs are dropped when the call returns.
+     * The method borrows both input strings and drops the parsed graphs on return.
      */
     validate(data: string, shapes: string, format: string): string;
     /**
@@ -591,15 +559,10 @@ export class Store {
      * `update` / `applyDelta` left in it), so a repeat validation — the same
      * store re-checked as shapes are edited — parses only the *shapes* document
      * per call instead of re-parsing the data document every time. `shapes` is an
-     * RDF document in any syntax [`Store::load`] accepts (`"turtle"` |
-     * `"ntriples"` | `"nquads"` | `"trig"`); the report shape, `sh:conforms`
-     * semantics and error behaviour are identical to
-     * [`validate`](Self::validate)'s (only a shapes parse failure errors —
-     * malformed shapes are skipped by the engine, never surfaced). Given the same
-     * two documents the two methods report the same results, *up to blank-node
-     * labels*: parsing a shapes document mints fresh labels, so a `sourceShape`
-     * naming an anonymous property shape (`_:…`) differs between any two calls —
-     * of either method. Treat those labels as per-call identifiers, not stable keys.
+     * RDF document in any syntax [`Store::load`] accepts. Only a failure to load
+     * that document throws. For data loaded with `load`, the results match
+     * [`validate`](Self::validate) up to blank node labels. Labels for anonymous
+     * shapes can change between calls.
      *
      * **Scope:** validation observes the store's **default graph** only. Triples
      * loaded into named graphs by [`load_dataset`](Self::load_dataset) are not
@@ -610,7 +573,7 @@ export class Store {
      */
     validateStore(shapes: string, format: string): string;
     /**
-     * The number of (deduplicated) triples in the store.
+     * The number of distinct triples in the default graph.
      */
     readonly size: number;
 }
@@ -624,9 +587,9 @@ export class Store {
  * const store = loader.finish();
  * ```
  *
- * A chunk may end anywhere, also inside a token or a UTF-8 character: the store is the one
- * `Store.load` builds from the whole document. Triple terms may nest 128 deep. `Store.load`
- * may refuse other nesting in Turtle, such as that of collections, where this does not. This
+ * A chunk may end anywhere, even inside a token or a UTF-8 character. By default
+ * the loader folds named graphs into the default graph. Triple terms may nest
+ * 128 deep. `Store.load` may reject nested Turtle collections that this loader accepts. This
  * refuses a `"""` or `'''` string inside a triple term, which `Store.load` may accept.
  */
 export class StoreLoader {
@@ -644,16 +607,17 @@ export class StoreLoader {
      * one of the aliases `Store.load` takes. JSON-LD needs its whole document, so it is
      * refused here.
      *
-     * `base` is the IRI that relative IRIs resolve against, usually the document's URL (see
-     * `Store.loadWithBase`). With `dataset` true, named graphs are kept as `Store.loadDataset`
+     * `base` resolves relative IRIs in Turtle and TriG. The other formats ignore it.
+     * With `dataset` true, named graphs are kept as `Store.loadDataset`
      * keeps them; otherwise their triples go into the default graph.
      */
     constructor(format: string, base?: string | null, dataset?: boolean | null);
     /**
      * Parses the next chunk of the document.
      *
-     * Throws on a syntax error or invalid UTF-8. The loader is then spent: every later call
-     * throws the same error, so a partial document never becomes a store.
+     * Throws after `finish()` or on a parse, UTF-8 or input limit error. After an
+     * error every later call throws the same error, so a partial document never
+     * becomes a store.
      */
     push(chunk: Uint8Array): void;
 }
@@ -667,9 +631,9 @@ export class StoreLoader {
  * result for an isomorphism-aware dataset `equals` / `contains` / content hash.
  *
  * `input` is parsed as N-Quads (the default graph is a 3-term line; named
- * graphs carry their graph term). A malformed document, or one containing an
- * RDF-1.2 triple term (outside the W3C RDFC-1.0 data model), returns the `Err`
- * (`JsError`) arm rather than trapping.
+ * graphs carry their graph term). Duplicate quads count once. Empty input yields
+ * an empty string. Malformed input, RDF 1.2 triple terms and canonicalization
+ * limit errors return a `JsError` in wasm.
  */
 export function canonicalizeNQuads(input: string): string;
 

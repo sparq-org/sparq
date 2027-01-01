@@ -194,8 +194,13 @@ impl Default for PlanOptions {
 }
 
 /// Plans the join over `bgp` given the per-pattern source `selection`
-/// ([`crate::select_sources`]) and the source `descriptors`. Returns `None` when the
-/// BGP is empty. Deterministic: greedy choices break ties on pattern index.
+/// ([`crate::select_sources`]) and the source `descriptors`. Returns `None` for an
+/// empty BGP or empty selection. Supply one selection per pattern in BGP order.
+/// Greedy choices break ties on pattern index.
+///
+/// # Panics
+/// Panics if a nonempty selection is shorter than the BGP or a cost estimate
+/// indexes a missing source descriptor.
 pub fn plan_bgp(
     bgp: &Bgp,
     selection: &[PatternSources],

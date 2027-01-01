@@ -17,13 +17,13 @@ use oxrdf::NamedNode;
 use sparq_core::Graph;
 
 /// Which predicates carry an entity's label, in **priority order** (an entity's label
-/// is taken from the first listed predicate it has). Defaults: `rdfs:label`,
-/// `skos:prefLabel`, `foaf:name`, `schema:name`, `dc:title` (see
+/// is the first nonempty literal under the first predicate that supplies one). The defaults
+/// are `rdfs:label`, `skos:prefLabel`, `foaf:name`, `schema:name` and `dcterms:title` (see
 /// [`label_predicates`]).
 #[derive(Clone, Debug)]
 pub struct LabelConfig {
     pub predicates: Vec<NamedNode>,
-    /// Texts per [`Embedder::embed`] call.
+    /// Texts per [`Embedder::embed`] call. Defaults to 256. Zero acts as one.
     pub batch: usize,
 }
 

@@ -108,11 +108,10 @@ pub enum QlConsistency {
     Unknown(QlConsistencyGap),
 }
 
-/// The witness carried by [`QlConsistency::Inconsistent`]: the asserted negative inclusion
-/// whose (rewritten) violation query matched the data.
+/// The negative inclusion whose violation query matched the data.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QlViolation {
-    /// The violated negative inclusion, as asserted in the TBox.
+    /// The first matching inclusion in [`TBox::neg_incl`], including implicit constraints.
     pub axiom: NegativeInclusion,
 }
 

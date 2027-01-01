@@ -12,23 +12,20 @@
 //!    The default bar (`PreregBar::default`: audited precision ≥ 0.8 on a ≥ 20-finding
 //!    uniform sample) is a **pre-registered threshold choice, NOT a measured claim**; a
 //!    maintainer-steered override is recorded verbatim in the sidecar (`overridden: true`).
-//! 2. **DRY-RUN DEFAULT** — a pilot run writes ONLY to its staging directory. No KB
-//!    mutation and no dump-facing artifact can be produced until `live_emit_allowed`
-//!    passes: a recorded audit (a `stage: "audit"` sidecar record) whose sample size and
-//!    audited precision clear the *pre-registered* bar, plus a SHACL-conformant metrics
-//!    record. `live_emit` refuses (fail-closed) otherwise.
+//! 2. **Dry run.** The run writes to the sidecar and optional staging directory.
+//!    `live_emit` writes to a separate destination only after `live_emit_allowed`
+//!    accepts the recorded SHACL result, latest audit and any verdict.
 //! 3. **HARD CAPS** — `CapLedger` enforces per-run ceilings (records, API requests,
 //!    sub-agent invocations, prompt bytes as the cost proxy) and `DailyLedger` a
 //!    per-day API-request ceiling. All are **fail-stop**: exceeding a cap is an `Err`
-//!    that aborts the stage — never a silent best-effort continuation. Batched extraction
-//!    pre-checks its whole budget BEFORE the first invocation.
+//!    that aborts the stage. Batched extraction checks the invocation count up front
+//!    and charges prompt bytes before each call.
 //! 4. **HONEST METRICS** — the sidecar is an append-only JSONL chain (`SidecarFile`):
-//!    each line carries `seq` + the FNV-1a hash of the previous raw line, so any
-//!    retro-edit breaks verification and further appends refuse. Metrics (grounding rate,
+//!    each line records its sequence number and links to its predecessor. See
+//!    `verify_chain` for the checks. Metrics (grounding rate,
 //!    SHACL conformance, quarantine counts + reasons, extractor boundary-reject counts +
-//!    reasons, audited precision) are recorded
-//!    verbatim. The committed sidecar carries **no abstract-derived text** (fail-closed
-//!    licensing: justifications stay in the LOCAL staging area only).
+//!    reasons, audited precision) are recorded alongside any error message.
+//!    Keep source text out of errors. The audit justifications stay in staging.
 //! 5. **VERDICT** — one terminal `adopt-topic | iterate | abandon` record per run;
 //!    `adopt-topic` is refused unless the recorded audit passed the pre-registered bar.
 //!
@@ -38,9 +35,7 @@
 //!
 //! The networked / subprocess wiring (OpenAlex + CORE fetch, the live extractor command)
 //! lives in the `literature-pilot` binary behind the default-OFF `literature-live`
-//! feature; everything here is pure and exercised over fixtures with ZERO network and
-//! ZERO live-model calls. Work-box timings are non-canonical and are deliberately NOT
-//! recorded as performance claims.
+//! feature. This module reads and writes local files and uses the caller's extractor.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -184,7 +179,7 @@ impl CapLedger {
 
     /// Charge `n` ingested records; fail-stop if the run's record cap would be exceeded.
     pub fn try_charge_records(&mut self, n: usize) -> Result<(), String> {
-        if self.records + n > self.caps.max_records {
+        if self.records.checked_add(n).is_none_or(|total| total > self.caps.max_records) {
             return Err(format!(
                 "cap fail-stop: {} records would exceed the per-run record cap of {} ({} already charged)",
                 n, self.caps.max_records, self.records
@@ -221,7 +216,9 @@ impl CapLedger {
                 prompt_len, self.caps.max_prompt_bytes_per_invocation
             ));
         }
-        if self.prompt_bytes + prompt_len > self.caps.max_prompt_bytes_total {
+        if self.prompt_bytes.checked_add(prompt_len)
+            .is_none_or(|total| total > self.caps.max_prompt_bytes_total)
+        {
             return Err(format!(
                 "cap fail-stop: total prompt bytes would exceed the run cost ceiling of {} bytes",
                 self.caps.max_prompt_bytes_total
@@ -241,6 +238,14 @@ pub struct DailyLedger {
     path: PathBuf,
 }
 
+fn read_if_present(path: &Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {}", path.display(), e)),
+    }
+}
+
 impl DailyLedger {
     /// A ledger persisted at `path` (created on first charge).
     pub fn new(path: PathBuf) -> Self {
@@ -248,20 +253,21 @@ impl DailyLedger {
     }
 
     fn read(&self, today: &str) -> Result<usize, String> {
-        let raw = match std::fs::read_to_string(&self.path) {
-            Ok(r) => r,
-            Err(_) => return Ok(0), // absent file = nothing used
+        let Some(raw) = read_if_present(&self.path)? else {
+            return Ok(0);
         };
         let v: Value = serde_json::from_str(&raw)
             .map_err(|e| format!("daily ledger {} is corrupt: {}", self.path.display(), e))?;
-        if v.get("date").and_then(Value::as_str) == Some(today) {
-            Ok(v.get("api_requests").and_then(Value::as_u64).unwrap_or(0) as usize)
-        } else {
-            Ok(0) // a different (older) date resets the day budget
-        }
+        let date = v.get("date").and_then(Value::as_str).ok_or("daily ledger: missing date")?;
+        let used = v.get("api_requests")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or("daily ledger: invalid request count")?;
+        Ok(if date == today { used } else { 0 })
     }
 
-    /// Requests already used today.
+    /// Requests used on `today`. Returns zero on any read failure, date mismatch or
+    /// missing or non-integer count. Invalid JSON in a readable file returns an error.
     pub fn used_today(&self, today: &str) -> Result<usize, String> {
         self.read(today)
     }
@@ -271,7 +277,7 @@ impl DailyLedger {
     /// used-today total.
     pub fn charge(&self, today: &str, n: usize, cap: usize) -> Result<usize, String> {
         let used = self.read(today)?;
-        if used + n > cap {
+        if used.checked_add(n).is_none_or(|total| total > cap) {
             return Err(format!(
                 "cap fail-stop: {} requests would exceed the daily API-request cap of {} ({} already used on {})",
                 n, cap, used, today
@@ -309,8 +315,13 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
 
 /// Verify an append-only sidecar chain: every line is a JSON object carrying `seq`
 /// (0-based, contiguous) and `prev` (`"genesis"` for the first line, else the FNV-1a hash
-/// of the previous RAW line, hex). Returns the parsed records; any retro-edited,
-/// reordered, or deleted line breaks the chain and is an `Err`.
+/// of the previous raw line in hex). Returns records in order, or an empty vector for
+/// empty input. The last record has no successor to check its contents. Removing a
+/// suffix also leaves a valid chain.
+///
+/// # Errors
+///
+/// Rejects blank lines, invalid JSON, sequence gaps and mismatched links.
 pub fn verify_chain(raw: &str) -> Result<Vec<Value>, String> {
     let mut records = Vec::new();
     let mut prev_line: Option<&str> = None;
@@ -346,7 +357,7 @@ pub fn verify_chain(raw: &str) -> Result<Vec<Value>, String> {
 }
 
 /// The append-only run sidecar. Records append with `seq` + `prev` chain fields; the file
-/// is verified before EVERY append, so a retro-edited sidecar refuses further appends.
+/// is checked with [`verify_chain`] before each append. Read errors count as empty files.
 /// Stage ordering is enforced: `prereg` first (exactly once), then `metrics` (at most
 /// once), then `audit` (repeatable), then a terminal `verdict` (at most once; nothing
 /// appends after it).
@@ -366,21 +377,26 @@ impl SidecarFile {
         &self.path
     }
 
-    /// Read + verify the chain (empty file/absent file = empty chain).
+    /// Read and verify the chain. An empty file or any read error yields an empty chain.
     pub fn chain(&self) -> Result<Vec<Value>, String> {
-        let raw = std::fs::read_to_string(&self.path).unwrap_or_default();
+        let raw = read_if_present(&self.path)?.unwrap_or_default();
         verify_chain(&raw)
     }
 
     /// Append one record (must be an object with a `"stage"` field). Verifies the
-    /// existing chain, enforces the stage-order rules, stamps `seq`/`prev`, and appends.
+    /// existing chain, enforces stage order, stamps `seq` and `prev`, and rewrites the file.
+    /// A read failure is treated as an empty file, so a new `prereg` can replace prior data.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid chain, record or stage transition, or a write failure.
     pub fn append(&self, mut record: Value) -> Result<(), String> {
         let stage = record
             .get("stage")
             .and_then(Value::as_str)
             .ok_or_else(|| "sidecar append: record has no `stage` field".to_string())?
             .to_string();
-        let raw = std::fs::read_to_string(&self.path).unwrap_or_default();
+        let raw = read_if_present(&self.path)?.unwrap_or_default();
         let existing = verify_chain(&raw)?;
         enforce_stage_order(&existing, &stage, &record)?;
 
@@ -399,6 +415,9 @@ impl SidecarFile {
             std::fs::create_dir_all(parent).map_err(|e| format!("sidecar dir: {}", e))?;
         }
         let mut out = raw;
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
         out.push_str(&record.to_string());
         out.push('\n');
         std::fs::write(&self.path, out).map_err(|e| format!("sidecar write: {}", e))
@@ -491,9 +510,12 @@ pub struct SeedSpec {
     pub max_records: usize,
 }
 
-/// Parse the `[[seeds]]` registry (a minimal, dep-free reader for the same constrained
-/// subset `validate_seeds.py`'s fallback parser reads: one `key = value` per line, string
-/// or integer values, `#` comments).
+/// Parse seed entries in file order, one `key = value` per line. Lines starting with
+/// `#` after trimming are ignored. Repeated keys keep their last value.
+///
+/// # Errors
+///
+/// Returns an error for missing required fields or a `max_records` that fails to parse.
 pub fn parse_seed_registry(toml_str: &str) -> Result<Vec<SeedSpec>, String> {
     let mut seeds: Vec<BTreeMap<String, String>> = Vec::new();
     let mut current: Option<BTreeMap<String, String>> = None;
@@ -573,9 +595,9 @@ pub struct PilotConfig {
     pub created_at: String,
 }
 
-/// The pluggable SHACL gate the dry run applies to each emitted tier artifact (the
-/// binary wires the real `sparq-shacl` validator behind the `validate` feature; pure
-/// tests wire a stand-in). `Ok(true)` = the artifact conforms.
+/// The dry run calls this gate on the machine and restricted documents, excluding
+/// the public projection. `Ok(true)` means the document conforms. The binary uses
+/// `sparq-shacl` with the `validate` feature.
 pub type ShaclGate<'a> = &'a dyn Fn(&str) -> Result<bool, String>;
 
 /// A pre-registered pilot run: the ONLY handle through which extraction and metrics
@@ -593,6 +615,9 @@ impl PilotRun {
     /// the sidecar FIRST, then return the run handle. Fails if the sidecar already has
     /// records (one sidecar per run) or cannot be written.
     pub fn preregister(cfg: PilotConfig, sidecar_path: PathBuf) -> Result<Self, String> {
+        if !(0.0..=1.0).contains(&cfg.bar.min_precision) {
+            return Err("minimum precision must be between zero and one".into());
+        }
         let sidecar = SidecarFile::new(sidecar_path);
         let caps = &cfg.caps;
         sidecar.append(json!({
@@ -639,11 +664,13 @@ impl PilotRun {
         &self.sidecar
     }
 
-    /// Batched extraction under the cap ledger. Reachable ONLY through a pre-registered
-    /// run (the prereg-before-extraction invariant). FAIL-STOP: the whole batch budget is
-    /// pre-checked BEFORE the first invocation — if the batches needed exceed the
-    /// remaining invocation budget, NOTHING is invoked and the run aborts (never a silent
-    /// partial extraction).
+    /// Return candidates in batch order and the number of extractor calls. Empty input
+    /// with a positive batch size needs no calls.
+    ///
+    /// # Errors
+    ///
+    /// Zero batch size or insufficient invocations fail before the first call. Prompt byte
+    /// limits and extractor errors can stop a later batch after earlier calls were charged.
     pub fn extract_batched<E: Extractor>(
         &self,
         extractor: &E,
@@ -663,11 +690,17 @@ impl PilotRun {
                 ledger.remaining_invocations()
             ));
         }
+        let mut budget = ledger.clone();
+        let mut sizes = Vec::with_capacity(batches_needed);
+        for chunk in stubs.chunks(batch_size) {
+            let size = build_batch_prompt(chunk).len();
+            budget.try_charge_invocation(size)?;
+            sizes.push(size);
+        }
         let mut all = Vec::new();
         let mut invocations = 0usize;
-        for chunk in stubs.chunks(batch_size) {
-            let prompt = build_batch_prompt(chunk);
-            ledger.try_charge_invocation(prompt.len())?;
+        for (chunk, size) in stubs.chunks(batch_size).zip(sizes) {
+            ledger.try_charge_invocation(size)?;
             invocations += 1;
             all.extend(extractor.extract(chunk)?);
         }
@@ -676,9 +709,13 @@ impl PilotRun {
 
     /// Execute the DRY run over an already-fetched batch: extract (batched, capped) →
     /// ground → tier → optional SHACL gate → staging artifacts → metrics record. Writes
-    /// ONLY to `staging_dir` (when given) and the sidecar — never to the KB. On ANY
-    /// failure after prereg, an error `metrics` record is appended (the run always leaves
-    /// an honest trace) and the error is returned.
+    /// only to `staging_dir` (when given) and the sidecar. A negative SHACL result
+    /// is recorded in the metrics and does not prevent staging.
+    ///
+    /// # Errors
+    ///
+    /// Batch, cap, extraction, pipeline, gate or staging errors trigger a best-effort
+    /// error record. If recording successful metrics fails, that error is returned.
     pub fn execute_dry<E: Extractor>(
         &self,
         inputs: &DryRunInputs<'_>,
@@ -888,6 +925,9 @@ pub fn record_audit_at(
     audited_precision: f64,
     auditor: &str,
 ) -> Result<bool, String> {
+    if !(0.0..=1.0).contains(&audited_precision) {
+        return Err("audit precision must be between zero and one".into());
+    }
     let chain = sidecar.chain()?;
     let prereg = chain
         .iter()
@@ -947,9 +987,8 @@ impl Extractor for PreExtracted {
 // Fetch stats + run metrics
 // --------------------------------------------------------------------------------------
 
-/// What the (binary-side) fetch stage reports into the metrics record. The pure pilot
-/// never fetches; the binary fills this from the live connector run (or zeros for a
-/// fixture batch).
+/// Fetch statistics supplied by the caller. The binary counts fixture records but
+/// reports zero pages and API requests for fixtures.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FetchStats {
     /// Raw records fetched across all pages (before parse-time skips).
@@ -964,9 +1003,8 @@ pub struct FetchStats {
     pub records_capped: bool,
 }
 
-/// One run's honest iteration metrics — recorded VERBATIM in the sidecar. Deliberately
-/// carries NO abstract-derived text (only counts, rates, DOIs, IRIs, reasons), so the
-/// committed sidecar is safe under the fail-closed licensing posture.
+/// Run metrics for the sidecar. Justifications are omitted, but the staging path
+/// and any error message are included verbatim.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunMetrics {
     /// Raw records fetched.
@@ -981,7 +1019,7 @@ pub struct RunMetrics {
     pub batch_complete: bool,
     /// Sub-agent invocations made.
     pub subagent_invocations: usize,
-    /// Total prompt bytes sent (the cost-ceiling proxy).
+    /// Prompt bytes charged to the ledger, including simulated prompts during replay.
     pub prompt_bytes_total: usize,
     /// Candidates the extractor REJECTED at its own defensive boundary (likely
     /// hallucinations dropped BEFORE the pipeline — `sq-tx8v9`: counted, never silent;
@@ -997,7 +1035,7 @@ pub struct RunMetrics {
     pub candidates_total: usize,
     /// Candidates that passed the deterministic grounding-resolver.
     pub grounded: usize,
-    /// grounded / candidates_total (1.0 when no candidates — vacuous).
+    /// Grounded fraction. Successful runs with no candidates report 1.0. Error records use zero.
     pub grounding_rate: f64,
     /// Candidates quarantined (never dropped).
     pub quarantined: usize,
@@ -1006,7 +1044,7 @@ pub struct RunMetrics {
     /// Per-quarantined-candidate `(source DOI, reason category)` — the "rejected + why"
     /// trace (no justification text).
     pub quarantined_detail: Vec<(String, String)>,
-    /// Whether a SHACL gate ran (requires the `validate` feature in the caller).
+    /// Whether a SHACL gate ran. The caller can supply its own gate.
     pub shacl_checked: bool,
     /// SHACL conformance of the emitted tier artifacts (None when not checked).
     pub shacl_conforms: Option<bool>,
@@ -1014,9 +1052,9 @@ pub struct RunMetrics {
     pub machine_tier_findings: usize,
     /// Findings emitted into the license-restricted tier (fail-closed licensing).
     pub license_restricted_findings: usize,
-    /// Sources with ≥ 1 grounded finding.
+    /// Source records whose DOI has a grounded finding, including duplicate records.
     pub sources_explored: usize,
-    /// Sources with 0 grounded findings.
+    /// Source records whose DOI has no grounded findings, including duplicate records.
     pub sources_dead_end: usize,
     /// The uniform audit sample: `(finding IRI, source IRI)` pairs (no text).
     pub audit_sample: Vec<(String, String)>,
@@ -1223,7 +1261,7 @@ pub fn select_uniform_sample(findings: &[FindingRef], target: usize, seed: u64) 
 
 /// Emit the run's own PROV-O record (the retrieval `prov:Activity` — the estate pattern):
 /// the pilot run as an Activity that `prov:used` the source endpoint (never any key) and
-/// was associated with the machine agent, stamped `prov:generatedAtTime`.
+/// was associated with the machine agent, stamped `prov:endedAtTime`.
 pub fn emit_run_provenance(
     run_id: &str,
     seed_id: &str,
@@ -1246,7 +1284,7 @@ pub fn emit_run_provenance(
          rdfs:label \"literature pilot run {run_label} (dry_run={dry})\"@en ;\n  \
          prov:used <{endpoint}> ;\n  \
          prov:wasAssociatedWith <{agent}> ;\n  \
-         prov:generatedAtTime \"{ts}\"^^xsd:dateTime ;\n  \
+         prov:endedAtTime \"{ts}\"^^xsd:dateTime ;\n  \
          rdfs:comment \"seed={seed}; source={source}; {notice}\"@en .",
         agent = MACHINE_AGENT_IRI,
         run = run_id,
@@ -1271,7 +1309,7 @@ pub fn emit_run_provenance(
 pub struct DryRunInputs<'a> {
     /// The combined OpenAlex-shaped batch JSON (`{"results": [...]}`).
     pub batch_json: &'a str,
-    /// The fetch-stage stats (zeros for a fixture batch).
+    /// Fetch statistics, including the record count for fixture batches.
     pub fetch: FetchStats,
     /// Stubs per sub-agent batch.
     pub batch_size: usize,
@@ -1287,7 +1325,7 @@ pub struct DryRunInputs<'a> {
 /// The MAINTAINER-ARM live-emit gate — the load-bearing invariant of `sq-tzars.9`: **the
 /// KB is never mutated before the pre-registered bar passes.** Returns `Ok(())` only if
 /// the sidecar chain verifies AND has a prereg record AND an error-free, SHACL-checked,
-/// SHACL-conformant metrics record AND a recorded audit whose sample size + precision
+/// SHACL-conformant metrics record AND a latest audit whose sample size and precision
 /// clear the PRE-REGISTERED bar AND no non-`adopt-topic` verdict. Anything else is a
 /// fail-closed `Err`.
 pub fn live_emit_allowed(sidecar_raw: &str) -> Result<(), String> {
@@ -1370,8 +1408,11 @@ pub fn live_emit_allowed(sidecar_raw: &str) -> Result<(), String> {
 
 /// Perform the (maintainer-armed) LIVE emit: write the tier artifacts to the KB-facing
 /// `out_dir` — but ONLY if [`live_emit_allowed`] passes on the sidecar. Fail-closed:
-/// nothing is written on refusal. This crate ships with the calling flag OFF; the first
-/// real invocation is the maintainer's.
+/// nothing is written on refusal. On success the three files are overwritten in order.
+///
+/// # Errors
+///
+/// Returns a gate or I/O error. Earlier writes remain if a later write fails.
 pub fn live_emit(sidecar_raw: &str, tiered: &TieredOutput, out_dir: &Path) -> Result<(), String> {
     live_emit_allowed(sidecar_raw)?;
     std::fs::create_dir_all(out_dir).map_err(|e| format!("live-emit dir: {}", e))?;
@@ -1393,7 +1434,8 @@ pub fn live_emit(sidecar_raw: &str, tiered: &TieredOutput, out_dir: &Path) -> Re
 // --------------------------------------------------------------------------------------
 
 /// Reconstruct a plain abstract from an OpenAlex `abstract_inverted_index` (word →
-/// positions). Returns `None` when the value is not the inverted-index shape.
+/// positions). Sort by position, then word, retaining duplicates. Empty input objects
+/// yield an empty string. Returns `None` unless the input maps words to arrays of `u64`.
 pub fn reconstruct_inverted_abstract(inv: &Value) -> Option<String> {
     let obj = inv.as_object()?;
     let mut words: Vec<(u64, &str)> = Vec::new();
@@ -1414,10 +1456,13 @@ pub fn reconstruct_inverted_abstract(inv: &Value) -> Option<String> {
 
 /// Normalise one page of a LIVE OpenAlex `/works` response into the connector's
 /// OpenAlex-batch record shape (`doi` / `title` / plain `abstract` / `publication_year` /
-/// `license`): reconstructs `abstract_inverted_index`, falls back `title` →
-/// `display_name`, and reads the licence off `primary_location` → `best_oa_location` →
-/// top-level (the same precedence the connector uses; absent = fail-closed `None`
-/// downstream). Returns the normalised record list.
+/// `license`). A string `abstract` takes precedence over `abstract_inverted_index`.
+/// The title falls back to `display_name`. Licence lookup tries `primary_location`,
+/// then `best_oa_location`, then the top level. All records stay in input order.
+///
+/// # Errors
+///
+/// Returns an error for invalid JSON or a missing or non-array `results` field.
 pub fn normalise_openalex_records(page_json: &str) -> Result<Vec<Value>, String> {
     let root: Value =
         serde_json::from_str(page_json).map_err(|e| format!("OpenAlex JSON: {}", e))?;
@@ -1425,12 +1470,6 @@ pub fn normalise_openalex_records(page_json: &str) -> Result<Vec<Value>, String>
         .get("results")
         .and_then(Value::as_array)
         .ok_or_else(|| "OpenAlex JSON: missing `results` array".to_string())?;
-    let loc_license = |rec: &Value, key: &str| {
-        rec.get(key)
-            .and_then(|l| l.get("license"))
-            .and_then(Value::as_str)
-            .map(str::to_string)
-    };
     let mut out = Vec::new();
     for rec in results {
         let title = rec
@@ -1448,13 +1487,7 @@ pub fn normalise_openalex_records(page_json: &str) -> Result<Vec<Value>, String>
                     .and_then(reconstruct_inverted_abstract)
             })
             .unwrap_or_default();
-        let license = loc_license(rec, "primary_location")
-            .or_else(|| loc_license(rec, "best_oa_location"))
-            .or_else(|| {
-                rec.get("license")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            });
+        let license = super::connector::openalex_license(rec);
         out.push(json!({
             "doi": rec.get("doi").cloned().unwrap_or(Value::Null),
             "title": title,
@@ -1898,7 +1931,7 @@ mod tests {
         // The run provenance is PROV-O stamped.
         let prov = std::fs::read_to_string(staging.join("run-provenance.ttl")).unwrap();
         assert!(prov.contains("a prov:Activity"));
-        assert!(prov.contains("prov:generatedAtTime"));
+        assert!(prov.contains("prov:endedAtTime"));
         assert!(prov.contains("prov:wasAssociatedWith"));
 
         // Verdict closes the run; the sidecar then carries all three stages.

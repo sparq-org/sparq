@@ -269,6 +269,28 @@ async fn sse_update_delivers_added_diff_frame() {
     assert!(bindings(&body, "removedResults").is_empty());
 }
 
+/// The base direction belongs to the value, so a change of it alone is a change of the result.
+#[tokio::test]
+async fn a_change_of_the_base_direction_is_reported() {
+    let addr = spawn().await;
+    let resp = open_sse(&addr, "SELECT ?o { ?s <http://ex/label> ?o }", None).await;
+    let mut reader = SseReader::new(resp);
+    read_open(&mut reader).await;
+    let label = |direction: &str| format!("<http://ex/alice> <http://ex/label> \"a\"@en--{direction}");
+    update(&addr, &format!("INSERT DATA {{ {} }}", label("ltr"))).await;
+    let value = |direction: &str| {
+        serde_json::json!({ "type": "literal", "value": "a", "xml:lang": "en", "its:dir": direction })
+    };
+    let note = reader.next_data_event().await.json();
+    assert_eq!(bindings(&note, "addedResults")[0]["o"], value("ltr"));
+
+    let change = format!("DELETE DATA {{ {} }}; INSERT DATA {{ {} }}", label("ltr"), label("rtl"));
+    update(&addr, &change).await;
+    let note = reader.next_data_event().await.json();
+    assert_eq!(bindings(&note, "removedResults")[0]["o"], value("ltr"));
+    assert_eq!(bindings(&note, "addedResults")[0]["o"], value("rtl"));
+}
+
 // ---------------------------------------------------------------------------
 // (3) a non-matching UPDATE produces no frame
 // ---------------------------------------------------------------------------

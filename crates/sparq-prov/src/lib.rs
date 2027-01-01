@@ -28,10 +28,10 @@
 //! The **SPARQL UPDATE** path is covered: an `INSERT … WHERE` / `INSERT DATA` /
 //! `DELETE …` mutation has a two-sided PROV reading — the triples it **inserts** are
 //! *generated* (a `prov:Entity` `wasGeneratedBy` the update, `wasDerivedFrom` the
-//! matched inputs), the triples it **deletes** are *invalidated*
+//! configured inputs), the triples it **deletes** are *invalidated*
 //! (`prov:wasInvalidatedBy`). [`derive_update`] applies the update in place, captures
 //! the engine's resolved effect log, and returns an [`UpdateDerivation`] carrying the
-//! inserted + deleted triples and the PROV-O lineage. See the `update` module.
+//! insert and delete operands across graphs and the PROV-O lineage.
 //!
 //! **Reasoner-materialization** lineage is covered under the (non-default)
 //! `reason` feature: `prov_from_proof` maps a `sparq-reason` `why()`
@@ -53,7 +53,7 @@
 //! **Out of scope for per-triple lineage** (a deliberate honesty boundary, not a TODO):
 //! the structural UPDATE operations `CLEAR` / `DROP` / `CREATE` change a graph's
 //! existence/emptiness rather than its triples-as-data and carry no resolved triple set,
-//! so [`derive_update`] records them as an activity kind but emits no per-triple entity.
+//! so [`derive_update`] labels them `SPARQL UPDATE` and emits no per-triple entity.
 //!
 //! [`prov:Activity`]: https://www.w3.org/TR/prov-o/#Activity
 //! [`prov:Entity`]: https://www.w3.org/TR/prov-o/#Entity
@@ -132,15 +132,16 @@ pub const SPARQ_PROV_NS: &str = "urn:sparq:prov:";
 
 /// How a derived result's lineage is identified and attributed.
 ///
-/// IRIs default to freshly-minted `urn:sparq:prov:` nodes; set them explicitly
+/// Default `urn:sparq:prov:` IRIs depend on the role, start and end times and
+/// query text. Repeating these values reuses the IRIs. Set them explicitly
 /// to integrate with an external provenance store / dataset-graph naming scheme.
 #[derive(Clone, Debug)]
 pub struct ProvConfig {
     /// IRI naming the [`prov:Activity`](https://www.w3.org/TR/prov-o/#Activity)
-    /// (the derivation operation). `None` ⇒ mint a fresh `urn:sparq:prov:activity:…`.
+    /// (the derivation operation). `None` uses `urn:sparq:prov:activity:…`.
     pub activity: Option<NamedNode>,
     /// IRI naming the derived-result [`prov:Entity`](https://www.w3.org/TR/prov-o/#Entity).
-    /// `None` ⇒ mint a fresh `urn:sparq:prov:entity:…`.
+    /// `None` uses `urn:sparq:prov:entity:…`.
     pub entity: Option<NamedNode>,
     /// Input-source IRIs the activity [`prov:used`](https://www.w3.org/TR/prov-o/#used)
     /// and the result [`prov:wasDerivedFrom`](https://www.w3.org/TR/prov-o/#wasDerivedFrom).
@@ -151,7 +152,8 @@ pub struct ProvConfig {
     /// (e.g. the service / user that ran it).
     pub agent: Option<NamedNode>,
     /// Wall clock for `startedAtTime`/`endedAtTime`. Injectable for deterministic
-    /// tests; defaults to [`SystemTime::now`].
+    /// tests. Defaults to [`SystemTime::now`]. RDF timestamps use whole seconds
+    /// and clamp times before the Unix epoch to that epoch.
     pub clock: fn() -> SystemTime,
 }
 
@@ -345,8 +347,8 @@ fn plan_record(activity: &NamedNode, query: &str, agent: Option<&NamedNode>) -> 
 /// a time-stamped `prov:Activity` (the query), a `prov:Entity` (the result),
 /// and `wasGeneratedBy` / `used` / `wasDerivedFrom` edges to the configured inputs.
 ///
-/// Errors if `sparql` is not a `CONSTRUCT`/`DESCRIBE` query (the engine rejects
-/// SELECT/ASK as non-graph-valued).
+/// # Errors
+/// Returns an error for parse or evaluation failures and for SELECT or ASK queries.
 pub fn derive_construct(
     graph: &Graph,
     sparql: &str,

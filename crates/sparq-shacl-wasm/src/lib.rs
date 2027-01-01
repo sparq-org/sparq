@@ -79,8 +79,8 @@ fn conforms(data: &Graph, shapes: &Graph, violations_only: bool) -> bool {
 /// The minimal in-tab SHACL validation entry point: validate an RDF data document against a
 /// SHACL shapes document and return a W3C validation report in one of three renderings.
 ///
-/// Every method is a stateless one-shot — it parses the two supplied documents, runs
-/// validation, and returns a string — so the JS side never holds a long-lived handle.
+/// Each call parses both documents, folding named graphs into the default graph,
+/// and returns a report string or a conformance boolean.
 #[wasm_bindgen]
 pub struct Validator;
 
@@ -93,9 +93,10 @@ impl Validator {
     /// (`path`/`value` are `null` when the result carries none). `JSON.parse` it on the JS
     /// side.
     ///
-    /// `conforms` counts EVERY result regardless of severity (the W3C-suite notion of
-    /// `sh:conforms`); filter `results` by `severity` for a violations-only gate, or call
-    /// [`conforms`](Self::conforms) directly. Errors only if a document fails to parse.
+    /// `conforms` uses `sh:conformanceDisallows` from the shapes graph, defaulting to
+    /// `sh:Violation`, `sh:Warning` and `sh:Info`. Incomplete shapes can cause failure
+    /// even with no results. The JSON omits diagnostics, including rule failures with
+    /// `shacl-af`. Only document parse failures throw.
     pub fn validate(data: &str, shapes: &str, format: &str) -> Result<String, JsError> {
         Ok(run(data, shapes, format)?.to_js_json())
     }
@@ -110,18 +111,15 @@ impl Validator {
     }
 
     /// Like [`validate`](Self::validate) but returns a **human-readable** rendering of the
-    /// report (one line per result with severity, focus node, path, value and message) —
-    /// what the demo page shows directly.
+    /// report with a summary, result details and diagnostics for skipped constraints.
     #[wasm_bindgen(js_name = validateText)]
     pub fn validate_text(data: &str, shapes: &str, format: &str) -> Result<String, JsError> {
         Ok(run(data, shapes, format)?.to_text())
     }
 
-    /// Validates and returns the boolean **conformance** flag. By default this is the
-    /// W3C-suite `sh:conforms` (true iff there are zero results, regardless of severity).
-    /// When `violations_only` is true it instead reports conformance ignoring
-    /// `sh:Warning` / `sh:Info` (and custom) severities — the "violations-only" CI-gate
-    /// toggle. Errors only if a document fails to parse.
+    /// When `violations_only` is false, returns the `conforms` flag described by
+    /// [`validate`](Self::validate). When true, returns true only for a complete shapes
+    /// model with no `sh:Violation` results. Errors only if a document fails to parse.
     pub fn conforms(
         data: &str,
         shapes: &str,

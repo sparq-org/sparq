@@ -198,4 +198,60 @@ mod tests {
         let b = vec![vec![iri("a"), lit("x")]];
         assert!(!rows_equal(&a, &b, false).unwrap());
     }
+
+    #[test]
+    fn shared_blanks_backtrack_and_unbound_cells_pair() {
+        let expected = [
+            vec![bn("a"), None],
+            vec![bn("b"), None],
+            vec![bn("a"), lit("end")],
+        ];
+        let actual = [
+            vec![bn("x"), None],
+            vec![bn("y"), None],
+            vec![bn("y"), lit("end")],
+        ];
+        assert!(rows_equal(&expected, &actual, false).unwrap());
+        assert!(!rows_equal(&expected, &actual, true).unwrap());
+        assert!(!rows_equal(&[vec![bn("a"), bn("b")]], &[vec![bn("x"), bn("x")]], false).unwrap());
+    }
+
+    #[test]
+    fn triple_terms_match_all_parts_with_one_bijection() {
+        let row = |subject: &str, predicate: &str, object: &str| {
+            let term = oxrdf::Triple::new(
+                BlankNode::new(subject).unwrap(),
+                NamedNode::new(predicate).unwrap(),
+                BlankNode::new(object).unwrap(),
+            );
+            vec![bn("x"), Some(Term::Triple(Box::new(term)))]
+        };
+        let expected = [row("x", "urn:p", "y")];
+        assert!(rows_equal(&expected, &[row("x", "urn:p", "z")], false).unwrap());
+        for other in [
+            row("y", "urn:p", "z"),
+            row("x", "urn:q", "z"),
+            row("x", "urn:p", "x"),
+        ] {
+            assert!(!rows_equal(&expected, &[other], false).unwrap());
+        }
+    }
+
+    #[test]
+    fn last_permitted_match_is_distinct_from_exhaustion() {
+        let rows = [vec![iri("x")]];
+        let check = |mut steps| {
+            search(
+                0,
+                &rows,
+                &rows,
+                &mut [false],
+                &mut BnodeMap::default(),
+                &mut BnodeMap::default(),
+                &mut steps,
+            )
+        };
+        assert_eq!(check(MAX_STEPS - 1), Ok(true));
+        assert!(check(MAX_STEPS).is_err());
+    }
 }
