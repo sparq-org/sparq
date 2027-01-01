@@ -418,8 +418,8 @@ on `main`. None of these jobs is required, so skipped runs cannot
 shadow the required `ci-fast` check.
 
 On a pull request only `ci-fast`, `docs-quality` and `site-preview` run, plus `bench` when the
-pull request carries the `bench` label, `zk-toolchain`'s forge
-suite for a change to the ZK verifier or circuits, `zk-exact-evaluator`'s harness guards and
+pull request carries the `bench` label, `zk-toolchain`'s forge suite for changes to its
+configured paths (including ACIR, query and query Wasm), `zk-exact-evaluator`'s harness guards and
 receipt verifier tests, `js`'s ZK package tests for a change to those packages, and
 `proof-methods` for a change to its own workspace. `docs-quality` is one job. The gates over
 the tree run in it on every change; the markdown tools, the suites of the CI scripts and
@@ -433,6 +433,12 @@ merging: `gui`, the rest of `js`, `python`, the site suites, `windows-store`, `l
 `lws-flip-drill`, `vectors-aarch64`, `xpath-differential`, `notation3tests`, `docs`, `vc-api-interop`, the Lean
 and native-composition lanes, the deploy lints and the proving jobs. None of them is required,
 so none can shadow `ci-fast`.
+
+The forge suite uses at most three runners across pull requests. The last digit of the
+workflow run number selects one of three queues. Each runs one job at a time with
+`queue: max`, so jobs from different pull requests can wait together. There is no single
+ordering across the queues. A new push still supersedes the previous run of the same
+pull request. Dispatches on `main` keep their post-merge lane.
 
 When the proof rules above select `sparq-zk-exact`, `ci-fast` runs a short nextest suite
 with the default prover. It keeps both whole exchanges and defers the long tests listed in
