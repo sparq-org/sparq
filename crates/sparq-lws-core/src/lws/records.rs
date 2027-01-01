@@ -1250,6 +1250,20 @@ mod tests {
         Arc::new(tokio::sync::Semaphore::new(0))
     }
 
+    #[test]
+    fn a_wait_that_the_clock_cannot_hold_ends_after_a_year() {
+        use std::time::Duration;
+        for (within, wait) in [
+            (Duration::from_secs(5), Duration::from_secs(5)),
+            (Duration::MAX, Duration::from_secs(365 * 24 * 60 * 60)),
+        ] {
+            let before = tokio::time::Instant::now();
+            let deadline = deadline_after(within);
+            assert!(deadline >= before + wait, "{within:?}");
+            assert!(deadline <= tokio::time::Instant::now() + wait, "{within:?}");
+        }
+    }
+
     #[tokio::test]
     async fn confirmed_removals_do_not_reacquire_claimed_listing_locks() {
         use super::super::test_store::{self, call};
@@ -1520,6 +1534,77 @@ mod tests {
             .await
             .unwrap();
         (container, iri)
+    }
+
+    /// A removal that took place is done even if the store reported a failure, and one that the
+    /// store had no room for says so even if the store can't tell whether the record is there.
+    #[tokio::test]
+    async fn a_failed_removal_is_told_by_what_the_store_holds() {
+        let (state, store) = super::super::test_store::state(100).await;
+        let (container, iri) = listed_record(&state, "r1").await;
+        *store.fail_after_delete_of.lock().unwrap() = Some(iri.clone());
+        assert!(delete_record(&store, &iri, &container, None).await.is_ok());
+        assert!(!store.exists(&iri).await.unwrap());
+
+        let (container, iri) = listed_record(&state, "r2").await;
+        *store.refuse_delete_of.lock().unwrap() = Some(iri.clone());
+        *store.fail_exists_of.lock().unwrap() = Some(iri.clone());
+        let settled = Arc::new(std::sync::Mutex::new(None));
+        let answer = remove_as_request(&state, &container, &iri, settled.clone()).await;
+        let status = answer.err().unwrap().status();
+        assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE);
+        assert_eq!(*settled.lock().unwrap(), Some(false));
+    }
+
+    /// The expiry sweeper settles a removal whose outcome is unknown in its own steps, from a
+    /// listing read after the fence.
+    #[tokio::test(start_paused = true)]
+    async fn the_sweeper_waits_for_the_fence_of_an_unsettled_removal() {
+        for listed in [true, false] {
+            let (state, store) = super::super::test_store::state(100).await;
+            let (container, iri) = listed_record(&state, "r1").await;
+            // Stored beside the container, but no member of it.
+            let iri = if listed { iri } else { format!("{iri}b") };
+            if !listed {
+                let body = Bytes::from_static(b"{}");
+                state.store.write(&iri, body, LWS_JSON).await.unwrap();
+            }
+            *store.unsettle_next_delete_of.lock().unwrap() = Some((iri.clone(), shut()));
+            store.fail_fence.store(true, Ordering::SeqCst);
+            let reachable = store.fail_fence.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(3 * LOCK_WAIT).await;
+                reachable.store(false, Ordering::SeqCst);
+            });
+            let settled = Arc::new(std::sync::Mutex::new(None));
+            let told = settled.clone();
+            let removed = remove_record(
+                &state,
+                &container,
+                &iri,
+                "record",
+                Listed::InContainer,
+                Remover::Sweeper,
+                None,
+                at_once(|| Some(())),
+                move |_: &LwsState<_>, gone: bool, ()| {
+                    *told.lock().unwrap() = Some(gone);
+                    None
+                },
+            )
+            .await;
+            assert!(!store.fail_fence.load(Ordering::SeqCst), "answered early");
+            assert_eq!(*settled.lock().unwrap(), Some(!listed));
+            match removed {
+                Ok(Removed::Gone) => assert!(!listed),
+                Ok(Removed::Absent) => panic!("the record was in force"),
+                Err(answer) => {
+                    assert!(listed);
+                    assert_eq!(answer.status(), StatusCode::INTERNAL_SERVER_ERROR);
+                }
+            }
+            assert_eq!(state.settlements.pending(), 0);
+        }
     }
 
     /// Remove `iri` as a request does, reporting to `told` what it is settled as.

@@ -21,7 +21,7 @@ use std::str::FromStr;
 use bigdecimal::BigDecimal;
 use num_bigint::BigInt;
 
-use crate::term::XSD;
+use crate::term::{trim_xsd, XSD};
 
 /// A three-valued temporal order: XSD temporal comparison is partial, so a definite `<`/`=`/`>` is not
 /// always available (the ±14h dateTime window; the duration month-vs-second partial order).
@@ -85,7 +85,7 @@ fn days_in_month(year: i64, month: i64) -> Option<i64> {
 
 /// Days from 1970-01-01 for a proleptic-Gregorian date, using astronomical year numbering (year 0
 /// exists). Howard Hinnant's `days_from_civil`; valid across the whole integer year range.
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+fn days_from_civil(y: i128, m: i128, d: i128) -> i128 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400; // [0, 399]
@@ -93,6 +93,17 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let doy = (153 * mp + 2) / 5 + d - 1; // [0, 365]
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
     era * 146097 + doe - 719468
+}
+
+fn digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn two_digits(s: &str) -> Option<i64> {
+    if s.len() != 2 || !digits(s) {
+        return None;
+    }
+    s.parse().ok()
 }
 
 /// Parse an `xsd:dateTime` or `xsd:date` `(lexical, datatype-IRI)` into a comparable value.
@@ -103,7 +114,7 @@ pub fn parse_datetime(lexical: &str, datatype: &str) -> Option<DateTimeValue> {
         "date" => false,
         _ => return None,
     };
-    let s = lexical.trim();
+    let s = trim_xsd(lexical);
     // Leading '-' is a negative (BCE) year sign; strip it before the internal date separators.
     let (neg_year, rest) = match s.strip_prefix('-') {
         Some(r) => (true, r),
@@ -120,9 +131,13 @@ pub fn parse_datetime(lexical: &str, datatype: &str) -> Option<DateTimeValue> {
     };
 
     let mut dparts = date_str.split('-');
-    let year: i64 = dparts.next()?.parse().ok()?;
-    let month: i64 = dparts.next()?.parse().ok()?;
-    let day: i64 = dparts.next()?.parse().ok()?;
+    let year = dparts.next()?;
+    if !digits(year) || year.len() < 4 || (year.len() > 4 && year.starts_with('0')) {
+        return None;
+    }
+    let year: i64 = year.parse().ok()?;
+    let month = two_digits(dparts.next()?)?;
+    let day = two_digits(dparts.next()?)?;
     if dparts.next().is_some() {
         return None;
     }
@@ -133,14 +148,14 @@ pub fn parse_datetime(lexical: &str, datatype: &str) -> Option<DateTimeValue> {
     if !(1..=days_in_month(signed_year, month)?).contains(&day) {
         return None;
     }
-    let days = days_from_civil(signed_year, month, day);
+    let days = days_from_civil(signed_year.into(), month.into(), day.into());
 
     let (hh, mm, frac) = match time_str {
         Some(t) => parse_time(t)?,
         None => (0i64, 0i64, BigDecimal::from(0)),
     };
 
-    let base = days * 86_400 + hh * 3_600 + mm * 60;
+    let base = days * 86_400 + i128::from(hh * 3_600 + mm * 60);
     let mut seconds = BigDecimal::from(base) + frac;
     if let Some(offset) = tz {
         // local = UTC + offset  =>  UTC = local - offset.
@@ -191,8 +206,8 @@ fn parse_tz_offset(tz: &str) -> Option<i64> {
         None => (-1, tz.strip_prefix('-')?),
     };
     let (h, m) = body.split_once(':')?;
-    let h: i64 = h.parse().ok()?;
-    let m: i64 = m.parse().ok()?;
+    let h = two_digits(h)?;
+    let m = two_digits(m)?;
     // XSD `timezoneFrag` range: minutes 0–59, hours 0–14, and at the ±14:00 bound the minutes must be
     // 0 (14:01..14:59 is out of range). An out-of-range offset is an invalid lexical and must NOT be
     // value-canonicalised — it falls through to exact-lexical keying so a genuine cross-engine
@@ -206,12 +221,18 @@ fn parse_tz_offset(tz: &str) -> Option<i64> {
 /// Parse a `"hh:mm:ss[.frac]"` time into `(hours, minutes, seconds-with-fraction)`.
 fn parse_time(t: &str) -> Option<(i64, i64, BigDecimal)> {
     let mut parts = t.split(':');
-    let hh: i64 = parts.next()?.parse().ok()?;
-    let mm: i64 = parts.next()?.parse().ok()?;
+    let hh = two_digits(parts.next()?)?;
+    let mm = two_digits(parts.next()?)?;
     let ss = parts.next()?;
     if parts.next().is_some() {
         return None;
     }
+    let whole = match ss.split_once('.') {
+        Some((whole, fraction)) if digits(fraction) => whole,
+        Some(_) => return None,
+        None => ss,
+    };
+    two_digits(whole)?;
     let frac = BigDecimal::from_str(ss).ok()?;
     // XSD time-of-day ranges: minutes 0–59; seconds in [0, 60) (XSD has no leap seconds, so 60 is
     // invalid, and a negative seconds component such as `00:00:-1` is likewise invalid). Hours are
@@ -294,7 +315,7 @@ pub fn parse_duration(lexical: &str, datatype: &str) -> Option<Duration> {
         "dayTimeDuration" => DurKind::DayTime,
         _ => return None,
     };
-    let s = lexical.trim();
+    let s = trim_xsd(lexical);
     let (neg, s) = match s.strip_prefix('-') {
         Some(r) => (true, r),
         None => (false, s),

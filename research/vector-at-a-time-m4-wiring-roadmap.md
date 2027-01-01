@@ -10,14 +10,16 @@
 
 # Vector-at-a-time (M4): wiring roadmap for the remaining phases
 
-**Status:** design record, 2026-07-06. Epic **sq-pntvh**. Predecessors:
-[`vector-at-a-time-m4.md`](vector-at-a-time-m4.md) (operator model — *what* to build),
-[`vector-at-a-time-m4-completion-design.md`](vector-at-a-time-m4-completion-design.md)
-(build contract for Phases 4/5/8 + the hybrid FILTER — *how* each seam proves
-byte-identity). This record is the deferred third pass those records called for: it
-corrects the epic's now-stale premise, decides the remaining adoption order, designs the
-Phase-6 morsel pull-pipeline, pins the join emission contract that `sq-7d3dj.19` is
-waiting on, and re-cuts the open beads into independently landable, file-disjoint steps.
+**Status:** the first two steps of §2 are built (`vec_dispatch.rs` and `chunk_select.rs`, behind the
+feature `vectorized`). The pipeline and the merge join inside it are not. This is the design of 6
+July 2026, epic **sq-pntvh**. Predecessors: [`vector-at-a-time-m4.md`](vector-at-a-time-m4.md)
+(operator model — *what* to build),
+[`vector-at-a-time-m4-completion-design.md`](vector-at-a-time-m4-completion-design.md) (build
+contract for Phases 4/5/8 + the hybrid FILTER — *how* each seam proves byte-identity). This record
+is the deferred third pass those records called for: it corrects the epic's now-stale premise,
+decides the remaining adoption order, designs the Phase-6 morsel pull-pipeline, pins the join
+emission contract that `sq-7d3dj.19` is waiting on, and re-cuts the open beads into independently
+landable, file-disjoint steps.
 
 ---
 

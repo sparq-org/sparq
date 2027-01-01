@@ -17,6 +17,8 @@ def generator_digest(source):
     """Hash the code that turns a seed into a graph and a query, without its comments.
 
     The comparators beside it can change without changing which cases a seed replays.
+    The function calls in fuzz/functions.rs are not covered: this suite runs for changes
+    of fuzz.rs only.
     """
     start = source.index("struct Rng(u64);")
     end = source.index("enum Form {", start)

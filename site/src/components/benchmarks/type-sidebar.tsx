@@ -28,13 +28,18 @@ export function TypeSidebar({ items }: { items: TypeNavItem[] }) {
         return (
           <NavLink key={it.key} href={href} active={pathname.startsWith(href)}>
             <span className="flex-1 truncate">{it.title}</span>
-            {it.count === 0 ? (
-              <Badge variant="muted" className="h-4 px-1.5 text-[10px]">
-                soon
-              </Badge>
-            ) : (
-              <span className="text-xs text-muted-foreground">{it.count}</span>
-            )}
+            {/* The count comes from the stored benchmark copy, like the pill on the cards
+                (see lib/metric-badge.ts): masked in the visual tests, in a box of fixed width,
+                so that new data moves nothing around it. */}
+            <span data-vr-mask className="w-9 shrink-0 text-right text-xs text-muted-foreground">
+              {it.count === 0 ? (
+                <Badge variant="muted" className="h-4 px-1.5 text-[10px]">
+                  soon
+                </Badge>
+              ) : (
+                it.count
+              )}
+            </span>
           </NavLink>
         );
       })}

@@ -195,6 +195,11 @@ fn from_env_errors_without_key_and_succeeds_with_a_dummy_key() {
             ..RetryPolicy::default()
         });
     assert_eq!(client.policy().max_pages, 1);
+    let disabled = client.with_policy(RetryPolicy {
+        max_requests_per_run: 0,
+        ..RetryPolicy::default()
+    });
+    assert!(disabled.search("example").unwrap_err().contains("hard request cap"));
 
     std::env::set_var("CORE_API_KEY", "   ");
     assert!(
@@ -206,5 +211,68 @@ fn from_env_errors_without_key_and_succeeds_with_a_dummy_key() {
     match saved {
         Some(v) => std::env::set_var("CORE_API_KEY", v),
         None => std::env::remove_var("CORE_API_KEY"),
+    }
+}
+
+#[test]
+fn paging_counts_each_skip_and_stops_at_the_request_limit() {
+    let first = r#"{"results":[{"title":"no DOI"},{"title":"a","doi":"10.1/a"}]}"#;
+    let second = r#"{"results":[{"title":"b","doi":"10.1/b"},{"title":" ","doi":"10.1/c"}]}"#;
+    let transport = FakeTransport::new(vec![resp(200, None, first), resp(200, None, second)]);
+    let policy = RetryPolicy {
+        page_size: 2,
+        max_requests_per_run: 2,
+        ..RetryPolicy::default()
+    };
+    let result = fetch_paginated(
+        &transport,
+        "https://example.org/",
+        "test",
+        &policy,
+        &mut |_| panic!(),
+    )
+    .unwrap();
+    assert_eq!(result.skipped, 2);
+    assert_eq!(result.pages_fetched, 2);
+    assert_eq!(result.requests_made, 2);
+    assert_eq!(result.stubs.len(), 2);
+    assert_eq!(result.stubs[1].title, "b");
+}
+
+#[test]
+fn short_page_ends_search_without_a_total() {
+    let transport = FakeTransport::new(vec![resp(
+        200,
+        None,
+        r#"{"results":[{"title":"a","doi":"10.1/a"}]}"#,
+    )]);
+    let policy = RetryPolicy {
+        page_size: 2,
+        ..RetryPolicy::default()
+    };
+    let result = fetch_paginated(
+        &transport,
+        "https://example.org/",
+        "test",
+        &policy,
+        &mut |_| panic!(),
+    )
+    .unwrap();
+    assert_eq!(result.pages_fetched, 1);
+    assert_eq!(result.stubs.len(), 1);
+}
+
+#[test]
+fn status_codes_on_either_side_of_bad_request_are_distinct() {
+    for status in [399, 400] {
+        let transport = FakeTransport::new(vec![resp(status, None, r#"{"results":[]}"#)]);
+        let result = fetch_paginated(
+            &transport,
+            "https://example.org/",
+            "test",
+            &RetryPolicy::default(),
+            &mut |_| panic!(),
+        );
+        assert_eq!(result.is_ok(), status == 399);
     }
 }

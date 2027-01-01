@@ -1231,6 +1231,39 @@ mod tests {
         assert_eq!(intents_left(&st).await, 0);
     }
 
+    /// Two tasks see that a touch is owed, and one of them takes the intents. The other touched
+    /// the container too: when that touch failed, and was recorded as over after the first had
+    /// landed, the listing stayed without a date and nothing was left to give it one.
+    #[tokio::test]
+    async fn a_task_that_finds_no_intent_left_does_not_touch() {
+        let (st, _store, c, _m) = a_member().await;
+        let record = mint(&st.cfg.storage());
+        store(&st, &record, false, &[], std::slice::from_ref(&c))
+            .await
+            .unwrap();
+        st.owe_touch(&c, record);
+        // What the storage lists is set aside, so no touch of `/c/` can land yet.
+        let root = vec![st.cfg.storage()];
+        st.locks.hide(&root, Default::default());
+        // The first task takes the intents. The second, which saw them, finds none.
+        st.touching(&c);
+        let taken = st.take_owed_touches(&c);
+        st.touch_for_intents(&c).await;
+        assert!(st.is_untouched(&c), "the first is still to make its touch");
+        st.touched(&c, true);
+        assert!(!st.is_untouched(&c));
+        st.touch_for_intents(&c).await;
+        assert!(!st.is_untouched(&c), "the first gave the listing its date");
+        // With intents to clear, a touch that cannot land leaves them, and the listing undated.
+        st.owe_touch(&c, taken[0].clone());
+        st.touch_for_intents(&c).await;
+        assert!(st.is_untouched(&c) && st.owes_touch(&c));
+        st.locks.show(&root);
+        st.touch_owed().await;
+        assert!(!st.is_untouched(&c) && !st.owes_touch(&c));
+        assert_eq!(intents_left(&st).await, 0);
+    }
+
     /// Review finding: a change settled in the background as kept was never followed by its
     /// container's touch. It is now, and the intent goes.
     #[tokio::test]

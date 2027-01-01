@@ -137,6 +137,28 @@ pub fn check_turtle(document: &[u8], base_length: usize) -> Result<TurtleShape, 
     check(document, base_length, false)
 }
 
+/// [`check_turtle`] for whole statements out of a longer document, whose bases and namespaces have
+/// at most `namespace` bytes. The terms have to fit into the share that this part has of the
+/// document's [`expansion_limit`], so that those of all parts fit into the whole.
+///
+/// # Errors
+///
+/// As for [`check_turtle`].
+pub fn check_turtle_part(part: &[u8], namespace: usize) -> Result<TurtleShape, &'static str> {
+    let mut scan = Scan::new(part, namespace, false, false);
+    scan.limit = part_limit(part.len());
+    scan.run().map_err(|refused| match refused {
+        Refused::Names => EXPANDS_TOO_FAR,
+        Refused::For(limit) => limit,
+    })
+}
+
+/// The share that `length` bytes of a document have of its [`expansion_limit`].
+#[must_use]
+pub fn part_limit(length: usize) -> usize {
+    length.saturating_mul(EXPANSION_PER_BYTE)
+}
+
 /// At most the text that the reifiers and annotations of a Turtle or TriG document repeat, if no
 /// name in it is longer than `longest_name`. Each of them repeats its whole triple, with the literal
 /// and every triple term in it, whatever the length of those.
@@ -773,6 +795,21 @@ mod tests {
             })
             .collect::<String>();
         assert!(turtle(&joined).is_ok());
+    }
+
+    /// The floor is for a whole document, so a part does not get it.
+    #[test]
+    fn a_part_has_only_its_share_of_the_limit() {
+        let part = format!("<a:s> <a:{}> 1, 2, 3 .\n", "p".repeat(5_000)).repeat(20);
+        for (namespace, fits) in [(10, true), (40_000, false)] {
+            let whole = check_turtle(part.as_bytes(), namespace);
+            assert_eq!(whole.map(|shape| shape.may_expand_too_far), Ok(false));
+            let shape = check_turtle_part(part.as_bytes(), namespace);
+            assert_eq!(shape.is_ok_and(|shape| !shape.may_expand_too_far), fits);
+        }
+        assert!(part_limit(part.len()) < expansion_limit(part.len()));
+        let document = part.repeat(3);
+        assert!(3 * part_limit(part.len()) <= expansion_limit(document.len()));
     }
 
     #[test]

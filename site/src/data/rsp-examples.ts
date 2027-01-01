@@ -33,7 +33,7 @@ const READING = "<http://ex/reading>";
 const S1 = "<http://ex/s1>";
 const ACTIVE = "<http://ex/active>";
 
-/** Three sensors over six 60-tick windows, so AVG fires a fresh value per window close. */
+/** One sensor across four windows. The last push closes the third window. */
 function avgReadings(): RspReading[] {
   const vals = [
     [10, 0],

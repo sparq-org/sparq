@@ -69,11 +69,14 @@ if !review.refusals.is_empty() {
 - **Stale edits**: with `before` set, an edit is refused when the data no longer
   derives those values. `rebase: true` instead carries what the person changed
   over to the data as it is now. Read-only fields still cause a refusal.
-  Edits whose fields disappeared are left out of the update and listed in
-  `review.unavailable` as `{label, value}` with the typed text, or just `{label}`
-  for a removal. The list is omitted when empty. Keep the original draft visible
-  and ask before accepting a partial result.
-  A carried repair is stale if a triple it needs to remove has disappeared.
+  Edits whose field disappeared, and annotations of a value that did, are left out of
+  the update and listed once in `review.unavailable` as `{label, value}` with the typed
+  text. A row is just `{label}` when nothing was typed: for a removal, or an empty new
+  part. A new unnamed part is listed by its own fields. Fields are matched by path and
+  `property_shape`. The list is omitted when empty. Keep the original draft visible and
+  ask before accepting a partial result.
+  A repair's removal that is already done is left out, with a note. The edit is stale if
+  that removal belongs to a replacement.
 - **Guard mode** validates the whole graph before and after against all shapes.
   Only a *new* result blocks: focus, path, value, shape, constraint and severity
   together identify one. Blocking severities are those of
@@ -83,8 +86,8 @@ if !review.refusals.is_empty() {
 - **`dash:composite true`**: removing such a value also deletes the triples of
   the part, and in turn of its composite parts. Which links lead to parts comes from
   the `sh:node` shape of the field above and from targets. The cascade always spares the
-  form's focus and any sub-form still connected to it after the direct removals,
-  including through inverse paths. It keeps parts with other references, including mentions in
+  form's focus and any sub-form still connected to it after the removals,
+  including through inverse and longer paths. It keeps parts with other references, including mentions in
   triple terms or named graphs, and reports this in `review.notes`. Working copies
   and the removed link's own annotations do not count as other references.
 - **Annotations** are edited in place in `values[].annotations`: add a form with a new
@@ -97,9 +100,11 @@ if !review.refusals.is_empty() {
 
 ### Suggestions
 
-Each `ValidationHint` of an edit form carries `suggestions`: `{kind, message,
-changes: {added, removed}, update}`. Accept one by sending its `changes` as
-`FormEdit::patch` with `rederive`, or pass the same triples to `review_changes`.
+An edit form omits `suggestions` from a `ValidationHint` when there are no repairs.
+Each suggestion has `{kind, message, changes: {added, removed}, update?}`.
+The update can be absent when SPARQL cannot select a blank node. Accept a repair
+by sending its `changes` as `FormEdit::patch` with `rederive`, or pass the same
+triples to `review_changes`.
 Commit only the update returned by the review after checking refusals and guard results.
 
 - Built in: `default-value`, `required-value` (`sh:hasValue`), `closest-value`
@@ -115,9 +120,10 @@ Commit only the update returned by the review after checking refusals and guard 
 ### Working copies
 
 `ReviewOptions::working_copy` names a graph (the workbench uses
-`urn:sparq:form-draft:<uuid>`) and adds `review.working_copy = {save, apply,
-discard}`, three updates. `load_working_copy` starts from what it holds. The graph
-stores the *changes* as RDF 1.2 triple terms (`<g#added-0> a wc:Addition ;
+`urn:sparq:form-draft:<uuid>`) and adds `review.working_copy = {save, apply?,
+discard}`. It omits `apply` when `review.update` is absent.
+`load_working_copy` starts from what the graph holds. The graph stores the *changes*
+as RDF 1.2 triple terms (`<g#added-0> a wc:Addition ;
 rdf:reifies <<( s p o )>>`, `wc:` = `urn:sparq:working-copy#`), so a drafted value
 is not asserted in any graph: no query finds it as a fact, not even one over the
 union of all graphs. Such a query does see the bookkeeping triples themselves.
@@ -157,7 +163,7 @@ on first derivation. Keep one `new FormWorkspace(data, format)` per snapshot.
 - Call `free()` when replacing the workspace. Apply the reviewed update through
   the store after checking the epoch, refusals and guard results.
 
-The [npm Store](../javascript-wasm/SKILL.md) exposes stateless `deriveForm`
+The [raw wasm Store](../javascript-wasm/SKILL.md) exposes stateless `store.deriveForm`
 with feature `forms`. Validation and review require the separate workspace.
 
 ## The description
@@ -189,8 +195,8 @@ What the description carries (all serde `Serialize + Deserialize`):
   field the renderer should omit (it still derives, with values and
   constraints), `dash:readOnly true` forces `editable: false` even in edit
   mode, and `sh:defaultValue` is carried verbatim as the seed term a renderer
-  pre-fills when a field has no values. All additive: omitted from the JSON
-  when the property shape does not declare them.
+  pre-fills when a field has no values. JSON always includes `editable`. It omits
+  `hidden` when false and `default_value` when absent.
 - **`composite`** — `dash:composite true`, see above.
 - **`validation`** — with `derive_form_validated(data, shapes, model, focus,
   opts, registry)` or `review`, SHACL results for the focus node and for nested
@@ -226,7 +232,7 @@ What the description carries (all serde `Serialize + Deserialize`):
 - **`label`** (form and value) — from the property with `dash:propertyRole
   dash:LabelRole` in a shape that applies to the node, or else its `rdfs:label`; absent
   when there is neither. The field's own `role` is that IRI.
-- **`instantiable`** — for `sh:class` in edit mode: `{classes: [{class, label?}], cut?}`,
+- **`instantiable`** — for editable fields with `sh:class`: `{classes: [{class, label?}], cut?}`,
   the named classes and their subclasses in the data graph (where validation looks for
   them), without those with `dash:abstract true` in either graph. An empty list means
   that nothing can be created there. `cut` reports a truncated search or more than

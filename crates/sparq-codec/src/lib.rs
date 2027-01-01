@@ -20,6 +20,8 @@ pub enum Codec {
 /// Bytes read off the front of a stream to recognise its codec: the bzip2 signature is the
 /// longest.
 const HEAD_LEN: usize = 10;
+const BZIP2_BLOCK: [u8; 6] = [0x31, 0x41, 0x59, 0x26, 0x53, 0x59];
+const BZIP2_END: [u8; 6] = [0x17, 0x72, 0x45, 0x38, 0x50, 0x90];
 
 impl Codec {
     /// The codec named by the path's extension, in any letter case.
@@ -39,8 +41,6 @@ impl Codec {
     fn sniff(head: &[u8]) -> Option<Codec> {
         // `BZh` alone could start a CSV header, so bzip2 also has to show the marker of its
         // first block, or of the end of an empty stream.
-        const BZIP2_BLOCK: [u8; 6] = [0x31, 0x41, 0x59, 0x26, 0x53, 0x59];
-        const BZIP2_END: [u8; 6] = [0x17, 0x72, 0x45, 0x38, 0x50, 0x90];
         match head {
             [0x1f, 0x8b, ..] => Some(Codec::Gzip),
             // A data frame, or a skippable frame, which pzstd writes first. The formats before
@@ -64,7 +64,13 @@ impl Codec {
     fn is_cut_off(self, head: &[u8]) -> bool {
         match self {
             Codec::Gzip => head.len() < 2,
-            Codec::Bzip2 => head.len() < 3 || head.starts_with(b"BZh"),
+            Codec::Bzip2 => match head {
+                b"BZh" => true,
+                [b'B', b'Z', b'h', b'1'..=b'9', marker @ ..] => {
+                    BZIP2_BLOCK.starts_with(marker) || BZIP2_END.starts_with(marker)
+                }
+                _ => head.len() < 3,
+            },
             Codec::Zstd => head.len() < 4,
         }
     }
@@ -163,7 +169,17 @@ impl<R: Read> Read for Reader<R> {
 /// with `zstd --long` (windows of up to 2 GiB) are accepted.
 pub fn open(path: impl AsRef<Path>) -> io::Result<Reader<File>> {
     let path = path.as_ref();
-    let mut reader = Reader::detect(File::open(path)?, Codec::from_path(path))?;
+    read_file(File::open(path)?, Codec::from_path(path))
+}
+
+/// Like [`open`], for a file that is open already, such as standard input. It is read from
+/// its current position.
+pub fn from_open_file(file: File) -> io::Result<Reader<File>> {
+    read_file(file, None)
+}
+
+fn read_file(file: File, name: Option<Codec>) -> io::Result<Reader<File>> {
+    let mut reader = Reader::detect(file, name)?;
     if let Decoder::Zstd(decoder) = &mut reader.decoder {
         decoder.window_log_max(31)?;
     }

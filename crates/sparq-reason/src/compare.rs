@@ -21,7 +21,8 @@
 //! `exact_cmp` f64-collapse recheck exact for integers beyond 2^53 / high-precision
 //! decimals / the mixed exact-vs-double tie — and within the other kinds strict
 //! typed/temporal (`xsd:dateTime`/`xsd:date` by TIMELINE via the shared
-//! `sparq_core::temporal::ExactTimeline`, same-tag language strings and same-other-XSD
+//! `sparq_core::temporal::ExactTimeline`, `xsd:time`, durations and Gregorian values by
+//! `OtherTime`, same-tag language strings and same-other-XSD
 //! lexically), then the lexical fallback); triple terms component-wise
 //! recursively. Every observation hook mirrors the engine's `Value` impl over the SAME
 //! shared machinery (`ExactTimeline`, the substrate `Num`/`Dec` tower, `parse_xsd_f64`), and the
@@ -55,7 +56,7 @@
 use std::cmp::Ordering;
 
 use sparq_core::dict::{is_inline, split_lang_dir, Dict, Id, TermParts, INLINE_BASE};
-use sparq_core::temporal::{ExactTemporal, ExactTimeline};
+use sparq_core::temporal::{ExactTemporal, ExactTimeline, OtherTime};
 use sparq_substrate::compare::{compare_terms, CompareTerm, LiteralKind, TermClass};
 use sparq_substrate::numeric::{parse_xsd_f64, Num};
 #[cfg(test)]
@@ -144,6 +145,8 @@ impl<'a> IdTerm<'a> {
                     Kind::DateTime(ExactTemporal::of_lit(value, datatype).map(|value| value.timeline))
                 } else if datatype == XSD_DATE {
                     Kind::Date(ExactTimeline::parse_date(value))
+                } else if OtherTime::covers(datatype) {
+                    Kind::OtherTime(OtherTime::of_lit(value, datatype))
                 } else if datatype.starts_with(XSD_PREFIX) {
                     Kind::OtherXsd(datatype, value)
                 } else {
@@ -169,7 +172,9 @@ enum Kind<'a> {
     DateTime(Option<ExactTimeline<'a>>),
     /// `xsd:date` on the timeline (midnight); `None` = ill-formed.
     Date(Option<ExactTimeline<'a>>),
-    /// Another XSD datatype (time, gYear, duration, …): (datatype IRI, lexical).
+    /// `xsd:time`, a duration, or a Gregorian datatype such as `xsd:gYear`; `None` = ill-formed.
+    OtherTime(Option<OtherTime<'a>>),
+    /// Another XSD datatype (hexBinary, anyURI, …): (datatype IRI, lexical).
     OtherXsd(&'a str, &'a str),
     /// Language-tagged: (lowercased BCP47 tag, lexical value).
     Lang(String, &'a str),
@@ -284,6 +289,7 @@ impl CompareTerm for IdTerm<'_> {
             Kind::Lang(..) => LiteralKind::Lang,
             Kind::DateTime(Some(_)) => LiteralKind::DateTime,
             Kind::Date(Some(_)) => LiteralKind::Date,
+            Kind::OtherTime(Some(_)) => LiteralKind::OtherTime,
             // Ill-formed numerics/booleans/temporals, other-XSD, unknown datatypes (and the
             // unreachable non-literal case — `compare_terms` gates on the class).
             _ => LiteralKind::Other,
@@ -319,10 +325,11 @@ impl CompareTerm for IdTerm<'_> {
             // the only consumer here.
             (DateTime(Some(a)), DateTime(Some(b))) => Some(ExactTimeline::compare_total(a, b)),
             (Date(Some(a)), Date(Some(b))) => Some(ExactTimeline::compare_total(a, b)),
+            (OtherTime(Some(a)), OtherTime(Some(b))) => Some(a.compare_total(b)),
             // Same language tag (case-insensitive): compare values (the suites' lenient
             // extension the engine applies).
             (Lang(t1, v1), Lang(t2, v2)) if t1 == t2 => Some(v1.cmp(v2)),
-            // Same other-XSD datatype: lexical order (correct for time, gYear, …).
+            // Same other-XSD datatype: lexical order.
             (OtherXsd(d1, l1), OtherXsd(d2, l2)) if d1 == d2 => Some(l1.cmp(l2)),
             _ => None,
         }

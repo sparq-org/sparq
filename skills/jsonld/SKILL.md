@@ -43,6 +43,12 @@ JSON-LD document processing, RDF writing and Graph ingest are distinct surfaces:
 is published to crates.io as part of `sparq-engine`'s dependency closure.
 Its `html` feature is **off by default** and adds HTML/XHTML script extraction using
 html5ever and quick-xml. JSON document processing has no mandatory dependencies.
+
+The hidden `sparq_jsonld::sort` module exports `sort_by` and `sort_by_cached_key`
+for use across sparq crates. Both preserve the order of equal items. On wasm32
+they share a routine that sorts positions to reduce bundle size. These internal
+helpers may change, so use Rust's slice methods in application code.
+
 Enable the default-off `oxrdf` feature to collect checked RDF 1.2 quads.
 Supply an absolute base IRI or `None`. The loader controls all remote access.
 
@@ -61,6 +67,9 @@ node labels survive. Each other label gets one fresh blank node per document. La
 and direction together give an RDF 1.2 directional string. Invalid resource IRIs and
 language tags drop affected statements. An invalid base or literal datatype aborts
 conversion. The sink also bounds the text of the emitted quads.
+
+Documents that name the same context by URL share the processed context, across calls and
+threads, as long as the loader returns the same text. The loader is asked each time.
 
 For documents that share a vocabulary and repeat nested or scoped contexts,
 enable `sparq-jsonld`'s `context-cache` Cargo feature (off by default).
@@ -256,8 +265,9 @@ JsonLd11`, `compact_arrays = true`, `compact_to_relative = true`, `ordered = fal
 `frame_expansion = false`, and the framing flag defaults (`embed = Once`, `explicit =
 false`, `omit_default = false`, `require_all = false`). Adjust the fields you need
 (`base`, `expand_context`, `rdf_direction`, etc.). Framing-only knobs live on
-`FrameOptions` (`omit_graph`, `prune_blank_node_identifiers`, `frame_default`) — `None`
-resolves to the spec default for the active processing mode.
+`FrameOptions`. For `omit_graph` and `prune_blank_node_identifiers`, `None`
+uses the default for the active processing mode. The boolean `frame_default = false`
+selects the merged graph unless the frame has a top-level `@graph`.
 
 Every operation returns a `JsonLdError` carrying a `JsonLdErrorCode` — the full W3C
 error-code registry, whose `as_str()` is the exact spec string (e.g. `"invalid frame"`,
@@ -283,9 +293,10 @@ Remote `@context` / `@import` / remote-document references are dereferenced **on
 through a `DocumentLoader`. The default `NoopLoader` **refuses every load** and raises
 `JsonLdErrorCode::LoadingDocumentFailed`, so merely enabling JSON-LD grants a surface
 **no ambient network**. `FsLoader` maps URL prefixes to **trusted local fixtures** only
-(never attacker-supplied URLs). A network-fetching loader with an SSRF allowlist is a
-planned opt-in (`sq-oy1f.32`) and is **not** in the tree. Applications supply their
-own loader for remote documents and contexts; the processor has no HTTP client.
+(never attacker-supplied URLs). Applications supply their own loader for remote
+documents and contexts. The CLI's `remote-contexts` feature adds an HTTP loader for
+`dump` templates. Pass `--allow-remote-contexts <host[:port],…>` to allow the listed
+hosts for `--context` and `--frame`. This does not enable fetching for input data.
 An absolute IRI carried as `Json::Str` is loaded as a document by `expand`, and by
 operations that expand their input. Non-IRI string scalars still expand to an empty array.
 
@@ -335,7 +346,8 @@ without checking signatures or decoding JWTs.
 
 The `jsonld` feature is **on by default** in the CLI binary (a maintainer-directed
 exception, `sq-oy1f.4`), so JSON-LD read/write works out of the box; drop it with
-`--no-default-features`. Re-serialise a loaded document with `dump`:
+`--no-default-features`. For these `dump` commands, put `sparq-cli` on your
+`PATH` or use `target/debug/sparq-cli` after `cargo build -p sparq-cli` at the workspace root.
 
 ```sh
 # out-format: turtle | turtle-pretty | trig | trig-pretty | nquads | ntriples
@@ -343,6 +355,9 @@ exception, `sq-oy1f.4`), so JSON-LD read/write works out of the box; drop it wit
 #           | jsonld-pretty[-expanded|-flattened|-compacted]
 #           | jsonld-compact[-pretty]   (FULL W3C Compaction; needs --context <ctx.jsonld>)
 #           | jsonld-framed[-pretty]    (W3C Framing; needs --frame <frame.jsonld>)
+printf '%s\n' '<urn:alice> <urn:name> "Alice" .' > data.ttl
+printf '%s\n' '{"name":"urn:name"}' > ctx.jsonld
+printf '%s\n' '{"@context":{"name":"urn:name"},"@id":"urn:alice"}' > frame.jsonld
 sparq-cli dump data.ttl turtle jsonld-flattened
 sparq-cli dump data.ttl turtle jsonld-compact --context ctx.jsonld
 sparq-cli dump data.ttl turtle jsonld-framed --frame frame.jsonld
@@ -351,7 +366,8 @@ sparq-cli dump data.ttl turtle jsonld-framed --frame frame.jsonld
 Bare `jsonld` == `jsonld-expanded`. `jsonld-compacted` is the *light* prefix-only
 `@context` (CURIE abbreviation); `jsonld-compact --context` runs the **full** W3C
 Compaction Algorithm against your own context, and `jsonld-framed --frame` runs Framing.
-Both exit 1 with the specification's error code when the context or frame is rejected.
+Both files must contain a JSON object. Malformed JSON or a non-object gives a file error
+and exit 1. If the processor rejects the object, the CLI exits 1 with the specification's error code.
 `--jsonld-base`, `--rdf-direction` and the opt-in `--allow-remote-contexts` set the
 processor options; see `skills/cli/SKILL.md`.
 
@@ -361,9 +377,10 @@ The server negotiates `application/ld+json` (gated on the `jsonld` feature, whic
 server default build enables). A CONSTRUCT/DESCRIBE or Graph Store read requested as
 `application/ld+json` returns the engine's **flattened** JSON-LD serialisation. A
 `profile` on the range (`Accept: application/ld+json;profile="http://www.w3.org/ns/json-ld#…"`)
-selects `expanded`, `flattened`, `compacted` or `framed` instead. The context and frame come
-from the request's `Link` headers and resolve only to files the operator supplied with
-`--jsonld-document IRI PATH`; the server never fetches one. See "Document forms" in
+selects `expanded`, `flattened`, `compacted` or `framed`. Compaction uses common prefixes
+unless you send `Link: <IRI>; rel="http://www.w3.org/ns/json-ld#context"`. Framing
+requires `Link: <IRI>; rel="http://www.w3.org/ns/json-ld#frame"`. Each IRI must name
+a file the operator supplied with `--jsonld-document IRI PATH`. See "Document forms" in
 `skills/http-server/SKILL.md`.
 
 ### Solid/LWS server (`sparq-lws-core`, experimental)
@@ -391,10 +408,11 @@ as `[[url, documentText], …]`. Call `Store.loadDatasetWithContexts(text, conte
 to keep named graphs or `Store.loadJsonLdWithContexts(text, contexts)` to fold them
 into the default graph. Both throw on missing context URLs and never fetch them.
 
-The lean wasm bundle keeps JSON-LD **opt-in** (the `jsonld` / `serialize-rdf` cargo
-features on `sparq-wasm`) so the default browser byte-floor stays small. When built with
-it, the wasm `Store` exposes `serializeCompact(context, pretty, indent?)` — byte-identical
-to the engine's `graph_to_jsonld_compact`. The expanded / flattened / compacted forms
+For custom `sparq-wasm` builds, enable `jsonld` for ingest and `serialize-rdf` for output.
+Both are off by default. With `serialize-rdf`, a raw wasm `Store` instance exposes
+`serializeCompact(context, pretty, indent?)` for a context object supplied as JSON text.
+It throws on malformed JSON or a non-object. Like the engine's `graph_to_jsonld_compact`,
+it returns expanded JSON-LD if the processor rejects the object. The expanded / flattened / compacted forms
 come from the engine writer via the store's serialize methods.
 `serializeFramed(frame, pretty, indent?, documentLoader?)` frames the store and throws the
 specification's error for a rejected frame. Remote contexts are answered only by the
@@ -440,7 +458,8 @@ Process HTML step 4's required loading error when no script exists and
 `extractAllScripts` is false. The HTML failure ceiling is one; remote-doc's is zero.
 The in-memory manifest loader maps suite URLs to local files and models media types,
 status, redirects, context links and alternates without sockets or network access.
-Reproduce after fetching the pinned suites:
+Fetch the pinned suites with `scripts/fetch-jsonld-tests.sh` and
+`scripts/fetch-jsonld-framing-tests.sh`, then run the test from the workspace root.
 
 ```sh
 cargo test -p sparq-conformance --features jsonld-suite --test jsonld_suite

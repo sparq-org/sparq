@@ -305,7 +305,7 @@ async fn oversized_initial_result_refuses_the_subscription() {
     send_json(&mut ws, json!({ "subscribe": { "query": AGES } })).await;
     let resp = recv_json(&mut ws).await;
     let msg = resp["error"]["message"].as_str().unwrap();
-    assert!(msg.contains("max-results limit (1 rows)"), "got: {msg}");
+    assert!(msg.contains("(1 rows, --max-results)"), "got: {msg}");
 
     // The refused subscription must not consume a slot: with the cap respected, a
     // narrower query still subscribes fine.

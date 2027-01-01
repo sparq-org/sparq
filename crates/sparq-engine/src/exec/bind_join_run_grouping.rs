@@ -1785,12 +1785,14 @@ fn dp_sparse_chain_starts_from_active_subjects_under_object_skew() {
     }
     ttl.push_str(":b149 :name 150 .");
     let g = Graph::load_str(&ttl, "turtle").unwrap();
-    let q = "PREFIX : <urn:> SELECT ?s ?n WHERE { ?s :active true . ?s :edge ?i . ?i :name ?n }";
-    let expected = crate::without_dp_planner(|| crate::query(&g, q).unwrap());
-    assert_eq!(expected.rows.len(), 16);
-    let (bag, lookups) = check_plan(&g, q);
-    assert_eq!(bag, query_bag(expected));
-    assert!(lookups > 0);
+    for g in [g.fork(), g.into_compressed()] {
+        let q = "PREFIX : <urn:> SELECT ?s ?n WHERE { ?s :active true . ?s :edge ?i . ?i :name ?n }";
+        let expected = crate::without_dp_planner(|| crate::query(&g, q).unwrap());
+        assert_eq!(expected.rows.len(), 16);
+        let (bag, lookups) = check_plan(&g, q);
+        assert_eq!(bag, query_bag(expected));
+        assert!(lookups > 0);
+    }
 }
 
 #[cfg(all(
@@ -1816,34 +1818,36 @@ fn dp_wide_star_matches_the_ordinary_plan() {
         }
     }
     let g = Graph::load_str(&ttl, "turtle").unwrap();
-    for (seed, prop, last, count) in [
-        (":good :pick ?s", ":wide", ":fan ?d", 3),
-        (":lost :pick ?s", ":wide", ":fan ?d", 0),
-        ("?s :tag :ok", ":wide", ":fan ?d", 3),
-        // Projecting away the fan-out must preserve duplicate solutions.
-        (":good :pick ?s", ":wide", ":small ?d ; :fan ?e", 3),
-        (":warm :pick ?s", ":wide", ":fan ?d", FIT),
-        (":hot :pick ?s", ":wide", ":fan ?d", FIT + 1),
-        (":good :pick ?s", ":wide", ":fan ?d ; :tag ?v", 3),
-        (":good :pick ?s", ":small", ":small ?d", 2),
-        (":good :pick ?s", ":small", ":fan ?d", 3),
-    ] {
-        let q = format!(
-            "PREFIX : <urn:> SELECT ?c ?s ?a ?b ?d WHERE {{
-                {seed} . ?s {prop} ?a ; {prop} ?b ; {prop} ?c ; {last}
-            }}"
-        );
-        assert_eq!(check_plan(&g, &q).0.len(), count, "{q}");
-    }
+    for g in [g.fork(), g.into_compressed()] {
+        for (seed, prop, last, count) in [
+            (":good :pick ?s", ":wide", ":fan ?d", 3),
+            (":lost :pick ?s", ":wide", ":fan ?d", 0),
+            ("?s :tag :ok", ":wide", ":fan ?d", 3),
+            // Projecting away the fan-out must preserve duplicate solutions.
+            (":good :pick ?s", ":wide", ":small ?d ; :fan ?e", 3),
+            (":warm :pick ?s", ":wide", ":fan ?d", FIT),
+            (":hot :pick ?s", ":wide", ":fan ?d", FIT + 1),
+            (":good :pick ?s", ":wide", ":fan ?d ; :tag ?v", 3),
+            (":good :pick ?s", ":small", ":small ?d", 2),
+            (":good :pick ?s", ":small", ":fan ?d", 3),
+        ] {
+            let q = format!(
+                "PREFIX : <urn:> SELECT ?c ?s ?a ?b ?d WHERE {{
+                    {seed} . ?s {prop} ?a ; {prop} ?b ; {prop} ?c ; {last}
+                }}"
+            );
+            assert_eq!(check_plan(&g, &q).0.len(), count, "{q}");
+        }
 
-    // Cancel after the first arm has reduced the three seed keys to two.
-    let q = "PREFIX : <urn:> SELECT * WHERE {
-        :good :pick ?s . ?s :wide ?a ; :wide ?b ; :wide ?c ; :fan ?d
-    }";
-    take_observed();
-    let err = cancel_at(2..3, 0, |b| crate::query_with_budget(&g, q, b)).err();
-    assert_eq!(err.as_deref(), Some("query budget exceeded (cancelled)"));
-    assert!(take_observed().1 > 0);
+        // Cancel after the first arm has reduced the three seed keys to two.
+        let q = "PREFIX : <urn:> SELECT * WHERE {
+            :good :pick ?s . ?s :wide ?a ; :wide ?b ; :wide ?c ; :fan ?d
+        }";
+        take_observed();
+        let err = cancel_at(2..3, 0, |b| crate::query_with_budget(&g, q, b)).err();
+        assert_eq!(err.as_deref(), Some("query budget exceeded (cancelled)"));
+        assert!(take_observed().1 > 0);
+    }
 }
 
 #[cfg(all(
@@ -1870,25 +1874,27 @@ fn dp_selective_siblings_match_the_ordinary_plan() {
         ttl.push_str(&format!(" :e :name {i} . :{key} :name :s{i} ."));
     }
     let g = Graph::load_str(&ttl, "turtle").unwrap();
-    for (body, rows) in [
-        ("?s :edge ?i . ?s :active true . ?i :name ?n", 1),
-        ("?s :name ?n . ?s :tag 2 . :root :pick ?s", 0),
-        ("?s :tag 2 . :root :pick ?s . ?s :name ?n", 0),
-        ("?s :name ?n . ?s :tag 1 . :root :pick ?s", 1),
-        ("?s :tag 1 . :root :pick ?s . ?s :name ?n", 1),
-        ("?s :tag 1 . :root :pick ?s . ?s :edge ?n", 0),
-        ("?s :tag 7 . :root :pick ?s . ?s :name ?n", 1),
-        ("?s :tag 8 . :root :pick ?s . ?s :name ?n", 0),
-        ("?s :active true . ?s :tag 9 . ?n :name ?s", 2),
-        ("?s :name ?n . ?s :tag 3 . :root :pick ?s", 1),
-        ("?s :tag 3 . :root :pick ?s . ?s :name ?n", 1),
-        ("?s :tag 5 . :root :pick ?s . ?s :name ?n", 60_000),
-        ("?s :tag 6 . :root :pick ?s . ?s :name ?n", 60_000),
-        ("?s :tag 4 . :root :pick ?s . ?s :name ?n", 60_000),
-        ("?s :name ?n . ?s :tag 4 . :root :pick ?s", 60_000),
-    ] {
-        let q = format!("PREFIX : <urn:> SELECT ?n ?s WHERE {{ {body} }}");
-        assert_eq!(check_plan(&g, &q).0.len(), rows, "{body}");
+    for g in [g.fork(), g.into_compressed()] {
+        for (body, rows) in [
+            ("?s :edge ?i . ?s :active true . ?i :name ?n", 1),
+            ("?s :name ?n . ?s :tag 2 . :root :pick ?s", 0),
+            ("?s :tag 2 . :root :pick ?s . ?s :name ?n", 0),
+            ("?s :name ?n . ?s :tag 1 . :root :pick ?s", 1),
+            ("?s :tag 1 . :root :pick ?s . ?s :name ?n", 1),
+            ("?s :tag 1 . :root :pick ?s . ?s :edge ?n", 0),
+            ("?s :tag 7 . :root :pick ?s . ?s :name ?n", 1),
+            ("?s :tag 8 . :root :pick ?s . ?s :name ?n", 0),
+            ("?s :active true . ?s :tag 9 . ?n :name ?s", 2),
+            ("?s :name ?n . ?s :tag 3 . :root :pick ?s", 1),
+            ("?s :tag 3 . :root :pick ?s . ?s :name ?n", 1),
+            ("?s :tag 5 . :root :pick ?s . ?s :name ?n", 60_000),
+            ("?s :tag 6 . :root :pick ?s . ?s :name ?n", 60_000),
+            ("?s :tag 4 . :root :pick ?s . ?s :name ?n", 60_000),
+            ("?s :name ?n . ?s :tag 4 . :root :pick ?s", 60_000),
+        ] {
+            let q = format!("PREFIX : <urn:> SELECT ?n ?s WHERE {{ {body} }}");
+            assert_eq!(check_plan(&g, &q).0.len(), rows, "{body}");
+        }
     }
 }
 
@@ -1944,12 +1950,14 @@ fn dp_chain_expands_before_a_large_range() {
             }
         }
         let g = Graph::load_str(&ttl, "turtle").unwrap();
-        for body in [
-            "?u :follows ?v . ?v :name ?name . ?u :active true",
-            "?u :active true . ?v :name ?name . ?u :follows ?v",
-        ] {
-            let q = format!("PREFIX : <urn:> SELECT ?u WHERE {{ {body} }}");
-            assert_eq!(check_plan(&g, &q).0.len(), 2048);
+        for g in [g.fork(), g.into_compressed()] {
+            for body in [
+                "?u :follows ?v . ?v :name ?name . ?u :active true",
+                "?u :active true . ?v :name ?name . ?u :follows ?v",
+            ] {
+                let q = format!("PREFIX : <urn:> SELECT ?u WHERE {{ {body} }}");
+                assert_eq!(check_plan(&g, &q).0.len(), 2048);
+            }
         }
     }
 }
