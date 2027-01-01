@@ -9,7 +9,7 @@
  "reruns": 1,
  "built_with": "",
  "fixes_main": "",
- "note": "main changed .github/workflows/docs-quality.yml scripts/tests/test_gates.py since the green run, so ci-fast and docs-quality were started again.",
+ "note": "waiting for docs-quality to finish",
  "side_check_ok": "",
  "state": "waiting",
  "requested": [
