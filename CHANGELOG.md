@@ -28,6 +28,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **sparq-lws-crypt:** `StreamSealer` and `StreamOpener` seal and open bytes of any length in
   constant memory, for objects that are too large for one envelope (format `s1`).
 
+### Changed
+
+- **sparq-introspect:** `facets`, and with it `POST /facets` and the MCP tool, counts a whole
+  graph from the POS index, and builds the text only of values that can be among the most
+  frequent. The benchmark now compares it with the same counts in SPARQL (#2708).
+
 ### Fixed
 
 - **sparq-server:** requests that the SPARQL Protocol and the Graph Store HTTP Protocol describe
