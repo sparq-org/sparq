@@ -35,7 +35,7 @@ via Jena — could widen it, and the answer is **no**: csparql2 deadlocks under 
 driven clock (an upstream unclosed `SafeIterator`), its multi-window scenarios emit zero rows,
 and its single-window aggregate counts agree only *contingently* because its Esper sliding
 `win:time` is not boundary-aligned with the oracle's window. Where a count-match does pass, the
-gate now carries that qualification machine-readably via `rsp4j_compare.py --protocol-caveat`
+gate now carries that qualification machine-readably via `rsp4j_compare.py count-match --protocol-caveat`
 (envelope **and** every row), so it can never be read as a clean widening. Full verdict,
 evidence and the **CityBench dialect-mapping note**: `research/gap-rsp-2026-07.md`.
 
@@ -76,13 +76,14 @@ replay therefore keeps the 100-sensor scale but uses the `srbench_join` query sh
   independent count model (`ref_counts`) over the same file. Disagreement ⇒ verdict
   `ORACLE-CROSS-CHECK-FAILED`, zero rows, exit 3 — the same discipline the competitor
   side already gets.
-- `run.sh` re-derives **every** scenario's counts through `replay_runner` from the
+- When `replay_runner` is executable, `run.sh` re-derives each scenario's counts from the
   committed replay exports and asserts them against `expected.tsv`. That pins
   `replay_runner` ≡ `rsp_oracle` ≡ `expected.tsv` ≡ `replay/*.ts.tsv`: a drift in the
-  file-driven path (which the in-code oracle cannot see) fails the per-commit gate.
+  file-driven path fails the main-branch check. CI builds both examples. A local run
+  without `replay_runner` skips this second check.
 
 **Status.** The harness and the sparq side are implemented and verified; the RSP4J/YASPER
-side of the *scaled* replay is gather-time (JDK + maven + network) and has not been run,
+side of the *scaled* replay is gather-time (JDK 16+ with Maven and network access) and has not been run,
 so **no side-by-side sustained-throughput row is published yet** and the throughput axis
 stays `NOT-MEASURED` on the dashboard until a gather run produces the envelope. See
 `research/gap-rsp-2026-07.md`.
@@ -93,7 +94,7 @@ Because the pipeline is clock-free, replaying a **fixed `(triple, ts)` script**
 yields a fully **deterministic** per-window result. The gate is a diff of the
 per-window **result-row count** against `expected.tsv` — a **stronger** gate than
 any wall-clock RSP benchmark can offer (no timing flake, no scheduler
-nondeterminism). `run.sh` asserts every metric and exits non-zero on any drift,
+nondeterminism). `run.sh` asserts every `*_rows` metric and exits non-zero on any drift,
 exactly like LUBM's count diff.
 
 Two metric families, both asserted:
@@ -137,8 +138,7 @@ window via `ContinuousMultiQuery` (cross-named-graph join, the RSP-QL `WINDOW
 - **`srbench_join`** — annotate each observation with its station's US state
   (the canonical "enrich the stream from the background graph" pattern). An
   observation from a station with **no metadata** is correctly dropped by the
-  inner join; a station observed twice in a window is deduplicated to set
-  semantics.
+  inner join; a repeated identical observation in a window counts once.
 - **`srbench_groupby_state`** — readings per US state per window (the join feeds
   a `GROUP BY` — aggregate-after-join expressivity).
 
@@ -146,13 +146,13 @@ window via `ContinuousMultiQuery` (cross-named-graph join, the RSP-QL `WINDOW
 comparison above (SELECT of all pattern variables ⇒ row count = distinct joined
 bindings under both engines' set semantics).
 
-## Advisory throughput (trend-only, NOT a gate)
+## Throughput
 
 The runner also emits a single `rsp_persistentdict_triples_per_s` line: the
 PersistentDict (default) `EvalMode` throughput pushing 200 k synthetic readings
-through a `RANGE 1000` continuous query. It is **machine-sensitive and trend-only**
-— NOT in the perf gate. The deterministic per-window counts above are the real
-gate. The fuller `EvalMode` head-to-head (1 M readings, all scenarios) lives in
+through a `RANGE 1000` continuous query. `run.sh` checks only the deterministic counts.
+On main, `scripts/bench_hardzone.py` checks throughput against history, treating
+higher values as better. The fuller `EvalMode` head-to-head (1 M readings, all scenarios) lives in
 `crates/sparq-rsp/examples/throughput.rs` (the `rsp-throughput` registry entry).
 
 ## Files
@@ -176,14 +176,14 @@ gate. The fuller `EvalMode` head-to-head (1 M readings, all scenarios) lives in
 cargo build --release -p sparq-rsp --example rsp_oracle --example replay_runner
 bench/rsp/run.sh                       # asserts + prints the metric TSV; exit 1 on any drift
 bench/rsp/rsp4j-smoke.sh               # bounded-comparison protocol smoke (python3 only)
-MVN=… bench/rsp/gather-rsp4j.sh        # gather-time: real RSP4J/YASPER count-match + envelope
-MVN=… SCALED=1 bench/rsp/gather-rsp4j.sh   # gather-time: the matched-workload throughput leg
+bench/rsp/gather-rsp4j.sh              # gather-time: real RSP4J/YASPER count-match + envelope
+SCALED=1 bench/rsp/gather-rsp4j.sh   # gather-time: the matched-workload throughput leg
 ```
 
 The scaled replay on its own (no JVM), e.g. to re-time the sparq side:
 
 ```sh
-bench/rsp/rsp4j_compare.py gen-replay --out bench/rsp/replay/scaled_srbench.ts.tsv
+python3 bench/rsp/rsp4j_compare.py gen-replay --out bench/rsp/replay/scaled_srbench.ts.tsv
 cargo run --release -p sparq-rsp --example replay_runner -- \
   --replay bench/rsp/replay/scaled_srbench.ts.tsv --scenario srbench_join
 ```

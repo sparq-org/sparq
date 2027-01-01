@@ -11,6 +11,7 @@ use axum::{
 };
 use bytes::Buf as _;
 use h3::quic::OpenStreams;
+use http_body_util::BodyExt as _;
 use quinn::crypto::rustls::QuicClientConfig;
 use rcgen::{generate_simple_self_signed, CertifiedKey};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -111,6 +112,12 @@ fn config_replaces_quinns_unbounded_connection_receive_window() -> TestResult {
             quinn::VarInt::MAX.into_inner()
         )),
         "the connection receive window must not retain Quinn's VarInt::MAX default: {transport}"
+    );
+    assert!(
+        transport
+            .split(", ")
+            .any(|field| field == "receive_window: 16777216"),
+        "unexpected connection receive window: {transport}"
     );
     Ok(())
 }
@@ -371,4 +378,164 @@ async fn internal_ip_exemption_leaves_only_the_global_cap() -> TestResult {
     first.close(quinn::VarInt::from_u32(0), b"test complete");
     second.close(quinn::VarInt::from_u32(0), b"test complete");
     stop_limited_server(endpoint, shutdown_tx, server).await
+}
+
+async fn h3_sender(
+    endpoint: &quinn::Endpoint,
+    server: SocketAddr,
+) -> TestResult<h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>> {
+    let connection = endpoint.connect(server, "localhost")?.await?;
+    let (mut driver, sender) = h3::client::new(h3_quinn::Connection::new(connection)).await?;
+    tokio::spawn(async move {
+        let _ = poll_fn(|cx| driver.poll_close(cx)).await;
+    });
+    Ok(sender)
+}
+
+#[tokio::test]
+async fn request_trailers_round_trip_through_axum() -> TestResult {
+    let router = Router::new().route("/", post(|body: Body| async { body }));
+    let (addr, cert, shutdown, server) =
+        limited_server(H3ConnectionLimits::default(), router).await?;
+    let endpoint = client_endpoint(cert)?;
+    let mut sender = h3_sender(&endpoint, addr).await?;
+    let request = Request::post("https://localhost/").body(())?;
+    let mut stream = sender.send_request(request).await?;
+    let mut trailers = axum::http::HeaderMap::new();
+    trailers.insert("x-checksum", "abc".parse()?);
+    stream.send_data(Bytes::from_static(b"data")).await?;
+    stream.send_trailers(trailers.clone()).await?;
+    stream.finish().await?;
+
+    assert_eq!(stream.recv_response().await?.status(), StatusCode::OK);
+    let mut data = Vec::new();
+    while let Some(mut chunk) = stream.recv_data().await? {
+        data.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+    }
+    assert_eq!(data, b"data");
+    assert_eq!(stream.recv_trailers().await?, Some(trailers));
+    stop_limited_server(endpoint, shutdown, server).await
+}
+
+#[tokio::test]
+async fn response_omits_connection_specific_fields() -> TestResult {
+    let router = Router::new().route(
+        "/",
+        get(|| async {
+            let body = Body::empty().with_trailers(async {
+                let mut trailers = axum::http::HeaderMap::new();
+                trailers.insert("x-hop", "local".parse().unwrap());
+                trailers.insert("x-end", "done".parse().unwrap());
+                trailers.insert("upgrade", "example".parse().unwrap());
+                Some(Ok(trailers))
+            });
+            (
+                [
+                    ("connection", "keep-alive, X-Hop"),
+                    ("keep-alive", "timeout=5"),
+                    ("x-hop", "local"),
+                    ("x-end", "forward"),
+                    ("proxy-connection", "close"),
+                    ("transfer-encoding", "chunked"),
+                    ("upgrade", "example"),
+                    ("te", "trailers"),
+                ],
+                Body::new(body),
+            )
+        }),
+    );
+    let (addr, cert, shutdown, server) =
+        limited_server(H3ConnectionLimits::default(), router).await?;
+    let endpoint = client_endpoint(cert)?;
+    let mut sender = h3_sender(&endpoint, addr).await?;
+    let mut stream = sender
+        .send_request(Request::get("https://localhost/").body(())?)
+        .await?;
+    stream.finish().await?;
+    let response = stream.recv_response().await?;
+    assert_eq!(response.headers()["x-end"], "forward");
+    for field in [
+        "connection",
+        "keep-alive",
+        "x-hop",
+        "proxy-connection",
+        "transfer-encoding",
+        "upgrade",
+        "te",
+    ] {
+        assert!(!response.headers().contains_key(field), "{field}");
+    }
+    assert!(stream.recv_data().await?.is_none());
+    let trailers = stream.recv_trailers().await?.unwrap();
+    assert_eq!(trailers["x-end"], "done");
+    assert_eq!(trailers.len(), 1);
+    stop_limited_server(endpoint, shutdown, server).await
+}
+
+#[tokio::test]
+async fn malformed_request_fields_reset_only_the_affected_stream() -> TestResult {
+    let router = Router::new().route("/", get(|| async { StatusCode::OK }));
+    let (addr, cert, shutdown, server) =
+        limited_server(H3ConnectionLimits::default(), router).await?;
+    let endpoint = client_endpoint(cert)?;
+    let mut sender = h3_sender(&endpoint, addr).await?;
+    for (name, value) in [("connection", "close"), ("te", "gzip"), ("te", "Trailers")] {
+        let request = Request::get("https://localhost/")
+            .header(name, value)
+            .body(())?;
+        let mut stream = sender.send_request(request).await?;
+        stream.finish().await?;
+        let response = stream.recv_response().await;
+        if value == "Trailers" {
+            assert_eq!(response?.status(), StatusCode::OK);
+        } else {
+            assert!(
+                matches!(
+                    response,
+                    Err(h3::error::StreamError::RemoteTerminate {
+                        code: h3::error::Code::H3_MESSAGE_ERROR,
+                        ..
+                    })
+                ),
+                "{response:?}"
+            );
+        }
+    }
+    stop_limited_server(endpoint, shutdown, server).await
+}
+
+#[tokio::test]
+async fn disconnect_releases_exactly_one_per_ip_slot() -> TestResult {
+    let limits = H3ConnectionLimits {
+        max_connections: 3,
+        max_connections_per_ip: Some(2),
+        exempt_internal_ips: false,
+        ..H3ConnectionLimits::default()
+    };
+    let (addr, cert, shutdown, server) = limited_server(limits, Router::new()).await?;
+    let endpoint = client_endpoint(cert)?;
+    let first = endpoint.connect(addr, "localhost")?.await?;
+    let second = endpoint.connect(addr, "localhost")?.await?;
+    first.close(quinn::VarInt::from_u32(0), b"release one slot");
+
+    // The server can refuse attempts until it receives the close.
+    let replacement = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match endpoint.connect(addr, "localhost")?.await {
+                Ok(connection) => return TestResult::Ok(connection),
+                Err(quinn::ConnectionError::ConnectionClosed(_)) => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    })
+    .await??;
+    let excess = endpoint.connect(addr, "localhost")?;
+    assert!(tokio::time::timeout(Duration::from_secs(5), excess)
+        .await?
+        .is_err());
+    second.close(quinn::VarInt::from_u32(0), b"test complete");
+    replacement.close(quinn::VarInt::from_u32(0), b"test complete");
+    stop_limited_server(endpoint, shutdown, server).await
 }

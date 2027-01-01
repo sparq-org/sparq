@@ -20,9 +20,9 @@
 //!    does **not** bind — it returns [`crate::TerseError::Unresolved`] with the candidate
 //!    list. Loud-fail beats silent-wrong.
 //! 4. **Mandatory staleness guard** (§6.5). The vector fallback verifies the store's
-//!    fingerprint against the graph generation (`VectorStore::check_graph`); a store built
-//!    against a different graph generation is a hard [`crate::TerseError::StaleStore`],
-//!    never stale neighbours.
+//!    fingerprint with `VectorStore::check_graph`. A mismatch returns [`crate::TerseError::StaleStore`].
+//!    The fingerprint cannot detect reassigned term ids. Use the exact persisted graph the
+//!    store was built from and rebuild the store after writes, imports or restores.
 //!
 //! The vector fallback needs the query *phrase* embedded into a vector. Embedding free text
 //! requires a model — an explicit opt-in network/dependency cost the design (§3.3, §9 Q5)
@@ -182,8 +182,8 @@ mod ctx {
 
         /// Attaches a [`VectorStore`] so phrases that fail lexical linking can fall back to
         /// the staleness-guarded vector search (design §6.4/§6.5). The store must be keyed
-        /// to `graph`'s generation — a mismatch is caught per-resolution as
-        /// [`TerseError::StaleStore`].
+        /// to `graph`'s term ids. A fingerprint mismatch returns [`TerseError::StaleStore`]
+        /// during vector lookup, but the fingerprint cannot detect reassigned ids.
         pub fn with_vector_store(mut self, store: &'g VectorStore) -> Self {
             self.store = Some(store);
             self.stale = Stale::default();
@@ -208,7 +208,7 @@ mod ctx {
         ///
         /// - [`TerseError::Unresolved`] — no candidates, below the score floor, or ambiguous
         ///   (the candidate list is attached for disambiguation; design §6.3).
-        /// - [`TerseError::StaleStore`] — the vector fallback's store is stale vs the graph
+        /// - [`TerseError::StaleStore`] — the store and graph fingerprints differ
         ///   (design §6.5).
         ///
         /// `query_vec` is the pre-embedded query phrase used *only* for the vector fallback
@@ -231,7 +231,7 @@ mod ctx {
         /// [`crate::terse_to_sparql_with`] uses so its per-phrase embedder contract ("called
         /// only for a phrase that fails lexical linking") holds.
         ///
-        /// Because the staleness guard runs *before* `embed`, a stale store is
+        /// Because the staleness guard runs *before* `embed`, a fingerprint mismatch is
         /// [`TerseError::StaleStore`] regardless of what the embedder would have returned —
         /// the loud, accurate error, and no phrase is disclosed to the model.
         pub(crate) fn resolve_lazy(
@@ -288,10 +288,8 @@ mod ctx {
             })
         }
 
-        /// The §6.5 staleness guard, in one place: a store built against a different graph
-        /// generation is a hard [`TerseError::StaleStore`], never stale neighbours. Probing
-        /// via `check_graph` surfaces a mismatch even though the brute-force search takes a
-        /// raw vector (not a term).
+        /// The §6.5 staleness guard returns [`TerseError::StaleStore`] on a fingerprint
+        /// mismatch even when the caller supplies a raw vector.
         ///
         /// [`Self::resolve_lazy`] runs this *before* the embedder, so the fallback's single
         /// call site enters [`Self::resolve_vector`] already validated. `check_graph` scans

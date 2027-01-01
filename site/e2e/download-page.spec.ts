@@ -19,13 +19,9 @@
 // All GitHub API calls are MOCKED via page.route — the test is fully hermetic.
 import { test, expect, devices, type Page, type ConsoleMessage } from "@playwright/test";
 
-// Block the coi-serviceworker for this spec. The shim re-issues EVERY fetch (incl. cross-origin)
-// from inside the service worker, bypassing page.route — so the api.github.com mock would never
-// intercept. The /download page needs no cross-origin isolation (plain CORS fetch + static links),
-// so blocking the SW is safe here and makes the mock deterministic.
 // The specs assert the Windows card is promoted, so pin a Windows UA: the nightly webkit
 // project's Desktop Safari UA would otherwise promote the macOS card.
-test.use({ serviceWorkers: "block", userAgent: devices["Desktop Chrome"].userAgent });
+test.use({ userAgent: devices["Desktop Chrome"].userAgent });
 
 // [SONNET-4.6] sq-vw3ax.11.2 — URLs updated to sparq-org/sparq (repo renamed).
 const API_LATEST_GLOB = "**/api.github.com/repos/sparq-org/sparq/releases/latest";
@@ -35,21 +31,17 @@ const LATEST_DL       = "https://github.com/sparq-org/sparq/releases/latest/down
 
 // A local run may have no wasm bundle — any wasm fetch 404s benignly.
 const BENIGN_RESOURCE_404 = /Failed to load resource:.*\b404\b/i;
-// Blocking the service worker throws a benign TypeError about 'scope' — filter it.
-const BENIGN_SW_BLOCK = /reading 'scope'|ServiceWorker.*(register|controller)/i;
 
 function trackConsoleErrors(page: Page): string[] {
   const errors: string[] = [];
   page.on("console", (msg: ConsoleMessage) => {
     if (msg.type() !== "error") return;
     const text = msg.text();
-    if (BENIGN_RESOURCE_404.test(text) || BENIGN_SW_BLOCK.test(text)) return;
+    if (BENIGN_RESOURCE_404.test(text)) return;
     errors.push(text);
   });
   page.on("pageerror", (err) => {
-    const text = String(err);
-    if (BENIGN_SW_BLOCK.test(text)) return;
-    errors.push(text);
+    errors.push(String(err));
   });
   return errors;
 }

@@ -64,7 +64,11 @@ export function mergeStyles(
     const key = keyOfSparqlTerm(subject);
     const info: StyleInfo = { ...next.get(key) };
     const { type, label, rank } = row;
-    if (type) info.type ??= { key: keyOfSparqlTerm(type), label: termText(type) };
+    if (type && !info.type) {
+      // Order types by when they arrived, even if this term already had a label.
+      next.delete(key);
+      info.type = { key: keyOfSparqlTerm(type), label: termText(type) };
+    }
     if (label && termText(label).trim() !== "") info.label ??= termText(label);
     if (rank?.type === "literal" && rank.value.trim() !== "") {
       const n = Number(rank.value);

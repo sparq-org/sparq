@@ -6,7 +6,7 @@
 export type QueryForm = "select" | "ask" | "construct" | "describe" | "update";
 
 /** An IRI in angle brackets, which can hold `\u00E9` and `\U0001F600` escapes. */
-const IRI_REF = /^<(?:[^<>"{}|^`\\\s]|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8})*>/;
+const IRI_REF = /^<(?:[^<>"{}|^`\\\x00-\x20]|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8})*>/;
 
 /** BASE, VERSION and PREFIX, in a text whose IRIs and strings are blanked out. */
 const PROLOGUE = /^\s*(?:(?:BASE\b|VERSION\b|PREFIX\s+[^\s:]*:)\s*)*/i;
@@ -15,7 +15,7 @@ const PROLOGUE = /^\s*(?:(?:BASE\b|VERSION\b|PREFIX\s+[^\s:]*:)\s*)*/i;
  * Blank out SPARQL string literals (single/double/long), `#` comments, and IRI refs in a query,
  * so keyword detection cannot be fooled by `"SERVICE"` inside a literal, a comment, or an IRI
  * like `<http://example.org/service>`. A `<` is treated as an IRI opener only when a
- * whitespace-free IRI body up to `>` follows (so a comparison `?x < 5` is untouched). In the
+ * valid IRIREF body up to `>` follows (so a comparison `?x < 5` is untouched). In the
  * prologue there are no comparisons, so anything up to `>` is the IRI, also a malformed one: the
  * engine can then report that, and not a keyword inside it. Each is replaced by as many spaces,
  * so an offset in the result is an offset in the query. An escaped
@@ -58,7 +58,7 @@ export function blankLiteralsCommentsAndIris(sparql: string): string {
       continue;
     }
     if (c === "<") {
-      // IRI ref: skip only a whitespace-free <...> body (IRIs cannot contain whitespace),
+      // IRI ref: skip only a valid <...> token outside the prologue,
       // leaving comparison operators like `?x < 5` alone.
       prologue &&= prologueEnd(out) === out.length;
       const m = (prologue ? /^<[^>]*>/ : IRI_REF).exec(sparql.slice(i));
@@ -88,13 +88,13 @@ export function prologueEnd(blanked: string): number {
 export function classifyQuery(q: string): QueryForm {
   const text = blankLiteralsCommentsAndIris(q);
   const m = text.slice(prologueEnd(text)).match(
-    /\b(SELECT|ASK|CONSTRUCT|DESCRIBE|INSERT|DELETE|LOAD|CLEAR|CREATE|DROP|COPY|MOVE|ADD)\b/i,
+    /\b(SELECT|ASK|CONSTRUCT|DESCRIBE|WITH|INSERT|DELETE|LOAD|CLEAR|CREATE|DROP|COPY|MOVE|ADD)\b/i,
   );
   const kw = m ? m[1].toUpperCase() : "SELECT";
   if (kw === "ASK") return "ask";
   if (kw === "CONSTRUCT") return "construct";
   if (kw === "DESCRIBE") return "describe";
-  if (["INSERT", "DELETE", "LOAD", "CLEAR", "CREATE", "DROP", "COPY", "MOVE", "ADD"].includes(kw))
+  if (["WITH", "INSERT", "DELETE", "LOAD", "CLEAR", "CREATE", "DROP", "COPY", "MOVE", "ADD"].includes(kw))
     return "update";
   return "select";
 }
@@ -108,7 +108,7 @@ export interface GraphOutcome {
 
 /** Wrap an N-Triples document (one triple per line) as the result panel's graph outcome. */
 export function graphOutcome(ntriples: string): GraphOutcome {
-  const tripleCount = ntriples.split("\n").filter((l) => l.trim().length > 0).length;
+  const tripleCount = ntriples.split(/[\r\n]+/).filter((line) => !/^[ \t]*(?:#|$)/.test(line)).length;
   return { kind: "graph", ntriples, tripleCount };
 }
 

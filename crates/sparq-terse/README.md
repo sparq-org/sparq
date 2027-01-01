@@ -60,7 +60,7 @@ for r in &exp.resolutions {
 ## ✨ Features
 
 - **Always canonical, verifiable.** `terse_to_sparql` returns `Expansion {
-  canonical_sparql, resolutions, warnings }`. `canonical_sparql` is standard SPARQL,
+  canonical_sparql, resolutions, keywords, warnings }`. `canonical_sparql` is standard SPARQL,
   is what runs, and is what the agent sees — there is no hidden rewrite path.
 - **Silent-rewrite canary** (design §6.7). Every emission is re-parsed under the
   unmodified `spargebra` parser; a non-parsing output is `TerseError::CanaryFailed`,
@@ -79,7 +79,9 @@ for r in &exp.resolutions {
 - **The §6 soundness envelope, enforced.** Every bind echoes IRI + score + runner-up +
   confidence + method; below the confidence floor or inside the ambiguity margin `V()`
   refuses to bind (`TerseError::Unresolved` with candidates) — loud-fail beats
-  silent-wrong; a stale vector store is a hard `TerseError::StaleStore` (§6.5).
+  silent-wrong. A graph fingerprint mismatch returns `TerseError::StaleStore` (§6.5).
+  The check misses reassigned term ids. Use the exact persisted graph the vectors came from
+  and rebuild the store after writes, imports or restores.
 - **Opt-in / lean-core by construction.** The default build depends only on
   `spargebra` (to re-parse its own output). The `vectors` feature is the only thing
   that pulls `sparq-core`/`sparq-nlq`/`sparq-vectors`. **Zero edits** to `sparq-core`,
@@ -98,7 +100,7 @@ for r in &exp.resolutions {
   fan-out (`sq-bmpzd`). **Lever 3 (`V()`) is do-NOT-adopt on quality** — it is **not** a
   drop-in for an explicit IRI; in the A/B it (correctly) loud-failed on a punctuation-heavy
   verbatim `prefLabel`, dropping resolution-correctness below 1.0 (the envelope working as
-  specified). Resolver-coverage fix tracked in `sq-26fdp`.
+  specified). The lexical linker now checks whole labels with punctuation first.
 - The reused machinery: `crates/sparq-nlq/src/link.rs` (lexical entity linking),
   `crates/sparq-vectors/src/ann.rs` (`nearest_exact`, the staleness-guarded
   `nearest_term_exact_checked`), `crates/sparq-vectors/src/store.rs`

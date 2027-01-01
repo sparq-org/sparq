@@ -1,36 +1,49 @@
 # sq-lmz40 — release the native Solid/LWS image independently of sparq-server.
+#
+# Every run builds the image for amd64, starts it, and scans it. Only two kinds of run also
+# publish it: one for a version tag, and one on main that a person starts with `publish`:
+#   gh workflow run lws-container.yml --ref main -f publish=true
+# That one moves only `:latest`, which the deploy templates and the demo use. PUBLISHES below is
+# the one place that decides; scripts/tests/test_release_container_multiarch.py holds it.
+#
+# post-merge.yml starts it on main after merges that change the image (ci/post-merge.toml). It
+# does not run on pull requests: the only required check there is ci-fast.
 name: LWS container release
 
 on:
   push:
     tags:
       - "v*"
-  # Draft-tier CI: skip draft heads and run smoke/scan when the PR is marked ready.
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - "crates/sparq-lws-core/Dockerfile"
-      - "crates/sparq-lws-core/tests/container-smoke.sh"
-      - ".github/workflows/lws-container.yml"
-      - ".dockerignore"
-  # Publish the LWS image on demand WITHOUT cutting a full `v*` release
-  # (that tag also fires release.yml). A manual run tags only `:latest` (the semver
-  # tags below require a git tag) — exactly what the deploy templates + demo reference.
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the image of main as `latest`, without a release
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+# Never cancel a run that may be pushing. A waiting run is replaced by a newer one, so a run that
+# is to publish does not wait in the same group as those that only check.
+concurrency:
+  group: lws-container-${{ github.ref }}-${{ inputs.publish || false }}
+  cancel-in-progress: false
+
 jobs:
   publish:
     name: smoke + scan + publish LWS container
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-7' || format('{0}-publish', github.run_id) }}
+      queue: max
     permissions:
       contents: read
       packages: write
+    env:
+      PUBLISHES: ${{ startsWith(github.ref, 'refs/tags/v') || (inputs.publish && github.ref == 'refs/heads/main') }}
     steps:
-      - name: Check out release tag
+      - name: Check out the commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -49,8 +62,7 @@ jobs:
           platforms: linux/amd64
           tags: sparq-lws-core:smoke
           cache-from: type=gha,scope=sparq-lws-core
-          # PR builds may read the shared cache but must not export source layers.
-          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=sparq-lws-core' || '' }}
+          cache-to: type=gha,mode=max,scope=sparq-lws-core
           provenance: false
           sbom: false
 
@@ -73,15 +85,15 @@ jobs:
 
       # Only after the native artifact passes smoke + vulnerability gates do we
       # enable emulation, authenticate, and publish the multi-arch image index.
-      # PR runs stop after smoke and scan, before any registry steps below.
+      # Every other run stops here.
       - name: Set up QEMU for arm64
-        if: github.event_name != 'pull_request'
+        if: env.PUBLISHES == 'true'
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
         with:
           platforms: arm64
 
       - name: Log in to ghcr.io
-        if: github.event_name != 'pull_request'
+        if: env.PUBLISHES == 'true'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -89,7 +101,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Generate stable release tags and OCI labels
-        if: github.event_name != 'pull_request'
+        if: env.PUBLISHES == 'true'
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
@@ -100,7 +112,7 @@ jobs:
             type=raw,value=latest
 
       - name: Publish amd64 + arm64 image index
-        if: github.event_name != 'pull_request'
+        if: env.PUBLISHES == 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .

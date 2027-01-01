@@ -6,6 +6,7 @@
 //! Usage: `sparq-bench fuzz [seed_start] [count] [category] [--jena]`.
 //! `all` samples one category per seed. The nightly workflow exercises each category.
 
+mod functions;
 mod jena;
 mod oracle;
 pub(crate) mod replay;
@@ -41,6 +42,26 @@ impl Rng {
     }
 }
 
+/// Seeds that `fuzz.yml` runs in `equality` and `filter` because they once found a fault. They
+/// keep their first graphs and queries.
+const PINNED: std::ops::Range<u64> = 4695..6895;
+
+/// The graph and the query of a seed.
+///
+/// `Rng::new` puts all seeds on one long stream, a step apart, so `seed + 1` reads the numbers
+/// of `seed` from the second one on. Graphs of neighbouring seeds then often end at the same
+/// place of that stream, and give the same query: a thousand seeds of `strfn` had 95 different
+/// ones. So a seed starts at a random place instead (#8086).
+fn case(seed: u64, category: &str) -> (String, String) {
+    let mut rng = Rng::new(seed);
+    if !(matches!(category, "equality" | "filter") && PINNED.contains(&seed)) {
+        rng = Rng(rng.next());
+    }
+    let graph = gen_graph(&mut rng);
+    let query = gen_query(&mut rng, category);
+    (graph, query)
+}
+
 /// A random graph. `ex:age` is ALWAYS a canonical non-negative `xsd:integer`
 /// (an all-inline column → range-pruning active). `ex:val` is deliberately MIXED
 /// (xsd:int / xsd:decimal / negative / non-canonical integer / string) → the
@@ -73,8 +94,12 @@ fn gen_graph(rng: &mut Rng) -> String {
     let mut s = String::from(
         "@prefix ex: <http://ex/> .\n@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n",
     );
+    // ex:text draws from a generator of its own, so the columns below stay as they were for
+    // every seed (#8086).
+    let mut texts = Rng(rng.0 ^ 0x8086);
     for i in 0..n {
         let subj = format!("ex:n{i}");
+        s.push_str(&functions::text_triples(&mut texts, &subj));
         if rng.chance(3, 4) {
             s.push_str(&format!("{subj} a ex:T .\n"));
         }
@@ -274,7 +299,8 @@ const CATEGORIES: &[&str] = &[
 ///
 /// * **Always-valid SPARQL 1.1**, restricted to the surface sparq supports —
 ///   Oxigraph must parse it too. (A surface sparq declines is skipped as
-///   `unsupported`, which is fair; a WRONG ANSWER is not.)
+///   `unsupported`, which is fair; a WRONG ANSWER is not.) The triple terms and base
+///   directions of [`functions`] are SPARQL 1.2, which Jena 5.2 counts as `unsupported`.
 /// * **Never a `LIMIT` inside a sub-select that is then joined**, and never a top-level
 ///   `LIMIT`/`OFFSET` whose `ORDER BY` is absent *or* non-total unless the shape is
 ///   deliberately cardinality-only: SPARQL leaves the row CHOICE arbitrary there, so two
@@ -326,8 +352,9 @@ const CATEGORIES: &[&str] = &[
 ///   all-canonical `ex:age` column instead.)
 ///
 /// `GROUP_CONCAT` carries the same care in the `aggregate` category: it is emitted only
-/// where the group is a SINGLETON by construction, or under `STRLEN`, because the ORDER
-/// of a group's members — and so the concatenation — is left unspecified (§11 aggregates).
+/// where the group is a SINGLETON by construction, where all its members are equal, or under
+/// `STRLEN`, because the ORDER of a group's members — and so the concatenation — is left
+/// unspecified (§11 aggregates). `SAMPLE` only runs over the first two kinds.
 /// Its argument is always `STR(…)`-wrapped: `fn:concat` takes strings, and the engines
 /// disagree about coercing a non-string (sparq coerces, Oxigraph errors the aggregate to
 /// UNBOUND), which is a divergence about the argument, not about the aggregate.
@@ -339,6 +366,9 @@ fn gen_query(rng: &mut Rng, category: &str) -> String {
     } else {
         category
     };
+    if let Some(query) = functions::query(rng, cat) {
+        return format!("{pfx}{query}");
+    }
 
     let body = match cat {
         "bgp" => match rng.below(5) {
@@ -1247,14 +1277,6 @@ ex:n4 ex:val "s2" .
 
     // ── sq-j80vk: invariants of the EXPANDED generator surface ──────────────────
 
-    /// One `(graph, query)` case, built exactly as `run` builds it for a seed.
-    fn case(seed: u64, category: &str) -> (String, String) {
-        let mut rng = Rng::new(seed);
-        let ttl = gen_graph(&mut rng);
-        let q = gen_query(&mut rng, category);
-        (ttl, q)
-    }
-
     fn oxi_store(ttl: &str) -> Store {
         let store = Store::new().unwrap();
         store
@@ -1386,6 +1408,16 @@ ex:n4 ex:val "s2" .
                      comparator that always agrees"
                 );
             }
+        }
+    }
+
+    /// Seeds that share a stream of random numbers run into the same queries (see `case`).
+    #[test]
+    fn neighbouring_seeds_give_different_queries() {
+        for cat in ["strfn", "bind", "typed", "aggregate", "equality", "filter"] {
+            let queries: std::collections::BTreeSet<_> =
+                (0..1000).map(|seed| case(seed, cat).1).collect();
+            assert!(queries.len() > 300, "{cat}: {} queries", queries.len());
         }
     }
 
@@ -1777,7 +1809,11 @@ ex:n0 ex:age 10 . ex:n1 ex:age 20 . ex:n2 ex:age 30 .
              SELECT ?s (GROUP_CONCAT(STR(?a)) AS ?g) WHERE { ?s ex:age ?a } GROUP BY ?s";
         let strlen = "PREFIX ex: <http://ex/>\n\
              SELECT ?s (STRLEN(GROUP_CONCAT(STR(?o))) AS ?l) WHERE { ?s ex:p ?o } GROUP BY ?s";
-        for q in [singleton, strlen] {
+        // Every member of a group is the age of its one subject.
+        let equal = "PREFIX ex: <http://ex/>\n\
+             SELECT ?s (GROUP_CONCAT(STR(?a); SEPARATOR=\"-\") AS ?r) \
+             WHERE { ?s ex:age ?a . ?s ex:p ?o } GROUP BY ?s";
+        for q in [singleton, strlen, equal] {
             assert_eq!(
                 compare_pair(&g, &store, q),
                 Ok(Compared::Multiset),
@@ -1793,8 +1829,10 @@ ex:n0 ex:age 10 . ex:n1 ex:age 20 . ex:n2 ex:age 30 .
             "a raw multi-member GROUP_CONCAT projection must classify as order-dependent"
         );
         assert!(
-            group_concat_is_order_invariant(singleton) && group_concat_is_order_invariant(strlen),
-            "the two emitted shapes must classify as order-invariant"
+            [singleton, strlen, equal]
+                .into_iter()
+                .all(group_concat_is_order_invariant),
+            "the three emitted shapes must classify as order-invariant"
         );
         // …and no category may emit an unsafe one.
         for cat in CATEGORIES {
@@ -1811,12 +1849,17 @@ ex:n0 ex:age 10 . ex:n1 ex:age 20 . ex:n2 ex:age 30 .
 
     /// True when EVERY `GROUP_CONCAT` in `q` (a query may carry one in `SELECT` and another
     /// in `HAVING`) sits in a shape whose value is a function of the query rather than of
-    /// the members' unspecified order: read through `STRLEN`, or over the singleton `ex:age`
-    /// group. Vacuously true for a query with no `GROUP_CONCAT` at all.
+    /// the members' unspecified order: read through `STRLEN`, over the singleton `ex:age`
+    /// group, or over a group whose members are all the one `ex:age` of its subject.
+    /// Vacuously true for a query with no `GROUP_CONCAT` at all.
     fn group_concat_is_order_invariant(q: &str) -> bool {
         let singleton_group = q.contains("WHERE { ?s ex:age ?a } GROUP BY ?s");
-        q.match_indices("GROUP_CONCAT")
-            .all(|(i, _)| singleton_group || q[..i].ends_with("STRLEN("))
+        let one_age = q.contains("WHERE { ?s ex:age ?a . ?s ex:p ?o } GROUP BY ?s");
+        q.match_indices("GROUP_CONCAT").all(|(i, _)| {
+            singleton_group
+                || (one_age && q[i..].starts_with("GROUP_CONCAT(STR(?a);"))
+                || q[..i].ends_with("STRLEN(")
+        })
     }
 
     // The value-level differential (sq-qcnn.5).
@@ -2321,9 +2364,7 @@ ex:n2 ex:dbl "NaN"^^xsd:double . ex:n3 ex:dbl "1.5E3"^^xsd:double .
         for cat in CATEGORIES {
             let mut compared = 0;
             for seed in 0..60u64 {
-                let mut rng = Rng::new(seed);
-                let _ = gen_graph(&mut rng); // keep the generator's draw sequence
-                let q = gen_query(&mut rng, cat);
+                let (_, q) = case(seed, cat);
                 let native = sparq_answer(&g, &q).unwrap();
                 let oxi = Oxigraph::query(&store, &q).unwrap();
                 let (pairs, verdict) =

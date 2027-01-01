@@ -385,6 +385,6 @@ fn fresh_shape(data: &Graph, triples: &[Triple]) -> (Vec<String>, usize) {
             })
         })
         .collect();
-    out.sort_unstable();
+    out.sort();
     (out, fresh.len())
 }

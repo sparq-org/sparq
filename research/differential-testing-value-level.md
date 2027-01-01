@@ -82,7 +82,8 @@ remain part of the key.
 
 Integers beyond the exact range of a double and decimals differing only in their
 last digits need arbitrary precision. The numeric module uses `num-bigint` and
-`bigdecimal`. It handles the XSD floating-point specials and signed zero. A NaN
+`bigdecimal`. It handles the XSD floating-point specials and signed zero. An
+`xsd:float` is read with 32 bits, so two spellings of one float are equal. A NaN
 has a stable multiset key even though an equality or greater-than filter involving
 NaN is false. A numeric decision and an RDF term comparison answer different questions.
 
@@ -117,8 +118,15 @@ functions, ASK and graph queries. The `construct` category includes DESCRIBE.
 Typed columns include booleans, dates, durations, high-precision decimals,
 integers beyond i128, floats and doubles including infinities and NaN.
 
-The generator avoids nondeterministic SAMPLE values. GROUP_CONCAT uses a
-singleton group or projects the length, which is independent of member order.
+Two thirds of the `strfn`, `bind`, `typed` and `aggregate` seeds nest calls of the
+[function library](../crates/sparq-bench/src/fuzz/functions.rs). A test checks that
+every function, aggregate and cast of SPARQL 1.2 is generated. Jena 5.2 can't parse
+triple terms and base directions, so Oxigraph alone checks those. The module's table
+lists the calls that are left out because a specification leaves the result open or a
+reference gets it wrong.
+
+SAMPLE and GROUP_CONCAT only see groups whose members are all equal, or a singleton
+group, or project the length, which is independent of member order.
 DESCRIBE is service-defined. A future difference in description policy would
 need review, even if two implementations made the same choice.
 
@@ -210,6 +218,9 @@ cargo run -p sparq-bench --profile release-fast -- fuzz 650 1 typed --jena
 ```
 
 Use the original category as well as the seed. `all` draws a category per seed.
+Each seed starts at its own random place of the generator, so neighbouring seeds give
+different queries. Only the seeds that `fuzz.yml` pins in `equality` and `filter`,
+because they once found a fault, keep their first ones.
 Omit `--jena` to reproduce an Oxigraph-only shard. The default tests use fake
 processes. Run the real adapter test with
 `cargo test --locked -p sparq-bench real_jena -- --ignored`.

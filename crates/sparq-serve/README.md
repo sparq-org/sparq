@@ -1,20 +1,18 @@
 <!-- sq-4kr5: README for the library-internal serving core. It is
      PUBLISHABLE (no `publish = false`) only because the published `sparq-server`
      depends on it — a crates.io crate cannot depend on a `publish = false` crate;
-     it has no standalone public API surface of its own. Keep this in sync with
-     crates/sparq-serve/Cargo.toml. -->
+     see crates/sparq-serve/Cargo.toml. -->
 <!-- sq-inzv: README brought to template. -->
 # sparq-serve
 
-The **concurrent-serving core** of [sparq](../../README.md): a lock-free
+The **concurrent-serving core** of [sparq](../../README.md): a
 *generation ring* — an arc-swapped chain of immutable store snapshots with
 bounded retention and per-pod epoch vectors — plus the single **sequenced
 writer** with group-commit batching that publishes those snapshots.
 
-Why it exists: readers load the current generation in tens of nanoseconds and **never block the
-writer**, and the writer **never waits for readers** or reclaims in place — old generations are
-freed by ordinary `Arc` drop. This replaced the double-buffered snapshot scheme whose
-pinned-snapshot writer stalls and reclaim-poll degradation motivated the redesign.
+Readers pin the current generation without locking. Publishing and looking up
+historical generations share a mutex. A reader can keep a snapshot alive past
+the retention limit until it drops its `Arc`.
 
 The crate is **sync, runtime-agnostic, and library-first**: it exposes no HTTP
 or async-runtime types (consumers such as `sparq-server` wrap it), and it must
@@ -40,7 +38,7 @@ and until then a minor pre-`1.0` release MAY still change it.
 
 ## 🚀 Quickstart
 
-This crate has no standalone surface — use it through
+For HTTP, use
 [`sparq-server`](../sparq-server/README.md), which wraps the generation ring and
 sequenced writer behind the HTTP endpoint:
 
@@ -50,8 +48,8 @@ cargo run -p sparq-server -- --format turtle data.ttl
 
 ## ✨ Features
 
-- **Lock-free generation ring** — readers pin the current immutable snapshot in
-  tens of nanoseconds and never block the writer; old generations are freed by
+- **Lock-free reads of the current generation** — pinning the current immutable
+  snapshot never blocks the writer. Old generations are freed by
   ordinary `Arc` drop (no in-place reclaim, no reclaim-poll degradation).
 - **Single sequenced writer** — group-commit batching publishes each batch as one new immutable
   generation; serialisability is by construction. Out-of-band ops (`Writer::maintain` for durable
@@ -85,7 +83,7 @@ A serving-layer cache from a request *identity* to the complete pre-serialized
 response body, so a repeated read returns bytes without re-executing. **OFF by
 default**; the default build carries zero cache code and no extra dependency.
 
-- **Key = (canonical-query × visibility-scope × per-pod epoch-vector)** (design
+- **Key = (canonical query × visibility scope × result format)** (design
   §6.3). The query is cheaply canonicalized (whitespace, and opt-in variable
   renaming). The **visibility scope** is the identity of the *accessible graph set*
   a request runs under — derive a `ScopeKey` from

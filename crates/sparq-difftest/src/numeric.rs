@@ -3,8 +3,8 @@
 //! Integers are compared as arbitrary-precision [`num_bigint::BigInt`] (so distinct integers
 //! **beyond `i128`** — where sparq's own exact tier and any `f64` collapse them — stay distinct);
 //! decimals as arbitrary-precision [`bigdecimal::BigDecimal`] (so high-precision decimals that
-//! share an `f64` stay distinct); `xsd:double`/`xsd:float` as `f64`, with the XSD special values
-//! `INF` / `-INF` / `NaN` handled explicitly.
+//! share an `f64` stay distinct); `xsd:double` as `f64` and `xsd:float` as the `f64` of its `f32`
+//! value, with the XSD special values `INF` / `-INF` / `NaN` handled explicitly.
 //!
 //! Two notions of double equality are exposed on purpose (they differ, and the design calls it out):
 //!
@@ -22,7 +22,7 @@ use bigdecimal::num_traits::ToPrimitive;
 use bigdecimal::BigDecimal;
 use num_bigint::BigInt;
 
-use crate::term::XSD;
+use crate::term::{trim_xsd, XSD};
 
 /// A numeric value parsed from a `(lexical, datatype)` pair, in an engine-independent exact form.
 #[derive(Debug, Clone)]
@@ -32,7 +32,8 @@ pub enum NumericValue {
     Integer(BigInt),
     /// `xsd:decimal`: compared as an arbitrary-precision decimal (value-equal, scale-insensitive).
     Decimal(BigDecimal),
-    /// `xsd:double` / `xsd:float`: compared as `f64`, incl. `INF`/`-INF`/`NaN`.
+    /// `xsd:double` / `xsd:float`: compared as `f64`, incl. `INF`/`-INF`/`NaN`. A float is first
+    /// rounded to its 24 bits, so `"16777217"` and `"16777216"` are one `xsd:float` value.
     Double(f64),
 }
 
@@ -40,6 +41,7 @@ pub enum NumericValue {
 enum Kind {
     Integer,
     Decimal,
+    Float,
     Double,
 }
 
@@ -51,7 +53,8 @@ fn classify(datatype: &str) -> Option<Kind> {
         | "positiveInteger" | "nonPositiveInteger" | "negativeInteger" | "unsignedLong"
         | "unsignedInt" | "unsignedShort" | "unsignedByte" => Kind::Integer,
         "decimal" => Kind::Decimal,
-        "double" | "float" => Kind::Double,
+        "float" => Kind::Float,
+        "double" => Kind::Double,
         _ => return None,
     })
 }
@@ -75,20 +78,44 @@ pub fn fold_derived_integer(datatype: &str) -> &str {
 /// Rust-only spellings `inf` / `infinity` / `nan`, keeping the parse spec-faithful and independent.
 pub fn parse_numeric(lexical: &str, datatype: &str) -> Option<NumericValue> {
     let kind = classify(datatype)?;
-    let s = lexical.trim();
+    let s = trim_xsd(lexical);
     match kind {
         Kind::Integer => {
-            let s = s.strip_prefix('+').unwrap_or(s);
-            BigInt::from_str(s).ok().map(NumericValue::Integer)
+            if s.contains('_') {
+                return None;
+            }
+            let n = BigInt::from_str(s).ok()?;
+            let valid = match datatype.strip_prefix(XSD)? {
+                "byte" => n.to_i8().is_some(),
+                "short" => n.to_i16().is_some(),
+                "int" => n.to_i32().is_some(),
+                "long" => n.to_i64().is_some(),
+                "unsignedByte" => n.to_u8().is_some(),
+                "unsignedShort" => n.to_u16().is_some(),
+                "unsignedInt" => n.to_u32().is_some(),
+                "unsignedLong" => n.to_u64().is_some(),
+                "positiveInteger" => n.sign() == num_bigint::Sign::Plus,
+                "negativeInteger" => n.sign() == num_bigint::Sign::Minus,
+                "nonPositiveInteger" => n.sign() != num_bigint::Sign::Plus,
+                "nonNegativeInteger" => n.sign() != num_bigint::Sign::Minus,
+                _ => true,
+            };
+            valid.then_some(NumericValue::Integer(n))
         }
         Kind::Decimal => {
-            let s = s.strip_prefix('+').unwrap_or(s);
-            // xsd:decimal has no exponent; reject one so a `double`-shaped lexical mislabelled as
-            // decimal does not silently parse.
-            if s.contains(['e', 'E']) {
+            let unsigned = s.strip_prefix(['+', '-']).unwrap_or(s);
+            if !unsigned.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
                 return None;
             }
             BigDecimal::from_str(s).ok().map(NumericValue::Decimal)
+        }
+        // Read as `f32` directly: rounding to `f64` first could round twice.
+        Kind::Float => {
+            parse_double(s)?;
+            let value = s.strip_prefix('+').unwrap_or(s).replace("INF", "inf");
+            f32::from_str(&value)
+                .ok()
+                .map(|x| NumericValue::Double(x.into()))
         }
         Kind::Double => parse_double(s).map(NumericValue::Double),
     }
@@ -106,11 +133,8 @@ fn parse_double(s: &str) -> Option<f64> {
     // `f64::from_str` accepts textual `inf`/`infinity`/`nan` (any case) which XSD does not; reject
     // those textual forms. A finite lexical that *overflows* to infinity (e.g. `1e400`) is a
     // legitimate XSD double that rounds to INF, so it is NOT rejected here.
-    let lower = s.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "inf" | "+inf" | "-inf" | "infinity" | "+infinity" | "-infinity" | "nan"
-    ) {
+    let lower = s.strip_prefix(['+', '-']).unwrap_or(s).to_ascii_lowercase();
+    if matches!(lower.as_str(), "inf" | "infinity" | "nan") {
         return None;
     }
     f64::from_str(s).ok()
@@ -149,7 +173,8 @@ fn to_f64(n: &NumericValue) -> Option<f64> {
     match n {
         NumericValue::Double(x) => Some(*x),
         NumericValue::Integer(x) => x.to_f64(),
-        NumericValue::Decimal(x) => x.to_f64(),
+        // Keep every digit until rounding. BigDecimal::to_f64 truncates long inputs.
+        NumericValue::Decimal(x) => x.to_string().parse().ok(),
     }
 }
 
@@ -230,6 +255,33 @@ mod tests {
             fold_derived_integer("http://example.org/myInt"),
             "http://example.org/myInt"
         );
+    }
+
+    /// An `xsd:float` has 24 bits, so more digits than that can name one value. A double keeps
+    /// them apart.
+    #[test]
+    fn floats_compare_as_32_bit_values() {
+        let same = |a: &str, b: &str, datatype: &str| {
+            let read = |s| parse_numeric(s, &format!("{XSD}{datatype}")).unwrap();
+            numeric_equal(&read(a), &read(b))
+        };
+        for (a, b) in [("16777217", "1.6777216E7"), ("0.1", "0.10000000149011612")] {
+            assert!(same(a, b, "float"), "{a} {b}");
+            assert!(!same(a, b, "double"), "{a} {b}");
+        }
+        assert!(!same("16777216", "16777218", "float"));
+        // Just above the middle of two floats. Through a double it would be the middle itself,
+        // and round to the even one below.
+        assert!(same("16777217.0000000001", "16777218", "float"));
+        assert!(same("INF", "+INF", "float") && same("-INF", "-INF", "float"));
+        assert!(!same("INF", "-INF", "float") && !same("NaN", "NaN", "float"));
+        for wrong in ["inf", "nan", "infinity", "1e", "", "NaN"] {
+            assert_eq!(
+                parse_numeric(wrong, &format!("{XSD}float")).is_some(),
+                parse_numeric(wrong, &format!("{XSD}double")).is_some(),
+                "{wrong}"
+            );
+        }
     }
 
     #[test]

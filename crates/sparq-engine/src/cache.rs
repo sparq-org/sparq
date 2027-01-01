@@ -50,9 +50,6 @@
 //! never accumulates stale generations.
 
 use crate::{exec, QueryBudget, QueryResult};
-use spargebra::algebra::{
-    AggregateExpression, AggregateFunction, Expression, Function, GraphPattern,
-};
 use spargebra::Query;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -64,7 +61,7 @@ use std::sync::{Arc, Mutex};
 /// construct that can differ between two evaluations of the same query against the
 /// same data: `NOW`, `RAND`, `UUID`, `STRUUID`, `BNODE`, a remote `SERVICE`, or any
 /// custom function / custom aggregate (whose Rust closure the engine cannot prove
-/// deterministic). Everything else — BGPs, joins, OPTIONAL, UNION, MINUS, FILTER over
+/// deterministic; the XSD casts are built in). Everything else — BGPs, joins, OPTIONAL, UNION, MINUS, FILTER over
 /// the built-in deterministic functions, GROUP BY with the standard aggregates,
 /// ORDER BY, projection, DISTINCT, LIMIT/OFFSET, VALUES — is cacheable.
 ///
@@ -73,51 +70,11 @@ use std::sync::{Arc, Mutex};
 pub fn is_cacheable(query: &Query) -> bool {
     match query {
         Query::Select { pattern, .. } | Query::Ask { pattern, .. } => {
-            pattern_is_deterministic(pattern)
+            crate::algebra_walk::is_deterministic(pattern)
         }
         // Graph-valued forms are not stored by this cache.
         Query::Construct { .. } | Query::Describe { .. } => false,
     }
-}
-
-fn pattern_is_deterministic(p: &GraphPattern) -> bool {
-    struct Deterministic;
-    impl crate::algebra_walk::Visitor for Deterministic {
-        fn pattern(&mut self, p: &GraphPattern) -> bool {
-            !matches!(p, GraphPattern::Service { .. })
-        }
-        fn expression(&mut self, e: &Expression) -> bool {
-            match e {
-                Expression::FunctionCall(func, _) => function_is_deterministic(func),
-                _ => true,
-            }
-        }
-        fn aggregate(&mut self, a: &AggregateExpression) -> bool {
-            !matches!(
-                a,
-                AggregateExpression::FunctionCall {
-                    name: AggregateFunction::Custom(_),
-                    ..
-                }
-            )
-        }
-    }
-    crate::algebra_walk::all_pattern(p, &mut Deterministic)
-}
-
-fn function_is_deterministic(f: &Function) -> bool {
-    !matches!(
-        f,
-        // Value-producing, evaluation-varying builtins.
-        Function::Now
-            | Function::Rand
-            | Function::Uuid
-            | Function::StrUuid
-            // BNODE() mints a fresh blank node; not safe to replay verbatim.
-            | Function::BNode
-            // A custom (`<iri>`) extension function's closure is opaque to us.
-            | Function::Custom(_)
-    )
 }
 
 /// The parsed query, caller's graph version and evaluation rules.

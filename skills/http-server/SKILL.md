@@ -1,6 +1,6 @@
 ---
 name: http-server
-description: Run or point an agent at a sparq SPARQL 1.1 Protocol HTTP endpoint (sparq-server) — /sparql query+update over GET/POST (plus the query-only HTTP QUERY method, w3c/sparql-protocol#40, for Oxigraph interop), content negotiation (SELECT/ASK JSON/XML/CSV/TSV; CONSTRUCT/DESCRIBE + Graph Store N-Triples/prefix-Turtle/RDF-XML/JSON-LD — JSON-LD via the default-on jsonld feature), Graph Store read AND write (PUT/POST/DELETE/PATCH on graph resources, RDF/XML + default-on JSON-LD bodies accepted, atomic SPARQL-Update + opt-in Solid N3-Patch on PATCH), EXPLAIN, Prometheus /metrics, WebSocket + SSE subscriptions, opt-in grouped facet counts and prefix completion, and generation-pinned snapshot reads (a Sparq-Generation header + ?generation=N pin in the DEFAULT build, bounded to the ring's concurrency-retention window; opt-in time-travel widens it). Use when starting the server, querying/updating a running endpoint, choosing Accept/Content-Type, or embedding the axum router.
+description: Run or point an agent at a sparq SPARQL 1.1 Protocol HTTP endpoint (sparq-server) — /sparql query+update over GET/POST (plus the query-only HTTP QUERY method, w3c/sparql-protocol#40, for Oxigraph interop), content negotiation (SELECT JSON/XML/CSV/TSV, ASK JSON/XML; CONSTRUCT/DESCRIBE + Graph Store N-Triples/prefix-Turtle/RDF-XML/JSON-LD — JSON-LD via the default-on jsonld feature), Graph Store read AND write (PUT/POST/DELETE/PATCH on graph resources, RDF/XML + default-on JSON-LD bodies accepted, atomic SPARQL-Update + opt-in Solid N3-Patch on PATCH), EXPLAIN, Prometheus /metrics, WebSocket + SSE subscriptions, opt-in grouped facet counts and prefix completion, and generation-pinned snapshot reads (a Sparq-Generation header + ?generation=N pin in the DEFAULT build, bounded to the ring's concurrency-retention window; opt-in time-travel widens it). Use when starting the server, querying/updating a running endpoint, choosing Accept/Content-Type, or embedding the axum router.
 ---
 
 # sparq-http-server
@@ -29,7 +29,10 @@ this is not a full SPARQL 1.2 protocol or language conformance claim.
 
 ## Quickstart
 
-Run the binary (server stack is the default-on `server` feature):
+Run one server at a time from the workspace root (the `server` feature is on by default).
+Send requests from another terminal.
+Use your own Turtle (`data.ttl`) or N-Triples (`data.nt`) file. For example, save
+`<http://ex/alice> <http://ex/knows> <http://ex/bob> .` in either file.
 
 ```sh
 # serve a Turtle file on the default address 127.0.0.1:3030 (loopback — safe default)
@@ -44,7 +47,7 @@ cargo run -p sparq-server -- --addr 0.0.0.0:8080 --allow-remote --format ntriple
 
 Opt-in HTTP/2 switches the TCP listener from its default HTTP/1.1-only builder to the
 hyper-util h1+h2 auto builder. With no certificate flags it accepts HTTP/1.1 and cleartext h2c;
-supplying both PEM paths enables TLS 1.3 with ALPN `h2,http/1.1`:
+supply a certificate chain in `cert.pem` and its private key in `key.pem` for TLS 1.3 with ALPN `h2,http/1.1`:
 
 ```sh
 cargo run -p sparq-server --features http2 -- data.ttl \
@@ -56,7 +59,7 @@ The HTTP/1 slow-loris header deadline, body idle deadline, peer `ConnectInfo`, g
 WebSocket upgrade remain on the same bespoke serve path; HTTP/2 uses the same router and request
 middleware. sq-oprna.6
 
-Opt-in HTTP/3 adds an encrypted QUIC/UDP listener beside the unchanged plain-HTTP TCP
+Opt-in HTTP/3 adds an encrypted QUIC/UDP listener beside the TCP
 listener. The two listeners dispatch through the same router; the UDP address defaults to
 `--addr` and can be overridden independently:
 
@@ -71,7 +74,7 @@ fails startup. QUIC is mandatorily encrypted. With `http3` alone the TCP listene
 HTTP for proxy/backward compatibility; with `--features http2,http3` the same PEM pair also
 secures TCP and negotiates h2/h1 through ALPN. The pre-1.0 h3 stack is contained behind the
 default-off feature. `/subscriptions` WebSockets remain HTTP/1.1-only; clients must fall back because
-HTTP/3 extended CONNECT is not implemented. Once the UDP endpoint has bound, every plain-HTTP TCP
+HTTP/3 extended CONNECT is not implemented. Once the UDP endpoint has bound, every TCP
 response advertises its live port as `Alt-Svc: h3=":<port>"; ma=86400`; no header is emitted when
 `--http3` is absent or startup cannot bind the QUIC listener. sq-oprna.4
 
@@ -79,7 +82,7 @@ response advertises its live port as `Alt-Svc: h3=":<port>"; ma=86400`; no heade
 > configured, every endpoint is unauthenticated (the back-compat default). Set
 > `--auth-token <TOKEN>` (env `SPARQ_AUTH_TOKEN`) to require `Authorization: Bearer <TOKEN>`
 > on every **write** (a SPARQL Update on `/sparql` — `application/sparql-update`, or a
-> `query`/`update` body that parses as an update — and the GSP `PUT`/`POST`/`DELETE`
+> `query`/`update` body that parses as an update — and the GSP `PUT`/`POST`/`DELETE`/`PATCH`
 > methods); otherwise `401` with `WWW-Authenticate: Bearer` (constant-time compared; mirrors
 > QLever's `-a <token>`). Add `--auth-token-read` (env `SPARQ_AUTH_TOKEN_READ=1`) to ALSO
 > gate reads. The subscription transports — the `/subscriptions` WebSocket and the
@@ -127,13 +130,14 @@ response advertises its live port as `Alt-Svc: h3=":<port>"; ma=86400`; no heade
 > retains it (`sq-2bhm`).
 >
 > **Error bodies carry a generic class, never internals (ASVS V7 / ASVS-G3; beads `sq-cz89`,
-> `sq-j9zs`, `sq-kfel`).** Every error is the structured `{"error":"<msg>"}` envelope
+> `sq-j9zs`, `sq-kfel`).** Query and update errors use the `{"error":"<msg>"}` envelope
 > where `<msg>` is a STABLE generic category (malformed-query / auth / not-found / server-error) —
 > never the caller's input, a loaded-RDF fragment, a server filesystem path, a secret, or a
-> `Debug` of an internal type. The full detail goes to the server log under
-> `target: "sparq_server"` (gated behind `--verbose` / `RUST_LOG`), not the response body. All
-> sensitive error paths funnel through one `sanitized_error` helper; regression-guarded by
-> `tests/hardening.rs` (`no_echo_*` + `FORBIDDEN_INTERNALS`) and `tests/tpf.rs`.
+> `Debug` of an internal type. Other answers, such as SHACL reports, are described at their
+> endpoints. The detail goes to the server log under `target: "sparq_server"` (gated behind
+> `--verbose` / `RUST_LOG`), where text from the request is a placeholder by default (see
+> "Request-log redaction"). Regression-guarded by `tests/hardening.rs` (`no_echo_*` +
+> `FORBIDDEN_INTERNALS`) and `tests/tpf.rs`.
 
 Point a client at it (the endpoint is `/sparql`):
 
@@ -330,15 +334,17 @@ re-export of the runtime-agnostic concurrency wrapper. No axum/tokio, no HTTP.
 **1. Query forms and result negotiation.** Default result media is SPARQL-JSON. Set
 `Accept` to choose (q-value aware, defaults to JSON for SELECT/ASK, N-Triples for
 CONSTRUCT/DESCRIBE). <!-- sq-406acc --> An **absent / empty / `*/*` `Accept` gets
-that default**; a present `Accept` that names **only unsupported media types and no wildcard is
+that default**; a present `Accept` that names **only unsupported media types without `*/*` is
 `406 Not Acceptable`** (Oxigraph parity, w3c/sparql-protocol#40) — sparq no longer silently
 falls back to JSON in that case (the EXPLAIN `Accept: text/x-sparq-explain` short-circuits this
-and the Graph-Store-Protocol read path keeps its lenient default):
+and the Graph-Store-Protocol read path keeps its lenient default). A type that the header names
+keeps its own weight, also `q=0`; `text/*`, `application/*` and `*/*` speak for the types that it
+does not name:
 
 | Query form | Accept | Content-Type returned |
 | --- | --- | --- |
-| SELECT | `application/sparql-results+json` (default) / `+xml` / `text/csv` / `text/tab-separated-values` | matching results media |
-| ASK | json (default) / xml | `application/sparql-results+json` / `+xml` |
+| SELECT | `application/sparql-results+json` (default) / `application/sparql-results+xml` / `text/csv` / `text/tab-separated-values` | matching results media |
+| ASK | `application/sparql-results+json` (default) / `application/sparql-results+xml` | matching results media (CSV and TSV requests get JSON) |
 | CONSTRUCT / DESCRIBE | `application/n-triples` (default) / `text/turtle` / `application/rdf+xml` / `application/ld+json` (the `jsonld` feature — **default-on**) | matching RDF media; N-Triples, prefix-compacting Turtle, RDF/XML, <!-- sq-rt6v --> or JSON-LD: flattened, or the form a `profile` names <!-- sq-oy1f.1/.4 --> |
 
 **CSV / TSV / XML SELECT bodies stream too** (#5517), with the CONSTRUCT / DESCRIBE contract
@@ -406,7 +412,40 @@ A worker that dies mid-result (an engine panic) is treated as a truncation, not 
 the completeness claim is only ever made when the engine itself returned success. **A
 well-formed, correctly-terminated SHORT `200` is a forbidden outcome** — `--max-results` remains
 an honest refusal, never a silent truncation, and hitting it mid-stream drops the closing `]}}`
-rather than emitting a clean short document.
+rather than emitting a clean short document. Only a client that asks for it gets part of an answer:
+
+**Partial answers (`partial=true`).** Add the parameter to a SELECT with JSON results, in the URL
+or the form body (the body wins). If the deadline, `--max-results`, `--max-query-rows` or
+`--max-query-bytes` stops the query after its first rows, the response is a `200` with a complete
+document. Its last member says why it stopped and how to go on:
+
+```sh
+curl -G http://127.0.0.1:3030/sparql --data-urlencode 'query=SELECT ?s ?o WHERE { ?s <http://ex/p> ?o }' \
+     --data-urlencode 'partial=true'
+# {"head":…,"results":{"bindings":[…]},"partial":{"reason":"max-rows","next":"1-…","rows":1000}}
+```
+
+- `reason` is `deadline`, `max-rows` or `max-bytes`, and `rows` counts the rows of this part. A
+  complete answer ends with `"partial":false`.
+- Send the same query with `partial=<next>` for the next part. The parts, joined in order, are the
+  complete answer. `LIMIT` and `OFFSET` apply to all of it together.
+- `next` is `null` if the rest can't follow: the query calls `RAND`, `UUID`, `STRUUID`, `NOW`,
+  `BNODE`, `SERVICE` or an extension function or aggregate, or a `DISTINCT` reached a row or byte
+  cap that also counts the rows it has seen.
+- A token holds for its query, dataset and store version. A malformed token, or one for another
+  query, is a `400`. Once the server no longer retains the version (see generation pins), and after a
+  restart or restore, it is a `410`: start again. A token grants nothing, as each request is
+  authorised on its own.
+- Every part evaluates the query again up to its last join, then passes over the rows that were
+  delivered. A part without rows is not an answer, so a query whose joins alone exceed a limit gets
+  the usual `503` or `413`, and so does a sorted or grouped answer that doesn't fit the caps.
+- `--max-results` is the size of a part. Without `--max-query-rows` it also limits the evaluation,
+  so set a larger `--max-query-rows` for sorted answers that are longer than a part.
+- The query stops shortly before the deadline, so that the document can be closed in time.
+- `X-Sparq-Truncated` still gives the reason: as a trailer, or as a header if the part fits one
+  chunk. `X-Sparq-Complete` is sent only for the last part. A cancelled or failed query, and a client
+  that stops reading, still cut the body off as described above.
+- `ASK`, `CONSTRUCT`, `DESCRIBE`, other result formats and EXPLAIN answer `400`.
 
 <!-- sq-0kq6k -->
 **CONSTRUCT / DESCRIBE bodies stream (TTFB).** The RDF-graph response body is written through a
@@ -499,7 +538,8 @@ curl -G http://127.0.0.1:3030/sparql -H 'Accept: application/rdf+xml' \
 # JSON-LD (flattened) — default-on, works on the standard build: sq-oy1f.1/.4
 curl -G http://127.0.0.1:3030/sparql -H 'Accept: application/ld+json' \
      --data-urlencode 'query=CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }'
-# JSON-LD framed by a frame the operator supplied with --jsonld-document:
+# For framed output, save {} in frame.jsonld and start the server with
+# --jsonld-document http://ex/frame frame.jsonld
 curl -G http://127.0.0.1:3030/sparql \
      -H 'Accept: application/ld+json;profile="http://www.w3.org/ns/json-ld#framed"' \
      -H 'Link: <http://ex/frame>; rel="http://www.w3.org/ns/json-ld#frame"' \
@@ -514,8 +554,8 @@ curl -G http://127.0.0.1:3030/sparql \
 > - **Send the query** as the raw `application/sparql-query` body (preferred), OR as the
 >   `query=` value of an `application/x-www-form-urlencoded` body. No other Content-Type is
 >   accepted (else **415**); missing Content-Type is **415**.
-> - **Dataset graphs** (`default-graph-uri` / `named-graph-uri` / `union-default-graph`) ride
->   the **URL query string**, never the body — even when the query is the raw body.
+> - **Dataset graphs** (`default-graph-uri` / `named-graph-uri`) ride the **URL query string**.
+>   A form may name more of them in its body, as with POST.
 > - **Query-only:** an `update=` form field is a **400** and an `application/sparql-update`
 >   body is a **415** (it is not a valid operation under QUERY). Use POST for an update.
 > - It enforces the SAME auth / egress gates as GET/POST (a QUERY is a read — gated by
@@ -548,7 +588,9 @@ curl -G http://127.0.0.1:3030/sparql \
 > `Accept: text/csv` falls back to a JSON boolean** (CSV/TSV have no boolean serialisation). Run
 > it with
 > `cargo test -p sparq-conformance --features http-protocol --test http_protocol_suite`; the row
-> is in the central scoreboard (`W3C SPARQL 1.1 Protocol (HTTP)`).
+> is in the central scoreboard (`W3C SPARQL 1.1 Protocol (HTTP)`). The same test target sends the
+> W3C's own protocol and Graph Store manifests, after `scripts/fetch-conformance.sh` (row
+> `W3C SPARQL 1.1 Protocol and Graph Store manifests`).
 
 <!-- sq-1uuxz: comment separates the two adjacent blockquotes (markdownlint MD028). -->
 
@@ -599,7 +641,8 @@ curl -G http://127.0.0.1:3030/sparql \
 > | `compacted` | compacted against the context of `Link: <iri>; rel="http://www.w3.org/ns/json-ld#context"`, which the document then references; without the link, compacted with the common prefixes |
 > | `framed` | framed by `Link: <iri>; rel="http://www.w3.org/ns/json-ld#frame"`, which is required |
 >
-> A link with an `anchor` is ignored, and every successful graph answer carries `Vary: Accept, Link`.
+> A link with an `anchor` is ignored. Successful graph answers carry `Vary: Accept, Link`
+> with `jsonld` or `Vary: Accept` without it.
 >
 > The server **never fetches** a context or frame. An IRI resolves only to a file the operator gave
 > with `--jsonld-document IRI PATH` (or `ServerConfig::jsonld_documents`), read once at startup; the
@@ -666,8 +709,8 @@ curl -G -H 'Accept: application/x-sparq-explain+json' \
      --data-urlencode 'query=SELECT * WHERE { ?a <http://ex/knows> ?b . ?b <http://ex/age> ?age }'
 ```
 
-**3. Generation-pinned snapshot reads (DEFAULT build — `sq-ci2d6`).** Every `/sparql` response
-carries the `Sparq-Generation` header (the generation the response was produced against; an
+**3. Generation-pinned snapshot reads (DEFAULT build — `sq-ci2d6`).** Successful queries and updates at `/sparql`
+carry the `Sparq-Generation` header (the generation the response was produced against; an
 update's `204` carries the generation *containing* the write — the read-your-writes token).
 Capture it and pin a later read with `?generation=N` (URL param or url-encoded body — body wins)
 to get an **immutable snapshot** of the store as of that generation. This is available with **no
@@ -686,9 +729,9 @@ G=$(curl -si http://127.0.0.1:3030/sparql -H 'content-type: application/sparql-u
 # page a large read pinned to that generation — page 1, then page 2, still consistent
 # even if another client writes between the two requests:
 curl -G http://127.0.0.1:3030/sparql --data-urlencode "generation=$G" \
-     --data-urlencode 'query=SELECT ?child WHERE { <c> <member> ?child } ORDER BY ?child LIMIT 1000 OFFSET 0'
+     --data-urlencode 'query=SELECT ?child WHERE { <http://ex/a> <http://ex/p> ?child } ORDER BY ?child LIMIT 1000 OFFSET 0'
 curl -G http://127.0.0.1:3030/sparql --data-urlencode "generation=$G" \
-     --data-urlencode 'query=SELECT ?child WHERE { <c> <member> ?child } ORDER BY ?child LIMIT 1000 OFFSET 1000'
+     --data-urlencode 'query=SELECT ?child WHERE { <http://ex/a> <http://ex/p> ?child } ORDER BY ?child LIMIT 1000 OFFSET 1000'
 ```
 **Honest boundary (the retention contract).** The default window is bounded by the ring's
 *concurrency* retention (K = 4), **not** a durable history: a pin more than K generations behind
@@ -708,20 +751,20 @@ Status: aged-out generation → `410 Gone`; never-published / unparsable / pinni
 **4. WebSocket subscriptions (SEPA-style live SELECT).** Connect to
 `ws://127.0.0.1:3030/subscriptions`, send `subscribe`, get `subscribed` + an initial
 `notification` (sequence 0 = full result as `addedResults`), then added/removed bindings
-diffs after each committed update that changes the result:
+diffs when the result changes. Rapid commits can share one notification:
 
 ```text
 client:  {"subscribe": {"query": "SELECT ?s WHERE { ?s <http://ex/age> ?o }", "alias": "ages"}}
 server:  {"subscribed": {"id": 1, "alias": "ages"}}
-server:  {"notification": {"id": 1, "sequence": 0, "addedResults": {…full result…},
+server:  {"notification": {"id": 1, "sequence": 0, "alias": "ages", "addedResults": {…full result…},
                            "removedResults": {"head":{"vars":["s"]},"results":{"bindings":[]}}}}
          …POST /sparql update commits…
-server:  {"notification": {"id": 1, "sequence": 1, "addedResults": {…}, "removedResults": {…}}}
+server:  {"notification": {"id": 1, "sequence": 1, "alias": "ages", "addedResults": {…}, "removedResults": {…}}}
 client:  {"unsubscribe": {"id": 1}}
 server:  {"unsubscribed": {"id": 1}}
 ```
 `addedResults`/`removedResults` are each full SPARQL-JSON results objects. Refusals and
-failed re-evaluations come back as `{"error": {"message": …, "id"?: n}}`.
+failed re-evaluations come back as `{"error": {"message": …, "id"?: n, "alias"?: …}}`.
 
 sq-cxk5: when `--auth-token-read` is set, the upgrade is gated behind the read
 token (`401` before upgrade otherwise). A non-browser client sends `Authorization: Bearer
@@ -741,7 +784,8 @@ terminated, `: ping` keep-alive comments hold idle connections open). The SSE `i
 the per-subscription `sequence`.
 
 ```sh
-curl -N 'http://127.0.0.1:3030/subscriptions/sse?query=SELECT%20?s%20WHERE%20{%20?s%20%3Chttp://ex/age%3E%20?o%20}&alias=ages'
+curl -N -G http://127.0.0.1:3030/subscriptions/sse \
+  --data-urlencode 'query=SELECT ?s WHERE { ?s <http://ex/age> ?o }' --data-urlencode 'alias=ages'
 ```
 ```text
 event: subscribed
@@ -766,7 +810,12 @@ stream with a final `event: error` frame. Both transports share one registry + c
 source, so the per-conn / server-wide subscription caps and the `sparq_active_subscriptions`
 gauge count SSE streams and WS subscriptions together.
 
-**5. Graph Store read + write + operational endpoints.**
+**5. Graph Store read + write + operational endpoints.** `graph` is one absolute IRI, else the
+answer is a `400`. Relative IRIs in the body resolve against the name of the graph, and in a
+query or an update without a `BASE` against the URL of the endpoint (`http://host/sparql`).
+
+For the admin examples, substitute your write token for `<TOKEN>`. Run `sparq-server`
+from your build directory or put it on `PATH`.
 
 ```sh
 # READ (GET/HEAD): serialises the addressed graph in the Accept-negotiated RDF syntax
@@ -779,8 +828,8 @@ curl -H 'Accept: application/rdf+xml' http://127.0.0.1:3030/sparql/graph?default
 curl -H 'Accept: application/ld+json' http://127.0.0.1:3030/sparql/graph?default   # JSON-LD read (--features jsonld) sq-oy1f.1
 
 # WRITE (sq-gxsj): body is RDF, format by Content-Type
-#   (turtle | n-triples | n-quads | trig | application/rdf+xml sq-rt6v
-#    | application/ld+json with `--features jsonld` sq-oy1f.1)
+#   (text/turtle | application/n-triples | application/n-quads | application/trig
+#    | application/rdf+xml | application/ld+json with the default jsonld feature)
 # A body in any RDF syntax, or a SPARQL request, that expands to far more text than was sent is a 400:
 # XML entities, or one long prefix, namespace, base or subject used many times, or prefixes and bases
 # that each extend the one before. So is one that nests RDF 1.2 triple terms more than 128 deep, and
@@ -792,9 +841,13 @@ curl -X PUT 'http://127.0.0.1:3030/sparql/graph?graph=http://ex/g' \
 # JSON-LD is a 400 if it takes far more memory or time to expand than its size warrants, or has
 # `@list` or `@set` directly inside a term whose `@container` is `@graph`, or a `@context` that puts a
 # keyword together from parts, such as `"@vocab": "@"`.
-# POST = MERGE (additive); selector-less POST to /sparql/graph creates a fresh server-named graph:
+# POST = MERGE (additive); selector-less POST to /sparql/graph creates a fresh server-named graph
+# and names it in the Location header:
 curl -X POST 'http://127.0.0.1:3030/sparql/graph?graph=http://ex/g' \
      -H 'content-type: application/n-triples' --data '<http://ex/s2> <http://ex/p> <http://ex/o2> .'
+# POST of several files at once (all or nothing; blank nodes stay apart by file):
+curl 'http://127.0.0.1:3030/sparql/graph?graph=http://ex/g' \
+     -F 'a=@one.ttl;type=text/turtle' -F 'b=@two.nt;type=application/n-triples'
 # DELETE = DROP the graph (204; 404 if a named graph is absent; ?default → CLEAR DEFAULT, always 204):
 curl -X DELETE 'http://127.0.0.1:3030/sparql/graph?graph=http://ex/g'
 
@@ -806,9 +859,10 @@ curl -X PATCH 'http://127.0.0.1:3030/sparql/graph?graph=http://ex/g' \
      --data 'DELETE DATA { GRAPH <http://ex/g> { <http://ex/s> <http://ex/p> <http://ex/o> } } ;
              INSERT DATA { GRAPH <http://ex/g> { <http://ex/s> <http://ex/p> <http://ex/o2> } }'
 #   2) text/n3 (Solid N3-Patch, OPT-IN: needs the `n3-patch` build feature AND --n3-patch / SPARQ_N3_PATCH=1;
-#      else 415). solid:where must have exactly one solution and every solid:deletes triple must exist, else 409:
+#      else 415). solid:where must have exactly one solution and every solid:deletes triple must exist, else 409.
+#      Include this in data.ttl: <http://ex/alice> <http://ex/name> "Alice" ; <http://ex/age> 30 .
 curl -X PATCH 'http://127.0.0.1:3030/sparql/graph?default' \
-     -H 'content-type: text/n3' --data '@prefix solid: <http://www.w3.org/ns/solid/terms#>.
+     -H 'content-type: text/n3' --data-raw '@prefix solid: <http://www.w3.org/ns/solid/terms#>.
 @prefix ex: <http://ex/>.
 _:p a solid:InsertDeletePatch;
   solid:where   { ?s ex:name "Alice" . };
@@ -825,19 +879,18 @@ curl http://127.0.0.1:3030/metrics                              # Prometheus tex
 curl -X POST -H 'Authorization: Bearer <TOKEN>' http://127.0.0.1:3030/admin/compact
 
 # Online consistent-snapshot backup + restore (feature `backup`, default OFF). POST-only, WRITE-gated.
-# Backup streams a single self-describing artifact of the LIVE store WHILE SERVING (no stop-the-world):
+# For the delta example take this snapshot at generation 0, before the first write.
 curl -X POST -H 'Authorization: Bearer <TOKEN>' http://127.0.0.1:3030/admin/backup -o snapshot.spqb
+# After a write, capture the delta while generation 0 is still retained, before restoring.
+curl -X POST -H 'Authorization: Bearer <TOKEN>' 'http://127.0.0.1:3030/admin/backup/delta?from=0' -o d0.spqd
 # Restore atomically installs a store rehydrated from that artifact (in-memory; fail-closed):
 curl -X POST -H 'Authorization: Bearer <TOKEN>' --data-binary @snapshot.spqb http://127.0.0.1:3030/admin/restore
 # On a --persist server, opt into write-through so the restore survives a restart (else 409):
 curl -X POST -H 'Authorization: Bearer <TOKEN>' --data-binary @snapshot.spqb 'http://127.0.0.1:3030/admin/restore?persist=true'
 # Restore on start (bootstrap a fresh node / PITR base):  sparq-server --restore snapshot.spqb
 #   …into a durable store (survives restart):             sparq-server --persist DIR --restore snapshot.spqb --restore-persist
-# Incremental change-stream / point-in-time recovery (PITR): a DELTA between a retained
-# generation N and the current generation (replayed forward onto the matching base):
-curl -X POST -H 'Authorization: Bearer <TOKEN>' 'http://127.0.0.1:3030/admin/backup/delta?from=0' -o d0.spqd
-# Recover to the chosen point: restore the base, then replay the delta chain (oldest first):
-sparq-server --restore snapshot.spqb --restore-delta d0.spqd --restore-delta d1.spqd
+# Stop the server, then restore the base and replay the delta:
+sparq-server --restore snapshot.spqb --restore-delta d0.spqd
 ```
 
 `/metrics` is hand-rolled Prometheus text exposition (no metrics dependency); the
@@ -848,8 +901,8 @@ middleware wraps the whole hardening stack, so shed (`429`), body-limit (`413`) 
 | --- | --- | --- |
 | `sparq_http_requests_total{endpoint,status}` | counter | requests by endpoint + response status |
 | `sparq_query_duration_seconds` | histogram | wall time of `/sparql` (query + update); buckets 1 ms … 10 s |
-| `sparq_active_subscriptions` | gauge | active WebSocket subscriptions (scrape time) |
-| `sparq_graph_triples` | gauge | triples in the published graph (scrape time) |
+| `sparq_active_subscriptions` | gauge | active WebSocket and SSE subscriptions (scrape time) |
+| `sparq_graph_triples` | gauge | triples in the published default graph (scrape time) |
 | `sparq_updates_total` | counter | successfully applied SPARQL updates |
 | `sparq_slow_queries_total` | counter | queries and updates over `--slow-query-ms`, retained or not (only while that is set) |
 
@@ -876,7 +929,7 @@ scrubs the engine's own on-disk segments + dictionary; it cannot reach bytes alr
 (feature `backup`, default OFF; `sq-o5bi`).** An ONLINE point-in-time backup of the live serving
 store, distinct from the offline `sparq-cli save` (stop-the-world, index rebuild) and from the
 `--persist` per-graph WAL. **`/admin/backup`** pins the CURRENT generation lock-free and serialises
-it off the immutable `Arc` — so it runs **while serving**: readers never block the writer and the
+it into a buffer **while serving**. Readers never block the writer and the
 writer never blocks readers throughout. The response is **one self-describing artifact** (Stardog
 backup-ID model, "Option A"): a small textual header recording the generation number (= the single
 writer's seq), the per-pod epoch vectors, the triple count and a body integrity digest, then the
@@ -922,7 +975,7 @@ authenticity guarantee; protect the artifact at the storage tier.
 
 **`POST /admin/backup/delta?from=N` + `--restore-delta` — incremental change-stream / PITR
 (same `backup` feature; `sq-bu1a`).** The Option-A backup above is the BASE half of a
-point-in-time-recovery story; this is the incremental companion. **`/admin/backup/delta`** streams
+point-in-time-recovery story; this is the incremental companion. **`/admin/backup/delta`** returns
 a single self-describing **delta artifact** (distinct magic `SPARQ-BACKUP-DELTA`) keyed off the
 generation/writer-seq: a header recording the `from-generation` N → the current `to-generation`
 plus the per-pod epoch vector at `to`, then the **quad-set change** (inserted + deleted quads, each
@@ -931,7 +984,7 @@ the `time-travel` feature only the last few generations (the concurrency window)
 `from` older than that is `410 Gone` (widen retention with `time-travel`); a missing/invalid `from`
 is `400`. To recover to a chosen point, restore the base then **replay the delta chain forward**:
 `sparq-server --restore base.spqb --restore-delta d0.spqd --restore-delta d1.spqd …` (oldest
-first; or `SPARQ_RESTORE_DELTA`). **Fail-closed:** a corrupt / version-mismatched / out-of-order /
+first, or set `SPARQ_RESTORE_DELTA` to a list of paths separated as in `PATH`). **Fail-closed:** a corrupt / version-mismatched / out-of-order /
 gapped delta aborts the whole recovery and the live store is untouched (import + full replay happen
 before any swap). **Honest scope:** deltas are **same-lineage** only — the chain must be the writer
 history of that base (blank-node labels are stable within a lineage, which is what the quad-set diff
@@ -968,7 +1021,8 @@ entry, never as an empty commit. The relay runs **off the writer thread** (a bro
 the relay, never commits), and feeding `delivered_through_seq()` into
 `RetentionPolicy::acked_through_seq` keeps retention from trimming past it (a trimmed watermark
 fails the pump closed). One in-tree sink ships — `NatsSink` (core NATS over plain TCP, std-only,
-**no TLS**). There is deliberately **no in-tree Kafka client**: Kafka (and TLS/SASL/retries) is
+**no TLS**). After an error it sends nothing more: connect again and replace it through
+`BrokerRelay::sink_mut`. There is deliberately **no in-tree Kafka client**: Kafka (and TLS/SASL/retries) is
 reached by implementing `ChangeSink` over the host's own client, so no broker client and no async
 runtime enter the library-first crate. Payloads are plaintext, unsigned JSON — same boundary as the
 backup family — so pointing a relay at a broker is a data-egress decision.
@@ -1010,9 +1064,9 @@ is `404` unless the directory is set — the same double-opt-in as `/tpf`). Para
 `AFTER_SEQUENCE_NUMBER` + `after=N`, the resume case; `LATEST` = tail only) and `limit` (max commits per page, default 100,
 clamped to 10000). The JSON response flattens each commit's quad-level changes to one stream record
 per `(op, quad)` — `{ eventId: { commitNum: <seq>, opNum: <1-based> }, op: ADD|REMOVE, generation,
-commitTimestampNanos, data: { stmt: "<n-quads line>" } }` — plus a `nextSequenceNumber` continuation
-token (pass as `at=`/`after=`), `lastSequenceNumber`, `totalRecords` (commit count) and
-`hasMoreRecords`. A poll is a READ (gated by the read auth). A sequence-anchored `iteratorType` with
+commitTimestampNanos: "<nanos>", data: { stmt: "<n-quads line>" } }` — plus a `nextSequenceNumber` continuation
+token (pass as `at=`), `lastSequenceNumber` (pass as `after=` on a nonempty page),
+`totalRecords` (commit count) and `hasMoreRecords`. A poll is a READ (gated by the read auth). A sequence-anchored `iteratorType` with
 no anchor is a fail-closed `400` (never a silent replay-all). **Retention-aware (`sq-iz7ag`)**:
 `TRIM_HORIZON` resolves to the log's TRIM HORIZON (`ChangeLog::first_seq`), not seq 0 — polling
 below the horizon fails closed in the durable log, so pinning the whole-stream replay at 0 would
@@ -1072,7 +1126,7 @@ currently executing SPARQL queries, providing GraphDB query-monitoring and kill 
 # List running queries:
 curl -H 'Authorization: Bearer <TOKEN>' http://127.0.0.1:3030/queries
 
-# Cancel a query by id:
+# Replace the example id with one still running from the list above.
 curl -X DELETE -H 'Authorization: Bearer <TOKEN>' http://127.0.0.1:3030/queries/0000000000000001
 ```
 
@@ -1156,7 +1210,7 @@ index at `ghcr.io/sparq-org/sparq-server`, with `linux/amd64` and `linux/arm64` 
 an omitted tag selects `:latest`. The image sets `SPARQ_ALLOW_REMOTE=1` so the `0.0.0.0` bind it
 needs (loopback is unreachable through Docker's port map) boots out of the box — running the
 container is the operator's explicit choice to publish a surface. **This default has NO auth.**
-Because every `SPARQ_*` var is read from the environment, secure it with `-e` (no flag wiring):
+For the second example, put a Turtle file at `data/dataset.ttl`. For the third, set `TOK` to your token first:
 
 ```sh
 docker run --rm -p 3030:3030 ghcr.io/sparq-org/sparq-server                       # empty graph, no auth
@@ -1167,8 +1221,7 @@ docker run --rm -p 3030:3030 \
   ghcr.io/sparq-org/sparq-server                                                  # fully Bearer-gated
 ```
 
-Deliver the token over TLS (terminate at a proxy). See `crates/sparq-server/README.md` →
-"Running the container image".
+Deliver the token over TLS (terminate at a proxy). See the root `Dockerfile`.
 
 The image self-declares a `HEALTHCHECK` (CIS Docker §4.6, `sq-toze.36`). Since distroless has
 no shell/`curl`/`wget`, the check is the server binary probing **itself**: `sparq-server
@@ -1182,7 +1235,8 @@ advertise itself as a discoverable federation node by serving two read-only RDF 
 
 - `GET /.well-known/void` — a [W3C VoID](https://www.w3.org/TR/void/) dataset description
   (`void:triples` / `void:entities` / `void:classes` / `void:properties` + one
-  `void:classPartition` per class and `void:propertyPartition` per predicate), **plus the
+  `void:classPartition` per class and `void:propertyPartition` per predicate, the latter with
+  exact `void:distinctSubjects` and `void:distinctObjects`), **plus the
   characteristic-set source statistics** (sq-mr32, federation A3/Z2): sparq already mines
   per-entity-type predicate co-occurrence + multiplicity (Neumann & Moerkotte characteristic
   sets), so the served VoID also emits them under a documented sparq extension vocab
@@ -1215,9 +1269,8 @@ advertise itself as a discoverable federation node by serving two read-only RDF 
       [version-pinned EBV contract](../sparql-query/ebv-dialects.md) and generated
       conformance report for the exact tested scope;
     - `sd:resultFormat` — the four SPARQL-results serialisations (JSON/XML/CSV/TSV) plus the RDF
-      graph serialisations the CONSTRUCT/DESCRIBE/GSP-read path emits (Turtle/N-Triples/RDF-XML),
-      and `sd:inputFormat` — the RDF serialisations the GSP write path parses (Turtle/N-Triples/
-      RDF-XML). These mirror exactly what `crate::negotiate` produces/accepts; an integration test
+      graph serialisations (Turtle/N-Triples/RDF-XML and, with `jsonld`, JSON-LD).
+      `sd:inputFormat` lists those RDF formats too. GSP also accepts N-Quads and TriG. An integration test
       drives a real SELECT per advertised result format and asserts the returned `Content-Type`
       matches, so the advertisement cannot over-promise;
     - `sd:feature sd:BasicFederatedQuery` — **only** when the `service` cargo feature is compiled
@@ -1250,7 +1303,7 @@ Both are **double opt-in** and OFF by default: compiled only with the
 feature there is zero cost (no `sparq-introspect` dependency, no routes); with the feature
 but not the flag, `/.well-known/void` is `404` and a no-query `GET /sparql` is the historical
 `400 missing 'query'`. Both content-negotiate the RDF syntax (`Accept: text/turtle` default,
-`application/n-triples`, `application/rdf+xml`); reads are gated by `--auth-token-read` like
+`application/n-triples`, `application/rdf+xml`, and `application/ld+json` with `jsonld`); reads are gated by `--auth-token-read` like
 any GET. The dataset/endpoint IRIs self-describe the `Host` the client used.
 
 ```sh
@@ -1287,15 +1340,20 @@ serves it. Feature on but flag off gives `404`; feature off compiles no route or
 **5c-ter. IRI/label completion (OPT-IN, `sq-lsp7k.9.3`; feature `complete`).**
 `GET /complete?q=<text>` returns the IRIs of the **default graph** whose full text, local name, or
 `rdfs:label` / `skos:prefLabel` begins with `q`, ignoring case. Blank nodes are never offered.
+`graph=<iri>` asks one named graph instead; its labels count, those of other graphs don't.
 
 | Parameter | Default | Meaning |
 |---|---|---|
 | `q` | required, up to 1024 bytes | what has been typed |
+| `graph` | the default graph | IRI of the named graph to look in; one that does not exist gives `[]` |
 | `limit` | `20`, at most `100` | candidates to return |
 | `lang` | any | up to 16 language ranges, best first, comma-separated (`en,de`); labels in other languages are left out, untagged ones stay |
 | `fuzzy` | `0` | typos to tolerate, `0` to `2` (one from three typed characters, two from six, counted after the last `/`, `#` or `:`) |
 | `distinct` | `false` | `true` returns each IRI once, as its best match |
 | `rank` | omitted | `importance` requests PageRank scores (feature `complete-rank`) |
+
+For this response to `q=ali`, include
+`<http://ex/alice> <http://www.w3.org/2000/01/rdf-schema#label> "Alice" .` in `data.ttl`.
 
 ```json
 [
@@ -1310,7 +1368,7 @@ the matching label or the best display label, with `lang` for tagged literals. R
 fewer typos, higher `score`, preferred language, then text.
 
 With the optional `complete-rank` feature, `rank=importance` sets `score` to the IRI's PageRank
-in the default graph. Predicate-only IRIs score zero. Without `rank`, every score is zero.
+in that graph. Predicate-only IRIs score zero. Without `rank`, every score is zero.
 An unsupported `rank`, including `importance` without the feature, returns `400`.
 
 Eight completions run at a time and the others wait. A request that gets no answer within the query
@@ -1326,9 +1384,9 @@ concurrency limit apply. A bad parameter is a `400`. It is double opt-in and OFF
 cargo feature compiles it, and `--complete` / `SPARQ_COMPLETE=1` serves it (`404` otherwise).
 With `--solid-authz`, the endpoint refuses authorized reads with `403` because it cannot apply per-user graph permissions.
 
-Each request reads one immutable generation. The server caches one generation's index and scores.
-The first request builds the index on the blocking pool and the first ranked request computes
-PageRank. Concurrent requests share those results. After an update or restore, the next request
+Each request reads one immutable generation. For that generation the server caches the indexes and
+scores of the eight graphs asked for last. The first request for a graph builds its index on the
+blocking pool and the first ranked request computes PageRank. Concurrent requests share those results. After an update or restore, the next request
 uses the new graph, including deletions.
 
 **5d. Triple Pattern Fragments / LDF source endpoint (OPT-IN, `sq-bzh1`).** A server can expose
@@ -1392,7 +1450,8 @@ cargo run -p sparq-server --features brtpf -- data.ttl --tpf
 curl 'http://127.0.0.1:3030/tpf?predicate=%3Chttp%3A%2F%2Fex%2Fknows%3E&values=s%3D%3Chttp%3A%2F%2Fex%2Fcarol%3E'
 # a larger binding set in a POST body (one `position=term` mapping per line)
 curl -X POST -H 'Accept: application/n-triples' \
-  --data $'s=<http://ex/alice>\ns=<http://ex/carol>' \
+  --data 's=<http://ex/alice>
+s=<http://ex/carol>' \
   'http://127.0.0.1:3030/tpf?predicate=%3Chttp%3A%2F%2Fex%2Fknows%3E'
 ```
 
@@ -1400,14 +1459,14 @@ curl -X POST -H 'Accept: application/n-triples' \
 cargo feature **and** served only when `--tpf` / `SPARQ_TPF=1` is also set (mirrors
 `federation-descriptors`). Without the feature, zero cost (no route); with the feature but not
 the flag, `/tpf` is `404`. Content-negotiates `Accept: text/turtle` (default) /
-`application/n-triples` / `application/rdf+xml`; reads are gated by `--auth-token-read` like any
+`application/n-triples` / `application/rdf+xml` / `application/ld+json` with `jsonld`; reads are gated by `--auth-token-read` like any
 GET. The fragment/dataset/template IRIs self-describe the `Host` the client used.
 
 ```sh
 cargo run -p sparq-server --features tpf -- data.ttl --tpf
 # all triples with predicate ex:knows, page 0 (Turtle by default)
 curl 'http://127.0.0.1:3030/tpf?predicate=%3Chttp%3A%2F%2Fex%2Fknows%3E'
-# a fully-bound pattern, as N-Triples
+# subject and predicate bound, as N-Triples
 curl -H 'Accept: application/n-triples' \
   'http://127.0.0.1:3030/tpf?subject=%3Chttp%3A%2F%2Fex%2Falice%3E&predicate=%3Chttp%3A%2F%2Fex%2Fknows%3E'
 ```
@@ -1419,8 +1478,8 @@ memory, so there is no per-request data parse, and the 100k-node case where the 
 `rdf-validate-shacl` OOMs is handled natively by `sparq-shacl`).
 
 - `POST /shacl/validate` — the request **body** is the SHACL shapes graph (RDF: `text/turtle` /
-  `application/n-triples` / `application/n-quads` / `application/trig` / `application/rdf+xml`,
-  classified by `Content-Type` like a GSP write body, and gzip-decoded under the same zip-bomb
+  `application/n-triples` / `application/n-quads` / `application/trig` / `application/rdf+xml` /
+  `application/ld+json` with `jsonld`, classified by `Content-Type` like a GSP write body, and gzip-decoded under the same zip-bomb
   cap). The **data** graph is the server's pinned store snapshot.
 - **Response, content-negotiated from `Accept`:** the default is the JSON projection PSS / the
   wasm `shacl` binding consume — `{ "conforms": bool, "results": [{ "focusNode", "path", "value",
@@ -1436,6 +1495,7 @@ memory, so there is no per-request data parse, and the 100k-node case where the 
   not part of validation and is not run by this endpoint.
 
 ```sh
+# Use your own shapes.ttl or copy scripts/bench-adapters/fixtures/shapes.ttl.
 cargo run -p sparq-server --features shacl -- data.ttl --shacl
 # validate the loaded store against POSTed shapes → JSON report (default)
 curl -X POST -H 'Content-Type: text/turtle' --data-binary @shapes.ttl \
@@ -1517,13 +1577,14 @@ curl -X POST -H 'Content-Type: application/json' http://127.0.0.1:3030/terse/tra
 ```
 
 - `--terse-vectors FILE` / `SPARQ_TERSE_VECTORS` opens a `.spqv` store (see the `vector-search`
-  skill). Its vectors belong to the ids of one stored database. So build it from
-  `Graph::open(<dir>)`, and start the server with that directory as `--persist`. Anything else is
-  a start-up error.
-- After a write the store no longer fits the data: phrases without a label are a `409` until you
-  build it again. A restore retires it too. The start-up check can't see that an import or a
-  restore gave the same terms other ids, so always build the store again after one.
-- A phrase without a label and without a vector is a `400`, and so is a vector of the wrong
+  skill). Build it from `Graph::open(<dir>)` and use that directory for `--persist`. Startup
+  requires `--terse`, an existing database and no `--restore`. It cannot verify the term ids.
+- When no label matches, the vector lookup returns `409` if the graph fingerprint differs from
+  the store's, even if the request omitted the vector. The fingerprint covers the dictionary
+  term set and default graph triple count. A write can leave both unchanged, and a new import
+  can assign different ids to the same terms. Rebuild the store and restart the server after
+  writes, imports or restores. A live restore drops the loaded vector store.
+- Otherwise a phrase without a label and without a vector is a `400`, and so is a vector of the wrong
   length. At most 8 phrases of 256 bytes and 1 MiB of JSON per request.
 - A server with `--solid-authz` refuses phrases (`403`): labels are not filtered per user.
 
@@ -1746,6 +1807,8 @@ trust rules are the caller's assertion, like the session: the server has no trus
 own, so expose the route only to a caller you would let assert both. Each request that admits a
 fact pays for a materialisation of the whole store, on the bounded build pool.
 
+Start the server below first. With only the sample Turtle file and no ACL, this request returns `403` (`noAcl`).
+
 ```sh
 curl -s -X POST http://127.0.0.1:3030/authz/decide -H 'Content-Type: application/json' -d '{
   "source": "server", "session": { "agent": "https://alice.ex/card#me" },
@@ -1755,7 +1818,7 @@ curl -s -X POST http://127.0.0.1:3030/authz/decide -H 'Content-Type: application
 ```sh
 cargo run -p sparq-server --features solid-authz -- data.ttl --solid-authz
 curl -si -X POST http://127.0.0.1:3030/authz/decide -H 'Content-Type: application/json' -d '{
-  "dataset": "<https://pod.ex/n1#it> <https://ex.dev/ns#t> \"hi\" <https://pod.ex/n1> .\n<https://pod.ex/.acl#o> <http://www.w3.org/ns/auth/acl#agent> <https://alice.ex/card#me> <https://pod.ex/.acl> .\n<https://pod.ex/.acl#o> <http://www.w3.org/ns/auth/acl#default> <https://pod.ex/> <https://pod.ex/.acl> .\n<https://pod.ex/.acl#o> <http://www.w3.org/ns/auth/acl#mode> <http://www.w3.org/ns/auth/acl#Read> <https://pod.ex/.acl> .",
+  "dataset": "<https://pod.ex/n1#it> <https://ex.dev/ns#t> \"hi\" <https://pod.ex/n1> .\n<https://pod.ex/.acl#o> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/ns/auth/acl#Authorization> <https://pod.ex/.acl> .\n<https://pod.ex/.acl#o> <http://www.w3.org/ns/auth/acl#agent> <https://alice.ex/card#me> <https://pod.ex/.acl> .\n<https://pod.ex/.acl#o> <http://www.w3.org/ns/auth/acl#default> <https://pod.ex/> <https://pod.ex/.acl> .\n<https://pod.ex/.acl#o> <http://www.w3.org/ns/auth/acl#mode> <http://www.w3.org/ns/auth/acl#Read> <https://pod.ex/.acl> .",
   "session": { "agent": "https://alice.ex/card#me" }, "resource": "https://pod.ex/n1", "mode": "read", "view": "wac" }'
 # HTTP/1.1 200 OK
 # link: <https://pod.ex/.acl>; rel="acl"
@@ -1786,7 +1849,7 @@ env overrides the default.
 | `--log-full-requests` | `SPARQ_LOG_FULL_REQUESTS` | off (redaction ON) | (`sq-toze.34`) OPT OUT of log redaction: with `--verbose`, log the raw request URI (incl. the full `?query=` SPARQL text) verbatim; wherever warnings are logged (`--verbose` or `--audit-log`), log error details in full — see "Request-log redaction" |
 | `--slow-query-ms N` | `SPARQ_SLOW_QUERY_MS` | off (`0`=off) | (feature `explain-json`, default-on) record queries and updates that take at least N ms at the write-gated `GET /admin/slow-queries`; see "Slow-query log" |
 | `--slow-query-ring N` | `SPARQ_SLOW_QUERY_RING` | `32` | how many the slow-query log retains, slowest first (clamped to 1 to 1024) |
-| `--auth-token TOKEN` | `SPARQ_AUTH_TOKEN` | off (no auth) | require `Authorization: Bearer TOKEN` on every WRITE (SPARQL Update + GSP PUT/POST/DELETE) → `401` + `WWW-Authenticate: Bearer` otherwise; constant-time compared (QLever's `-a`) |
+| `--auth-token TOKEN` | `SPARQ_AUTH_TOKEN` | off (no auth) | require `Authorization: Bearer TOKEN` on every WRITE (SPARQL Update + GSP PUT/POST/DELETE/PATCH) → `401` + `WWW-Authenticate: Bearer` otherwise; constant-time compared (QLever's `-a`) |
 | `--auth-token-read` | `SPARQ_AUTH_TOKEN_READ` | off | ALSO gate reads with the same token (only meaningful with a token set) |
 | `--allow-remote` | `SPARQ_ALLOW_REMOTE` | off | opt in to a non-loopback bind; without it a non-loopback `--addr` is **refused** unless the surface is fully authenticated (`--auth-token` AND `--auth-token-read`), with it it warns and proceeds |
 | `--service-allow HOST[:PORT]\|*.SUFFIX[:PORT]` (repeatable) | `SPARQ_SERVICE_ALLOW` (comma/ws-sep) | empty = **deny ALL SERVICE** | (feature `service`) allowlist a SERVICE egress host (exact or `*.suffix` wildcard); a `:PORT` makes it **port-scoped** — that host on THAT port only (else every port) (`sq-a7jw4`); CLI + file + env are all merged (combined additively) |
@@ -1798,7 +1861,7 @@ env overrides the default.
 | `--time-travel-max-age SECS` | `SPARQ_TIME_TRAVEL_MAX_AGE` | off | (feature) age-out window |
 | `--federation-descriptors` | `SPARQ_FEDERATION_DESCRIPTORS` | off | (feature `federation-descriptors`) serve a VoID at `/.well-known/void` + a SPARQL Service Description on `GET /sparql` with no query — see "Federation discovery" |
 | `--facets` | `SPARQ_FACETS` | off | (feature `facets`) serve `POST /facets` grouped type/predicate/value counts over a pinned snapshot; read-gated — see "Grouped facet counts" (sq-lsp7k.5.2) |
-| `--complete` | `SPARQ_COMPLETE` | off | (feature `complete`) serve `GET /complete?q=<text>` IRI/local-name/label completion over the default graph; read-gated, refused under `--solid-authz` — see "IRI/label completion" (sq-lsp7k.9.3) |
+| `--complete` | `SPARQ_COMPLETE` | off | (feature `complete`) serve `GET /complete?q=<text>` IRI/local-name/label completion over the default graph or one named graph; read-gated, refused under `--solid-authz` — see "IRI/label completion" (sq-lsp7k.9.3) |
 | `--tpf` | `SPARQ_TPF` | off | (feature `tpf`) serve a Triple Pattern Fragments / LDF source endpoint at `GET /tpf?subject=&predicate=&object=` (paged, full Hydra paging incl. `first`/`last`, read-only); same flag also serves brTPF bind-restricted fragments (`values` param / `POST` body) when built with the `brtpf` feature — see "Triple Pattern Fragments" |
 | `--shacl` | `SPARQ_SHACL` | off | (feature `shacl`) serve the SHACL validate endpoint `POST /shacl/validate` — POST a shapes graph, the server validates its loaded data graph against it; JSON report (default) or W3C report Turtle (`Accept: text/turtle`); read-only — see "SHACL validation endpoint" |
 | `--shacl-guard` | `SPARQ_SHACL_GUARD` | off | (feature `shacl`) reject non-conforming UPDATE/GSP post-states with `422` + JSON validation report; store unchanged |
@@ -1834,7 +1897,7 @@ quota:
    (operator entry / per outer loop iteration); a wall-clock hard cap of `timeout + 2s` grace
    guarantees the HTTP `503` even if the engine is mid-stretch. Applies to **all** forms now
    — SELECT / ASK / CONSTRUCT / DESCRIBE / GSP-read **and** SPARQL Update
-   (`application/sparql-update` + GSP `PUT`/`POST`/`DELETE`): the update path runs under the
+   (`application/sparql-update` + GSP `PUT`/`POST`/`DELETE`/`PATCH`): the update path runs under the
    same cooperative budget on the writer thread *and* the same wall-clock await cap on the
    HTTP side. *Bounds:* wall-clock per request, approximately (next-check granularity).
    *Caveat:* updates are sequenced on a single writer, so a long update blocks the queue
@@ -1864,8 +1927,7 @@ quota:
    an RSS quota. Distinct from `--max-results` (the result/solution cap, folded into the
    budget on SELECT / CONSTRUCT/DESCRIBE / EXPLAIN ANALYZE — but not ASK / GSP-read / UPDATE);
    on a path where both apply, the effective cap is the tighter of the two. For the row cap's
-   width/literal blind spots, see the byte-accounted companion (2b); writer-queue
-   head-of-line blocking from a slow UPDATE is deferred (`sq-nulp`).
+   width/literal blind spots, see the byte-accounted companion (2b).
 2b. **Byte-accounted memory cap** (`--max-query-bytes`, `SPARQ_MAX_QUERY_BYTES`, default
    **off**, `0`=off; `sq-s5is`). The byte-accounted twin of (2): instead of counting ROWS it
    costs the estimated working-set BYTES — `rows × width × size_of::<Id>()` for each
@@ -1895,13 +1957,13 @@ quota:
    repeating external calls.
    A query cannot start over once part of its response has been sent.
 3. **Decompression-ratio cap** (`--max-decompress-ratio`, `SPARQ_MAX_DECOMPRESS_RATIO`,
-   default `20`×, `0`=refuse gzip). When a GSP write body arrives `Content-Encoding: gzip`
+   default `20`×, `0`=refuse gzip). When a request body arrives `Content-Encoding: gzip`
    the server inflates it with a hard ceiling of
    `min(ratio × compressed_len, max_body_bytes)`, checked **during** inflate (bounded
    `Read::take`), and refuses with `413` the moment the decompressed output would cross it —
    so a tiny but pathologically compressible body cannot inflate into an OOM. `0` refuses
    gzip bodies outright (fail-closed). *Bounds:* the bodies **the server itself** inflates
-   (GSP `PUT`/`POST`). An unknown `Content-Encoding` is a `415`. *Caveat:* it does **not**
+   (a query, an update or an RDF document). An unknown `Content-Encoding` is a `415`. *Caveat:* it does **not**
    cover a compressed payload the *engine* fetches behind a SPARQL `LOAD <url>` / `SERVICE`
    — those use their own ingest; `SERVICE` egress is bounded separately by limit 4. The
    compressed bytes pass the `--max-body-bytes` gate first, and the decompressed ceiling is
@@ -2110,7 +2172,7 @@ identities and resource IRIs by design (see the privacy-boundary note above).
   unless safe.** With no `--auth-token` the server is unauthenticated (read+write open to
   anyone who can reach the port) — the back-compat default. Set `--auth-token <TOKEN>` (env
   `SPARQ_AUTH_TOKEN`) to require `Authorization: Bearer <TOKEN>` on every WRITE (SPARQL Update
-  + GSP `PUT`/`POST`/`DELETE`); `401` + `WWW-Authenticate: Bearer` otherwise (constant-time
+  + GSP `PUT`/`POST`/`DELETE`/`PATCH`); `401` + `WWW-Authenticate: Bearer` otherwise (constant-time
   compared; QLever's `-a <token>`; missing-vs-wrong are indistinguishable). The classification
   keys on whether the request **mutates**, not the route — an Update smuggled through the
   query path is gated too. Add `--auth-token-read` (env `SPARQ_AUTH_TOKEN_READ=1`) to ALSO
@@ -2215,8 +2277,8 @@ identities and resource IRIs by design (see the privacy-boundary note above).
 - **Multi-operation update bodies are accepted and applied ATOMICALLY (one request, one
   commit).** A SPARQL 1.1 Update request is a sequence of `;`-separated operations, and the
   endpoint takes the WHOLE body as ONE update (it is never split on `;`): e.g. a Solid PSS
-  `putDocument` body — `DROP SILENT GRAPH <r> ; INSERT DATA { GRAPH <r> … ; GRAPH <parent>
-  ldp:contains <r> }` — is one request → a single `204`, with the resource graph AND the parent
+  `putDocument` body — `PREFIX ldp: <http://www.w3.org/ns/ldp#> DROP SILENT GRAPH <urn:r> ;
+  INSERT DATA { GRAPH <urn:r> { <urn:r> <urn:p> 1 } GRAPH <urn:parent> { <urn:parent> ldp:contains <urn:r> } }` — is one request → a single `204`, with the resource graph AND the parent
   containment triple either BOTH applied or (on any operation failing) NEITHER. The sequenced
   writer applies the body to a private fork and publishes only on full success, so a partial
   body is never visible (in-memory all-or-nothing). On `--persist` the whole body's resolved
@@ -2226,10 +2288,9 @@ identities and resource IRIs by design (see the privacy-boundary note above).
   `crates/sparq-server/tests/persist.rs::pss_combined_multiop_body_accepted_and_atomic` and
   `::invalid_second_op_leaves_no_partial_write`.)
 - **GSP write created-vs-replaced status is advisory.** PUT/POST sample graph existence from
-  the current generation to choose `201` vs `204`/`200`; the write itself is atomic on the
-  sequenced writer regardless. An existing-but-empty named graph reads as absent (the engine
-  has no separate "empty graph exists" bit outside an in-flight update), so it may report
-  `201` on a write — this never affects correctness of the data, only the status code.
+  the current generation to choose `201` vs `204`. The check looks for a triple, so an
+  empty named graph counts as absent for this check and for GSP DELETE (`404`).
+  The write itself is atomic on the sequenced writer.
 - **Durability — opt-in via `--persist DIR` (default in-memory).** With NO `--persist` the
   server is in-memory and updates are **lost on restart** (the back-compat default). Pass
   `--persist <DIR>` (env `SPARQ_PERSIST_DIR`) to make the on-disk index at `DIR` the durable,
@@ -2241,8 +2302,7 @@ identities and resource IRIs by design (see the privacy-boundary note above).
   seeded from `DATA_FILE`. Library callers set `ServerConfig::persist_dir` and build with
   `AppState::try_with_config` (returns the durable-open error). Deferred hardening (beaded):
   byte-accounted durability metrics, graceful degradation on a *transient* disk error (today a
-  durability failure refuses the write rather than losing it), and WAL-durable `CLEAR`/`DROP
-  GRAPH <g>` of an existing named graph. (sq-7cxr / gh-44.) The fail-closed contract under a
+  durability failure refuses the write rather than losing it). (sq-7cxr / gh-44.) The fail-closed contract under a
   durable-write failure is regression-guarded over HTTP by `tests/persist.rs` via the
   `test-seams`-only seal seam (`AppState::with_config_inject_durable_failure`): a refused write
   returns `503` and is NEVER published, the writer thread survives, reads keep serving the last
@@ -2285,7 +2345,7 @@ identities and resource IRIs by design (see the privacy-boundary note above).
   at a subdirectory (`/data/store`) to have both. Never delete either lock file as stale while
   `DIR` may be in use.
 - **Online backup/restore — opt-in `backup` feature (default OFF).** Build with
-  `--features backup` to mount the WRITE-gated, POST-only `/admin/backup` (stream a
+  `--features backup` to mount the WRITE-gated, POST-only `/admin/backup` (return a
   self-describing snapshot artifact of the live store WITHOUT stopping the world) and
   `/admin/restore` (atomically install a store rehydrated from one, **fail-closed** on a
   corrupt/mismatched artifact). On an in-memory server the restore is RAM-only; on a `--persist`
@@ -2301,11 +2361,11 @@ identities and resource IRIs by design (see the privacy-boundary note above).
   DEFAULT read path is byte-identical to before #941 (no extra atomic load when `backup` is OFF;
   sq-0g6g resolved in the lean direction). (sq-o5bi.)
 - **Incremental change-stream / PITR — same `backup` feature (sq-bu1a).** The base backup above
-  is the BASE half of point-in-time recovery; `/admin/backup/delta?from=N` streams an incremental
+  is the BASE half of point-in-time recovery; `/admin/backup/delta?from=N` returns an incremental
   **delta artifact** (distinct `SPARQ-BACKUP-DELTA` kind) — the quad-set change between a *retained*
   generation N and the current one, keyed off the generation/writer-seq range + the epoch vector at
   `to`. Recover to a chosen point by restoring the base then replaying the chain forward:
-  `--restore base --restore-delta d0 --restore-delta d1 …` (oldest first; or `SPARQ_RESTORE_DELTA`).
+  `--restore base --restore-delta d0 --restore-delta d1 …` (oldest first, or set `SPARQ_RESTORE_DELTA` to a list of paths separated as in `PATH`).
   **Fail-closed** on a corrupt / out-of-order / gapped chain (import + full replay before any swap);
   `from` not retained is `410` (widen retention with `time-travel`). **Same-lineage only** — the
   chain must be the writer history of that base (the diff relies on lineage-stable blank-node
@@ -2319,10 +2379,10 @@ identities and resource IRIs by design (see the privacy-boundary note above).
   it hold the older base resident on their own. Size `--time-travel-generations` conservatively —
   retain only as many generations as your deployment's memory budget allows. See
   [`research/concurrent-serving.md`](../../research/concurrent-serving.md) for architecture details.
-- **Error bodies.** Every error is structured JSON `{"error": "..."}` with
+- **Error bodies.** Standard protocol errors use JSON `{"error": "..."}` with
   `Content-Type: application/json` (the `405` keeps its `Allow` header). POST query
   requires `Content-Type: application/sparql-query` or `application/x-www-form-urlencoded`
-  (else `415`); a GET without `query=` is `400`. An **unmatched route** is a `404` with the
+  (else `415`); a GET without `query=` is `400` unless Service Description is enabled. An **unmatched route** is a `404` with the
   categorised body `{"error":"not found"}` (sq-pj6u — previously the bare
   `{"error":""}`); the message is server-constructed and never echoes the requested path.
 - **Transient vs permanent status contract (for retry classifiers — sq-r5bv / gh-50).** A retry
@@ -2352,9 +2412,8 @@ identities and resource IRIs by design (see the privacy-boundary note above).
   **NOT** echo the caller's submitted query/UPDATE/RDF text, a fragment of the loaded RDF
   (parsers like `oxttl`/`spargebra` quote the offending token — that would confirm loaded
   triples), or any server-side filesystem path (e.g. a `--persist` mirror's path inside a
-  transient durable-write `503`). The full detailed cause is preserved for the **operator**
-  via the server-side `tracing` log (target `sparq_server`), surfaced only through the
-  opt-in `--verbose` / `RUST_LOG` subscriber — never the HTTP response. Status semantics
+  transient durable-write `503`). The server logs request-derived details under `sparq_server` as placeholders
+  unless `--log-full-requests` is set. Status semantics
   (the `400`/`413`/`415`/`503`/`500` classification) are unchanged; only the prose detail
   is withheld. Regression tests assert a sentinel token never appears in any error body.
 - **mimalloc** is the binary's global allocator (matters under concurrent load).
