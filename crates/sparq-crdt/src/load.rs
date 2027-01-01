@@ -192,6 +192,19 @@ mod tests {
     }
 
     #[test]
+    fn an_entry_counts_what_it_takes_in_the_encoding() {
+        for id in [&b"a"[..], b"ab", b"abc", b"abcd"].map(rid) {
+            let text = id.to_base64url();
+            let clock = format!("\"{text}\":\"{}\",", u64::MAX);
+            assert_eq!(clock_entry(&id), clock.len());
+            for n in [1, 9, 10, 99, 100, u64::MAX] {
+                let cloud = format!("[\"{text}\",\"{n}\"],");
+                assert_eq!(cloud_entry(&Dot::new(id.clone(), n).unwrap()), cloud.len());
+            }
+        }
+    }
+
+    #[test]
     fn the_longest_entries_are_bounded_and_closing_gaps_only_shrinks_the_load() {
         let (own, member) = (rid(b"own"), rid(&[7; crate::id::MAX_REPLICA_ID_BYTES]));
         let dot = |n| Dot::new(member.clone(), n).unwrap();

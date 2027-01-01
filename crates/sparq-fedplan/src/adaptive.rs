@@ -251,17 +251,12 @@ pub enum LatencyAggregation {
 pub struct ReplanPolicy {
     /// Divergence factor `k` (> 1). A re-plan is *considered* when an observed cardinality
     /// `o` for a not-yet-executed operator diverges from its estimate `e` by more than this
-    /// factor in either direction: `o > k·e` **or** `e > k·o`. Default `4.0` (a 4× miss).
+    /// factor in either direction. The comparison floors both counts at one. Default `4.0`.
     pub divergence_factor: f64,
-    /// Minimum relative cost improvement (in `[0, 1)`) the re-planned suffix must show over
-    /// the current suffix's estimated remaining cost before it is adopted — the hysteresis
-    /// band that prevents thrashing. `0.1` means "only switch if it is ≥ 10% cheaper".
-    /// Default `0.1`: enough to absorb cost-model noise yet low enough to act on the modest
-    /// (10–20%) gains a two-/three-arm suffix reorder typically yields on small
-    /// intermediates — a higher band would let re-planning *fire* but never *switch*.
+    /// Relative cost improvement a new suffix must exceed. The margin is clamped
+    /// to `0.0..=0.999`. At the default `0.1`, a switch requires a saving of more than 10%.
     pub improvement_margin: f64,
-    /// Hard cap on how many re-plans a single execution may perform (belt-and-braces
-    /// anti-thrash + bounded planning overhead). Default `8`.
+    /// Maximum number of accepted plan switches per execution. Default `8`.
     pub max_replans: usize,
     /// sq-b51o. Weight `w ≥ 0` of observed per-source latency in the cost model
     /// (a HEURISTIC constant, not a derived optimum). A candidate join whose slowest retained
@@ -777,8 +772,7 @@ fn diverges(estimate: f64, observed: f64, policy: &ReplanPolicy) -> bool {
 /// The outcome of one re-plan attempt at a stage boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplanOutcome {
-    /// No observed statistic for a not-yet-executed pattern diverged past the threshold;
-    /// the trigger did not fire.
+    /// No divergence triggered a re-plan, or fewer than two patterns remain.
     NoDivergence,
     /// The trigger fired but the re-planned suffix did not beat the current one by the
     /// hysteresis margin — the existing plan is kept (anti-thrash).
@@ -858,9 +852,9 @@ impl<'a> AdaptiveExecutor<'a> {
     /// Considers a re-plan at the current stage boundary given the latest `stats`.
     ///
     /// Fires the trigger when a not-yet-executed pattern's observed leaf cardinality
-    /// diverges from its estimate past the policy factor, **or** (sq-b51o) a
-    /// not-yet-executed pattern's slowest source is observed to be `divergence_factor×`
-    /// slower than the latency baseline; if so, re-plans the **suffix** with the corrected
+    /// diverges from its estimate past the policy factor, or when latency weighting is
+    /// enabled and the slowest observed source for a remaining pattern exceeds the
+    /// baseline by more than that factor. Re-plans the **suffix** with the corrected
     /// statistics (cardinality *and* latency-weighted cost) and adopts the new order only
     /// when it wins by the hysteresis margin. Returns the [`ReplanOutcome`]. The prefix is
     /// never touched, and latency enters cost/ordering ONLY — never the result multiset.
@@ -1194,7 +1188,10 @@ pub mod exec_oracle {
     /// Evaluates the BGP by joining the per-pattern `solutions` in the given `order`,
     /// left-deep. Returns the result multiset. Patterns sharing no variable with the
     /// running result are Cartesian-joined (empty join key ⇒ full cross product), matching
-    /// SPARQL BGP semantics. Deterministic given the inputs and order.
+    /// SPARQL BGP semantics. An empty `order` returns no tuples.
+    ///
+    /// # Panics
+    /// Panics if an index in `order` is absent from `bgp.patterns` or `solutions`.
     pub fn evaluate(bgp: &Bgp, solutions: &SolutionSets, order: &[usize]) -> Vec<Tuple> {
         if order.is_empty() {
             return Vec::new();

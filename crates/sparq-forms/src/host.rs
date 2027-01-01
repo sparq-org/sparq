@@ -36,7 +36,7 @@ pub struct HostOptions {
 impl HostOptions {
     /// Reads `{"mode"?: "edit"|"view", "shape"?: node, "validate"?: bool,
     /// "blank_nodes"?: "renamed"|"source"}`. Absent and `null` members take the
-    /// [`FormOptions`] default and unknown ones are ignored; a member of the
+    /// [`HostOptions`] defaults (`validate` is false). Unknown keys are ignored. A member of the
     /// wrong type is an error, never a silent default.
     pub fn from_json(value: &Value) -> Result<Self, String> {
         let object = value
@@ -137,6 +137,7 @@ impl Workspace {
     }
 
     /// Use the data graph as shapes unless a separate document is supplied.
+    /// Requesting validation without the `review` feature returns an error.
     pub fn derive(
         &self,
         focus: &str,
@@ -185,7 +186,7 @@ pub struct ReviewRequest {
     /// The shapes graph as an RDF document; the data graph when absent.
     #[serde(default)]
     pub shapes: Option<String>,
-    /// The syntax of both documents.
+    /// The syntax of both documents, defaulting to `nquads`.
     #[serde(default = "nquads")]
     pub format: String,
     /// The focus node, as [`parse_node`] reads it.

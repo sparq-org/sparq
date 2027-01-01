@@ -21,11 +21,11 @@ use sparq_jsonld::{
     DocumentLoader, Json, JsonLdError, JsonLdErrorCode, JsonLdOptions,
 };
 
-/// The deepest nesting of arrays and objects [`check`] accepts.
+/// Maximum depth of any JSON value in the document, counting the root as zero.
 pub const MAX_DEPTH: usize = 64;
-/// The most object members and array items [`check`] accepts.
+/// Maximum number of JSON values in the document, including the root.
 pub const MAX_VALUES: usize = 65_536;
-/// The most bytes of inline `@context` definitions [`check`] accepts.
+/// Maximum total serialized bytes of `@context` values, including URL strings.
 pub const MAX_INLINE_CONTEXT_BYTES: usize = 64 * 1024;
 /// The largest sum, over all objects, of the square of the number of members. Expansion
 /// compares every member name of an object with the others.

@@ -278,9 +278,10 @@ impl Default for GroundingConfig {
 /// other modalities ignore it.
 ///
 /// `store` supplies the stored vector for [`Modality::TypedSubVector`] (with `header` describing
-/// the blocks); pass `None` for the other modalities. Returns `None` when the node is absent /
-/// inline, or when the requested modality has nothing to ground (e.g. `TypedSubVector` with no
-/// stored vector, `TypedValue` with no typed object).
+/// the blocks). Missing or inline nodes return `None`. For a resolved node, subgraph
+/// grounding can return an empty list. Other modalities return `None` without usable
+/// text, typed values or vector blocks. Vector projection skips blocks beyond the
+/// stored vector and keeps the remaining selected blocks in header order.
 pub fn ground(
     graph: &Graph,
     node: &oxrdf::Term,

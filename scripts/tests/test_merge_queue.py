@@ -1920,19 +1920,24 @@ class Guard(unittest.TestCase):
         (self.copy / "cancel-stale-runs.py").write_text("raise SystemExit(1)\n")
         self.assertIn("Could not cancel", self.invoke(0, put=True))
 
-    def test_release_label_uses_the_last_application_and_expires_loudly(self):
+    def test_release_label_has_a_daily_limit_that_a_new_label_does_not_restart(self):
         self.data["issues"] = [{"number": 123}, {"number": 88, "pull_request": {}, "state": "open"}]
 
-        def label(age):
-            return {"event": "labeled", "label": {"name": "release:landing"}, "created_at": self.when(age)}
+        def label(age, event="labeled", name="release:landing"):
+            return {"event": event, "label": {"name": name}, "created_at": self.when(age)}
 
-        self.data["issues/88/events"] = [label(400), label(120)]
+        self.data["issues/88/events"] = [label(400), label(330, "unlabeled"), label(10)]
         self.assertIn("release:landing", self.invoke(5, FIXES_MAIN="1"))
         self.assertIn(["issues?state=open&labels=release%3Alanding&per_page=100&page=1"], self.requests)
         self.data["issues/88/events"] = []
         self.invoke(1)
-        self.data["issues/88/events"] = [label(181)]
+        self.data["issues/88/events"] = [label(95), label(90, "unlabeled", "other")]
         self.assertIn("WARNING", self.invoke(0, put=True))
+        self.data["issues/88/events"] = [label(400), label(330, "unlabeled"), label(25)]
+        self.assertIn("WARNING", self.invoke(0, put=True))
+        # Only the last day counts.
+        self.data["issues/88/events"] = [label(3000), label(1380, "unlabeled"), label(25)]
+        self.invoke(5)
 
     def test_untagged_version_needs_every_release_suite_on_the_version_commit(self):
         self.data[TAG] = [{"ref": "refs/tags/v0.1.10"}]
@@ -1967,7 +1972,7 @@ class Guard(unittest.TestCase):
         self.data["actions/runs"] = listing()
         output = self.invoke(0, put=True)
         self.assertIn("WARNING", output)
-        self.assertIn("3 HOURS", output)
+        self.assertIn("90 MINUTES", output)
 
 
 HOLD_LIST = """

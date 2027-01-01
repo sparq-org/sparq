@@ -103,7 +103,23 @@ pub struct SuiteOutcome {
 
 /// Parses the `sparql11/service` manifest into the per-test descriptors.
 fn parse_manifest(manifest: &Path) -> Result<Vec<ServiceTest>, String> {
-    let g = MiniGraph::load(manifest)?;
+    let mut tests = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (path, g) in crate::manifest::documents(manifest)? {
+        collect_tests(&path, &g, &mut tests, &mut seen)?;
+    }
+    if tests.is_empty() {
+        return Err("no SERVICE tests".into());
+    }
+    Ok(tests)
+}
+
+fn collect_tests(
+    manifest: &Path,
+    g: &MiniGraph,
+    tests: &mut Vec<ServiceTest>,
+    seen: &mut std::collections::HashSet<NamedOrBlankNode>,
+) -> Result<(), String> {
     let dir = manifest
         .parent()
         .ok_or_else(|| format!("{}: no parent dir", manifest.display()))?;
@@ -121,13 +137,16 @@ fn parse_manifest(manifest: &Path) -> Result<Vec<ServiceTest>, String> {
         }
     };
 
-    let mut tests = Vec::new();
-    for m in g.subjects_with_type(&format!("{MF}Manifest")) {
-        let Some(entries) = g.object(&m, &format!("{MF}entries")) else {
-            continue;
-        };
-        for item in g.list(entries) {
-            let Some(node) = as_node(&item) else { continue };
+    for entries in g
+        .subjects_with_type(&format!("{MF}Manifest"))
+        .iter()
+        .flat_map(|m| g.objects(m, &format!("{MF}entries")))
+    {
+        for item in g.checked_list(entries)? {
+            let node = as_node(&item).ok_or("invalid service entry")?;
+            if !seen.insert(node.clone()) {
+                continue;
+            }
             // Only evaluation tests; the suite has no other kinds, but be defensive.
             let is_eval = g
                 .types_of(&node)
@@ -142,38 +161,40 @@ fn parse_manifest(manifest: &Path) -> Result<Vec<ServiceTest>, String> {
                     NamedOrBlankNode::NamedNode(n) => n.as_str().to_string(),
                     NamedOrBlankNode::BlankNode(b) => format!("_:{}", b.as_str()),
                 });
-            let Some(action_t) = g.object(&node, &format!("{MF}action")) else {
-                continue;
-            };
-            let Some(action) = as_node(action_t) else {
-                continue;
-            };
-            let Some(query) = g.object(&action, &format!("{QT}query")).and_then(resolve) else {
-                continue;
-            };
-            let data: Vec<PathBuf> = g
+            let action = g
+                .object(&node, &format!("{MF}action"))
+                .and_then(as_node)
+                .ok_or("missing service action")?;
+            let query = g
+                .object(&action, &format!("{QT}query"))
+                .and_then(resolve)
+                .ok_or("missing service query")?;
+            let data = g
                 .objects(&action, &format!("{QT}data"))
                 .into_iter()
-                .filter_map(resolve)
-                .collect();
+                .map(resolve)
+                .collect::<Option<Vec<_>>>()
+                .ok_or("invalid service data")?;
             let mut service_data = Vec::new();
             for sd in g.objects(&action, &format!("{QT}serviceData")) {
-                let Some(sd) = as_node(sd) else { continue };
+                let sd = as_node(sd).ok_or("invalid serviceData")?;
                 let endpoint = match g.object(&sd, &format!("{QT}endpoint")) {
                     Some(Term::NamedNode(n)) => n.as_str().to_string(),
-                    _ => continue,
+                    _ => return Err("missing service endpoint".into()),
                 };
-                let Some(ddoc) = g.object(&sd, &format!("{QT}data")).and_then(resolve) else {
-                    continue;
-                };
+                let ddoc = g
+                    .object(&sd, &format!("{QT}data"))
+                    .and_then(resolve)
+                    .ok_or("missing service data")?;
                 service_data.push(ServiceData {
                     endpoint,
                     data: ddoc,
                 });
             }
-            let Some(result) = g.object(&node, &format!("{MF}result")).and_then(resolve) else {
-                continue;
-            };
+            let result = g
+                .object(&node, &format!("{MF}result"))
+                .and_then(resolve)
+                .ok_or("missing service result")?;
             tests.push(ServiceTest {
                 name,
                 query,
@@ -183,7 +204,7 @@ fn parse_manifest(manifest: &Path) -> Result<Vec<ServiceTest>, String> {
             });
         }
     }
-    Ok(tests)
+    Ok(())
 }
 
 /// Loads `doc` and serves it on a fresh ephemeral loopback endpoint.
@@ -389,7 +410,7 @@ fn run_test(test: &ServiceTest) -> Outcome {
     let Expected::Bindings {
         vars: exp_vars,
         rows: exp_rows,
-        ..
+        indexed,
     } = expected
     else {
         return Outcome::Fail("service tests are all SELECT, expected a binding set".into());
@@ -514,7 +535,8 @@ fn run_test(test: &ServiceTest) -> Outcome {
 
     let actual_vars: Vec<String> = res.vars.iter().map(|v| v.as_str().to_string()).collect();
     // Variable sets must agree (the suite's .srx declares them).
-    if !exp_vars.is_empty() {
+    let preserves_order = crate::run::ordered_format(&test.result);
+    if !exp_vars.is_empty() || preserves_order {
         use std::collections::BTreeSet;
         let exp_set: BTreeSet<&str> = exp_vars.iter().map(|s| s.as_str()).collect();
         let act_set: BTreeSet<&str> = actual_vars.iter().map(|s| s.as_str()).collect();
@@ -527,8 +549,7 @@ fn run_test(test: &ServiceTest) -> Outcome {
         }
     }
 
-    // Align both sides on a shared variable order and compare under bag semantics
-    // (the service queries carry no ORDER BY).
+    // Align both sides on a shared variable order.
     let mut all: std::collections::BTreeSet<String> = actual_vars.iter().cloned().collect();
     all.extend(exp_vars.iter().cloned());
     for r in &exp_rows {
@@ -552,7 +573,9 @@ fn run_test(test: &ServiceTest) -> Outcome {
         })
         .collect();
 
-    match rows_equal(&exp, &act, false) {
+    let ordered =
+        (preserves_order || indexed) && pattern_opt.as_ref().is_some_and(crate::run::is_ordered);
+    match rows_equal(&exp, &act, ordered) {
         Ok(true) => Outcome::Pass,
         Ok(false) => Outcome::Fail(format!(
             "result mismatch: expected {} solution(s), got {}",

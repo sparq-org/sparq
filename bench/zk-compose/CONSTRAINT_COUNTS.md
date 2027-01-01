@@ -221,7 +221,7 @@ BGP row membership over V2 dual-leaf graphs whose per-slot term encodings are RE
 
 | member | parameters | `circuit_size` |
 | --- | --- | --- |
-| `scan_v2dl_k1_n16_r4` | k=1, n=16, r=4 | 25,095 |
+| `scan_v2dl_k1_n16_r4` | k=1, n=16, r=4 | 24,215 |
 
 ### `join_eq_v2dl`
 
@@ -229,7 +229,7 @@ Hidden equality join between two V2 dual-leaf committed sides whose per-slot ter
 
 | member | parameters | `circuit_size` |
 | --- | --- | --- |
-| `join_eq_v2dl_na16_nb16` | na=16, nb=16 | 45,233 |
+| `join_eq_v2dl_na16_nb16` | na=16, nb=16 | 44,763 |
 
 ### `scan`
 
@@ -237,31 +237,31 @@ BGP row membership + per-scan completeness over k committed graphs, n slot bucke
 
 | member | parameters | `circuit_size` |
 | --- | --- | --- |
-| `scan_k1_n16_r4` | k=1, n=16, r=4 | 5,991 |
-| `scan_k1_n16_r8` | k=1, n=16, r=8 | 7,038 |
-| `scan_k1_n64_r4` | k=1, n=64, r=4 | 14,923 |
-| `scan_k1_n64_r8` | k=1, n=64, r=8 | 18,850 |
-| `scan_k2_n16_r4` | k=2, n=16, r=4 | 9,254 |
-| `scan_k2_n16_r8` | k=2, n=16, r=8 | 11,261 |
-| `scan_k2_n64_r4` | k=2, n=64, r=4 | 27,054 |
-| `scan_k2_n64_r8` | k=2, n=64, r=8 | 34,821 |
+| `scan_k1_n16_r4` | k=1, n=16, r=4 | 2,302 |
+| `scan_k1_n16_r8` | k=1, n=16, r=8 | 2,663 |
+| `scan_k1_n64_r4` | k=1, n=64, r=4 | 7,806 |
+| `scan_k1_n64_r8` | k=1, n=64, r=8 | 8,167 |
+| `scan_k2_n16_r4` | k=2, n=16, r=4 | 4,423 |
+| `scan_k2_n16_r8` | k=2, n=16, r=8 | 4,784 |
+| `scan_k2_n64_r4` | k=2, n=64, r=4 | 15,431 |
+| `scan_k2_n64_r8` | k=2, n=64, r=8 | 15,792 |
 
 Scaling — pairs differing in exactly one parameter:
 
 | parameter | from | to | held fixed | Δ gates | ratio |
 | --- | --- | --- | --- | --- | --- |
-| `k` | 1 (5,991) | 2 (9,254) | n=16, r=4 | +3,263 | 1.5447 |
-| `k` | 1 (7,038) | 2 (11,261) | n=16, r=8 | +4,223 | 1.6000 |
-| `k` | 1 (14,923) | 2 (27,054) | n=64, r=4 | +12,131 | 1.8129 |
-| `k` | 1 (18,850) | 2 (34,821) | n=64, r=8 | +15,971 | 1.8473 |
-| `n` | 16 (5,991) | 64 (14,923) | k=1, r=4 | +8,932 | 2.4909 |
-| `n` | 16 (7,038) | 64 (18,850) | k=1, r=8 | +11,812 | 2.6783 |
-| `n` | 16 (9,254) | 64 (27,054) | k=2, r=4 | +17,800 | 2.9235 |
-| `n` | 16 (11,261) | 64 (34,821) | k=2, r=8 | +23,560 | 3.0922 |
-| `r` | 4 (5,991) | 8 (7,038) | k=1, n=16 | +1,047 | 1.1748 |
-| `r` | 4 (14,923) | 8 (18,850) | k=1, n=64 | +3,927 | 1.2632 |
-| `r` | 4 (9,254) | 8 (11,261) | k=2, n=16 | +2,007 | 1.2169 |
-| `r` | 4 (27,054) | 8 (34,821) | k=2, n=64 | +7,767 | 1.2871 |
+| `k` | 1 (2,302) | 2 (4,423) | n=16, r=4 | +2,121 | 1.9214 |
+| `k` | 1 (2,663) | 2 (4,784) | n=16, r=8 | +2,121 | 1.7965 |
+| `k` | 1 (7,806) | 2 (15,431) | n=64, r=4 | +7,625 | 1.9768 |
+| `k` | 1 (8,167) | 2 (15,792) | n=64, r=8 | +7,625 | 1.9336 |
+| `n` | 16 (2,302) | 64 (7,806) | k=1, r=4 | +5,504 | 3.3910 |
+| `n` | 16 (2,663) | 64 (8,167) | k=1, r=8 | +5,504 | 3.0668 |
+| `n` | 16 (4,423) | 64 (15,431) | k=2, r=4 | +11,008 | 3.4888 |
+| `n` | 16 (4,784) | 64 (15,792) | k=2, r=8 | +11,008 | 3.3010 |
+| `r` | 4 (2,302) | 8 (2,663) | k=1, n=16 | +361 | 1.1568 |
+| `r` | 4 (7,806) | 8 (8,167) | k=1, n=64 | +361 | 1.0462 |
+| `r` | 4 (4,423) | 8 (4,784) | k=2, n=16 | +361 | 1.0816 |
+| `r` | 4 (15,431) | 8 (15,792) | k=2, n=64 | +361 | 1.0234 |
 
 ### `join_eq`
 
@@ -269,19 +269,19 @@ Hidden equality join between two committed sides of bucket sizes na, nb.
 
 | member | parameters | `circuit_size` |
 | --- | --- | --- |
-| `join_eq_na16_nb16` | na=16, nb=16 | 7,025 |
-| `join_eq_na16_nb64` | na=16, nb=64 | 12,885 |
-| `join_eq_na64_nb16` | na=64, nb=16 | 12,885 |
-| `join_eq_na64_nb64` | na=64, nb=64 | 18,681 |
+| `join_eq_na16_nb16` | na=16, nb=16 | 3,684 |
+| `join_eq_na16_nb64` | na=16, nb=64 | 8,644 |
+| `join_eq_na64_nb16` | na=64, nb=16 | 8,644 |
+| `join_eq_na64_nb64` | na=64, nb=64 | 13,604 |
 
 Scaling — pairs differing in exactly one parameter:
 
 | parameter | from | to | held fixed | Δ gates | ratio |
 | --- | --- | --- | --- | --- | --- |
-| `na` | 16 (7,025) | 64 (12,885) | nb=16 | +5,860 | 1.8342 |
-| `na` | 16 (12,885) | 64 (18,681) | nb=64 | +5,796 | 1.4498 |
-| `nb` | 16 (7,025) | 64 (12,885) | na=16 | +5,860 | 1.8342 |
-| `nb` | 16 (12,885) | 64 (18,681) | na=64 | +5,796 | 1.4498 |
+| `na` | 16 (3,684) | 64 (8,644) | nb=16 | +4,960 | 2.3464 |
+| `na` | 16 (8,644) | 64 (13,604) | nb=64 | +4,960 | 1.5738 |
+| `nb` | 16 (3,684) | 64 (8,644) | na=16 | +4,960 | 2.3464 |
+| `nb` | 16 (8,644) | 64 (13,604) | na=64 | +4,960 | 1.5738 |
 
 ### `path_reach`
 
@@ -289,45 +289,49 @@ BOUNDED-EXISTENCE property path: there exists a chain of at most d committed tri
 
 | member | parameters | `circuit_size` |
 | --- | --- | --- |
-| `path_reach_d2_k1_n16` | d=2, k=1, n=16 | 5,156 |
-| `path_reach_d4_k1_n16` | d=4, k=1, n=16 | 5,497 |
-| `path_reach_d4_k2_n16` | d=4, k=2, n=16 | 8,322 |
-| `path_reach_d8_k1_n16` | d=8, k=1, n=16 | 6,180 |
+| `path_reach_d2_k1_n16` | d=2, k=1, n=16 | 2,029 |
+| `path_reach_d4_k1_n16` | d=4, k=1, n=16 | 2,254 |
+| `path_reach_d4_k2_n16` | d=4, k=2, n=16 | 4,385 |
+| `path_reach_d8_k1_n16` | d=8, k=1, n=16 | 2,703 |
 
 Scaling — pairs differing in exactly one parameter:
 
 | parameter | from | to | held fixed | Δ gates | ratio |
 | --- | --- | --- | --- | --- | --- |
-| `d` | 2 (5,156) | 4 (5,497) | k=1, n=16 | +341 | 1.0661 |
-| `d` | 2 (5,156) | 8 (6,180) | k=1, n=16 | +1,024 | 1.1986 |
-| `d` | 4 (5,497) | 8 (6,180) | k=1, n=16 | +683 | 1.1242 |
-| `k` | 1 (5,497) | 2 (8,322) | d=4, n=16 | +2,825 | 1.5139 |
+| `d` | 2 (2,029) | 4 (2,254) | k=1, n=16 | +225 | 1.1109 |
+| `d` | 2 (2,029) | 8 (2,703) | k=1, n=16 | +674 | 1.3322 |
+| `d` | 4 (2,254) | 8 (2,703) | k=1, n=16 | +449 | 1.1992 |
+| `k` | 1 (2,254) | 2 (4,385) | d=4, n=16 | +2,131 | 1.9454 |
 
-### `filter_int`
+### `filter_double`
 
-xsd:integer FILTER, string lane: operand bound via the canonical decimal-digit token under a blake3 blackbox (d = digit count).
+xsd:double FILTER, string lane: any spelling of up to n characters, opened from its term encoding and rounded to the nearest double (n = characters; the proof hides the length).
 
 | member | parameters | `circuit_size` |
 | --- | --- | --- |
-| `filter_int_d1` | d=1 | 17,416 |
-| `filter_int_d2` | d=2 | 17,416 |
-| `filter_int_d3` | d=3 | 17,416 |
-| `filter_int_d4` | d=4 | 17,416 |
+| `filter_double_n24` | n=24 | 14,661 |
+
+### `filter_int`
+
+xsd:integer FILTER, string lane: operand bound via the canonical decimal-digit token under blake3 (d = digit count).
+
+| member | parameters | `circuit_size` |
+| --- | --- | --- |
+| `filter_int_d1` | d=1 | 6,037 |
+| `filter_int_d2` | d=2 | 6,052 |
+| `filter_int_d3` | d=3 | 6,071 |
+| `filter_int_d4` | d=4 | 6,099 |
 
 Scaling — pairs differing in exactly one parameter:
 
 | parameter | from | to | held fixed | Δ gates | ratio |
 | --- | --- | --- | --- | --- | --- |
-| `d` | 1 (17,416) | 2 (17,416) | — | +0 | 1.0000 |
-| `d` | 1 (17,416) | 3 (17,416) | — | +0 | 1.0000 |
-| `d` | 1 (17,416) | 4 (17,416) | — | +0 | 1.0000 |
-| `d` | 2 (17,416) | 3 (17,416) | — | +0 | 1.0000 |
-| `d` | 2 (17,416) | 4 (17,416) | — | +0 | 1.0000 |
-| `d` | 3 (17,416) | 4 (17,416) | — | +0 | 1.0000 |
-
-Invariances observed in this snapshot:
-
-- `d` ∈ {1, 2, 3, 4} (held fixed: —) — constant at 17,416 gates (`filter_int_d1`, `filter_int_d2`, `filter_int_d3`, `filter_int_d4`).
+| `d` | 1 (6,037) | 2 (6,052) | — | +15 | 1.0025 |
+| `d` | 1 (6,037) | 3 (6,071) | — | +34 | 1.0056 |
+| `d` | 1 (6,037) | 4 (6,099) | — | +62 | 1.0103 |
+| `d` | 2 (6,052) | 3 (6,071) | — | +19 | 1.0031 |
+| `d` | 2 (6,052) | 4 (6,099) | — | +47 | 1.0078 |
+| `d` | 3 (6,071) | 4 (6,099) | — | +28 | 1.0046 |
 
 ### `filter_signed_int`
 
@@ -335,18 +339,14 @@ Signed-integer FILTER, string lane (sign handled above the token).
 
 | member | parameters | `circuit_size` |
 | --- | --- | --- |
-| `filter_signed_int_d2` | d=2 | 17,416 |
-| `filter_signed_int_d4` | d=4 | 17,416 |
+| `filter_signed_int_d2` | d=2 | 6,334 |
+| `filter_signed_int_d4` | d=4 | 6,373 |
 
 Scaling — pairs differing in exactly one parameter:
 
 | parameter | from | to | held fixed | Δ gates | ratio |
 | --- | --- | --- | --- | --- | --- |
-| `d` | 2 (17,416) | 4 (17,416) | — | +0 | 1.0000 |
-
-Invariances observed in this snapshot:
-
-- `d` ∈ {2, 4} (held fixed: —) — constant at 17,416 gates (`filter_signed_int_d2`, `filter_signed_int_d4`).
+| `d` | 2 (6,334) | 4 (6,373) | — | +39 | 1.0062 |
 
 ### `filter_decimal`
 
@@ -354,7 +354,7 @@ xsd:decimal FILTER, string lane (i integer digits, f fraction digits).
 
 | member | parameters | `circuit_size` |
 | --- | --- | --- |
-| `filter_decimal_i3_f2` | i=3, f=2 | 17,416 |
+| `filter_decimal_i3_f2` | i=3, f=2 | 6,397 |
 
 ### `filter_f64_composable`
 
@@ -362,25 +362,21 @@ xsd:double FILTER, string lane: manifest-composable member binding the operand v
 
 | member | parameters | `circuit_size` |
 | --- | --- | --- |
-| `filter_f64_d1` | d=1 | 17,416 |
-| `filter_f64_d2` | d=2 | 17,416 |
-| `filter_f64_d3` | d=3 | 17,416 |
-| `filter_f64_d4` | d=4 | 17,416 |
+| `filter_f64_d1` | d=1 | 6,844 |
+| `filter_f64_d2` | d=2 | 6,859 |
+| `filter_f64_d3` | d=3 | 6,877 |
+| `filter_f64_d4` | d=4 | 6,907 |
 
 Scaling — pairs differing in exactly one parameter:
 
 | parameter | from | to | held fixed | Δ gates | ratio |
 | --- | --- | --- | --- | --- | --- |
-| `d` | 1 (17,416) | 2 (17,416) | — | +0 | 1.0000 |
-| `d` | 1 (17,416) | 3 (17,416) | — | +0 | 1.0000 |
-| `d` | 1 (17,416) | 4 (17,416) | — | +0 | 1.0000 |
-| `d` | 2 (17,416) | 3 (17,416) | — | +0 | 1.0000 |
-| `d` | 2 (17,416) | 4 (17,416) | — | +0 | 1.0000 |
-| `d` | 3 (17,416) | 4 (17,416) | — | +0 | 1.0000 |
-
-Invariances observed in this snapshot:
-
-- `d` ∈ {1, 2, 3, 4} (held fixed: —) — constant at 17,416 gates (`filter_f64_d1`, `filter_f64_d2`, `filter_f64_d3`, `filter_f64_d4`).
+| `d` | 1 (6,844) | 2 (6,859) | — | +15 | 1.0022 |
+| `d` | 1 (6,844) | 3 (6,877) | — | +33 | 1.0048 |
+| `d` | 1 (6,844) | 4 (6,907) | — | +63 | 1.0092 |
+| `d` | 2 (6,859) | 3 (6,877) | — | +18 | 1.0026 |
+| `d` | 2 (6,859) | 4 (6,907) | — | +48 | 1.0070 |
+| `d` | 3 (6,877) | 4 (6,907) | — | +30 | 1.0044 |
 
 ### `filter_f64_raw`
 
@@ -388,7 +384,7 @@ The non-composable xsd:double building block: a bare IEEE-754 comparison with no
 
 | member | parameters | `circuit_size` |
 | --- | --- | --- |
-| `filter_f64` | — | 3,634 |
+| `filter_f64` | — | 202 |
 
 ### `filter_value_dl`
 
@@ -396,11 +392,60 @@ VALUE lane: FILTER against the committed value handle of the dual-leaf commitmen
 
 | member | parameters | `circuit_size` |
 | --- | --- | --- |
-| `filter_value_dl_bool` | datatype=bool | 3,032 |
-| `filter_value_dl_datetime` | datatype=datetime | 3,070 |
-| `filter_value_dl_decimal` | datatype=decimal | 3,070 |
-| `filter_value_dl_f64` | datatype=f64 | 4,502 |
-| `filter_value_dl_int` | datatype=int | 3,033 |
+| `filter_value_dl_bool` | datatype=bool | 232 |
+| `filter_value_dl_datetime` | datatype=datetime | 315 |
+| `filter_value_dl_decimal` | datatype=decimal | 315 |
+| `filter_value_dl_f64` | datatype=f64 | 363 |
+| `filter_value_dl_int` | datatype=int | 305 |
+
+## Inference circuits (conclusions from hidden facts; not part of a query proof yet)
+
+### `derivation`
+
+RDFS conclusion from hidden facts of k committed graphs with up to n triples each; m is the number of facts and rule applications together. Says that the conclusion follows, never that no other one does.
+
+| member | parameters | `circuit_size` |
+| --- | --- | --- |
+| `derivation_k1_n16_m4` | k=1, n=16, m=4 | 6,159 |
+| `derivation_k1_n16_m8` | k=1, n=16, m=8 | 8,033 |
+
+Scaling — pairs differing in exactly one parameter:
+
+| parameter | from | to | held fixed | Δ gates | ratio |
+| --- | --- | --- | --- | --- | --- |
+| `m` | 4 (6,159) | 8 (8,033) | k=1, n=16 | +1,874 | 1.3043 |
+
+### `sameas`
+
+A hidden fact with terms replaced along committed owl:sameAs links; u is the number of terms in the table of equal terms.
+
+| member | parameters | `circuit_size` |
+| --- | --- | --- |
+| `sameas_k1_n16_u4` | k=1, n=16, u=4 | 6,170 |
+| `sameas_k1_n16_u8` | k=1, n=16, u=8 | 7,933 |
+
+Scaling — pairs differing in exactly one parameter:
+
+| parameter | from | to | held fixed | Δ gates | ratio |
+| --- | --- | --- | --- | --- | --- |
+| `u` | 4 (6,170) | 8 (7,933) | k=1, n=16 | +1,763 | 1.2857 |
+
+### `n3_join`
+
+Conclusion from hidden facts by r hidden but committed N3 rules with up to p premises, c conclusions and v variables, without calculations.
+
+| member | parameters | `circuit_size` |
+| --- | --- | --- |
+| `n3_k1_n16_r2_p2_c1_m4_v4` | k=1, n=16, r=2, p=2, c=1, m=4, v=4 | 10,630 |
+| `n3_k1_n16_r4_p3_c1_m8_v4` | k=1, n=16, r=4, p=3, c=1, m=8, v=4 | 22,629 |
+
+### `n3_math`
+
+The same with the math: calculations and comparisons over 64-bit integers; o is how many different numbers they use. Each number is hashed once.
+
+| member | parameters | `circuit_size` |
+| --- | --- | --- |
+| `n3_k1_n16_r2_p3_c1_m4_v4_o4` | k=1, n=16, r=2, p=3, c=1, m=4, v=4, o=4 | 39,014 |
 
 ## Credential-layer circuits
 
@@ -410,7 +455,7 @@ Holder proof of possession.
 
 | member | parameters | `circuit_size` |
 | --- | --- | --- |
-| `holder_pok` | — | 10,334 |
+| `holder_pok` | — | 1,669 |
 
 ### `holder_set`
 
@@ -418,7 +463,38 @@ Holder membership in a registry set of depth d.
 
 | member | parameters | `circuit_size` |
 | --- | --- | --- |
-| `holder_set_d4` | d=4 | 10,650 |
+| `holder_set_d4` | d=4 | 1,985 |
+
+### `holder_set_once`
+
+Holder membership in a registry set of depth d, with a number that the holder can show once per period.
+
+| member | parameters | `circuit_size` |
+| --- | --- | --- |
+| `holder_set_once_d4` | d=4 | 2,062 |
+| `holder_set_once_d10` | d=10 | 2,532 |
+
+Scaling — pairs differing in exactly one parameter:
+
+| parameter | from | to | held fixed | Δ gates | ratio |
+| --- | --- | --- | --- | --- | --- |
+| `d` | 4 (2,062) | 10 (2,532) | — | +470 | 1.2279 |
+
+### `unlinkable_claims`
+
+c claims from a hidden credential of n facts: issuer, holder, revocation and one use per period in one relation, for 2^i issuers and 2^a lists of 2^d places.
+
+| member | parameters | `circuit_size` |
+| --- | --- | --- |
+| `unlinkable_claims_n16_c4_i4_d10_a4` | n=16, c=4, i=4, d=10, a=4 | 9,329 |
+
+### `unlinkable_delegated`
+
+The same claims, shown by a hidden delegate under the terms that the hidden holder signed.
+
+| member | parameters | `circuit_size` |
+| --- | --- | --- |
+| `unlinkable_delegated_n16_c4_i4_d10_a4` | n=16, c=4, i=4, d=10, a=4 | 13,083 |
 
 ### `revoke_unset`
 
@@ -434,7 +510,7 @@ Revocation non-membership with a hidden status-list reference (depth d, a author
 
 | member | parameters | `circuit_size` |
 | --- | --- | --- |
-| `revoke_hidden_ref_d10_a4` | d=10, a=4 | 4,308 |
+| `revoke_hidden_ref_d10_a4` | d=10, a=4 | 1,597 |
 
 ### `hidden_issuer`
 
@@ -442,7 +518,14 @@ Issuer attestation against a hidden issuer drawn from a depth-d trusted set.
 
 | member | parameters | `circuit_size` |
 | --- | --- | --- |
-| `hidden_issuer_d4` | d=4 | 24,452 |
+| `hidden_issuer_d4` | d=4 | 3,779 |
+| `hidden_issuer_d10` | d=10 | 4,249 |
+
+Scaling — pairs differing in exactly one parameter:
+
+| parameter | from | to | held fixed | Δ gates | ratio |
+| --- | --- | --- | --- | --- | --- |
+| `d` | 4 (3,779) | 10 (4,249) | — | +470 | 1.1244 |
 
 ## String lane vs value lane
 
@@ -450,9 +533,9 @@ The value lane binds the FILTER operand through the committed value handle of th
 
 | datatype | string lane | gates | value lane | gates | reduction |
 | --- | --- | --- | --- | --- | --- |
-| integer | `filter_int_d2` | 17,416 | `filter_value_dl_int` | 3,033 | 5.7422× |
-| double | `filter_f64_d2` | 17,416 | `filter_value_dl_f64` | 4,502 | 3.8685× |
-| decimal | `filter_decimal_i3_f2` | 17,416 | `filter_value_dl_decimal` | 3,070 | 5.6730× |
+| integer | `filter_int_d2` | 6,052 | `filter_value_dl_int` | 305 | 19.8426× |
+| double | `filter_f64_d2` | 6,859 | `filter_value_dl_f64` | 363 | 18.8953× |
+| decimal | `filter_decimal_i3_f2` | 6,397 | `filter_value_dl_decimal` | 315 | 20.3079× |
 
 > The value lane needs credentials that commit a value handle: the `dual-leaf-v2` method, behind the `dual-leaf` feature, which is off by default. This compares circuit sizes. It says nothing about the cost or the availability of a whole proof.
 
@@ -484,4 +567,4 @@ bench/zk-compose/scripts/constraint_pack.py --write
 bench/zk-compose/scripts/constraint_pack.py --check
 ```
 
-Coverage: 84 of 84 snapshot members across 24 families, 89 single-parameter scaling pairs, 3 invariance facts. The generator **fails** on a snapshot member it cannot classify, so a new circuit family cannot silently drop out of this evaluation.
+Coverage: 97 of 97 snapshot members across 32 families, 93 single-parameter scaling pairs, 0 invariance facts. The generator **fails** on a snapshot member it cannot classify, so a new circuit family cannot silently drop out of this evaluation.

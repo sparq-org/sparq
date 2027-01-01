@@ -7,8 +7,10 @@
 //! `all` samples one category per seed. The nightly workflow exercises each category.
 
 mod functions;
+mod graphs;
 mod jena;
 mod oracle;
+mod patterns;
 pub(crate) mod replay;
 mod review;
 mod run;
@@ -46,13 +48,20 @@ impl Rng {
 /// keep their first graphs and queries.
 const PINNED: std::ops::Range<u64> = 4695..6895;
 
-/// The graph and the query of a seed.
+/// The data and the query of a seed. The data has named graphs if the query reads them.
+fn case(seed: u64, category: &str) -> (String, String) {
+    let (turtle, query) = turtle_case(seed, category);
+    let mut rng = Rng(Rng::new(seed).next() ^ 0x8161);
+    (graphs::dataset(turtle, &query, &mut rng), query)
+}
+
+/// The same with all statements in the default graph, as `replay` needs it.
 ///
 /// `Rng::new` puts all seeds on one long stream, a step apart, so `seed + 1` reads the numbers
 /// of `seed` from the second one on. Graphs of neighbouring seeds then often end at the same
 /// place of that stream, and give the same query: a thousand seeds of `strfn` had 95 different
 /// ones. So a seed starts at a random place instead (#8086).
-fn case(seed: u64, category: &str) -> (String, String) {
+fn turtle_case(seed: u64, category: &str) -> (String, String) {
     let mut rng = Rng::new(seed);
     if !(matches!(category, "equality" | "filter") && PINNED.contains(&seed)) {
         rng = Rng(rng.next());
@@ -366,7 +375,7 @@ fn gen_query(rng: &mut Rng, category: &str) -> String {
     } else {
         category
     };
-    if let Some(query) = functions::query(rng, cat) {
+    if let Some(query) = functions::query(rng, cat).or_else(|| patterns::query(rng, cat)) {
         return format!("{pfx}{query}");
     }
 
@@ -629,14 +638,8 @@ fn gen_query(rng: &mut Rng, category: &str) -> String {
                 ),
             }
         }
-        // GRAPH (§13.3). The harness loads ONE Turtle document, so the dataset has a
-        // default graph and NO named graphs — every `GRAPH` block is therefore empty,
-        // and what these shapes pin is that sparq agrees: a `GRAPH` block must NOT
-        // leak the default graph's triples, and an empty named-graph side must still
-        // COMPOSE correctly (UNION keeps the left rows; OPTIONAL keeps them with `?g`
-        // / `?n` unbound). Named-graph DATA is out of scope here — the store-mode
-        // shards (dict-spill) re-serialise through triples only, so quads in the
-        // generated document would diverge for harness reasons, not engine ones.
+        // GRAPH (§13.3). `graphs::dataset` divides the statements over a default graph and
+        // some named graphs for these.
         "graph" => match rng.below(4) {
             0 => "GRAPH ?g { ?s ex:age ?a }".to_string(),
             1 => "{ ?s ex:age ?a } UNION { GRAPH ?g { ?s ex:age ?a } }".to_string(),
@@ -1277,10 +1280,10 @@ ex:n4 ex:val "s2" .
 
     // ── sq-j80vk: invariants of the EXPANDED generator surface ──────────────────
 
-    fn oxi_store(ttl: &str) -> Store {
+    fn oxi_store(data: &str) -> Store {
         let store = Store::new().unwrap();
         store
-            .load_from_reader(oxigraph::io::RdfFormat::Turtle, ttl.as_bytes())
+            .load_from_reader(oxigraph::io::RdfFormat::TriG, data.as_bytes())
             .unwrap();
         store
     }
@@ -1312,9 +1315,9 @@ ex:n4 ex:val "s2" .
     fn every_category_is_evaluable_by_both_engines() {
         for cat in CATEGORIES {
             for seed in 0..60u64 {
-                let (ttl, q) = case(seed, cat);
-                let store = oxi_store(&ttl);
-                let g = sparq_core::Graph::load_str(&ttl, "turtle").unwrap();
+                let (data, q) = case(seed, cat);
+                let store = oxi_store(&data);
+                let g = graphs::load(&data).unwrap();
                 match expected_form(cat) {
                     Form::Select => {
                         oxi_count(&store, &q).unwrap_or_else(|e| {
@@ -1350,10 +1353,7 @@ ex:n4 ex:val "s2" .
     }
 
     /// NON-VACUITY: a category whose queries always return ZERO rows compares 0 to 0
-    /// forever. Every category must bind rows on a healthy share of seeds. (`graph`
-    /// is the deliberate floor — the harness's dataset has no named graphs, so its
-    /// two bare-`GRAPH` shapes are empty BY DESIGN and only the UNION / OPTIONAL
-    /// compositions bind rows.)
+    /// forever. Every category must bind rows on a healthy share of seeds.
     ///
     /// For the non-`SELECT` forms "binds a row" is read as "the answer is not the empty
     /// one": a non-empty constructed graph, and — the strictly stronger reading, because
@@ -1368,8 +1368,8 @@ ex:n4 ex:val "s2" .
             let mut non_empty = 0u64;
             let (mut asked_true, mut asked_false) = (0u64, 0u64);
             for seed in 0..SEEDS {
-                let (ttl, q) = case(seed, cat);
-                let g = sparq_core::Graph::load_str(&ttl, "turtle").unwrap();
+                let (data, q) = case(seed, cat);
+                let g = graphs::load(&data).unwrap();
                 match expected_form(cat) {
                     Form::Select => {
                         if sparq_engine::query(&g, &q).map(|r| r.len()).unwrap_or(0) > 0 {
@@ -1414,7 +1414,21 @@ ex:n4 ex:val "s2" .
     /// Seeds that share a stream of random numbers run into the same queries (see `case`).
     #[test]
     fn neighbouring_seeds_give_different_queries() {
-        for cat in ["strfn", "bind", "typed", "aggregate", "equality", "filter"] {
+        for cat in [
+            "strfn",
+            "bind",
+            "typed",
+            "aggregate",
+            "equality",
+            "filter",
+            "bgp",
+            "optional",
+            "union",
+            "minus",
+            "exists",
+            "subquery",
+            "graph",
+        ] {
             let queries: std::collections::BTreeSet<_> =
                 (0..1000).map(|seed| case(seed, cat).1).collect();
             assert!(queries.len() > 300, "{cat}: {} queries", queries.len());

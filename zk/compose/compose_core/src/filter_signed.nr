@@ -12,8 +12,8 @@
 //! `<lexical>` exactly the bytes that were ingested. These relations re-derive
 //! that binding in-circuit: witness the lexical bytes (a sign flag + magnitude
 //! digits, plus a fractional part for decimals), rebuild the EXACT token,
-//! blake3-hash it (blackbox, one compression for short tokens -- the same
-//! deliberate exception `filter_int` documents), truncate to the low 31 bytes
+//! blake3-hash it (`short_literal`, one compression -- the same deliberate
+//! exception `filter_int` documents), truncate to the low 31 bytes
 //! big-endian (mirroring `sparq_zk::field::field_from_hash_bytes`), and assert
 //! `h2(LITERAL, hs) == operand_enc`. So `operand_enc` (the scan-proof anchor)
 //! pins the EXACT committed literal, and the compared numeric value is a
@@ -31,8 +31,8 @@
 //!
 //! # Scope (HONEST deferral)
 //! - `filter_signed_int_check`: the full `xsd:integer` fragment in the magnitude
-//!   range that fits `u64` (`MD <= 19` magnitude digits), with an optional
-//!   leading `-`. Canonical-form discipline (no leading zero unless the magnitude
+//!   range of `MD <= 17` magnitude digits, whose token fits one block of BLAKE3,
+//!   with an optional leading `-`. Canonical-form discipline (no leading zero unless the magnitude
 //!   is `0`; `-0` rejected) mirrors `filter_int`.
 //! - `filter_decimal_check`: the `xsd:decimal` fragment with `ID` integer digits
 //!   and a comptime `FD` fraction digits, fixed-point compared at `FD` decimal
@@ -43,8 +43,8 @@
 //!   gaps" and follow-up bead sq-7lrq; the integer-valued double fragment is
 //!   already covered by `filter_float::filter_f64_composable_check`.
 
-use crate::filter_int::{OP_EQ, OP_GE, OP_GT, OP_LE, OP_LT, OP_NE};
-use crate::hashes::{h2, TYPE_CODE_LITERAL};
+use crate::filter_int::{INTEGER_SUFFIX, OP_EQ, OP_GE, OP_GT, OP_LE, OP_LT, OP_NE};
+use crate::short_literal::number_encoding;
 
 /// Sign-aware comparison verdict over two `(neg, magnitude)` operands at a
 /// common scale (the caller scales decimals to a shared fixed point first).
@@ -90,51 +90,6 @@ pub(crate) fn signed_verdict(v_neg: bool, v_mag: u64, b_neg: bool, b_mag: u64, o
     }
 }
 
-/// Re-derive the term encoding of a typed literal whose lexical bytes are the
-/// `LEN`-byte `lexical` array, with the comptime datatype suffix
-/// `"^^<...#<datatype>>"` of length `SLEN`. The token is
-/// `'"' + lexical + '"' + suffix`.
-///
-/// Returns the encoding rather than asserting it, so a caller that must MASK
-/// the binding (the N3 builtin gadget, whose operand slots are only live for a
-/// builtin atom) can compare it under a condition. [`assert_literal_binding`]
-/// is the unconditional form the FILTER lane uses.
-// [OPUS-5] sq-rsd3v.3 (#2946): split out of `assert_literal_binding` -- the
-// hashing is unchanged, only the assert moved to the caller.
-// [GPT-6] Crate visibility lets the separate full-i64 result gadget reuse this token binding.
-pub(crate) fn literal_encoding<let LEN: u32, let SLEN: u32>(
-    lexical: [u8; LEN],
-    suffix: [u8; SLEN],
-) -> Field {
-    let mut token: [u8; LEN + SLEN + 2] = [0; LEN + SLEN + 2];
-    token[0] = 34; // '"'
-    for i in 0..LEN {
-        token[i + 1] = lexical[i];
-    }
-    token[LEN + 1] = 34; // '"'
-    for i in 0..SLEN {
-        token[LEN + 2 + i] = suffix[i];
-    }
-    let digest: [u8; 32] = std::hash::blake3(token);
-    // Big-endian over the low 31 bytes (digest[1..32]) -- mirrors
-    // `sparq_zk::field::field_from_hash_bytes` (truncation, 248 bits < modulus).
-    let mut hs: Field = 0;
-    for i in 1..32 {
-        hs = hs * 256 + (digest[i] as Field);
-    }
-    h2(TYPE_CODE_LITERAL, hs)
-}
-
-/// As [`literal_encoding`], but asserts the re-derived encoding equals
-/// `operand_enc`.
-fn assert_literal_binding<let LEN: u32, let SLEN: u32>(
-    operand_enc: Field,
-    lexical: [u8; LEN],
-    suffix: [u8; SLEN],
-) {
-    assert_eq(literal_encoding(lexical, suffix), operand_enc, "operand encoding mismatch");
-}
-
 /// Decode a witnessed signed `xsd:integer` operand and RE-DERIVE its term
 /// encoding: check the magnitude digits are canonical, reconstruct the
 /// magnitude, reject `-0`, and rebuild the canonical N-Triples token. Returns
@@ -163,7 +118,7 @@ pub(crate) fn signed_int_encoding<let MD: u32>(
     mag_digits: [u8; MD],
 ) -> (Field, bool, u64) {
     std::static_assert(MD >= 1, "at least one magnitude digit");
-    std::static_assert(MD <= 19, "magnitude must fit u64");
+    std::static_assert(MD <= 17, "the token must fit one block, and the magnitude u64");
 
     // Canonical magnitude digits: ASCII, no leading zero unless MD == 1.
     for i in 0..MD {
@@ -184,26 +139,9 @@ pub(crate) fn signed_int_encoding<let MD: u32>(
         assert(mag != 0, "negative zero is not canonical");
     }
 
-    // Rebuild the canonical token. The lexical part is the optional '-' then the
-    // magnitude digits; we build a fixed-length array with a leading byte that is
-    // either '-' (0x2D) for negatives or the first digit for non-negatives, by
-    // branching the rebuild over the comptime-free `neg`. To keep one comptime
-    // token length we derive BOTH candidate encodings and select the witnessed
-    // sign's (constant shape; the unselected hash is still paid).
-    let suffix: [u8; 44] = "^^<http://www.w3.org/2001/XMLSchema#integer>".as_bytes();
-
-    // Non-negative candidate lexical = mag_digits.
-    let unsigned_enc = literal_encoding(mag_digits, suffix);
-    // Negative candidate lexical = '-' + mag_digits.
-    let mut signed_lex: [u8; MD + 1] = [0; MD + 1];
-    signed_lex[0] = 45; // '-'
-    for i in 0..MD {
-        signed_lex[i + 1] = mag_digits[i];
-    }
-    let signed_enc = literal_encoding(signed_lex, suffix);
-
-    let enc = if neg { signed_enc } else { unsigned_enc };
-    (enc, neg & (mag != 0), mag)
+    // Rebuild the canonical token, with a '-' before the digits if `neg`.
+    let enc = number_encoding(neg as Field, mag_digits, INTEGER_SUFFIX);
+    (enc, neg, mag)
 }
 
 /// Hidden-operand FILTER over a committed SIGNED `xsd:integer`.
@@ -215,8 +153,8 @@ pub(crate) fn signed_int_encoding<let MD: u32>(
 ///
 /// `bound` is supplied as a `(bound_neg, bound)` magnitude pair (the FILTER's
 /// constant, sign-split by the host). `MD` is a circuit-family parameter (the
-/// blake3 blackbox needs a comptime token length -- mirrors `filter_int_d{D}`);
-/// `MD <= 19` keeps the magnitude in `u64`.
+/// token needs a length known at compile time -- mirrors `filter_int_d{D}`);
+/// `MD <= 17` keeps the token in one block and the magnitude in `u64`.
 pub fn filter_signed_int_check<let MD: u32>(
     operand_enc: Field,
     op: u32,
@@ -248,9 +186,9 @@ pub fn filter_signed_int_check<let MD: u32>(
 /// `|v| * 10^FD = int_part * 10^FD + frac_part`, compared against the host-
 /// prescaled `bound_scaled = round(|bound| * 10^FD)` under the same sign rules.
 ///
-/// `ID` / `FD` are circuit-family parameters (the blake3 blackbox needs a
-/// comptime token length). The combined precision must fit `u64`:
-/// `ID + FD <= 19`.
+/// `ID` / `FD` are circuit-family parameters (the token needs a
+/// length known at compile time). The combined precision must fit `u64`:
+/// `ID + FD <= 16`, which also keeps the token in one block.
 pub fn filter_decimal_check<let ID: u32, let FD: u32>(
     operand_enc: Field,
     op: u32,
@@ -263,7 +201,7 @@ pub fn filter_decimal_check<let ID: u32, let FD: u32>(
 ) {
     std::static_assert(ID >= 1, "at least one integer digit");
     std::static_assert(FD >= 1, "at least one fraction digit");
-    std::static_assert(ID + FD <= 19, "scaled magnitude must fit u64");
+    std::static_assert(ID + FD <= 16, "the token must fit one block, and the magnitude u64");
     assert(op <= OP_NE, "unknown comparison operator");
 
     // Canonical integer digits: ASCII, no leading zero unless ID == 1.
@@ -299,37 +237,23 @@ pub fn filter_decimal_check<let ID: u32, let FD: u32>(
         assert(mag_scaled != 0, "negative zero is not canonical");
     }
 
-    // Operand binding: rebuild the lexical form '[-]?<int>.<frac>' then the
-    // xsd:decimal token. Build the lexical once with the point fixed at the
-    // ID-th position; the optional sign is handled by branching the rebuild.
-    let suffix: [u8; 44] = "^^<http://www.w3.org/2001/XMLSchema#decimal>".as_bytes();
-    if !neg {
-        // lexical = int_digits + '.' + frac_digits  (length ID + 1 + FD)
-        let mut lex: [u8; ID + FD + 1] = [0; ID + FD + 1];
-        for i in 0..ID {
-            lex[i] = int_digits[i];
-        }
-        lex[ID] = 46; // '.'
-        for i in 0..FD {
-            lex[ID + 1 + i] = frac_digits[i];
-        }
-        assert_literal_binding(operand_enc, lex, suffix);
-    } else {
-        // lexical = '-' + int_digits + '.' + frac_digits  (length ID + FD + 2)
-        let mut lex: [u8; ID + FD + 2] = [0; ID + FD + 2];
-        lex[0] = 45; // '-'
-        for i in 0..ID {
-            lex[i + 1] = int_digits[i];
-        }
-        lex[ID + 1] = 46; // '.'
-        for i in 0..FD {
-            lex[ID + 2 + i] = frac_digits[i];
-        }
-        assert_literal_binding(operand_enc, lex, suffix);
+    // Operand binding: rebuild the text '[-]?<int>.<frac>' and the token around it.
+    let mut text: [u8; ID + 1 + FD] = [46; ID + 1 + FD]; // '.' between the digits
+    for i in 0..ID {
+        text[i] = int_digits[i];
     }
+    for i in 0..FD {
+        text[ID + 1 + i] = frac_digits[i];
+    }
+    let suffix: [u8; 44] = "^^<http://www.w3.org/2001/XMLSchema#decimal>".as_bytes();
+    assert_eq(
+        number_encoding(neg as Field, text, suffix),
+        operand_enc,
+        "operand encoding mismatch",
+    );
 
     let result = signed_verdict(
-        neg & (mag_scaled != 0),
+        neg,
         mag_scaled,
         bound_neg & (bound_scaled != 0),
         bound_scaled,

@@ -136,7 +136,7 @@ pub struct VamanaConfig {
     pub degree: usize,
     /// Build-time beam width `L` (candidate list size during construction; must be ≥ `degree`).
     pub build_beam: usize,
-    /// Search-time beam width `L` (the recall knob; must be ≥ the `k` you query).
+    /// Search beam width. Search uses at least `k`. Reopening restores the default width.
     pub search_beam: usize,
     /// RobustPrune relaxation `α` ≥ 1.0 (1.0 = pure nearest; >1 keeps longer-range edges
     /// that shorten search paths). DiskANN uses 1.2.
@@ -540,14 +540,14 @@ impl DiskAnnIndex {
     /// (sq-qamd) Builds the Vamana graph **with a PQ candidate cache**: in addition to
     /// the full-precision node records, it fits a [`ProductQuantizer`] over `store` (with `pq_cfg`),
     /// encodes every vector into the in-RAM code cache, and persists both alongside the graph (the
-    /// trailing PQ section, encoding tag `1`). The opened index then searches DiskANN-style: rank
-    /// candidates on the RAM codes (no disk), re-rank the final beam off the mmap. Recall is
-    /// approximate (the PQ approximation) but no disk page is touched until the re-rank, so it scales
-    /// to stores whose full-precision vectors exceed RAM.
+    /// trailing PQ section, encoding tag `1`). Unfiltered search reads adjacency from the
+    /// mapped graph, scores candidates using RAM codes and re-ranks the final beam using
+    /// full-precision vectors. This builder omits the graph fingerprint.
     ///
     /// Errors if `pq_cfg` is invalid for `store`'s dimension (see [`ProductQuantizer::fit`]) or the
     /// store is empty (PQ needs at least one training vector — use the plain
     /// [`build_with`](Self::build_with) for an empty store).
+    /// Also errors if `build_beam < degree`.
     pub fn build_with_pq<P: AsRef<Path>>(
         store: &VectorStore,
         path: P,
@@ -924,6 +924,10 @@ impl DiskAnnIndex {
     ///
     /// An empty mask returns no results (the BGP matched nothing); an all-zero query returns no
     /// results (same degenerate contract as [`nearest`](Self::nearest)).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `query.len()` differs from the index dimension.
     #[cfg(feature = "filtered-ann")]
     pub fn nearest_filtered(
         &self,
@@ -973,6 +977,10 @@ impl DiskAnnIndex {
     /// Approximate top-`k` ids by cosine similarity to `query`, best first. An all-zero
     /// `query` returns no results (same contract as [`nearest_exact`](crate::ann::nearest_exact)
     /// and `VectorIndex::nearest`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `query.len()` differs from the index dimension.
     pub fn nearest(&self, query: &[f32], k: usize) -> Vec<(Id, f32)> {
         assert_eq!(query.len(), self.dim, "query dim {} != index dim {}", query.len(), self.dim);
         let Some(q) = normalized(query) else { return Vec::new() };
@@ -987,10 +995,14 @@ impl DiskAnnIndex {
     /// [`Term`]s. Empty if the term is absent or unembedded. Mirrors
     /// `VectorIndex::nearest_term`.
     ///
-    /// (sq-32i5) This does NOT verify the index/store match `graph` — pass a graph
-    /// whose ids have shifted since build and the results are silently WRONG. Use
-    /// [`nearest_term_checked`](Self::nearest_term_checked) (or call [`check_graph`](Self::check_graph)
-    /// once after open) to make a mismatch a hard error.
+    /// Use the original dictionary. [`Self::nearest_term_checked`] detects missing or
+    /// mismatched fingerprints but cannot detect reordered ids.
+    ///
+    /// # Panics
+    ///
+    /// A query vector of the wrong dimension panics. Invalid neighbour ids can panic
+    /// during lookup. With overflow checks enabled, `k == usize::MAX` panics when a
+    /// query vector is found.
     pub fn nearest_term(
         &self,
         term: &Term,
@@ -1014,14 +1026,10 @@ impl DiskAnnIndex {
         self.fingerprint
     }
 
-    /// (sq-32i5) **Checked open guard**: verifies this index was built against `graph`
-    /// (and, since the index is queried alongside the store, that `store` matches it too) by
-    /// recomputing `graph`'s fingerprint and comparing it to BOTH stored fingerprints. Returns a
-    /// descriptive `Err` on any mismatch — the index and store are keyed by `graph`'s dictionary
-    /// ids, so a mismatch means a query would silently resolve to the WRONG vectors. A legacy
-    /// version-1 index/store (no stored fingerprint) also errors, as "unverifiable".
+    /// Returns `Err` if either fingerprint is missing or differs from that of `graph`.
+    /// Matching fingerprints do not verify the dictionary id assignment.
     ///
-    /// Call once after [`open`](Self::open) (it is O(dict_len), not per-query). The store is checked
+    /// Call once after [`Self::open`]. Each check sorts term hashes. The store is checked
     /// as well because [`nearest_term`](Self::nearest_term) resolves the query vector through it.
     pub fn check_graph(&self, store: &VectorStore, graph: &Graph) -> fingerprint::CheckResult {
         let origin = "<.spqg index>";
@@ -1029,9 +1037,8 @@ impl DiskAnnIndex {
         store.check_graph(graph)
     }
 
-    /// (sq-32i5) [`nearest_term`](Self::nearest_term) with the staleness check: returns
-    /// `Err` if this index or `store` was built against a different graph generation than `graph`
-    /// (which would otherwise return silently-wrong neighbours), else `Ok` with the neighbours.
+    /// Like [`Self::nearest_term`]. Returns `Err` if [`Self::check_graph`] fails.
+    /// Panics as in [`Self::nearest_term`] after a successful check.
     pub fn nearest_term_checked(
         &self,
         term: &Term,

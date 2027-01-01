@@ -110,7 +110,7 @@ pub(crate) fn annotation_properties(dict: &mut Dict, onto: &Ontology) -> FxHashS
 ///
 /// An IRI the premise uses or declares as a property or datatype need not be declared again
 /// in the conclusion. The step budget is for the whole call, the node budget for each
-/// refutation. An empty conclusion is entailed by every ontology.
+/// refutation. An empty conclusion is entailed once the premise passes the mapping checks.
 #[must_use]
 pub fn entails(
     dict: &mut Dict,

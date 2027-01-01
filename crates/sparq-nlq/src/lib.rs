@@ -814,18 +814,23 @@ pub struct QualifiedAnswer {
 
 /// Extracts the SPARQL query from a completion: the first ```sparql fenced block,
 /// else the first anonymous ``` fenced block, else — if the text itself looks like a
-/// bare query — the whole trimmed completion.
+/// bare query — the whole trimmed completion. A fence opens with at least three
+/// backticks and closes with at least as many on a line of their own.
 pub fn extract_sparql(completion: &str) -> Option<String> {
     let mut anonymous = None;
     let mut lines = completion.split_inclusive('\n');
     while let Some(line) = lines.next() {
-        let Some(language) = line.trim().strip_prefix("```") else {
+        let opener = line.trim();
+        let language = opener.trim_start_matches('`');
+        let width = opener.len() - language.len();
+        if width < 3 {
             continue;
-        };
+        }
         let language = language.trim();
         let mut body = String::new();
         for line in lines.by_ref() {
-            if line.trim() == "```" {
+            let trimmed = line.trim();
+            if trimmed.len() >= width && trimmed.bytes().all(|b| b == b'`') {
                 let query = body.trim();
                 if query.is_empty() {
                     break;

@@ -77,9 +77,9 @@ impl Store {
     /// `data` / `shapes` are RDF documents in `format` (the syntaxes
     /// [`Store::load`] accepts; named graphs are preserved dataset-style).
     /// `focus` is an absolute IRI or a `_:`-prefixed blank-node label.
-    /// `options_json` is the snake_case `{"mode": "edit"|"view", "shape"?: …}`
-    /// object. Stateless one-shot: the receiver's
-    /// stored triples are not consulted.
+    /// `options_json` accepts `mode` (`"edit"` by default or `"view"`), `shape` and
+    /// `blank_nodes` (`"renamed"` by default or `"source"`). Setting `validate` to
+    /// `true` throws. The receiver's stored triples are not consulted.
     ///
     /// Returns the derived `FormDescription` as its serde JSON string, verbatim
     /// (`JSON.parse` it on the JS side; the frontend must not reconstruct keys,

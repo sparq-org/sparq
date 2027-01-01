@@ -470,6 +470,27 @@ fn extract_respects_fence_language_and_literal_backticks() {
 }
 
 #[test]
+fn extract_accepts_a_four_backtick_sparql_block() {
+    let query = "ASK { ?s ?p ?o }";
+    let completion = format!("````sparql\n{query}\n````");
+    assert_eq!(sparq_nlq::extract_sparql(&completion).as_deref(), Some(query));
+}
+
+#[test]
+fn longer_fences_keep_literal_backticks_and_require_a_long_enough_close() {
+    use sparq_nlq::extract_sparql;
+    let query = r#"SELECT ("""one
+```
+two""" AS ?value) WHERE {}"#;
+    for language in ["SPARQL", ""] {
+        let completion = format!("````{language}\n{query}\n`````");
+        assert_eq!(extract_sparql(&completion).as_deref(), Some(query));
+    }
+    assert_eq!(extract_sparql("````sparql\nASK {}\n```"), None);
+    assert_eq!(extract_sparql("````json\n{}\n````"), None);
+}
+
+#[test]
 fn unrelated_blocks_and_prose_are_not_queries() {
     use sparq_nlq::extract_sparql;
     assert_eq!(extract_sparql("```json\n{}\n```"), None);

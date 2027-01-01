@@ -114,6 +114,23 @@ fn template_tools_advertised_only_when_registered() {
     assert!(names.contains(&"template_invoke".to_string()));
 }
 
+/// An update template can be listed on a read-only server, but it doesn't run there.
+#[test]
+fn template_invoke_only_reads_on_a_read_only_server() {
+    for allow_update in [false, true] {
+        let mut server = server_with(vec![note_update_template()], allow_update);
+        let list = call(
+            &mut server,
+            r#"{"jsonrpc":"2.0","id":9,"method":"tools/list"}"#,
+        );
+        let tools = list["result"]["tools"].as_array().unwrap();
+        for (name, reads) in [("template_list", true), ("template_invoke", !allow_update)] {
+            let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+            assert_eq!(tool["annotations"]["readOnlyHint"], reads, "{name}");
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // template_list + template_invoke (query).
 // ---------------------------------------------------------------------------

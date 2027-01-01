@@ -730,7 +730,9 @@ in `bench/compose/RESULTS.md` and `bench/compose/k4/` (work-box, NON-CANONICAL).
   deadline is simply not set there).
 - **Prompt constrains the model** to SELECT/ASK, schema-summary vocabulary only, no
   property paths, no federation, one ```sparql block. `extract_sparql` tolerates a
-  ```sparql fence, a bare ``` fence, or bare query text starting `PREFIX`/`SELECT`/`ASK`.
+  `sparql` or unlabelled fence, or bare query text starting `PREFIX`/`SELECT`/`ASK`.
+  Open with at least three backticks and close with at least as many on their own line.
+  Use four backticks around a query containing a line of three literal backticks.
 - **ASK answers** use the engine's unit-row encoding: zero `vars`, one empty row iff
   true (`answer.result.vars.is_empty()`, `result.len() == 1` when true).
 - **`eval` (exec-accuracy) is offline by construction and grades the answer set, not
