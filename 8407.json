@@ -1,0 +1,14 @@
+{
+ "pr": 8407,
+ "sha": "8024f727229e9dc7e071a300f28199c11e13328d",
+ "title": "test(engine): notice planted faults in path groups, spatial filters and statistics",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG4qjSbLPtj38wduQjo8Kw4q",
+ "joined": "2027-01-01T22:24:33.934680+00:00",
+ "hold_from": "2027-01-01T22:24:33.934680+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
