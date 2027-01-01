@@ -283,3 +283,30 @@ test('destroying a pending notification cannot hide the input failure', async ()
   assert.equal(target.size, 0);
   target.free();
 });
+
+for (const reason of [undefined, new Error('reader stopped')]) {
+  test(`destroy(${reason ? 'error' : ''}) cannot replace a read failure during atomic import`, async () => {
+    const failure = new Error('input interrupted');
+    function* broken() {
+      yield quads[0];
+      throw failure;
+    }
+    const target = await SparqStore.empty();
+    try {
+      const input = new QuadStream(broken());
+      const change = target.asSource().import(input, { chunkSize: 0 });
+      const events = [];
+      change.on('end', () => events.push('end')).on('error', error => events.push(error));
+      assert.equal(input.read(), quads[0]);
+      assert.equal(input.read(), null);
+      input.destroy(reason);
+      assert.deepEqual(events, []);
+      await Promise.resolve();
+      assert.equal(target.size, 0);
+      assert.equal(events.length, 1);
+      assert.equal(events[0], failure);
+    } finally {
+      target.free();
+    }
+  });
+}

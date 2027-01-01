@@ -60,7 +60,9 @@ export class ResultStream<T> implements SparqResultStream<T> {
       }
       item = next.value;
     } catch (error) {
-      this.#scheduleError(error);
+      // Reserve the failure before destroy() can report success. Only the
+      // notification waits for listeners attached after read() returns.
+      this.#fail(error, true);
       return null;
     }
     this.emit('data', item);
@@ -267,15 +269,6 @@ export class ResultStream<T> implements SparqResultStream<T> {
     });
   }
 
-  #scheduleError(error: unknown): void {
-    if (this.#terminal || this.#completionScheduled) return;
-    this.#completionScheduled = true;
-    queueMicrotask(() => {
-      this.#completionScheduled = false;
-      this.#fail(error);
-    });
-  }
-
   #end(): void {
     if (this.#terminal) return;
     this.#terminal = true;
@@ -283,10 +276,12 @@ export class ResultStream<T> implements SparqResultStream<T> {
     this.emit('end');
   }
 
-  #fail(error: unknown): void {
+  #fail(error: unknown, defer = false): void {
     if (this.#terminal) return;
     this.#terminal = true;
     this.#flowing = false;
-    this.emit('error', error instanceof Error ? error : new Error(String(error)));
+    const notify = () => this.emit('error', error instanceof Error ? error : new Error(String(error)));
+    if (defer) queueMicrotask(notify);
+    else notify();
   }
 }
