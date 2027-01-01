@@ -29,7 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `FILTER` inside `SERVICE` keep their meaning when bindings are sent along. Inside `EXISTS` the
   endpoint gets the values of the solution under test. `SERVICE ?endpoint` also works when no other
   variable is shared, when the endpoint is bound later in the group, and inside `EXISTS`. No request
-  is sent when there is nothing to join.
+  is sent when there is nothing to join. An unbound endpoint no longer duplicates the
+  answers of another row. In an `OPTIONAL` it keeps its original row.
 
 - **sparq-engine-service:** a redirect no longer loses the query: it is sent again to the new address,
   which passes the same egress filter.

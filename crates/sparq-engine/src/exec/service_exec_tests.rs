@@ -415,7 +415,7 @@ fn a_changed_header_adds_no_variables_of_its_own() {
     let mut local = LocalVocab::default();
     let left = eval_graph_pattern(&graph, &mut local, &left).unwrap();
     let rows = sparq_engine_service::service::with_service_bound_join_block_size(1, || {
-        try_bound_join_service(&graph, &mut local, &left, &right).unwrap().unwrap()
+        try_bound_join_service(&graph, &mut local, &left, &right).unwrap().unwrap().bindings
     });
     let names: Vec<_> = rows.vars.iter().map(|v| v.as_str()).collect();
     assert_eq!(names, ["s", "name"]);
@@ -1118,4 +1118,65 @@ mod like_named_graphs {
         }
         assert!(with_rows > 500, "{with_rows}");
     }
+}
+
+#[test]
+fn variable_endpoint_undef_does_not_borrow_another_rows_answer() {
+    let local = Graph::load_str("", "turtle").unwrap();
+    // Two genuine occurrences must survive. The middle row names no endpoint.
+    let inputs = "VALUES ?ep { <http://r1/> UNDEF <http://r1/> }";
+    for key in ["", "VALUES ?s { <e:a> }"] {
+        for mode in ["", "SILENT"] {
+            for optional in [false, true] {
+                let service = format!("SERVICE {mode} ?ep {{ ?s <e:p> ?o }}");
+                let right = if optional {
+                    format!("OPTIONAL {{ {service} }}")
+                } else {
+                    service
+                };
+                let q = format!("SELECT ?ep ?s ?o WHERE {{ {inputs} {key} {right} }}");
+                let (result, sent) =
+                    with_remote("<e:a> <e:p> <e:b> .", || crate::query(&local, &q));
+                assert_eq!(sent.len(), 1, "{q}");
+                let hit = vec![
+                    Some("<http://r1/>".into()),
+                    Some("<e:a>".into()),
+                    Some("<e:b>".into()),
+                ];
+                let mut expected = vec![hit; 2];
+                if optional {
+                    expected.insert(
+                        0,
+                        vec![None, (!key.is_empty()).then(|| "<e:a>".into()), None],
+                    );
+                }
+                assert_eq!(canon(&result.unwrap()), expected, "{q}");
+            }
+        }
+    }
+}
+
+#[test]
+fn variable_endpoint_undef_cannot_claim_a_silent_failure() {
+    let local = Graph::load_str("", "turtle").unwrap();
+    // Only r1 has a graph. The identity from r2 belongs to its caller alone.
+    let q = "SELECT ?tag ?ep ?o WHERE {
+        SERVICE SILENT ?ep { <e:a> <e:p> ?o }
+        VALUES (?tag ?ep) {
+            (<e:one> <http://r1/>) (<e:two> <http://r2/>) (<e:none> UNDEF)
+        }
+    }";
+    let (result, sent) = with_remote("<e:a> <e:p> <e:b> .", || crate::query(&local, q));
+    assert_eq!(sent.len(), 2);
+    assert_eq!(
+        canon(&result.unwrap()),
+        vec![
+            vec![
+                Some("<e:one>".into()),
+                Some("<http://r1/>".into()),
+                Some("<e:b>".into())
+            ],
+            vec![Some("<e:two>".into()), Some("<http://r2/>".into()), None],
+        ]
+    );
 }

@@ -108,7 +108,7 @@ fn eval_conditional_unmatched(
             budget::check(0)?;
             let m = eval_graph_pattern(graph, local, middle)?;
             let t = optional_right(graph, local, &m, tail)?;
-            if let Some((lk, vars, keys)) = nested_unmatched_keys(&l, &m, &t, witness, &flag) {
+            if let Some((lk, vars, keys)) = nested_unmatched_keys(&l, &m, &t.bindings, witness, &flag) {
                 drop((m, t));
                 budget::check(0)?;
                 // Use the same left sort as the merge, including its tie order.
@@ -125,10 +125,10 @@ fn eval_conditional_unmatched(
             }
             // Both operands are intact on decline. Run the usual joins once.
             let r = eval_operator(graph, right, &[], || {
-                left_outer_join(graph, local, m, t, None)
+                left_outer_join_impl(graph, local, m, t, None, usize::MAX, None)
             })?;
             return left_outer_join_impl(
-                graph, local, l, r, Some(condition), usize::MAX, Some(witness),
+                graph, local, l, r.into(), Some(condition), usize::MAX, Some(witness),
             );
         }
     }
@@ -136,19 +136,43 @@ fn eval_conditional_unmatched(
     left_outer_join_impl(graph, local, l, r, Some(condition), usize::MAX, Some(witness))
 }
 
+/// The right relation and, for a dispatched SERVICE, the left column that
+/// selected its endpoint. UNDEF is a wildcard for ordinary join keys, but
+/// it cannot select an endpoint or borrow another solution's response.
+pub(super) struct JoinOperand {
+    pub(super) bindings: Bindings,
+    pub(super) endpoint: Option<usize>,
+}
+
+impl From<Bindings> for JoinOperand {
+    fn from(bindings: Bindings) -> Self {
+        Self { bindings, endpoint: None }
+    }
+}
+
+#[cfg(feature = "service")]
+impl JoinOperand {
+    pub(super) fn reattach(self, mut left: Bindings) -> Bindings {
+        if let Some(col) = self.endpoint {
+            left.retain_rows(|row| row[col] != NO_ID);
+        }
+        join_bindings(left, self.bindings)
+    }
+}
+
 fn optional_right(
     graph: &Graph,
     local: &mut LocalVocab,
     _left: &Bindings,
     right: &GraphPattern,
-) -> Result<Bindings, String> {
+) -> Result<JoinOperand, String> {
     // SERVICE pushdown restricts the remote relation. Reattach the same
     // left input once, including all rows with no remote match.
     #[cfg(feature = "service")]
     if let Some(r) = try_bound_join_service(graph, local, _left, right)? {
         return Ok(r);
     }
-    eval_operand(graph, local, right, _left)
+    eval_operand(graph, local, right, _left).map(Into::into)
 }
 
 /// The solutions of `p` that can be compatible with a row of `_known`, and
@@ -294,14 +318,14 @@ pub(super) fn left_outer_join_capped(
     expr: Option<&Expression>,
     cap: usize,
 ) -> Result<Bindings, String> {
-    left_outer_join_impl(graph, local, left, right, expr, cap, None)
+    left_outer_join_impl(graph, local, left, right.into(), expr, cap, None)
 }
 
 fn left_outer_join_impl(
     graph: &Graph,
     local: &LocalVocab,
     left: Bindings,
-    right: Bindings,
+    JoinOperand { bindings: right, endpoint }: JoinOperand,
     expr: Option<&Expression>,
     cap: usize,
     _witness: Option<&Variable>,
@@ -366,7 +390,11 @@ fn left_outer_join_impl(
         if budget::exhausted(join.output.rows.len()) {
             break;
         }
-        let list = if let Some(t) = &table {
+        // A dispatched endpoint is shared, so an unbound endpoint always
+        // reaches this path. Preserve its left row exactly once for OPTIONAL.
+        let list = if endpoint.is_some_and(|col| lrow[col] == NO_ID) {
+            Some(&[][..])
+        } else if let Some(t) = &table {
             let key: Key = lcols.iter().map(|&c| lrow[c]).collect();
             Some(t.get(&key).map_or(&[][..], |matches| matches))
         } else {
@@ -603,7 +631,7 @@ pub(super) mod unmatched_tests {
                     &graph,
                     &local,
                     left,
-                    right,
+                    right.into(),
                     expr,
                     usize::MAX,
                     fast.then_some(&witness),
@@ -640,7 +668,7 @@ pub(super) mod unmatched_tests {
                     vec![Row::from_slice(&[2, 4, NO_ID])],
                 );
                 let mut out =
-                    left_outer_join_impl(&graph, &local, left, right, None, usize::MAX, witness)
+                    left_outer_join_impl(&graph, &local, left, right.into(), None, usize::MAX, witness)
                         .unwrap();
                 let filter = Expression::Not(Box::new(Expression::Bound(w.clone())));
                 apply_filter(&graph, &local, &mut out, &filter).unwrap();

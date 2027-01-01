@@ -1088,7 +1088,10 @@ SPARQL Update `USING` identity behavior.
   to exactly the left rows that named that endpoint. What binds `?ep` may stand before or after the
   `SERVICE` in the group. A left row whose `?ep` is unbound or not an IRI
   names no valid endpoint and contributes no federated answer; under `SILENT` a row with a non-IRI
-  stays as it is. A **top-level** `SERVICE ?ep` with
+  stays as it is. For example, in `VALUES ?ep { <http://example.org/sparql> UNDEF }`
+  only the first row joins the endpoint's answers. With `OPTIONAL { SERVICE ?ep { … } }`
+  the unbound row also survives once, with no endpoint or remote values assigned.
+  A **top-level** `SERVICE ?ep` with
   nothing to bind it still errors (or, under `SILENT`, yields the join identity). (No new public API —
   this is a behavioural addition on the `service` feature.)
 - **`SERVICE` answers** — blank nodes of an answer are new nodes: they never equal a local node or one

@@ -2917,7 +2917,7 @@ pub(super) fn eval_pattern_to(
             {
                 let r = eval_graph_pattern(graph, local, right)?;
                 if let Some(sl) = try_bound_join_service(graph, local, &r, left)? {
-                    return Ok(join_bindings(r, sl));
+                    return Ok(sl.reattach(r));
                 }
                 let l = eval_graph_pattern(graph, local, left)?;
                 return Ok(join_bindings(l, r));
@@ -2936,7 +2936,7 @@ pub(super) fn eval_pattern_to(
             let l = eval_graph_pattern(graph, local, left)?;
             #[cfg(feature = "service")]
             if let Some(r) = try_bound_join_service(graph, local, &l, right)? {
-                return Ok(join_bindings(l, r));
+                return Ok(r.reattach(l));
             }
             // Sideways information passing (SIP): when the already-evaluated `l` is
             // SMALL, evaluate the big `right` child CORRELATED on it — seeding scans
@@ -3483,8 +3483,8 @@ pub(super) fn intern_remote_row(graph: &Graph, local: &mut LocalVocab, row: &[Op
 ///
 /// Returns:
 /// * `Ok(Some(service_bindings))` — the bound-join applied: a remote relation
-///   restricted to `left`'s bound join-key tuples, ready for the caller to join (or
-///   left-outer-join) with `left` exactly as it would the verbatim relation. The
+///   restricted to `left`'s bound join-key tuples. For a variable endpoint, the
+///   caller must match only left rows that supplied an endpoint. The
 ///   answer is identical to the unbound-then-local-join path, except that a blank node
 ///   in the answers to two requests counts as two: its name means nothing outside an answer.
 /// * `Ok(None)` — the pushdown does NOT apply (the right side is not a SERVICE, there is
@@ -3509,7 +3509,7 @@ pub(super) fn try_bound_join_service(
     local: &mut LocalVocab,
     left: &Bindings,
     right: &GraphPattern,
-) -> Result<Option<Bindings>, String> {
+) -> Result<Option<JoinOperand>, String> {
     let GraphPattern::Service { name, inner, silent } = right else {
         return Ok(None);
     };
@@ -3521,11 +3521,15 @@ pub(super) fn try_bound_join_service(
     let endpoint = match name {
         NamedNodePattern::NamedNode(n) => n.as_str().to_string(),
         NamedNodePattern::Variable(ep_var) => {
-            return bound_join_variable_endpoint(graph, local, left, ep_var, inner, silent);
+            let remote = bound_join_variable_endpoint(graph, local, left, ep_var, inner, silent)?;
+            return Ok(remote.map(|bindings| JoinOperand {
+                bindings,
+                endpoint: left.col(ep_var),
+            }));
         }
     };
 
-    bound_join_to_endpoint(graph, local, left, &endpoint, inner, silent)
+    bound_join_to_endpoint(graph, local, left, &endpoint, inner, silent).map(|r| r.map(Into::into))
 }
 
 /// Bind-join the SERVICE sub-`inner` against one CONCRETE `endpoint` over the `left`
@@ -3754,10 +3758,9 @@ fn map_columns(rows: &mut [Row], from: &[Variable], to: &[Variable]) {
 /// * `Err(_)` — a non-SILENT remote failure (propagated).
 ///
 /// A left row whose `?ep` is UNBOUND or not an IRI names no valid endpoint, so it
-/// contributes no remote solution (it simply finds no `?ep`-tagged remote row to join
-/// with) — matching per-solution `evalService`, where substituting a non-IRI yields no
-/// federated answer for that solution. Under SILENT a non-IRI is a failure like any other,
-/// and its rows stay as they are.
+/// contributes no remote solution. The caller must exclude unbound endpoints from
+/// matching even though ordinary joins treat an unbound cell as a wildcard.
+/// Under SILENT a non-IRI is a failure, and its rows stay as they are.
 #[cfg(feature = "service")]
 pub(super) fn bound_join_variable_endpoint(
     graph: &Graph,
