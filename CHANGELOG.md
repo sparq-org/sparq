@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **HTTP and HTTPS `LOAD`** in updates is available with the opt-in `load-http` feature of
+  `sparq-engine` and `sparq-server`. The server (`--load-allow`) and Rust's strict policy
+  (`LoadHttp::new(true, hosts)`) allow only listed hosts. In Rust, `LoadHttp::new(false, hosts)`
+  also allows other hosts with public addresses. Both modes use the address checks of
+  `SERVICE` and limit download size and time (#8083).
+
 - **sparq-server, sparq-cli:** the feature `terse-vectors` resolves `V("phrase")` in a terse
   query to the entity with that label. If no label matches, it takes the entity nearest to a
   vector that the client sends, from the store in `--terse-vectors` (#3231).
@@ -23,6 +29,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   constant memory, for objects that are too large for one envelope (format `s1`).
 
 ### Changed
+
+- **sparq-introspect:** `facets`, and with it `POST /facets` and the MCP tool, counts a whole
+  graph from the POS index, and builds the text only of values that can be among the most
+  frequent. The benchmark now compares it with the same counts in SPARQL (#2708).
 
 - **sparq-serve, sparq-server:** a full backup (feature `backup`) is written in pieces. It no longer
   holds every triple and the whole text in memory first. A store with a triple that could not be

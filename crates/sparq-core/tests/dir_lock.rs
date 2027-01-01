@@ -1073,6 +1073,9 @@ fn a_store_in_a_read_only_parent_opens_and_keeps_one_writer() {
         }
         let err = g.restore_in_place(Graph::new()).unwrap_err().to_string();
         assert!(err.contains(&parent.display().to_string()), "{err}");
+        // Without a lock beside the store, the inside lock tells what belongs to it.
+        let err = g.named()[0].1.fork().save(&dir).unwrap_err();
+        assert!(err.to_string().contains("this graph is open from"), "{err}");
         let slot = g.ensure_named(&iri("fresh")).unwrap();
         g.apply_delta_to_named(slot, &[triple("named-update")], &[]).unwrap();
         g.clear_named_durable(&iri("g1")).unwrap();
