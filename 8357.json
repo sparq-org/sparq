@@ -1,15 +1,14 @@
 {
  "pr": 8357,
- "sha": "d096aba657112ae8156481f7c947434f4c5642e6",
+ "sha": "4ddaf153c0b84f0e50f598fcd834f5e86cf148fb",
  "title": "fix(lws): delete the bytes of a replaced member behind the shared index",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGNHYNnUxLEctS3Hgm5rL7by",
  "joined": "2026-12-31T04:25:04.209870+00:00",
- "hold_from": "2026-12-31T14:06:20.424447+00:00",
+ "hold_from": "2027-01-01T00:28:02.939987+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "head moved, get the new head reviewed and add it again",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
