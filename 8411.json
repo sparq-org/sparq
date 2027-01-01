@@ -1,0 +1,14 @@
+{
+ "pr": 8411,
+ "sha": "e66a684f061f441415064b4617d1f0617d216e08",
+ "title": "ci(zk): let the Noir suite of pull requests hold three runners at most",
+ "message": "",
+ "thread": "",
+ "joined": "2027-01-01T14:06:42.024127+00:00",
+ "hold_from": "2027-01-01T14:06:42.024127+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
