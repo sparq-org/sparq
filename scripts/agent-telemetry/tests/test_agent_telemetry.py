@@ -162,6 +162,26 @@ class TestRobustness(unittest.TestCase):
         self.assertEqual(roll.output_tokens, 0)
         self.assertEqual(roll.cache_read_input_tokens, 7)
 
+    def test_invalid_counts_cannot_cancel_real_tokens(self):
+        for bad in (-3, True, 2.5, float("inf")):
+            with self.subTest(value=bad):
+                totals = at.TokenTotals(input_tokens=5)
+                totals.add_usage({"input_tokens": bad})
+                self.assertEqual(totals.input_tokens, 5)
+
+    def test_cache_writes_from_ttl_split_without_double_counting(self):
+        totals = at.TokenTotals()
+        usage = {"cache_creation": {"ephemeral_5m_input_tokens": 3, "ephemeral_1h_input_tokens": 4}}
+        totals.add_usage(usage)
+        totals.add_usage(dict(usage, cache_creation_input_tokens=7))
+        self.assertEqual(totals.total_input_side, 14)
+
+    def test_out_of_order_timestamps(self):
+        stats = at.AgentStats(None, None)
+        for minute in (2, 1, 3):
+            stats.observe_ts(at._parse_ts(f"2025-01-01T00:0{minute}:00Z"))
+        self.assertEqual(stats.duration_seconds, 120)
+
     def test_missing_cache_creation_subobject(self):
         lines = [
             '{"type":"assistant","message":{"usage":'

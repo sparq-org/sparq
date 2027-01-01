@@ -16,8 +16,9 @@ use sparq_merkle_suite::{
     poseidon::field_bytes,
 };
 use sparq_zk_exact::{
-    service::Acceptance, Checks, Digest, Error, Evidence, Issuer, IssuerKey, Request,
-    ResourceReport, StatusPolicy, TrustList, WidthEncoding,
+    service::Acceptance, Checks, Condition, Digest, Error, Evidence, Issuer, IssuerKey, Pseudonym,
+    Request, ResourceReport, SignedSnapshot, SignedStatus, StatusList, StatusPolicy, TrustList,
+    WidthEncoding,
 };
 
 pub(crate) fn mb(bytes: &[u8]) -> String {
@@ -257,6 +258,28 @@ struct StatusWire {
     allow_missing: bool,
 }
 
+/// The exact text that the issuer signed, and the issuer's zero-based position.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SummaryWire {
+    issuer: usize,
+    summary: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SignedStatusWire {
+    max_age_seconds: u32,
+    lists: Vec<SummaryWire>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PseudonymWire {
+    label: String,
+    uses: u8,
+}
+
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ChecksWire {
@@ -264,6 +287,28 @@ struct ChecksWire {
     earliest_created: Option<i64>,
     holder_binding: Option<Vec<String>>,
     status: Option<StatusWire>,
+    signed_status: Option<SignedStatusWire>,
+    pseudonym: Option<PseudonymWire>,
+    conditions: Option<Vec<String>>,
+}
+
+fn signed_status(wire: &SignedStatusWire, issuers: &[Issuer]) -> Result<SignedStatus> {
+    let read = |list: &SummaryWire| {
+        let issuer = issuers.get(list.issuer).ok_or(Error::Issuer)?;
+        Ok(StatusList {
+            issuer: list.issuer,
+            snapshot: SignedSnapshot::read(issuer, list.summary.as_bytes())?,
+        })
+    };
+    Ok(SignedStatus {
+        max_age_seconds: wire.max_age_seconds,
+        lists: wire.lists.iter().map(read).collect::<Result<_>>()?,
+    })
+}
+
+fn conditions(names: &[String]) -> Result<Vec<Condition>> {
+    let read = |name: &String| Condition::parse(name).ok_or(Error::Encoding);
+    names.iter().map(read).collect()
 }
 
 #[derive(Deserialize)]
@@ -297,6 +342,10 @@ pub fn decode_template(text: &str) -> Result<Request> {
         _ => return Err(Error::Issuer),
     };
     let checks = t.checks.unwrap_or_default();
+    let signed_status = checks
+        .signed_status
+        .map(|s| signed_status(&s, &issuers))
+        .transpose()?;
     Ok(Request {
         digest: [0; 32],
         domain: t.domain,
@@ -312,10 +361,12 @@ pub fn decode_template(text: &str) -> Result<Request> {
         issuers,
         trust_list,
         checks: Checks {
-            // The post-quantum method defines none of these.
-            pseudonym: None,
-            signed_status: None,
-            conditions: vec![],
+            pseudonym: checks.pseudonym.map(|p| Pseudonym {
+                label: p.label,
+                uses: p.uses,
+            }),
+            signed_status,
+            conditions: conditions(&checks.conditions.unwrap_or_default())?,
             validity_time: checks.validity_time,
             earliest_created: checks.earliest_created,
             holder_binding: checks.holder_binding,
@@ -347,12 +398,24 @@ fn trust_list(url: String, content: Vec<u8>) -> TrustList {
     }
 }
 
+fn names(conditions: &[Condition]) -> Value {
+    conditions.iter().map(|c| c.as_str()).collect()
+}
+
 fn answer(
     answer: bool,
     select: &Option<sparq_zk_exact::Select>,
     graph: &Option<sparq_zk_exact::Construct>,
+    conditions: &[Condition],
+    pseudonym: &Option<Digest>,
 ) -> Value {
     let mut out = json!({ "answer": answer });
+    if !conditions.is_empty() {
+        out["conditions"] = names(conditions);
+    }
+    if let Some(value) = pseudonym {
+        out["pseudonym"] = mb(value).into();
+    }
     if let Some(select) = select {
         out["select"] = select.json();
     }
@@ -362,20 +425,22 @@ fn answer(
     out
 }
 
-pub(crate) fn acceptance(a: &Acceptance) -> String {
-    let mut out = answer(a.answer, &a.select, &a.graph);
+/// An accepted answer, with the conditions that it depends on.
+pub fn acceptance(a: &Acceptance) -> String {
+    let mut out = answer(a.answer, &a.select, &a.graph, &a.conditions, &a.pseudonym);
     out["session"] = mb(&a.session).into();
     out.to_string()
 }
 
 /// What the presentation would disclose, for the holder's decision.
-pub(crate) fn evidence(e: &Evidence) -> String {
-    answer(e.answer, &e.select, &e.graph).to_string()
+pub fn evidence(e: &Evidence) -> String {
+    answer(e.answer, &e.select, &e.graph, &e.conditions, &e.pseudonym).to_string()
 }
 
 pub(crate) fn report(r: &ResourceReport) -> String {
     json!({
         "firstFailure": r.first_failure,
+        "conditions": names(&r.conditions),
         "ordinaryFailure": r.ordinary_failure,
         "encodedBytes": r.encoded_bytes,
         "resultRows": r.result_rows,

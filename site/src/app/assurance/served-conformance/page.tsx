@@ -26,7 +26,7 @@ import {
 export const metadata: Metadata = {
   title: "Served-surface SPARQL 1.1 Protocol conformance",
   description:
-    "What sparq-server's served HTTP /sparql surface passes of the SPARQL 1.1 Protocol and the Service-Description + Graph-Store-Protocol — machine-readable per-assertion outcomes, published per release.",
+    "How sparq-server fares on SPARQL 1.1 Protocol, Service Description and Graph Store Protocol tests — machine-readable per-assertion outcomes, published per release.",
 };
 
 const REPO = "https://github.com/sparq-org/sparq";
@@ -169,7 +169,7 @@ export default function ServedConformancePage() {
               Served-surface SPARQL 1.1 Protocol conformance
             </h1>
             <p className="text-sm text-muted-foreground">
-              What the served HTTP <code className="font-mono">/sparql</code> surface passes —
+              What the SPARQL and graph store endpoints pass —
               published per release.
             </p>
           </div>
@@ -185,8 +185,8 @@ export default function ServedConformancePage() {
       <section className="measure space-y-3 text-sm text-muted-foreground">
         <p>
           A consumer that talks to sparq over its{" "}
-          <strong className="text-foreground">served HTTP surface</strong> (the SPARQL 1.1
-          Protocol <code className="font-mono">/sparql</code> endpoint) depends on the WIRE
+          <strong className="text-foreground">served HTTP surface</strong> (<code className="font-mono">/sparql</code>,{" "}
+          <code className="font-mono">/sparql/graph</code> and direct graph URLs) depends on the WIRE
           contract, which can diverge from the engine&rsquo;s internal semantics. This page
           publishes what that served surface passes, per release: the machine-readable outcomes
           the two served-surface CI lanes emit — the SPARQL 1.1 Protocol lane and the
@@ -288,9 +288,9 @@ export default function ServedConformancePage() {
             on — which is why it is published separately from the engine conformance ratchets.
           </li>
           <li className="rounded-lg border bg-card px-3 py-2.5">
-            <strong className="text-foreground">Fail-closed publication.</strong> The report
-            generator refuses to emit a report that silently omits a suite: a vacuous, failing,
-            or below-floor run blocks the release rather than publishing a misleading artifact.
+            <strong className="text-foreground">Fail-closed publication.</strong> The generator
+            writes the report even on a vacuous, failing or below-floor run.
+            It then exits with an error that blocks the release.
           </li>
         </ul>
       </section>

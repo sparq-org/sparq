@@ -193,8 +193,9 @@ export class SparqlJsonRowsParser {
     if (this.#done) return [];
     this.#buf += chunk;
     if (!this.#inBindings) {
-      const start = this.#buf.indexOf('"bindings":[');
-      if (start < 0) {
+      // The engine writes no spaces here, but other SPARQL endpoints do.
+      const start = /"bindings"\s*:\s*\[/.exec(this.#buf);
+      if (!start) {
         // The ASK boolean form has no bindings array at all.
         const bool = /"boolean"\s*:\s*(true|false)/.exec(this.#buf);
         if (bool) {
@@ -204,7 +205,7 @@ export class SparqlJsonRowsParser {
         }
         return []; // head not complete yet — keep buffering
       }
-      this.#buf = this.#buf.slice(start + '"bindings":['.length);
+      this.#buf = this.#buf.slice(start.index + start[0].length);
       this.#inBindings = true;
     }
     // queryChunks flushes after a row, with the comma on the next chunk.

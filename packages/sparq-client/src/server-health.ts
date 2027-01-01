@@ -126,6 +126,18 @@ function parseMetricValue(token: string): number {
   return Number.isNaN(n) ? Number.NaN : n;
 }
 
+/** The index of the `}` that ends the label set opened at `open`, or -1. A `}` inside a quoted
+ * label value (`path="/a/{id}"`) does not end it. */
+function labelSetEnd(line: string, open: number): number {
+  let quoted = false;
+  for (let i = open + 1; i < line.length; i++) {
+    if (quoted && line[i] === "\\") i++;
+    else if (line[i] === '"') quoted = !quoted;
+    else if (line[i] === "}" && !quoted) return i;
+  }
+  return -1;
+}
+
 /**
  * Parse the label set inside a `{ … }` block: `name="value",name2="value2"`. Label values
  * are double-quoted and may carry the Prometheus escapes (`\\`, `\"`, `\n`); we unescape
@@ -192,15 +204,16 @@ export function parsePrometheusMetrics(text: string): ParsedMetrics {
     return f;
   };
 
-  // Find the family a sample belongs to: an exact name match, else strip a histogram/summary
-  // suffix (`_bucket` / `_sum` / `_count`) and match the base. Falls back to a fresh family.
+  // Find the family a sample belongs to: an exact name match, else strip a suffix (`_bucket` /
+  // `_sum` / `_count`) that belongs to a declared histogram or summary. Any other metric with
+  // such a name (`jobs_count` next to the gauge `jobs`) is a family of its own.
   const familyForSample = (sampleName: string): MetricFamily => {
     if (byName.has(sampleName)) return byName.get(sampleName)!;
     for (const suffix of ["_bucket", "_sum", "_count"]) {
       if (sampleName.endsWith(suffix)) {
         const base = sampleName.slice(0, -suffix.length);
         const f = byName.get(base);
-        if (f) return f;
+        if (f && (f.type === "histogram" || f.type === "summary")) return f;
       }
     }
     return family(sampleName);
@@ -216,7 +229,7 @@ export function parsePrometheusMetrics(text: string): ParsedMetrics {
       const [, kind, name, rest] = m;
       const f = family(name);
       if (kind === "HELP") {
-        f.help = rest;
+        f.help = rest.replace(/\\([\\n])/g, (_, c: string) => (c === "n" ? "\n" : "\\"));
       } else {
         const t = rest.trim().toLowerCase();
         f.type = METRIC_TYPES.has(t) ? (t as MetricType) : "untyped";
@@ -229,7 +242,7 @@ export function parsePrometheusMetrics(text: string): ParsedMetrics {
     let labels: { name: string; value: string }[] = [];
     let valuePart: string;
     if (brace !== -1) {
-      const close = line.indexOf("}", brace);
+      const close = labelSetEnd(line, brace);
       if (close === -1) continue; // malformed — skip
       name = line.slice(0, brace).trim();
       labels = parseLabels(line.slice(brace + 1, close));
@@ -694,9 +707,12 @@ export function shortenIri(iri: string): string {
 
 /**
  * Format a metric sample's label set as a compact `{name="v",…}` string (empty `""` when the
- * sample has no labels), for inline display next to its value.
+ * sample has no labels), for inline display next to its value. Values are escaped as in the
+ * exposition format, so a quote or a line break in one cannot be misread.
  */
 export function formatMetricLabels(labels: MetricSample["labels"]): string {
   if (labels.length === 0) return "";
-  return `{${labels.map((l) => `${l.name}="${l.value}"`).join(",")}}`;
+  const escape = (value: string) =>
+    value.replace(/[\\"\n]/g, (c) => (c === "\n" ? "\\n" : `\\${c}`));
+  return `{${labels.map((l) => `${l.name}="${escape(l.value)}"`).join(",")}}`;
 }

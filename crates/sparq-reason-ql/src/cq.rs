@@ -122,7 +122,7 @@ pub struct ConjunctiveQuery {
     pub atoms: Vec<TriplePattern>,
     /// Subjects of redundant owl:Thing atoms still have to be resources.
     pub thing_subjects: Vec<TermPattern>,
-    /// Whether the input requested duplicate elimination. QL answers always form a set.
+    /// Whether DISTINCT or REDUCED was requested. QL answers always form a set.
     pub distinct: bool,
     /// Whether the original query was an ASK (boolean CQ — `distinguished` is then empty).
     pub ask: bool,
@@ -156,7 +156,7 @@ pub struct ValuesBlock {
 pub struct Ucq {
     /// The projected (answer) variables — uniform across all branches.
     pub distinguished: Vec<Variable>,
-    /// Whether the original SELECT was DISTINCT.
+    /// Whether the original query requested DISTINCT or REDUCED.
     pub distinct: bool,
     /// Whether the original query was an ASK.
     pub ask: bool,
@@ -168,10 +168,9 @@ pub struct Ucq {
 /// its [`ConjunctiveQuery`] form; otherwise return [`CqError::OutOfScope`] naming the
 /// disqualifying construct. FAIL-CLOSED: anything not recognised as plainly a CQ is rejected.
 ///
-/// Accepted shape (and ONLY this shape): `SELECT [DISTINCT] ?vars WHERE { conjunction of
-/// triple patterns [, FILTER over distinguished-only vars] [, VALUES over distinguished vars
-/// with constant rows] }`, or the same body under `ASK`. The body may be a single `Bgp` or a
-/// tree of `Join`s whose leaves are all `Bgp`s — both reduce to one flat conjunction. Also
+/// The gate accepts SELECT (including DISTINCT or REDUCED) or ASK over a single
+/// conjunction. A `Bgp` or a tree of `Join`s over `Bgp`s gives one conjunction.
+/// Non-recursive paths also qualify if they expand to one branch. Also
 /// accepted are stable filters over locally bound distinguished variables and
 /// fully bound VALUES over distinguished variables. See [`as_ucq`] for UNION and
 /// non-recursive property paths. The gate rejects unsupported constructs including
@@ -180,8 +179,7 @@ pub struct Ucq {
 ///   `Service`, `Graph`, `Extend` (BIND), `OrderBy`, `Slice`, FROM, EXISTS and
 ///   recursive, zero-length or negated property paths,
 /// - CONSTRUCT / DESCRIBE — not a CQ-answering shape;
-/// - a triple pattern whose predicate is a VARIABLE, or any RDF-star quoted-triple term — both
-///   outside DL-Lite atom shape;
+/// - a variable predicate or any triple term,
 /// - a FILTER mentioning a non-distinguished variable — value on an anonymous witness is
 ///   undefined, so the filter semantics do not translate to certain answers (fail-closed B3);
 /// - a VALUES block with UNDEF cells or non-distinguished variables — not equivalent to a
@@ -205,6 +203,10 @@ pub fn as_conjunctive_query(query: &Query) -> Result<ConjunctiveQuery, CqError> 
 /// one-branch UCQ. The default graph is the sole dataset. Sequences, inverses and
 /// alternations expand to conjunctions and unions. Each branch must pass the gate (including
 /// the B6 intensional-atom guard) and must bind every distinguished variable (uniform arity).
+/// Expansion beyond 256 branches returns [`CqError::OutOfScope`]. A branch needs
+/// at least one triple pattern. An `owl:Thing` subject must also appear as an
+/// individual in another atom. The rewrite step checks that `rdf:type` objects
+/// are named classes.
 ///
 /// Soundness argument (B1): PerfectRef is defined over UCQs (Calvanese et al., JAR 2007).
 /// Certain answers distribute over union in DL-Lite_R via the canonical-model property.

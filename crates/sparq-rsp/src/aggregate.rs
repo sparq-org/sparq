@@ -28,8 +28,9 @@ pub enum Agg {
 /// `var` is the projected variable name without a leading `?`. If it is not in
 /// `window.vars`, this returns `None`. [`Agg::Count`] counts every emitted row,
 /// including unbound and non-numeric bindings. The other aggregates skip
-/// unbound, non-literal, non-numeric, and ill-formed numeric bindings. An empty
-/// numeric input has sum `0.0` and no average, minimum, median, or maximum.
+/// unbound values, non-literals, NaN and values that `sparq_core::numeric_literal_f64`
+/// cannot convert. They sort the remaining numbers before folding. An empty numeric
+/// input has sum `0.0` and no average, minimum, median, or maximum.
 ///
 /// This helper only folds `window.rows`: it does not read the clock, re-query
 /// the graph, or mutate the continuous query.

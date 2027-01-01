@@ -3,7 +3,8 @@
 //!
 //! Covers:
 //!  1. **recall** of filtered traversal (`DiskAnnIndex::nearest_filtered` over a *broad* mask) vs.
-//!     the exact-filtered ground truth (`nearest_exact_filtered`) on a 20k synthetic set;
+//!     the exact-filtered ground truth (`nearest_exact_filtered`) on a 20k synthetic set, and over
+//!     small masks near to and far from the query;
 //!  2. the **pre-filter** strategy is exact (a selective mask matches the ground truth exactly);
 //!  3. **selectivity edge cases**: empty mask → no results, full mask → equals the unfiltered
 //!     search, single-element mask → that one id (when reachable / in store);
@@ -19,6 +20,10 @@ use sparq_vectors::{
 // (sq-ip3a) The HNSW filtered entry point is the approximate backend — `approx-ann` only.
 #[cfg(feature = "approx-ann")]
 use sparq_vectors::VectorIndex;
+
+/// Searches the index whatever the size of the mask.
+const WALK: FilterConfig =
+    FilterConfig { prefilter_fraction: 0.0, prefilter_floor: 0, traversal_beam_factor: 4 };
 
 fn splitmix64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9E3779B97F4A7C15);
@@ -109,6 +114,48 @@ fn filtered_traversal_recall_vs_exact_on_broad_mask() {
     let _ = std::fs::remove_file(&graph_path);
 }
 
+/// The walk goes to where the query is. A filter that matches elsewhere has to give as good an
+/// answer: `k` ids whenever the mask has them, and the ones that the exact scan finds.
+#[test]
+fn walk_agrees_with_the_exact_scan_wherever_the_mask_lies() {
+    const N: usize = 5_000;
+    const DIM: usize = 16;
+    const K: usize = 10;
+
+    let store_path = tmp("filtered-anywhere.spqv");
+    let graph_path = tmp("filtered-anywhere.spqg");
+    let (store, _) = build_store(N, DIM, &store_path);
+    let idx = DiskAnnIndex::build(&store, &graph_path).unwrap();
+
+    let mut q_state = 0xFACADE_u64;
+    for _ in 0..10 {
+        let q = rand_vec(&mut q_state, DIM);
+        let ranking: Vec<u32> = nearest_exact(&store, &q, N).into_iter().map(|(id, _)| id).collect();
+        for size in [1, K - 1, K, 100, 1_000] {
+            let masks = [
+                ("near", ranking[..size].to_vec()),
+                ("middle", ranking[N / 2..][..size].to_vec()),
+                ("far", ranking[N - size..].to_vec()),
+                ("scattered", ranking.iter().copied().step_by(N / size).take(size).collect()),
+            ];
+            for (place, ids) in masks {
+                // One admitted id has no vector: it counts for the mask and not for the answer.
+                let mask: IdMask = ids.into_iter().chain([1]).collect();
+                let truth = nearest_exact_filtered(&store, &q, &mask, K);
+                let got = idx.nearest_filtered_with(&q, &mask, &store, K, WALK);
+                assert_eq!(got.len(), truth.len(), "{size} {place}");
+                let found = got.iter().filter(|(id, _)| truth.iter().any(|(t, _)| t == id)).count();
+                // The index may miss a near vector. What lies away from the query is scanned.
+                let needed = if matches!(place, "middle" | "far") { truth.len() } else { truth.len() * 9 / 10 };
+                assert!(found >= needed, "{size} {place}: {found} of {}", truth.len());
+            }
+        }
+    }
+
+    let _ = std::fs::remove_file(&store_path);
+    let _ = std::fs::remove_file(&graph_path);
+}
+
 #[test]
 fn selective_mask_prefilter_is_exact() {
     // A selective mask (≤ 1% / floor) takes the exact PRE-FILTER path; it must match the
@@ -122,7 +169,7 @@ fn selective_mask_prefilter_is_exact() {
     let (store, ids) = build_store(N, DIM, &store_path);
     let idx = DiskAnnIndex::build(&store, &graph_path).unwrap();
 
-    // 50 ids — under the 256 floor → pre-filter.
+    // 50 ids — under the floor → pre-filter.
     let mask: IdMask = ids.iter().copied().take(50).collect();
     assert!(FilterConfig::default().prefer_prefilter(mask.len(), N));
 
@@ -167,10 +214,6 @@ fn edge_cases_empty_full_single() {
 
     // (b) FULL mask (every id) → equals the UNFILTERED exact search (filter is a no-op).
     let full: IdMask = ids.iter().copied().collect();
-    assert!(
-        !FilterConfig::default().prefer_prefilter(full.len(), N),
-        "full mask is broad → traversal"
-    );
     let unfiltered: Vec<u32> = nearest_exact(&store, &q, K)
         .into_iter()
         .map(|(id, _)| id)
@@ -184,7 +227,7 @@ fn edge_cases_empty_full_single() {
         "a full mask must not change the exact result"
     );
     // Traversal over a full mask: every returned id is valid and it recovers the top hit.
-    let got_full = idx.nearest_filtered(&q, &full, &store, K);
+    let got_full = idx.nearest_filtered_with(&q, &full, &store, K, WALK);
     assert_eq!(got_full.len(), K);
     assert!(got_full.iter().all(|(id, _)| full.contains(*id)));
     assert_eq!(
@@ -261,19 +304,14 @@ fn idmask_and_config_mechanics() {
     assert_eq!(got, vec![1, 2, 3]);
 
     let cfg = FilterConfig::default();
-    // Over a 1000-vector store: 1% = 10, but the 256 floor dominates → pre-filter up to 256.
-    assert!(cfg.prefer_prefilter(256, 1000));
-    assert!(!cfg.prefer_prefilter(257, 1000));
+    // Over a 10,000-vector store: 1% = 100, but the 4,096 floor dominates.
+    assert!(cfg.prefer_prefilter(4_096, 10_000));
+    assert!(!cfg.prefer_prefilter(4_097, 10_000));
     // Over a 1_000_000-vector store: 1% = 10_000 dominates the floor.
     assert!(cfg.prefer_prefilter(10_000, 1_000_000));
     assert!(!cfg.prefer_prefilter(10_001, 1_000_000));
     // fraction 0 + floor 0 → only an empty mask "pre-filters" (degenerate); 1.0 → always.
-    let never = FilterConfig {
-        prefilter_fraction: 0.0,
-        prefilter_floor: 0,
-        traversal_beam_factor: 4,
-    };
-    assert!(!never.prefer_prefilter(1, 100));
+    assert!(!WALK.prefer_prefilter(1, 100));
     let always = FilterConfig {
         prefilter_fraction: 1.0,
         prefilter_floor: 0,

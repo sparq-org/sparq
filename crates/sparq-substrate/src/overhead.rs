@@ -16,7 +16,7 @@
 //!
 //! For each kernel the harness times two implementations over the *same* input:
 //!
-//! - the **substrate** kernel exactly as the engine (and a future reasoner) call
+//! - the **substrate** kernel as the engine and reasoners call
 //!   it — the monomorphic-over-`Id=u32`, no-`Box<dyn>`, `#[inline]` free function
 //!   from [`crate::join`] / [`crate::numeric`] / [`crate::compare`], driven through
 //!   its generalisation surface: the `JoinKeys` column descriptor, the generic
@@ -69,10 +69,8 @@
 //!   the raw substrate/hand-rolled nanoseconds alongside every ratio so a reader can
 //!   judge the signal, and it takes the **min of K reps** (the standard robust
 //!   estimator for the fastest uncontended path).
-//! - The harness is **behaviour-checked, not just timed**: each kernel's two
-//!   implementations must produce the *same* result (row count / accumulated value
-//!   / order), asserted every rep. A fast-but-wrong hand-rolled loop cannot flatter
-//!   the ratio — see [`Kernel::agree`].
+//! - [`Kernel::agree`] checks the row count or accumulated value on every repetition and the
+//!   join rows on the last. The minimum timings can come from different repetitions.
 
 use crate::compare::{compare_terms, CompareTerm, LiteralKind, TermClass};
 use crate::join::{build_table, hash_probe_serial, key_hash, merge_join, JoinKeys, NoBudget};
@@ -98,14 +96,11 @@ pub struct Kernel {
     pub substrate_ns: u64,
     /// Min-over-reps nanoseconds for the **hand-rolled** equivalent.
     pub handrolled_ns: u64,
-    /// Whether the two implementations produced the identical observable result on
-    /// every rep. A `false` here invalidates the ratio (the loops are not
-    /// equivalent) and MUST be surfaced, never hidden.
+    /// Whether the row counts or accumulated values agree on every repetition. On the last
+    /// repetition the merge join also compares rows in order and the hash join compares
+    /// multisets. A mismatch invalidates the ratio.
     pub agree: bool,
-    /// The honest root cause of a NON-negligible overhead, if any — recorded in the
-    /// envelope so a reader (and the paper) sees WHY a kernel is not ~0, per the
-    /// "report it as measured, never bend the number to the claim" rule. `None` when
-    /// the kernel sits at zero within noise (nothing to explain).
+    /// An optional explanation supplied by the kernel, independent of the measured ratio.
     pub root_cause: Option<&'static str>,
 }
 
@@ -151,7 +146,8 @@ pub struct OverheadReport {
 
 impl OverheadReport {
     /// Run the full kernel suite at the given per-kernel `reps` (min-over-reps),
-    /// tagging the run with an `environment` and a `host_note`.
+    /// tagging the run with an `environment` and a `host_note`. A `reps` value
+    /// of zero requests one timed repetition.
     ///
     /// `environment` MUST be `"canonical"` only on a dedicated quiet host; pass
     /// `"indicative"` on a shared/dev box so the emitted envelope cannot be cited
@@ -328,21 +324,27 @@ fn json_f64(v: f64) -> String {
 // result, plus an equality check between the two implementations.
 // ---------------------------------------------------------------------------
 
-/// Time `f` over `reps` reps, returning `(min_ns, last_result)`. `f` is passed a
-/// fresh call each rep; its return value is fed through [`std::hint::black_box`] so
-/// the optimiser cannot elide the work.
-fn time_min<R, F: FnMut() -> R>(reps: u32, mut f: F) -> (u64, R) {
+/// Time `f` over `reps` reps, returning `(min_ns, result)`. The result is `None` when two
+/// calls gave different ones. `f` is passed a fresh call each rep; its return value is fed
+/// through [`std::hint::black_box`] so the optimiser cannot elide the work.
+fn time_min<R: PartialEq, F: FnMut() -> R>(reps: u32, mut f: F) -> (u64, Option<R>) {
     // Warm-up rep (not timed) to page in code/data and settle the branch predictor.
-    let mut last = std::hint::black_box(f());
+    let first = std::hint::black_box(f());
+    let mut same = true;
     let mut best = u64::MAX;
     for _ in 0..reps {
         let t0 = Instant::now();
         let r = std::hint::black_box(f());
         let ns = t0.elapsed().as_nanos() as u64;
         best = best.min(ns);
-        last = r;
+        same &= r == first;
     }
-    (best, last)
+    (best, same.then_some(first))
+}
+
+/// Whether both implementations gave one and the same result on every rep.
+fn agree<R: PartialEq>(substrate: Option<R>, handrolled: Option<R>) -> bool {
+    substrate.is_some() && substrate == handrolled
 }
 
 // ---------------------------------------------------------------------------
@@ -409,7 +411,7 @@ fn bench_merge_join(reps: u32) -> Kernel {
         reps,
         substrate_ns,
         handrolled_ns,
-        agree: sub_len == hand_len && out_sub == out_hand,
+        agree: agree(sub_len, hand_len) && out_sub == out_hand,
         root_cause: None,
     }
 }
@@ -482,7 +484,7 @@ fn bench_hash_probe(reps: u32) -> Kernel {
     // Result-set equality is order-independent here (both emit exactly the 1:1 set);
     // sort both by (key, appended col) before comparing so a hash-order difference
     // does not spuriously fail agreement.
-    let agree = sub_len == hand_len && sorted_multiset(&out_sub) == sorted_multiset(&out_hand);
+    let agree = agree(sub_len, hand_len) && sorted_multiset(&out_sub) == sorted_multiset(&out_hand);
 
     Kernel {
         name: "hash_probe",
@@ -603,7 +605,7 @@ fn bench_num_int_add(reps: u32) -> Kernel {
         reps,
         substrate_ns,
         handrolled_ns,
-        agree: sub_acc == hand_acc,
+        agree: agree(sub_acc, hand_acc),
         root_cause: None,
     }
 }
@@ -748,7 +750,7 @@ fn bench_num_double_add(reps: u32) -> Kernel {
         reps,
         substrate_ns,
         handrolled_ns,
-        agree: sub_acc == hand_acc,
+        agree: agree(sub_acc, hand_acc),
         root_cause: None,
     }
 }
@@ -854,7 +856,7 @@ fn bench_compare_terms(reps: u32) -> Kernel {
         reps,
         substrate_ns,
         handrolled_ns,
-        agree: sub_acc == hand_acc,
+        agree: agree(sub_acc, hand_acc),
         root_cause: None,
     }
 }
@@ -935,6 +937,24 @@ mod tests {
             );
         }
         assert!(report.all_agree());
+    }
+
+    #[test]
+    fn a_result_that_changes_between_reps_is_no_agreement() {
+        // The warm-up and two reps: the odd result is the first, one in the middle or the last.
+        for odd in 0..3 {
+            let mut call = 0;
+            let (_, result) = time_min(2, || {
+                call += 1;
+                call - 1 == odd
+            });
+            assert_eq!((call, result), (3, None), "call {}", odd);
+        }
+        assert_eq!(time_min(2, || 7).1, Some(7));
+        assert!(agree(Some(7), Some(7)));
+        assert!(!agree(Some(7), Some(8)));
+        assert!(!agree(Some(7), None));
+        assert!(!agree::<u8>(None, None));
     }
 
     #[test]

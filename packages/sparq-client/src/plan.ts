@@ -22,6 +22,7 @@ import {
   type PreparedRequest,
   EndpointError,
   buildSparqlRequest,
+  readAnswer,
 } from "./endpoint.js";
 
 // ---------------------------------------------------------------------------
@@ -169,7 +170,7 @@ export async function runEndpointExplain(
     );
   }
   const ct = resp.headers.get("content-type") ?? "";
-  const body = await resp.text();
+  const body = await readAnswer(resp);
   if (ct.startsWith(EXPLAIN_JSON_CT)) {
     try {
       return { kind: "tree", plan: parsePlanJson(body) };

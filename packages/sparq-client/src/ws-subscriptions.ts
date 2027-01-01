@@ -138,7 +138,7 @@ interface SubEntry {
   handlers: SubscriptionHandlers;
   /** The server-assigned id, once the `subscribed` ack arrives. */
   id?: number;
-  /** The caller closed the handle (suppress further dispatch to its handlers). */
+  /** The subscription has ended, for whatever reason: nothing more goes to its handlers. */
   cancelled?: boolean;
 }
 
@@ -237,6 +237,13 @@ export function openSubscriptionSocket(
     entry.handlers.onOpen?.();
   };
 
+  /** Tell a subscription's handlers that it has ended, unless they know already. */
+  const end = (entry: SubEntry, error?: string): void => {
+    if (entry.cancelled) return;
+    entry.cancelled = true;
+    entry.handlers.onClose?.(error);
+  };
+
   /** Route one parsed server frame to its subscription (see the wire contract above). */
   const route = (event: SubscriptionEvent): void => {
     switch (event.kind) {
@@ -286,7 +293,7 @@ export function openSubscriptionSocket(
             // the same order the SSE transport reports. The socket stays up.
             active.delete(id);
             entry.handlers.onEvent(event);
-            entry.handlers.onClose?.();
+            end(entry);
           } else {
             handlers.onUnrouted?.(event);
           }
@@ -298,7 +305,7 @@ export function openSubscriptionSocket(
         if (refused) {
           if (!refused.cancelled) {
             refused.handlers.onEvent(event);
-            refused.handlers.onClose?.();
+            end(refused);
           }
           return;
         }
@@ -336,13 +343,7 @@ export function openSubscriptionSocket(
     const error = closedByClient
       ? undefined
       : abnormalCloseMessage(open, sawTransportError, ev);
-    for (const entry of [...queued, ...pending, ...active.values()]) {
-      if (!entry.cancelled) {
-        // Mark cancelled so a later handle.close() cannot double-fire this onClose.
-        entry.cancelled = true;
-        entry.handlers.onClose?.(error);
-      }
-    }
+    for (const entry of [...queued, ...pending, ...active.values()]) end(entry, error);
     queued.length = 0;
     pending.length = 0;
     active.clear();
@@ -370,7 +371,6 @@ export function openSubscriptionSocket(
       return {
         close: () => {
           if (entry.cancelled) return;
-          entry.cancelled = true;
           if (entry.id !== undefined && active.delete(entry.id)) {
             closing.add(entry.id);
             if (!finished) sendFrame({ unsubscribe: { id: entry.id } });
@@ -379,7 +379,7 @@ export function openSubscriptionSocket(
             const qi = queued.indexOf(entry);
             if (qi >= 0) queued.splice(qi, 1);
           }
-          entry.handlers.onClose?.();
+          end(entry);
         },
       };
     },

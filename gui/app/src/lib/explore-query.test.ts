@@ -86,3 +86,17 @@ test("captionIris: two IRIs never read alike", () => {
   assert.equal(caption("http://b.test/Person"), "http://b.test/Person");
   assert.equal(caption("http://a.test/City"), "City");
 });
+
+test("label choice honours the requested language case", () => {
+  const label = (value: string, language: string, lp = RDFS_LABEL) => ({
+    s: uri("urn:s"), lp, l: { type: "literal" as const, value, "xml:lang": language },
+  });
+  const german = label("Zug", "de-CH");
+  assert.equal(chooseLabels([label("Auto", "it"), german], "DE").get("urn:s"), "Zug");
+});
+
+test("an unlisted predicate cannot outrank the preferred one", () => {
+  const row = { s: uri("urn:s"), lp: RDFS_LABEL, l: { type: "literal" as const, value: "Zug" } };
+  const other = { ...row, lp: uri("urn:other"), l: { ...row.l, value: "Alias" } };
+  assert.equal(chooseLabels([other, row]).get("urn:s"), "Zug");
+});

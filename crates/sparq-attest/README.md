@@ -1,9 +1,7 @@
 # sparq-attest
 
-Unpublished crate that verifies platform attestation evidence. Two users share it: the attested
-key release of the Linked Web Storage server
-([#7191](https://github.com/sparq-org/sparq/issues/7191)) and the TEE proof method in
-`proof-methods/tee`. It depends on neither, nor on any proof crate.
+Unpublished crate that verifies platform attestation evidence for `proof-methods/tee`.
+`proof-methods/answers` also lists it as a test dependency. The crate has no proof dependencies.
 
 ## 🚀 Quickstart
 
@@ -23,7 +21,8 @@ Both are on by default. A user that needs one platform turns the default off.
   certificate path to a given root, and the ES384 signature. `certificate` holds the X.509 checks.
 - `confidential-space`: `confidential_space::verify_token` checks a Google Confidential Space token
   against a `TrustPolicy`: the RS256 signature, issuer, audience, validity, hardware model, secure
-  boot, production image, and container image digest. `TokenRequest` is the request to the launcher.
+  boot, and container image digest. It requires a production image unless `allow_debug_image`
+  is set. `TokenRequest` is the request to the launcher.
 
 ## 🔒 Limits
 
@@ -42,4 +41,4 @@ The [record on running in confidential machines](../../research/lws-confidential
 
 ## License
 
-MIT OR Apache-2.0, like the workspace.
+MIT.

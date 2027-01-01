@@ -1,4 +1,4 @@
-// [OPUS-4.8] sq-1s2.1.3 — sync the canonical SPARQL → ZK gate-cost catalog into the
+// sq-1s2.1.3 — sync the canonical SPARQL → ZK gate-cost catalog into the
 // site as a typed JSON the static export imports at build time (NO git/network needed
 // at build).
 //
@@ -10,18 +10,19 @@
 // crates/sparq-zk-compose/tests/sparql_catalog.rs — so the numbers can never drift and a
 // gap NEVER carries a fabricated gate count.
 //
-// OUTPUT: site/src/data/zk-sparql-catalog.generated.json — a byte-for-meaning copy the
+// OUTPUT: site/src/data/zk-sparql-catalog.generated.json — a byte-for-byte copy the
 // /benchmarks/zk page renders. We COPY rather than symlink so the static export is
 // self-contained and offline-buildable, exactly like sync-benchmarks.mjs. Re-running this
 // script (it runs in `prebuild`) re-pulls the canonical file, so the page auto-reflects
-// the catalog on every build.
+// the catalog on every build. bench/zk-compose/scripts/gate_files.py writes the same copy,
+// and a test of sparq-zk-compose compares it.
 //
 // HONESTY: this script does NOT compute, round, relabel or fabricate any number — it is a
 // pure copy of the canonical, regression-gated JSON. If the source is absent (a shallow
 // clone / fork that does not include bench/), we KEEP whatever generated JSON was already
 // committed rather than failing the build or inventing data — same posture as
 // sync-benchmarks.mjs.
-import { readFileSync, writeFileSync, existsSync } from "node:fs";
+import { copyFileSync, existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -49,7 +50,7 @@ if (!existsSync(src)) {
 }
 
 // Parse to validate it is well-formed JSON (a malformed source must fail the build, not
-// be silently copied), then re-serialise so the committed copy is stable + diff-friendly.
+// be silently copied).
 const catalog = JSON.parse(readFileSync(src, "utf8"));
 const count = Object.keys(catalog.queries ?? {}).length;
 if (count === 0) {
@@ -57,7 +58,7 @@ if (count === 0) {
   process.exit(1);
 }
 
-writeFileSync(out, JSON.stringify(catalog, null, 2) + "\n");
+copyFileSync(src, out);
 console.log(
   `[sync-zk-catalog] copied SPARQL→ZK catalog (${count} queries; covered ${
     catalog.summary?.covered ?? "?"
