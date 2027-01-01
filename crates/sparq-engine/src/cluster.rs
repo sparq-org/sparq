@@ -381,4 +381,83 @@ mod tests {
         let prepared = crate::exec::prepare_bgp(&g(), &pats).unwrap();
         assert_eq!(detect(&prepared, TEST_THR, |_| false), None);
     }
+
+    /// The indices of the cluster, sorted, with thresholds and filters of the test's choice.
+    fn cluster(text: &str, thr: Thresholds, filter: impl Fn(usize) -> bool) -> Option<Vec<usize>> {
+        let prepared = crate::exec::prepare_bgp(&g(), &tp(text)).unwrap();
+        detect(&prepared, thr, filter).map(|mut plan| {
+            assert_eq!(plan.cluster.len() + plan.rest.len(), prepared.len());
+            assert!(plan.rest.iter().all(|i| !plan.cluster.contains(i)));
+            plan.cluster.sort_unstable();
+            plan.cluster
+        })
+    }
+
+    #[test]
+    fn three_patterns_are_enough_unless_the_membership_is_filtered() {
+        let text = "?doc2 dcterms:references ?bag . ?bag ?member ?doc . ?doc dc:title ?title";
+        assert_eq!(cluster(text, TEST_THR, |_| false), Some(vec![0, 1]));
+        assert_eq!(
+            cluster(text, TEST_THR, |i| i == 2),
+            Some(vec![0, 1]),
+            "a filter in the rest"
+        );
+        assert_eq!(cluster(text, TEST_THR, |i| i == 1), None);
+        // Without the first pattern, the last one is a small input at the other end.
+        assert_eq!(cluster(text, TEST_THR, |i| i == 0), Some(vec![1, 2]));
+        assert_eq!(cluster(text, TEST_THR, |i| i != 1), None);
+    }
+
+    #[test]
+    fn two_variables_of_the_membership_are_enough() {
+        // The predicate variable connects the membership to the rest.
+        let text =
+            "?doc2 dcterms:references ?bag . ?bag ?member <http://ex/d1> . ?member dc:title ?title";
+        assert_eq!(cluster(text, TEST_THR, |_| false), Some(vec![0, 1]));
+    }
+
+    #[test]
+    fn a_cluster_without_a_connection_to_the_rest_is_declined() {
+        let text =
+            "?class rdfs:subClassOf ?super . ?bag ?member ?doc . ?doc2 dcterms:references ?bag";
+        assert_eq!(cluster(text, TEST_THR, |_| false), None);
+    }
+
+    #[test]
+    fn each_threshold_includes_its_limit() {
+        // Three references to one bag, and more triples than that in all.
+        let mut data =
+            String::from("<http://ex/d1> <http://purl.org/dc/elements/1.1/title> \"T1\" .\n");
+        for i in 0..20 {
+            data.push_str(&format!(
+                "<http://ex/bag> <http://ex/m{i}> <http://ex/d{i}> .\n"
+            ));
+        }
+        for i in 0..3 {
+            data.push_str(&format!(
+                "<http://ex/r{i}> <http://purl.org/dc/terms/references> <http://ex/bag> .\n"
+            ));
+        }
+        let graph = Graph::load_str(&data, "ntriples").unwrap();
+        // Two patterns on ?doc, so that neither of them can bound the membership.
+        let text = "?doc dc:title ?title . ?bag ?member ?doc . ?doc2 dcterms:references ?bag . \
+                    ?doc rdf:type ?class";
+        let prepared = crate::exec::prepare_bgp(&graph, &tp(text)).unwrap();
+        let (member, anchor) = (prepared[1].est, prepared[2].est);
+        let ratio = member / anchor;
+        assert!(anchor > 1 && ratio > 1, "{member} and {anchor} rows");
+        let limits = |member_min_est, member_anchor_ratio, anchor_max_est| {
+            let thr = Thresholds {
+                member_min_est,
+                member_anchor_ratio,
+                anchor_max_est,
+            };
+            detect(&prepared, thr, |_| false).is_some()
+        };
+        assert!(limits(member, ratio, anchor));
+        assert!(limits(member - 1, ratio - 1, anchor + 1));
+        assert!(!limits(member + 1, ratio, anchor));
+        assert!(!limits(member, ratio + 1, anchor));
+        assert!(!limits(member, ratio, anchor - 1));
+    }
 }

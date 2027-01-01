@@ -26,9 +26,9 @@ fn main(
     // -- public --
     challenge: pub Field,      // verifier nonce (replay binding S2.5)
     operand_enc: pub Field,    // the hidden column's dual-leaf decimal encoding (scan anchor)
-    op: pub u32,               // 0=lt 1=le 2=gt 3=ge 4=eq 5=ne
+    op: pub Field,               // 0=lt 1=le 2=gt 3=ge 4=eq 5=ne
     bound_neg: pub bool,       // sign of the FILTER's constant operand
-    bound_scaled: pub u64,     // round(|bound| * 10^FD) -- host-prescaled to FD places
+    bound_scaled: pub Field,     // round(|bound| * 10^FD) -- host-prescaled to FD places
     datatype_const: pub Field, // blake3(xsd:decimal IRI || "@scale=FD") as a field
     expected: pub bool,        // the disclosed verdict for this operand
     // -- private --

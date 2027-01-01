@@ -116,11 +116,15 @@ datalog = ["sparq-substrate/rows", "sparq-substrate/join"]
 # `MaterializedOwlGraph` routes any base mentioning the reification vocabulary to its
 # documented Fallback mode (incremental == from-scratch parity preserved).
 quoted-triples = []
+# #3041: a second N3 parser, generated from grammar/n3.shuttle by rdf-shuttle and checked
+# in (`n3::generated`). It is compared with the hand-written one on random documents and
+# on the N3 suites; reasoning uses the hand-written one only. No dependencies.
+n3-shuttle = []
 
 [dependencies]
 # `version` alongside `path`: cargo uses the path locally and the version on crates.io
 # (required to publish — crates.io strips `path`).
-sparq-core = { path = "../sparq-core", version = "0.2.0", default-features = false }
+sparq-core = { path = "../sparq-core", version = "0.2.1", default-features = false }
 oxrdf.workspace = true
 rustc-hash.workspace = true
 # #3712: `n3::encode_for_uri` (string:encodeForUri) — the workspace's one RFC 3986 encoder.
@@ -144,7 +148,7 @@ rayon = { workspace = true, optional = true }
 # exists to kill. The heavier `rows` / `join` / `compare` slices STAY behind the consumer
 # features above (each names exactly the slices it needs), so the base `numeric` slice never
 # drags the join/compare machinery in.
-sparq-substrate = { path = "../sparq-substrate", version = "0.2.0", default-features = false, features = ["numeric"] }
+sparq-substrate = { path = "../sparq-substrate", version = "0.2.1", default-features = false, features = ["numeric"] }
 # sq-yk6or: the `Row`/`Key` SmallVec aliases the substrate join kernels operate on.
 # OPTIONAL: linked ONLY by `substrate-join`. Same crate sparq-substrate uses, so the row
 # representation is byte-identical across the engine, the substrate and this reasoner.
@@ -152,7 +156,7 @@ smallvec = { workspace = true, optional = true }
 # string:matches N3 builtin (regex). Not in the LEAN sparq-wasm bundle, but pure-Rust and
 # wasm-portable: sparq-reason ships to the browser via the tier-b sparq-reason-wasm bundle
 # (sq-6qw3) — regex compiles to wasm32-unknown-unknown.
-regex = "1"
+regex.workspace = true
 # Runtime-parsed N3 documents are keyed by a SPECIFIED hash (SHA-256 of their text and base,
 # GH #6775): the key reaches exported blank labels and proof keys, so it must not change
 # between builds as a std hasher may. Pure Rust and wasm-portable; already in the workspace
@@ -166,6 +170,10 @@ sha2 = "0.10"
 # feature AND add a cargo-vet exemption per supply-chain/config.toml precedent.
 quick-xml = { version = "0.41", default-features = false, optional = true }
 
+# Too large for a browser bundle, see the workspace manifest.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+regex = { workspace = true, features = ["perf-literal"] }
+
 [dev-dependencies]
 # sq-pbz04.1.2 /: the ordering-parity ORACLE for the
 # `substrate-compare` seam — tests/compare_parity.rs runs a REAL engine `ORDER BY`
@@ -174,7 +182,7 @@ quick-xml = { version = "0.41", default-features = false, optional = true }
 # registry edge in the published manifest; path-only dev-dependencies are instead
 # omitted when packaging. This edge creates no cycle because sparq-engine does not
 # depend on sparq-reason.
-sparq-engine = { path = "../sparq-engine", version = "0.2.0" }
+sparq-engine = { path = "../sparq-engine", version = "0.2.1" }
 
 # sq-pbz04.1.2: the engine-vs-reasoner ordering-parity test — compiled only with
 # the feature it exercises, so default-feature `--all-targets` builds stay engine-light.

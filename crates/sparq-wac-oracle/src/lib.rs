@@ -12,7 +12,7 @@
 //! `acp:issuer`) and `now` — and an ACP fixture additionally declares the TRUSTED
 //! [`ProvenanceFact`] rows its `acp:CreatorAgent`/`acp:OwnerAgent` matchers resolve
 //! against. The `now` dimension has its own corpus behind the opt-in `odrl-bridge`
-//! feature (`window_corpus`), since only the ODRL bridge mints a live-clock window.
+//! feature (`window_corpus`), since only an ODRL policy can name a time window.
 //! The vectors are **data** — any Solid-protocol implementation (the PSS-parity
 //! suite, the future `solid-server` landing of epic `sq-gg0qq`) can assert against
 //! the same rows. [`run_vectors`] is the sparq-native runner: it evaluates each row
@@ -50,10 +50,9 @@
 // bead sq-gg0qq.5). Disjoint from the B1 vectors above.
 pub mod escalation_corpus;
 
-// sq-x1ayt — time-windowed conditional-grant rows (the `Session::now`
-// dimension). Behind the opt-in `odrl-bridge` feature: the live-clock window is minted
-// ONLY by sparq-solid's ODRL bridge (ACP has no time vocabulary), so the default build
-// keeps zero ODRL code and deps.
+// sq-x1ayt — rows about a time window (the `Session::now` dimension). Behind the opt-in
+// `odrl-bridge` feature: only an ODRL policy can name a window (ACP has no time
+// vocabulary), so the default build keeps zero ODRL code and deps.
 #[cfg(feature = "odrl-bridge")]
 pub mod window_corpus;
 
@@ -986,17 +985,7 @@ pub fn run_vectors(store: &PodStore, vectors: &[Vector]) -> OracleReport {
             .map(|&i| (vectors[i].resource, vectors[i].mode))
             .collect();
         let batch = store.decide_batch(&session, &requests);
-        for (&i, batched) in idxs.iter().zip(&batch) {
-            if *batched != singles[i] {
-                failures.push(Failure {
-                    vector: vectors[i].name,
-                    detail: format!(
-                        "decide_batch diverges from decide: batch={batched:?} single={:?}",
-                        singles[i]
-                    ),
-                });
-            }
-        }
+        failures.extend(batch_failures(vectors, idxs, &singles, &batch));
     }
 
     OracleReport {
@@ -1019,6 +1008,38 @@ pub fn run_all() -> Result<Vec<(&'static str, OracleReport)>, String> {
         .iter()
         .map(|f| Ok((f.name, run_fixture(f)?)))
         .collect()
+}
+
+/// The rows of one batch (`idxs`, in request order) whose `decide_batch` result isn't the
+/// singleton decision, a result that is missing included.
+fn batch_failures(
+    vectors: &[Vector],
+    idxs: &[usize],
+    singles: &[WacDecision],
+    batch: &[WacDecision],
+) -> Vec<Failure> {
+    let failure = |i: usize, got: &str| Failure {
+        vector: vectors[i].name,
+        detail: format!(
+            "decide_batch diverges from decide: batch={got} single={:?}",
+            singles[i]
+        ),
+    };
+    let mut failures = Vec::new();
+    for (position, &i) in idxs.iter().enumerate() {
+        match batch.get(position) {
+            Some(batched) if *batched == singles[i] => {}
+            Some(batched) => failures.push(failure(i, &format!("{batched:?}"))),
+            None => failures.push(failure(i, "no result")),
+        }
+    }
+    if let (Some(&last), true) = (idxs.last(), batch.len() > idxs.len()) {
+        failures.push(failure(
+            last,
+            &format!("{} results too many", batch.len() - idxs.len()),
+        ));
+    }
+    failures
 }
 
 /// Field-level expected-vs-got diff for one row (`None` = match).
@@ -1130,6 +1151,44 @@ mod tests {
             report.failures.len() >= resolved_rows,
             "expected >= {resolved_rows} failures, got {}",
             report.failures.len()
+        );
+    }
+
+    #[test]
+    fn a_batch_must_answer_every_row_like_a_single_decision() {
+        // Three rows with three different decisions, in a batch that asks them backwards.
+        let store = build_store(&fixtures()[0]).expect("builds");
+        let vectors: Vec<Vector> = [
+            "wac-priv0-alice-read",
+            "wac-priv0-bob-read-denied",
+            "wac-pub1-anon-read",
+        ]
+        .iter()
+        .map(|name| *WAC_VECTORS.iter().find(|v| v.name == *name).unwrap())
+        .collect();
+        let singles: Vec<WacDecision> = vectors
+            .iter()
+            .map(|v| store.decide(&v.session(), v.resource, v.mode))
+            .collect();
+        let named = |batch: &[&WacDecision]| -> Vec<&str> {
+            let batch: Vec<WacDecision> = batch.iter().map(|d| (*d).clone()).collect();
+            batch_failures(&vectors, &[2, 1, 0], &singles, &batch)
+                .iter()
+                .map(|failure| failure.vector)
+                .collect()
+        };
+        let [alice, bob, anon] = [&singles[0], &singles[1], &singles[2]];
+        assert!(named(&[anon, bob, alice]).is_empty());
+        assert_eq!(named(&[bob, bob, alice]), ["wac-pub1-anon-read"]);
+        assert_eq!(
+            named(&[anon, bob]),
+            ["wac-priv0-alice-read"],
+            "a result is missing"
+        );
+        assert_eq!(
+            named(&[anon, bob, alice, alice]),
+            ["wac-priv0-alice-read"],
+            "a result too many"
         );
     }
 

@@ -2,6 +2,7 @@
 # (rdf-shuttle-generated strict/extended parsers + the residual printer).
 [[benchmark]]
 id          = "sparq-shaclc"
+crates      = ["sparq-shaclc"]
 name        = "SHACL Compact Syntax parse + residual-print throughput"
 category    = "scaling"
 measures    = "min-of-3 microseconds for strict parse, extended parse, and residual-print of a generated shapes corpus (metric_us lines)"

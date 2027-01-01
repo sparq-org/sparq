@@ -74,11 +74,9 @@ use std::time::Instant;
 /// has to dominate per-tick decay, which it does by construction here.
 pub const P0: i64 = 10_000;
 
-/// The cost estimate for a submitted job — a crude SRPT size proxy. Smaller =
-/// cheaper = scheduled sooner. The unit is arbitrary (row-count estimate,
-/// `store.estimate` sum over the BGP, a per-template moving average, …); only the
-/// *ordering* it induces matters (Wierman & Nuyens: constant-factor error is
-/// tolerated). `0` is the cheapest possible job.
+/// Cost determines the lane. Cheap jobs run in FIFO order. Within the heavy lane,
+/// each microsecond in the queue offsets one unit of cost. Costs above `i64::MAX`
+/// have the same priority penalty as `i64::MAX`.
 pub type Cost = u64;
 
 /// How a job is classified once its [`Cost`] is known.
@@ -222,10 +220,8 @@ struct Queues<T> {
 /// The cost-aware bounded scheduler (a fixed thread pool with two priority lanes).
 ///
 /// Share as `Arc<Scheduler<T>>`; [`submit`](Self::submit) takes `&self`. All
-/// workers are joined on drop after the queues drain of *running* work (queued
-/// but unstarted jobs are failed with [`SchedError::Shutdown`] — the SEDA "shed,
-/// don't queue unboundedly" stance; a clean drain-all variant is a config knob a
-/// later wave can add if a deployment needs it).
+/// workers are joined on drop after running jobs finish. Queued jobs receive
+/// [`SchedError::Shutdown`]. The worker count is bounded, but the queues can grow.
 pub struct Scheduler<T: Send + 'static> {
     cfg: SchedulerConfig,
     heavy_cap: usize,
@@ -284,7 +280,8 @@ impl<T> Slot<T> {
 
 impl<T: Send + 'static> Ticket<T> {
     /// Blocks until the job completes, returning its result (or a
-    /// [`SchedError`]). Consumes the ticket — a job's outcome is collected once.
+    /// [`SchedError`]). Returns [`SchedError::Shutdown`] if [`Self::try_take`]
+    /// already collected the result.
     pub fn wait(self) -> Result<T, SchedError> {
         let mut s = self.slot.state.lock().expect("slot poisoned");
         loop {
@@ -299,8 +296,8 @@ impl<T: Send + 'static> Ticket<T> {
         }
     }
 
-    /// Non-blocking poll: `Some(outcome)` if the job has finished, else `None`.
-    /// Leaves the ticket usable (does not consume) when still pending.
+    /// Takes the outcome without blocking. Returns `None` while the job is pending
+    /// or after the outcome has been taken.
     pub fn try_take(&self) -> Option<Result<T, SchedError>> {
         let mut s = self.slot.state.lock().expect("slot poisoned");
         match std::mem::replace(&mut *s, SlotState::Taken) {
@@ -315,6 +312,9 @@ impl<T: Send + 'static> Ticket<T> {
 
 impl<T: Send + 'static> Scheduler<T> {
     /// Spawns a scheduler with the given config.
+    ///
+    /// # Panics
+    /// Panics if a worker thread cannot be started.
     pub fn new(cfg: SchedulerConfig) -> Arc<Self> {
         let workers_n = cfg.workers.max(2);
         let heavy_cap = cfg.heavy_cap();
@@ -357,6 +357,9 @@ impl<T: Send + 'static> Scheduler<T> {
     }
 
     /// Spawns a scheduler with [`SchedulerConfig::default`].
+    ///
+    /// # Panics
+    /// Panics if a worker thread cannot be started.
     pub fn with_defaults() -> Arc<Self> {
         Self::new(SchedulerConfig::default())
     }
@@ -429,7 +432,7 @@ impl<T: Send + 'static> Scheduler<T> {
         self.submitted.load(Ordering::Relaxed)
     }
 
-    /// Total jobs completed (ran to a result or were shed) since construction.
+    /// Jobs that ran to completion, including caught panics. Excludes queued jobs shed on drop.
     pub fn completed(&self) -> u64 {
         // Acquire (paired with the worker's Release increment in
         // `worker_loop`) so a caller observing all its tickets' `wait()` returned
@@ -591,5 +594,66 @@ fn run_job_catching<T>(work: Box<dyn FnOnce() -> T + Send + 'static>) -> Result<
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
         Ok(v) => Ok(v),
         Err(_) => Err(SchedError::Panicked),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn job(seq: u64, cost: Cost, enqueued: Instant) -> Job<()> {
+        Job {
+            seq,
+            cost,
+            lane: Lane::Heavy,
+            enqueued,
+            work: Box::new(|| ()),
+            slot: Slot::new(),
+        }
+    }
+
+    /// The cheaper job goes first, waiting makes up for cost, and between equals the older
+    /// submission wins, wherever it stands in the queue.
+    #[test]
+    fn heavy_jobs_leave_in_the_order_of_their_priority() {
+        // No instant is reached during the test, so no job has waited yet.
+        let later = Instant::now() + Duration::from_secs(3600);
+        let mut queue: Vec<_> = [(3, 7), (1, 9), (4, 7), (2, 7), (0, 8)]
+            .into_iter()
+            .map(|(seq, cost)| job(seq, cost, later))
+            .collect();
+        let mut order = Vec::new();
+        while !queue.is_empty() {
+            order.push(pick_heavy(&mut queue).seq);
+        }
+        assert_eq!(order, [2, 3, 4, 0, 1]);
+    }
+
+    /// One microsecond of waiting is worth one unit of estimated cost.
+    #[test]
+    fn a_heavy_job_gains_priority_while_it_waits() {
+        let start = Instant::now();
+        let at = |cost, waited| {
+            HeavyKey { cost, enqueued: start }.effective(start + Duration::from_micros(waited))
+        };
+        assert_eq!(at(0, 0), P0);
+        assert_eq!(at(10, 0), P0 - 10);
+        assert_eq!(at(10, 4), P0 - 6);
+        assert_eq!(at(10, 25), P0 + 15);
+        assert!(at(u64::MAX, 0) < at(1, 0));
+        assert!(at(u64::MAX, 5) > at(u64::MAX, 0));
+    }
+
+    /// At least one heavy job can run, and at least one worker stays free of them.
+    #[test]
+    fn the_heavy_cap_is_exact() {
+        for (workers, heavy_concurrency, cap) in
+            [(4, 0, 1), (4, 1, 1), (4, 2, 2), (4, 3, 3), (4, 4, 3), (4, 9, 3), (2, 9, 1), (1, 9, 1), (0, 0, 1)]
+        {
+            let config = SchedulerConfig { workers, heavy_concurrency, heavy_threshold: 10 };
+            let scheduler = Scheduler::<()>::new(config);
+            assert_eq!((scheduler.workers(), scheduler.heavy_cap()), (workers.max(2), cap));
+        }
     }
 }

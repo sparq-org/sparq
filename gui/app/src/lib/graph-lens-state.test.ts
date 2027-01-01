@@ -146,3 +146,33 @@ test("closing a node draws the open nodes that stay once, and not again for each
   assert.equal(closed.model.nodes.length, open + 3);
   assert.ok(reads <= open + 2, `${reads} drawings`);
 });
+
+test("blank lines and comments do not use the triple limit or count as unread", () => {
+  const rows = Array(MAX_LENS_TRIPLES).fill(link("a", "b")).join("\n");
+  const result = readAnswer(`# start\n\n${rows}\n# end\n\n`);
+  assert.deepEqual([result.statements.length, result.unread], [MAX_LENS_TRIPLES, 0]);
+});
+
+test("opening reports a new badge even without facts", () => {
+  const g = openGraph(answer(["a", "b"]));
+  const described = openGraph(readAnswer(claim("r", "a", "b")));
+  const annotated = expandNode(g, key(g, "a"), described.start);
+  assert.match(describeOpening("a", g, annotated), /new annotations/);
+});
+
+test("opening reports a newly stated link", () => {
+  const g = openGraph(answer(["a", "b"]));
+  const described = openGraph(readAnswer(claim("r", "a", "b")));
+  const stated = expandNode(described, key(described, "a"), g.start);
+  assert.match(describeOpening("a", described, stated), /stated/);
+});
+
+test("closing another expansion keeps a drawn reifier with an escaped predicate", () => {
+  const start = openGraph(answer(["r", "doc"], ["doc", "b"]));
+  const escaped = claim("r", "a", "c").replace("reifies", "\\u0072eifies");
+  const described = expandNode(start, key(start, "doc"), readAnswer(escaped));
+  const more = expandNode(described, key(start, "b"), answer(["b", "x"]));
+  const closed = collapseNode(more, key(start, "b"));
+  assert.deepEqual(names(closed), names(described));
+  assert.equal(closed.model.edges.find((e) => !e.asserted)?.annotations.length, 1);
+});

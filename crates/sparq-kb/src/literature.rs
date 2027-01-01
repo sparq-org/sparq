@@ -1,13 +1,8 @@
-//! # Literature-ingestion scaffolding — on FIXTURES, no live calls (GenAI-KB Phase 5)
+//! # Literature ingestion
 //!
-//! sq-2489d.5 (epic sq-2489d); design record
-//! `research/provenance-driven-genai-kb.md` §4 (the provenance-stamped literature-
-//! trawling architecture) and §5 Phase 5. 🤖 SPARQ agent — provenance-driven GenAI KB.
-//! Written while Fable unavailable; flag for re-review when Fable returns.
-//!
-//! OPT-IN behind the default-OFF `literature` cargo feature (pulls in only a JSON reader,
-//! NOT the SPARQL engine — the scaffolding is a pure deterministic data-transform). The
-//! lean default build of `sparq-kb` carries none of this.
+//! The default build exposes [`LITERATURE_SHAPES`]. The `literature` feature adds
+//! the pipeline, JSON parsing and percent encoding. `literature-live` also enables
+//! the CORE HTTP client and the subprocess runner.
 //!
 //! ## What this is (and is NOT)
 //!
@@ -15,25 +10,17 @@
 //! exercised end-to-end over **committed fixtures**:
 //!
 //! ```text
-//! [connector] -> [normalise] -> [extract (record/replay)] -> [ground] -> [emit TTL]
-//!     -> [SHACL gate, run by the caller] -> [sidecar verdict]
+//! Connector -> normalise -> extract -> ground -> emit Turtle and sidecar
+//! The caller can then validate the Turtle with SHACL.
 //! ```
 //!
-//! **It makes ZERO network and ZERO live-model calls.** The only LLM-in-the-loop step —
-//! extraction — is isolated behind the `extract::Extractor` **record/replay trait** (a
-//! `literature`-feature item), and the only adapter shipped here is
-//! `extract::RecordedExtractor`, which **replays a
-//! committed tape**. The live extractor (a real cheap-model batch) is the separate,
-//! credential-gated Phase-6 bead (`sq-t5f3l`, `needs-access`); an agent cannot mint the
-//! S2/OpenAlex/Anthropic credentials it needs, so Phases 1–5 are deliberately built and
-//! tested entirely on fixtures.
+//! `extract::RecordedExtractor` replays a tape without network calls.
+//! `extract_live::LiveExtractor` sends a batch prompt to a caller-supplied runner.
 //!
 //! ## The load-bearing honesty invariants
 //!
-//! 1. **Quarantine, never silently drop.** Every candidate Finding that fails grounding
-//!    or that the caller's SHACL gate rejects is recorded in the `pipeline::Sidecar`
-//!    (`quarantined`), with its reason — never dropped. This is the sidecar-honesty
-//!    pattern (`.quarantine`) the design (§4.7) requires.
+//! 1. `pipeline::Sidecar::quarantined` records grounding failures and their reasons.
+//!    The extractor reports earlier rejections separately. The caller handles SHACL results.
 //! 2. **Propose-then-verify (the deterministic grounding-resolver, §4.3).** A cheap model
 //!    hallucinates. So `ground` requires every committed Finding's `justification` to be
 //!    an **entailed span of the source abstract** AND every cited DOI to **resolve to a

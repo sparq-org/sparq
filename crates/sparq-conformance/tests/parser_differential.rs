@@ -542,3 +542,76 @@ fn mutation_detected_through_suite_mode() {
         "the suite-driven differential failed to detect a seeded quad-dropping mutant"
     );
 }
+
+#[test]
+fn unreadable_suite_action_is_not_an_agreement() {
+    let root = std::env::temp_dir().join(format!("sparq-diff-absent-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("manifest.ttl"),
+        "<#a> <http://www.w3.org/2001/sw/DataAccess/tests/test-manifest#action> <missing.nt>.",
+    )
+    .unwrap();
+    let result =
+        sparq_conformance::differential::run_suite_actions(&sparq_nt(), &oxttl_nt(), &root);
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(result.is_err());
+}
+
+#[test]
+fn suite_actions_include_children_and_require_local_inputs() {
+    let root = std::env::temp_dir().join(format!("sparq-diff-includes-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let prefix = "@prefix mf: <http://www.w3.org/2001/sw/DataAccess/tests/test-manifest#>.";
+    std::fs::write(
+        root.join("manifest.ttl"),
+        format!("{prefix} <> mf:include (<child.ttl>)."),
+    )
+    .unwrap();
+    let run =
+        || sparq_conformance::differential::run_suite_actions(&sparq_nt(), &oxttl_nt(), &root);
+    std::fs::write(
+        root.join("child.ttl"),
+        format!("{prefix} <#a> mf:action <https://example.org/a.nt>."),
+    )
+    .unwrap();
+    let remote = run();
+    std::fs::write(
+        root.join("child.ttl"),
+        format!("{prefix} <#a> mf:action <a.nt>."),
+    )
+    .unwrap();
+    std::fs::write(root.join("a.nt"), "<urn:s> <urn:p> <urn:o> .").unwrap();
+    let local = run();
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(local.unwrap().agreements, 1);
+    assert!(remote.is_err());
+}
+
+#[test]
+fn exhausted_quad_search_is_not_a_proven_difference() {
+    use sparq_conformance::quadset::{compare_quad_sets, SetCompare};
+
+    // All early choices look alike. Only the last subject exposes the mismatch.
+    let graph = |label: &str| {
+        (0..=10)
+            .map(|i| {
+                let object = if i == 10 {
+                    format!("<urn:{label}>")
+                } else {
+                    "<urn:o>".into()
+                };
+                [
+                    format!("_:{label}{i:02}"),
+                    "<urn:p>".into(),
+                    object,
+                    String::new(),
+                ]
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        compare_quad_sets(&graph("a"), &graph("b")),
+        SetCompare::Unverified
+    );
+}

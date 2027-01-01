@@ -133,6 +133,13 @@ pub enum SeamError {
         /// The predicate it reads.
         predicate: String,
     },
+    /// The run would join the rows for a pattern in the clear, but the plan hides an operator that
+    /// reads its predicate, or has none that does. Returned by
+    /// [`LiveRouting::holders_to_ask`](crate::LiveRouting::holders_to_ask).
+    PatternNotDisclosed {
+        /// The position of the pattern in the BGP.
+        pattern: usize,
+    },
     /// The plan that the planner claims is not the one the caller recomputed. The list is never
     /// empty. Returned by [`accept_plan`](crate::accept_plan).
     PlanDiverged(Vec<PlanDivergence>),
@@ -180,6 +187,11 @@ impl std::fmt::Display for SeamError {
                 f,
                 "sparq-fedplan-mpc: operator {operator} reads {predicate}, which no pattern of \
                  this BGP asks for; route it over the selection of the whole query"
+            ),
+            SeamError::PatternNotDisclosed { pattern } => write!(
+                f,
+                "sparq-fedplan-mpc: the plan does not disclose the predicate of pattern {pattern}, \
+                 so its rows cannot be joined in the clear"
             ),
             // The entries name predicates of the query, so they stay out of a message that may
             // end up in a log.

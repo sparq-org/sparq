@@ -76,3 +76,79 @@ pub fn load(mut files: Vec<LogFile>, limit: usize) -> Result<Vec<u8>, Fault> {
     }
     Ok(state)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yrs::{updates::encoder::Encode, Doc, ReadTxn, StateVector, Text, Transact};
+
+    fn file(kind: LogKind, millis: u64, nonce: u32, update: Vec<u8>) -> LogFile {
+        LogFile {
+            kind,
+            millis,
+            nonce,
+            update,
+        }
+    }
+
+    #[test]
+    fn an_envelope_has_sixteen_bytes_and_an_update() {
+        for (kind, name) in [(LogKind::Update, b"JYU1"), (LogKind::Snapshot, b"JYS1")] {
+            let bytes = file(kind, 0x0102, 0x03, Update::default().encode_v1()).encode();
+            assert_eq!(
+                bytes,
+                [&name[..], &[0, 0, 0, 0, 0, 0, 1, 2, 0, 0, 0, 3, 0, 0]].concat()
+            );
+            let read = LogFile::decode(&bytes).unwrap();
+            assert_eq!((read.kind, read.millis, read.nonce), (kind, 0x0102, 3));
+            assert_eq!(read.update, [0, 0]);
+            // Neither a short envelope nor one without an update is a log resource.
+            for end in 0..bytes.len() {
+                assert_eq!(LogFile::decode(&bytes[..end]).err(), Some(Fault::Malformed));
+            }
+        }
+        let other = b"JYX1\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+        assert_eq!(LogFile::decode(other).err(), Some(Fault::Malformed));
+    }
+
+    /// The bound is on the document, with or without updates after its snapshot.
+    #[test]
+    fn a_document_as_large_as_the_limit_is_read() {
+        let doc = Doc::with_client_id(7);
+        let text = doc.get_or_insert_text("text");
+        text.insert(&mut doc.transact_mut(), 0, "first");
+        let before = doc.transact().state_vector();
+        let first = doc
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default());
+        text.insert(&mut doc.transact_mut(), 5, " and second");
+        let rest = doc.transact().encode_state_as_update_v1(&before);
+        let whole = load(
+            vec![
+                file(LogKind::Update, 2, 0, rest.clone()),
+                file(LogKind::Snapshot, 1, 0, first.clone()),
+            ],
+            usize::MAX,
+        )
+        .unwrap();
+        assert!(whole.len() > first.len());
+        for files in [
+            vec![file(LogKind::Snapshot, 1, 0, whole.clone())],
+            vec![file(LogKind::Update, 1, 0, whole.clone())],
+            vec![
+                file(LogKind::Snapshot, 1, 0, first.clone()),
+                file(LogKind::Update, 1, 0, rest.clone()),
+            ],
+        ] {
+            assert_eq!(load(files.clone(), whole.len()).unwrap(), whole);
+            for limit in [whole.len() - 1, whole.len() - 2] {
+                assert_eq!(load(files.clone(), limit), Err(Fault::TooLarge));
+            }
+        }
+        // An update before the snapshot is in it already.
+        let old = file(LogKind::Update, 0, 0, rest);
+        let snapshot = file(LogKind::Snapshot, 1, 0, first.clone());
+        assert_eq!(load(vec![old, snapshot], first.len()).unwrap(), first);
+        assert_eq!(load(vec![], 2).unwrap(), [0, 0]);
+    }
+}

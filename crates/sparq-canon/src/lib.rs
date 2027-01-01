@@ -10,8 +10,8 @@
 //!
 //! ## Opt-in by construction
 //!
-//! This is a **standalone, opt-in** crate. Nothing in sparq's default build or
-//! the wasm artifact depends on it — `sparq-core` stays lean. Pull it in
+//! This crate is a default workspace member used by `sparq-bench`.
+//! `sparq-core` does not depend on it. Pull it in
 //! explicitly (`sparq-canon = { path = "..." }`) only when you need
 //! canonicalization. `sparq-zk` depends on it for the ZK commitment pipeline.
 //!
@@ -46,9 +46,9 @@
 //!
 //! ## Pathological inputs
 //!
-//! RDFC-1.0 has worst-case blow-ups. The vendored core's HNDQ-call-limit guard is
-//! kept at its default; limit hits surface as [`CanonError::Canonicalization`]
-//! so a caller can fail closed on poison graphs.
+//! The default limit is 4000 Hash N-Degree Quads calls. Bounded entry points
+//! accept explicit call and permutation limits. Exceeding these limits returns
+//! [`CanonError::Canonicalization`].
 //!
 //! sq-0qip — surfaced from `sparq-zk::canon` (Fable unavailable; flag
 //! for re-review when Fable returns).
@@ -59,14 +59,15 @@
 //! **outside** the W3C RDFC-1.0 data model, so the standard paths above fail
 //! closed with [`CanonError::TripleTerm`]. RDF-1.2 directional-language
 //! literals (`"…"@en--ltr`) are likewise outside that RDF-1.1 data model and
-//! fail closed with [`CanonError::DirectionalLiteral`] on the standard paths.
+//! are rejected. The standard bridge returns [`CanonError::DirectionalLiteral`].
+//! Bounded calls use a separate parser path and can return [`CanonError::Bridge`].
 //! Enabling the **opt-in, off-by-default**
 //! `rdf12-triple-terms` cargo feature adds a *separate, clearly non-standard* v2
 //! profile (`canonicalize_rdf12`, `canonicalize_triples_rdf12`, …) that
 //! natively re-implements the RDFC-1.0 algorithm over oxrdf-0.3 and **descends
 //! the Hash-N-Degree-Quads gossip into triple-term objects**, so blank nodes
-//! nested inside triple terms get relabelled. It is byte-identical to the
-//! standard path on triple-term-free input. This is **not** W3C RDFC-1.0;
+//! nested inside triple terms get relabelled. The profiles agree on the RDF 1.1
+//! suite vectors. This extension falls outside W3C RDFC-1.0.
 //! W3C has published no RDF-1.2 dataset canonicalization specification. See the
 //! `rdf12` module (only present with the feature on). With the feature OFF the
 //! crate is byte-identical to before — the standard surface still returns
@@ -131,7 +132,8 @@ pub fn canonicalize_nquads(input: &str) -> Result<String, CanonError> {
 /// [`canonicalize_nquads`]). Surfaced so a caller that needs the parsed quads
 /// (e.g. to also issue identifiers) does not re-implement the parse.
 ///
-/// Triple terms nested more than 128 deep are refused before parsing.
+/// Parsing preserves input order and duplicates. Triple terms nested more than
+/// 128 deep are refused before parsing.
 pub fn parse_nquads(input: &str) -> Result<Vec<Quad>, CanonError> {
     parse_nquads_03(input)
 }
@@ -209,10 +211,9 @@ pub use digest::Digest;
 /// vector. Every profile entry point therefore fails closed with
 /// [`CanonError::TripleTermDepthExceeded`] — via an **iterative**
 /// (recursion-free) pre-check — when any triple term nests deeper than this
-/// bound. Real credential/VC data nests one or two levels; 128 is far above
-/// any non-adversarial input. The standard (feature-off) paths reject every
-/// triple term outright with [`CanonError::TripleTerm`] before any descent, so
-/// the bound only ever fires in the opt-in profile. sq-x3oj2.
+/// bound. Text parsers also check nesting before parsing, regardless of features.
+/// Standard canonicalization of in-memory quads rejects triple terms outright
+/// with [`CanonError::TripleTerm`].
 pub const MAX_TRIPLE_TERM_DEPTH: usize = 128;
 
 /// Canonicalization failure (RDFC-1.0 over sparq's term model).
@@ -333,7 +334,9 @@ impl CanonicalGraph {
 
 /// Canonicalizes an RDF dataset (a slice of [`Quad`]s) and returns its
 /// RDFC-1.0 **canonical N-Quads** document (canonically sorted, one quad per
-/// line, blank nodes relabelled to `c14nN`, trailing newline on each line).
+/// line, blank nodes relabelled to `c14nN`, trailing newline on each line). Duplicate quads
+/// collapse to one line. An empty dataset gives an empty string. This path uses
+/// legacy escaping. For Appendix A use [`canonicalize_quads_appendix_a_with`].
 ///
 /// Two datasets that are RDF-isomorphic produce byte-identical output; blank
 /// node identifiers and quad order in the input do not affect it.
@@ -450,8 +453,7 @@ pub fn canonicalize_triples(triples: &[Triple]) -> Result<CanonicalGraph, CanonE
     parse_canonical(&canonical)
 }
 
-/// Canonicalizes the content of a [`sparq_core::Graph`] into a
-/// [`CanonicalGraph`].
+/// Canonicalizes only the default graph of a [`sparq_core::Graph`] into a [`CanonicalGraph`].
 pub fn canonicalize_graph_content(g: &Graph) -> Result<CanonicalGraph, CanonError> {
     let triples = graph_triples(g)?;
     canonicalize_triples(&triples)
@@ -471,7 +473,8 @@ pub fn issue_triples(triples: &[Triple]) -> Result<HashMap<String, String>, Cano
     Ok(map.into_iter().collect())
 }
 
-/// Materializes a store graph's triples as oxrdf [`Triple`]s.
+/// Materializes default-graph triples in [`Graph::iter_ids`] order, ignoring named graphs.
+/// An invalid subject or predicate gives [`CanonError::Bridge`].
 pub fn graph_triples(g: &Graph) -> Result<Vec<Triple>, CanonError> {
     let mut out = Vec::with_capacity(g.len());
     for t in g.iter_ids() {

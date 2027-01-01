@@ -46,7 +46,7 @@ let _neighbours = nearest_term_exact(&store, &graph, &some_term, 10);
 - **`VectorStore`** — memory-mapped `.spqv` (native); `get` is one binary search + a contiguous
   `&[f32]`; corrupt files rejected up front. `StreamingWriter` builds stores bigger than RAM in
   O(1) memory, byte-identical to the in-RAM builder. **Compiles on wasm32** (sq-98c): memmap2 is
-  target-gated out; `open_from_bytes` (`.spqv` and `.spqg` alike) is the filesystem-less read path.
+  target-gated out; `open_from_bytes` (`.spqv` and `.spqg` alike) is the filesystem-less read path. `VectorCollection` keeps vectors in memory under your own keys, and `merge_nearest` joins the results of many collections into one ranking.
 - **Exact vs approximate search** — `nearest_exact` (answer-exact ground truth) and the
   persistent on-disk `DiskAnnIndex` in the default build; the in-RAM HNSW `VectorIndex`
   behind the **opt-in `approx-ann`** feature, the **only** third-party-ANN dependency
@@ -62,9 +62,9 @@ let _neighbours = nearest_term_exact(&store, &graph, &some_term, 10);
   approximate index's inherent misses (recall stays `< 1.0`, `tests/overfetch.rs`).
 - **k-NN inside SPARQL (opt-in `vec-predicate`)** — `vec:nearest` / `vec:search` magic
   predicates via a spargebra-algebra rewrite (the engine is unchanged). A constrained
-  neighbour variable is searched as a *filtered* ANN over its join-connected sub-BGP,
-  with the derived `IdMask` cached by sub-BGP + graph fingerprint (any graph change
-  misses the cache). A per-query cost model picks pre- vs post-filter; both return the
+  neighbour variable is searched as a *filtered* ANN over its join-connected sub-BGP.
+  The filter, the vectors and the join read the one graph that the query gets, so a
+  concurrent update can't mix two states. A per-query cost model picks pre- vs post-filter; both return the
   **byte-identical** top-k. The same feature carries **hybrid retrieval + reranking**: the *provisional* `vec:hybrid` predicate (`( ?node ?score ?rank ?prov ) vec:hybrid ( <query> <k> )`) fuses the dense k-NN with caller-supplied arms (lexical, structural, …) by deterministic weighted RRF, binds the per-arm **rank provenance** (`"vector=1;text=3;rerank=2"`), and optionally runs an out-of-process `Reranker` under an explicit fail-open / fail-closed policy. Arms and reranker are caller closures/traits, so the crate depends on none of them. **No lift is claimed:** whether fusion or reranking helps is an empirical, per-corpus question measured by `hybrid::ablate` (dense / sparse / structural / fused / reranked rows); the pinned-corpus run is not in-tree.
 - **Graph-staleness guard** — `.spqv`/`.spqg` headers embed a dictionary **fingerprint**
   (thread-count-stable); the checked query paths reject a mismatch instead of serving wrong

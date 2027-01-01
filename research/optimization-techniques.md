@@ -7,7 +7,7 @@ mapped onto sparq's **actual current design** and its **measured scaling gap**.
 
 ## Grounding: what sparq is *today*, and the prize
 
-From `research/ARCHITECTURE.md` and `research/BENCHMARKS.md`:
+From `research/architecture-blueprint.md` and `research/BENCHMARKS.md`:
 
 - **Storage:** six sorted permutation indexes (PSO/POS/SPO/SOP/OPS/OSP), currently
   flat in-memory `Vec<[u32;3]>` (M1); column-major ZSTD blocks + skip metadata is
@@ -235,7 +235,7 @@ and both of which compose cleanly with what it has.
   prefetch and can't host a codegen toolchain in a small bundle.
 - **Full LLVM/Cranelift data-centric compilation as the *primary* model** — the
   workload is memory-bandwidth-bound, where vectorization wins and compilation
-  mainly helps cache-resident compute `[B from ARCHITECTURE decide-vec-vs-compile]`.
+  mainly helps cache-resident compute `[B from the blueprint, decide-vec-vs-compile]`.
   Keep compilation as a *native-only, opt-in* fast path behind a VOILA-style spec,
   never the browser path.
 - **AVX-512 gather-based kernels as a portability baseline** — frequently net-negative
