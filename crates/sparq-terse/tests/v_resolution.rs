@@ -472,3 +472,126 @@ fn dict_ids(graph: &Graph) -> Vec<sparq_core::dict::Id> {
     ids.dedup();
     ids
 }
+
+#[test]
+fn nearer_literals_cannot_hide_an_ambiguous_runner_up() {
+    let g = Graph::load_str(
+        r#"<urn:a> <urn:p> "a", "b", "c", "d", "e", "f", "g", "h", <urn:b> ."#,
+        "turtle",
+    )
+    .unwrap();
+    let mut store = VectorStore::create("unused.spqv", 2)
+        .unwrap()
+        .with_fingerprint(&g);
+    for id in dict_ids(&g) {
+        let vector = match g.dict().term(id) {
+            oxrdf::Term::NamedNode(n) if n.as_str() == "urn:a" => [1.0, 0.0],
+            oxrdf::Term::NamedNode(n) if n.as_str() == "urn:b" => [1.0, 0.2],
+            oxrdf::Term::Literal(_) => [1.0, 0.1],
+            _ => continue,
+        };
+        store.put(id, &vector).unwrap();
+    }
+    let ctx = ResolveCtx::lexical(&g).with_vector_store(&store);
+    let err = ctx.resolve("unlabelled", Some(&[1.0, 0.0])).unwrap_err();
+    let TerseError::Unresolved { candidates, .. } = err else {
+        panic!("{err:?}");
+    };
+    assert_eq!(candidates.len(), 2);
+    assert_eq!(candidates[0], ("urn:a".to_string(), 1.0));
+    assert_eq!(candidates[1].0, "urn:b");
+}
+
+#[test]
+fn non_finite_embeddings_are_unresolved() {
+    let g = graph();
+    let store = build_store(&g);
+    let ctx = ResolveCtx::lexical(&g).with_vector_store(&store);
+    for v in [
+        &[f32::NAN, 0.0, 0.0, 0.0][..],
+        &[f32::INFINITY, 1.0, 0.0, 0.0],
+    ] {
+        assert!(matches!(
+            ctx.resolve("unlabelled", Some(v)),
+            Err(TerseError::Unresolved { .. })
+        ));
+    }
+}
+
+#[test]
+fn undefined_thresholds_cannot_authorise_a_bind() {
+    let g = graph();
+    for gate in [
+        ResolveGate {
+            min_score: f32::NAN,
+            min_confidence: 0.0,
+        },
+        ResolveGate {
+            min_score: 0.0,
+            min_confidence: f32::NAN,
+        },
+    ] {
+        let ctx = ResolveCtx::lexical(&g).with_gate(gate);
+        assert!(matches!(
+            ctx.resolve("Cat", None),
+            Err(TerseError::Unresolved { .. })
+        ));
+    }
+}
+
+#[test]
+fn wrong_dimension_is_unresolved() {
+    let g = graph();
+    let store = build_store(&g);
+    let ctx = ResolveCtx::lexical(&g).with_vector_store(&store);
+    assert!(matches!(
+        ctx.resolve("unlabelled", Some(&[1.0])),
+        Err(TerseError::Unresolved { .. })
+    ));
+}
+
+#[test]
+fn undefined_cosine_is_unresolved() {
+    let g = Graph::load_str("<urn:a> <urn:p> <urn:b> .", "turtle").unwrap();
+    let mut store = VectorStore::create("unused.spqv", 1)
+        .unwrap()
+        .with_fingerprint(&g);
+    store.put(dict_ids(&g)[0], &[1e30]).unwrap();
+    let ctx = ResolveCtx::lexical(&g).with_vector_store(&store);
+    assert!(matches!(
+        ctx.resolve("unlabelled", Some(&[1e30])),
+        Err(TerseError::Unresolved { .. })
+    ));
+}
+
+#[test]
+fn score_at_the_floor_binds_and_reports_the_relative_margin() {
+    let g = Graph::load_str("<urn:a> <urn:p> <urn:b> .", "turtle").unwrap();
+    let mut store = VectorStore::create("unused.spqv", 2)
+        .unwrap()
+        .with_fingerprint(&g);
+    let [a, _, b] = g.iter_ids_sorted(0).next().unwrap();
+    store.put(a, &[4.0, 3.0]).unwrap();
+    store.put(b, &[3.0, 4.0]).unwrap();
+    let ctx = ResolveCtx::lexical(&g)
+        .with_vector_store(&store)
+        .with_gate(ResolveGate {
+            min_score: 0.8,
+            min_confidence: 0.2,
+        });
+    assert_eq!(ctx.gate().min_score, 0.8);
+    assert_eq!(ctx.gate().min_confidence, 0.2);
+
+    let exp = terse_to_sparql_with("ASK { ?s K:about V('unlabelled') }", &ctx, |_| {
+        Some(vec![1.0, 0.0])
+    })
+    .unwrap();
+    let r = &exp.resolutions[0];
+    assert_eq!(r.iri, "urn:a");
+    assert_eq!(r.score, 0.8);
+    assert_eq!(r.runner_up.as_deref(), Some("urn:b"));
+    assert_eq!(r.runner_up_score, Some(0.6));
+    assert!((r.confidence - 0.25).abs() < 1e-6);
+    assert_eq!(exp.warnings.len(), 1);
+    assert!(exp.warnings[0].contains("runner-up <urn:b>"));
+}

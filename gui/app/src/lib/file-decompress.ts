@@ -52,10 +52,19 @@ type BinaryFetchResponse = Pick<
 
 type BinaryFetcher = (url: string) => Promise<BinaryFetchResponse>;
 
+/**
+ * Many addresses, such as those of linked data and of WebIDs, serve a web page unless asked for RDF.
+ * Short enough (128 bytes) that no server has to permit the header first.
+ */
+const ACCEPT_RDF =
+  "text/turtle, application/trig, application/n-quads, application/n-triples, application/ld+json;q=0.9, */*;q=0.1";
+
 /** A fetched RDF document, decoded only after optional archive decompression. */
 export interface FetchedRdfDocument extends MaybeDecompressedFile {
   /** The server's response media type, retained for RDF format detection. */
   contentType: string | null;
+  /** Where the document was found, after any redirects. */
+  url: string;
 }
 
 /**
@@ -79,7 +88,7 @@ function bodyLength(response: BinaryFetchResponse): number | null {
  */
 export async function fetchRdfDocument(
   url: string,
-  fetcher: BinaryFetcher = (target) => fetch(target),
+  fetcher: BinaryFetcher = (target) => fetch(target, { headers: { accept: ACCEPT_RDF } }),
   report?: ReportProgress,
 ): Promise<FetchedRdfDocument> {
   const response = await fetcher(url);
@@ -106,6 +115,7 @@ export async function fetchRdfDocument(
   return {
     ...(await maybeDecompressBytes(bytes, source, report)),
     contentType: response.headers.get("content-type"),
+    url: response.url || url,
   };
 }
 
