@@ -3,7 +3,7 @@
   "7797": {
    "cargo": true,
    "failed": {
-    "at": "2027-01-01T02:04:06.467433+00:00",
+    "at": "2027-01-01T10:50:27.012611+00:00",
     "note": "ci-fast ended as failure"
    },
    "message": "This updates quick-xml.\n",
@@ -15,7 +15,7 @@
   "7798": {
    "cargo": true,
    "failed": {
-    "at": "2027-01-01T02:04:06.467433+00:00",
+    "at": "2027-01-01T10:50:27.012611+00:00",
     "note": "ci-fast ended as failure"
    },
    "message": "This updates itertools.\n",
@@ -43,7 +43,7 @@
   "8062": {
    "cargo": true,
    "failed": {
-    "at": "2027-01-01T02:04:06.467433+00:00",
+    "at": "2027-01-01T10:50:27.012611+00:00",
     "note": "docs-quality ended as failure, it needs an audit record in supply-chain/, which a thread has to add"
    },
    "message": "This updates smallvec.\n",
