@@ -1,0 +1,17 @@
+{
+ "pr": 8072,
+ "sha": "e07b37eb2fcd5c7436167c447ca03a254ea0111f",
+ "title": "build(deps-dev): bump js-yaml from 4.3.2 to 4.3.3",
+ "message": "This updates js-yaml.\n",
+ "thread": "",
+ "joined": "2027-01-01T11:25:22.152919+00:00",
+ "hold_from": "2027-01-01T11:25:22.152919+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": "",
+ "dependabot": {
+  "cargo": false
+ }
+}
