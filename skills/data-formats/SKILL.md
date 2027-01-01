@@ -1214,6 +1214,8 @@ Rules that follow:
   layouts are rejected with an error.
 - **Writing HDT is opt-in** (`sparq-hdt`'s `write` feature): `save(&graph, path)` emits the
   same standard v1.0 layout, encoded straight from the graph's dictionary and triple ids.
+  hdt-java and hdt-cpp read these files, except that hdt-cpp rejects empty graphs.
+  To use older files that these readers refuse, load them with sparq and save them again.
   The same graph gives the same HDT bytes. A `.gz`, `.zst` or `.bz2` suffix selects compression.
   HDT carries only the default graph, so `save` ignores named graphs.
 - **`load_dataset` is in-memory only.** Numeric/temporal filter caches are built on load

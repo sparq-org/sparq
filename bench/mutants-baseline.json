@@ -54,8 +54,8 @@
     },
     "sparq-hdt": {
       "_note": "Measured with --features write,load-filter. Without them encode.rs, write.rs and the filtered loaders are not compiled. The 9 that are left change nothing that a test could see: |= against ^= on bits that never overlap (6), and a loop condition that both of its halves reach at the same step (3).",
-      "caught": 253,
-      "caught_pct": 96.58,
+      "caught": 254,
+      "caught_pct": 96.59,
       "ceiling": 10,
       "measured_surviving": 9,
       "timeout": 1,

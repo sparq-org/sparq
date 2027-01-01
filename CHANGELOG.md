@@ -41,6 +41,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **HDT files that other programs can read.** hdt-java refused every file that
+  `sparq_hdt::save` and `sparq-cli` wrote, and hdt-cpp refused those with an empty section in
+  the dictionary, for example without a term that is both a subject and an object. Two lengths
+  in the file were wrong. Dictionary and triples are now written the way hdt-java writes them.
+  sparq still reads the older files; to use one with another program, load it and save it again.
+
 - **sparq-server:** requests that the SPARQL Protocol and the Graph Store HTTP Protocol describe
   and the server got wrong. The W3C's protocol tests now run against it. (#2874)
   - Relative IRIs resolve against the URL of the endpoint in queries and updates, and against the
