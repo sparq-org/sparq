@@ -832,7 +832,13 @@ mod tests {
         assert!(dir.path().join(LOCK_FILE).exists());
         // A failed open gives the lock back too.
         assert!(open_at(&dir, 1, 2).is_err());
-        assert_eq!(open(&dir, 1).state().len(), 1);
+        let a = open(&dir, 1);
+        assert_eq!(a.state().len(), 1);
+        // The same descriptor in a child process does not keep the lock.
+        let inherited = a._lock.0.try_clone().unwrap();
+        drop(a);
+        open(&dir, 1);
+        drop(inherited);
     }
 
     #[test]
@@ -1129,7 +1135,7 @@ mod tests {
             max_store_entries: 1,
             ..Limits::default()
         };
-        let mut a = open_with(&dir, 1, limits).unwrap();
+        let mut a = open_with(&dir, 1, limits.clone()).unwrap();
         edit(&mut a, &[1], &[]);
         let before = view(&a);
         let delta = a.state().prepare([quad(2)], []);
@@ -1141,9 +1147,48 @@ mod tests {
                 max: 1
             })
         ));
+        // Nor does it help that the first quad gets a new dot.
+        let delta = a.state().prepare([quad(1), quad(2)], []);
+        assert!(matches!(a.commit(delta), Err(CrdtError::AtCapacity { .. })));
         assert_eq!(view(&a), before);
         // Replacing the quad stays within the limit.
         edit(&mut a, &[2], &[1]);
+        drop(a);
+        // And it makes nothing worse if the limits were higher before.
+        let mut a = open(&dir, 1);
+        a.receive(&foreign(2, 1, &[], &[], &[])).unwrap();
+        edit(&mut a, &[1], &[]);
+        drop(a);
+        let limits = Limits {
+            max_clock_entries: 1,
+            ..limits
+        };
+        let mut a = open_with(&dir, 1, limits).unwrap();
+        edit(&mut a, &[3], &[1]);
+        assert_eq!(visible(&a), BTreeSet::from([quad(2), quad(3)]));
+    }
+
+    #[test]
+    fn quads_that_leave_make_room_for_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = Limits {
+            max_store_entries: 3,
+            ..Limits::default()
+        };
+        let mut a = open_with(&dir, 1, limits).unwrap();
+        edit(&mut a, &[1, 2], &[]);
+        edit(&mut a, &[3, 4], &[1]);
+        let excess = a.state().prepare([quad(5), quad(6)], [quad(2)]);
+        assert!(matches!(
+            a.commit(excess),
+            Err(CrdtError::AtCapacity { len: 4, max: 3, .. })
+        ));
+        // A quad that was not here makes no room when it is removed.
+        let other = foreign(2, 1, &[], &[(7, 1)], &[(8, dot(3, 1))]);
+        assert!(matches!(
+            a.receive(&other),
+            Err(CrdtError::AtCapacity { len: 4, max: 3, .. })
+        ));
     }
 
     #[test]
