@@ -539,6 +539,9 @@ Only container images were published. Use 0.2.1.
 - **sparq-lws-core:** with the embedded index, the server looks up the record and the access rules of
   a resource directly instead of through SPARQL queries. Reads, writes and pod queries take less time.
 
+- **sparq-lws-core:** in LWS mode, a request for the last bytes of an empty file
+  (`Range: bytes=-500`) gets the empty file instead of `416`.
+
 - **sparq-solid:** a very long list of triple patterns in a pod query is answered instead of
   overflowing the stack.
 
