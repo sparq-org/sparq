@@ -55,13 +55,13 @@ The response is `201 Created` with `Location` pointing to the original resource 
 
 DELETE of a trash member purges it. Purge and permanent resource deletion also remove that resource's retained history. History follows the resource through trash. A move emits a live Delete notification, sent to subscribers who could read the document when it was moved; restore emits Create; purge emits no live notification.
 
-Trash entries are visible to a Solid caller with Control on the storage root, or the LWS owner. A deleting agent may also access its own entry when it could read the resource at deletion time. Listings apply the same permissions as member reads, restore and purge.
+Trash entries are visible to a Solid caller with Control on the storage root, or the LWS owner. Under Web Access Control, a deleting agent may also access its own entry when it could read the resource at deletion time; [under ACP](access-control-policy.md) it may not. Listings apply the same permissions as member reads, restore and purge.
 
 ### Access rules of a document
 
-On the Solid surface a document's own access rules (`<document>.acl`) move to the trash with it, in the same transaction. While they are there they govern nothing and are not readable, neither at their old name nor below `/.trash/`. Restore puts them back with the document, and purge and expiry remove them with the entry.
+On the Solid surface a document's own access rules (`<document>.acl`, or [under ACP](access-control-policy.md) `<document>.acr`) move to the trash with it, in the same transaction. While they are there they govern nothing and are not readable, neither at their old name nor below `/.trash/`. Restore puts them back with the document, and purge and expiry remove them with the entry.
 
-A restore answers `409 Conflict` while access rules are stored at the document's `.acl` name, whether or not the document had rules of its own, and changes nothing. Replacing rules that somebody stored since would lose them, and keeping them could give the document more access than it had. Move or delete them, then restore. Entries stored by an earlier version left the rules in place; they restore as before, under the rules stored at that name.
+A restore answers `409 Conflict` while access rules are stored at the name the document's own had when it was deleted, whether or not the document had rules of its own, and changes nothing. Replacing rules that somebody stored since would lose them, and keeping them could give the document more access than it had. Move or delete them, then restore. Entries stored by an earlier version left the rules in place; they restore as before, under the rules stored at that name.
 
 ### Recursive LWS deletion
 

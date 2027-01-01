@@ -17,13 +17,14 @@
 
 use sparq_kb::literature::connector::SourceStub;
 use sparq_kb::literature::extract::{CandidateFinding, Extractor, RecordedExtractor};
+use sparq_kb::literature::pilot::emit_run_provenance;
 use sparq_kb::literature::pipeline::{self, BatchCompleteness, Tier, MACHINE_AGENT_IRI};
 use sparq_kb::literature::{FIXTURE_OPENALEX_BATCH, LITERATURE_SHAPES};
 use sparq_kb::validate::{graph_from_turtle_docs, parse_turtle, validate_instances};
 use sparq_kb::vocab::GRAPH_NS;
 use sparq_kb::{PKG_ONTOLOGY, PKG_SHAPES};
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Validate a Turtle data document against BOTH the base PKG shapes and the literature-
 /// tier shapes (the real write-gate the design specifies). Returns conformance + the text
@@ -602,6 +603,41 @@ fn machine_and_restricted_full_tiers_conform_to_the_shacl_gate() {
     assert!(m_conforms, "machine-tier artifact must conform:\n{m_report}");
     let (r_conforms, r_report) = gate(&out.license_restricted_tier);
     assert!(r_conforms, "restricted-tier artifact must conform:\n{r_report}");
+}
+
+/// PROV-O gives these properties the domain `prov:Entity`, and nothing is an activity and an
+/// entity at once. An activity has a start and an end instead of a generation time.
+#[test]
+fn no_activity_is_described_as_an_entity() {
+    const PROV: &str = "<http://www.w3.org/ns/prov#";
+    let extractor = RecordedExtractor::from_fixture().expect("replay extractor builds");
+    let out = pipeline::run(FIXTURE_OPENALEX_BATCH, &extractor).expect("pipeline runs");
+    let time = "2026-07-05T14:30:00Z";
+    let run = emit_run_provenance("run", "seed", "source", "https://a.example/", time, false);
+
+    // Which subjects have which PROV-O property, and which are activities.
+    let mut subjects: HashMap<String, HashSet<String>> = HashMap::new();
+    for document in [&out.turtle, &run] {
+        for t in parse_turtle(document, "https://sparq.dev/ns/pkg/example#").expect("it parses") {
+            let property = t.predicate.to_string();
+            let name = if t.object.to_string() == format!("{PROV}Activity>") {
+                "Activity"
+            } else if let Some(name) = property.strip_prefix(PROV) {
+                name.trim_end_matches('>')
+            } else {
+                continue;
+            };
+            let of_name = subjects.entry(name.to_string()).or_default();
+            of_name.insert(t.subject.to_string());
+        }
+    }
+    let activities = &subjects["Activity"];
+    assert_eq!(activities.len(), out.sidecar.grounded + 1);
+    assert_eq!(&subjects["endedAtTime"], activities);
+    for name in ["generatedAtTime", "wasGeneratedBy", "wasDerivedFrom"] {
+        assert_eq!(subjects[name].len(), out.sidecar.grounded, "prov:{name}");
+        assert!(subjects[name].is_disjoint(activities), "prov:{name}");
+    }
 }
 
 // ===========================================================================

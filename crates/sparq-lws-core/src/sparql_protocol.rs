@@ -390,6 +390,210 @@ impl ParsedQuery {
 mod tests {
     use super::*;
 
+    fn request(parameters: &str) -> ProtocolRequest {
+        parse_parameters(parameters.as_bytes()).ok().unwrap()
+    }
+
+    /// The answer to `query` over two graphs, with the protocol's own parameters after it.
+    async fn answer(query: &str, parameters: &str) -> Result<String, QueryRefusal> {
+        let data = "<urn:a> <urn:p> \"1\" <urn:g1> .\n\
+                    <urn:b> <urn:p> \"2\" <urn:g2> .\n\
+                    <urn:c> <urn:p> \"3\" .\n";
+        let data = dataset(
+            data,
+            vec!["urn:g1".into(), "urn:g2".into(), "urn:empty".into()],
+        )?;
+        let query: String = form_urlencoded::byte_serialize(query.as_bytes()).collect();
+        let parsed = prepare(request(&format!("query={query}{parameters}")))?;
+        let budget = sparq_engine::QueryBudget::unlimited();
+        let response = evaluate(parsed, &data, &HeaderMap::new(), &budget, false)?;
+        assert_eq!(response.headers()[header::VARY], "Accept, Origin");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+        Ok(String::from_utf8(body.unwrap().to_vec()).unwrap())
+    }
+
+    /// The subjects a query for them finds, in order.
+    async fn subjects(query: &str, parameters: &str) -> Vec<String> {
+        let json = answer(query, parameters).await.ok().unwrap();
+        let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let rows = json["results"]["bindings"].as_array().unwrap();
+        let mut found: Vec<String> = rows
+            .iter()
+            .map(|row| row["s"]["value"].as_str().unwrap().to_owned())
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// SPARQL 1.1 Protocol section 2.1.4: a dataset in the request replaces the query's own.
+    #[tokio::test]
+    async fn the_graphs_of_the_request_replace_those_of_the_query() {
+        let all = "SELECT ?s WHERE { ?s ?p ?o }";
+        let named = "SELECT ?s WHERE { GRAPH ?g { ?s ?p ?o } }";
+        let own = "SELECT ?s FROM <urn:g2> FROM NAMED <urn:g2> WHERE { ?s ?p ?o }";
+        let own_named = "SELECT ?s FROM NAMED <urn:g2> WHERE { GRAPH ?g { ?s ?p ?o } }";
+        assert_eq!(subjects(all, "").await, ["urn:c"]);
+        assert_eq!(subjects(named, "").await, ["urn:a", "urn:b"]);
+        assert_eq!(subjects(own, "").await, ["urn:b"]);
+
+        let one = "&default-graph-uri=urn:g1";
+        assert_eq!(subjects(all, one).await, ["urn:a"]);
+        assert_eq!(subjects(own, one).await, ["urn:a"]);
+        assert!(subjects(named, one).await.is_empty());
+        assert!(subjects(own_named, one).await.is_empty());
+        let both = "&default-graph-uri=urn:g1&default-graph-uri=urn:g2";
+        assert_eq!(subjects(all, both).await, ["urn:a", "urn:b"]);
+
+        let one = "&named-graph-uri=urn:g1";
+        assert_eq!(subjects(named, one).await, ["urn:a"]);
+        assert_eq!(subjects(own_named, one).await, ["urn:a"]);
+        assert!(subjects(all, one).await.is_empty());
+        for parameter in ["default-graph-uri", "named-graph-uri"] {
+            let refused = answer(all, &format!("&{parameter}=not%20an%20iri")).await;
+            assert!(matches!(
+                refused,
+                Err(QueryRefusal::Server(ServerError::BadRequest(_)))
+            ));
+        }
+    }
+
+    /// The name for the union of all graphs stands for each of them, once, beside other names.
+    #[tokio::test]
+    async fn the_union_graph_stands_for_every_graph() {
+        let count = |from: &str| {
+            format!("SELECT ?s (COUNT(*) AS ?n) {from} WHERE {{ ?s ?p ?o }} GROUP BY ?s")
+        };
+        let union = format!("FROM <{UNION_DEFAULT_GRAPH_IRI}>");
+        for from in [
+            union.clone(),
+            format!("FROM <urn:g1> {union}"),
+            format!("{union} FROM <urn:g2>"),
+        ] {
+            let found = subjects(&count(&from), "").await;
+            assert_eq!(found, ["urn:a", "urn:b"], "{from}");
+        }
+        let elsewhere = "FROM <urn:g1> FROM <urn:other>";
+        assert_eq!(subjects(&count(elsewhere), "").await, ["urn:a"]);
+
+        let mut query = SparqlParser::new()
+            .parse_query(&format!("ASK FROM <urn:g2> {union} {{ ?s ?p ?o }}"))
+            .unwrap();
+        expand_union_default(&mut query, &["urn:g1".into(), "urn:g2".into()]).unwrap();
+        let Query::Ask { dataset, .. } = query else {
+            unreachable!()
+        };
+        let names: Vec<_> = dataset.unwrap().default;
+        let names: Vec<_> = names.iter().map(NamedNode::as_str).collect();
+        assert_eq!(names, ["urn:g2", "urn:g1"]);
+    }
+
+    #[test]
+    fn a_graph_not_admitted_leaves_the_named_graphs() {
+        let named = |text: &str| {
+            let mut parsed = prepare(request(&format!("query={text}"))).unwrap();
+            parsed.restrict_named(&["urn:g1".into(), "urn:g3".into()]);
+            match parsed.query {
+                Query::Ask { dataset, .. } => dataset.and_then(|d| d.named),
+                _ => unreachable!(),
+            }
+        };
+        let g1 = NamedNode::new("urn:g1").unwrap();
+        let both = "ASK FROM NAMED <urn:g1> FROM NAMED <urn:g2> { GRAPH ?g { ?s ?p ?o } }";
+        assert_eq!(named(both), Some(vec![g1]));
+        assert_eq!(named("ASK { ?s ?p ?o }"), None);
+    }
+
+    #[test]
+    fn a_request_names_one_query_and_no_update() {
+        assert!(matches!(
+            parse_parameters(b"query=ASK{}&query=ASK{}"),
+            Err(ProtocolError::Other(ServerError::BadRequest(_)))
+        ));
+        for update in ["update=CLEAR+ALL", "query=ASK{}&update="] {
+            assert!(matches!(
+                parse_parameters(update.as_bytes()),
+                Err(ProtocolError::Update)
+            ));
+        }
+        // A parameter that the protocol doesn't name is left alone.
+        assert_eq!(
+            request("query=ASK{}&other=1").query.as_deref(),
+            Some("ASK{}")
+        );
+        for (text, update) in [
+            ("query=INSERT+DATA+{+<urn:a>+<urn:b>+<urn:c>+}", true),
+            ("query=ASK+{+?s+?p+?o+}", false),
+            ("query=nonsense", false),
+            ("query=+", false),
+            ("query=", false),
+            ("", false),
+        ] {
+            assert_eq!(request(text).is_update(), update, "{text}");
+        }
+        for missing in ["", "query=", "query=+"] {
+            assert!(prepare(request(missing)).is_err(), "{missing:?}");
+        }
+    }
+
+    /// The parameters of a form are in its body, and nowhere else.
+    #[test]
+    fn a_query_is_in_one_place_of_the_request() {
+        let post = |kind: &str, raw: Option<&str>, body: &[u8]| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_TYPE, kind.parse().unwrap());
+            parse_post(raw, &headers, body).map(|r| (r.query, r.default_graphs, r.named_graphs))
+        };
+        let form = "application/x-www-form-urlencoded; charset=UTF-8";
+        let direct = "Application/SPARQL-Query";
+        let text = Some("ASK{}".to_owned());
+        assert_eq!(
+            post(form, None, b"query=ASK{}&named-graph-uri=urn:a").ok(),
+            Some((text.clone(), vec![], vec!["urn:a".to_owned()]))
+        );
+        assert_eq!(
+            post(form, Some(""), b"query=ASK{}").ok(),
+            Some((text.clone(), vec![], vec![]))
+        );
+        assert!(post(form, Some("default-graph-uri=urn:a"), b"query=ASK{}").is_err());
+        assert_eq!(
+            post(direct, Some("default-graph-uri=urn:a"), b"ASK{}").ok(),
+            Some((text, vec!["urn:a".to_owned()], vec![]))
+        );
+        assert!(post(direct, Some("query=ASK{}"), b"ASK{}").is_err());
+        assert!(post(direct, None, b"ASK{\xff}").is_err());
+        assert!(post("text/plain", None, b"ASK{}").is_err());
+        assert!(parse_post(None, &HeaderMap::new(), b"query=ASK{}").is_err());
+    }
+
+    /// Equal labels in two documents stay two nodes, also inside a triple term.
+    #[test]
+    fn a_blank_node_belongs_to_its_document() {
+        let blank = |label: &str| BlankNode::new(label).unwrap();
+        let p = NamedNode::new("urn:p").unwrap();
+        let inner = Triple {
+            subject: blank("x").into(),
+            predicate: p.clone(),
+            object: blank("y").into(),
+        };
+        let outer = Triple {
+            subject: blank("x").into(),
+            predicate: p.clone(),
+            object: Term::Triple(Box::new(inner)),
+        };
+        let named = Triple {
+            subject: p.clone().into(),
+            predicate: p.clone(),
+            object: p.into(),
+        };
+        let scoped = scope_blank_nodes(vec![outer.clone(), named.clone()], 7);
+        assert_eq!(
+            scoped[0].to_string(),
+            "_:lws7xx <urn:p> <<( _:lws7xx <urn:p> _:lws7xy )>>"
+        );
+        assert_eq!(scoped[1], named);
+        assert_ne!(scope_blank_nodes(vec![outer], 8)[0], scoped[0]);
+    }
+
     /// N-Triples escapes make this literal's text larger than the terms the query builds.
     #[test]
     fn the_budget_covers_the_serialized_graph() {
@@ -408,7 +612,10 @@ mod tests {
                 evaluate(parsed, &data, &HeaderMap::new(), &budget, true)
             };
             assert!(run(70_000).is_ok(), "{query}");
-            assert!(matches!(run(40_000), Err(QueryRefusal::TooMuchWork)), "{query}");
+            assert!(
+                matches!(run(40_000), Err(QueryRefusal::TooMuchWork)),
+                "{query}"
+            );
         }
     }
 }
