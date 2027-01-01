@@ -48,6 +48,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   default) answers a query over several SPARQL endpoints. `--explain` prints the requests, and
   `--partial` goes on without the sources that fail.
 
+- **HTTP and HTTPS `LOAD`** in updates is available with the opt-in `load-http` feature of
+  `sparq-engine` and `sparq-server`. The server (`--load-allow`) and Rust's strict policy
+  (`LoadHttp::new(true, hosts)`) allow only listed hosts. In Rust, `LoadHttp::new(false, hosts)`
+  also allows other hosts with public addresses. Both modes use the address checks of
+  `SERVICE` and limit download size and time (#8083).
+
 - **sparq-server, sparq-cli:** the feature `terse-vectors` resolves `V("phrase")` in a terse
   query to the entity with that label. If no label matches, it takes the entity nearest to a
   vector that the client sends, from the store in `--terse-vectors` (#3231).
@@ -106,6 +112,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **sparq-engine:** `xsd:string` writes a double or float of a million or more, or below
   0.000001, as XPath defines it (`1.0E7`, before `10000000`), and `xsd:dateTime` of an
   `xsd:date` gives its midnight instead of an error.
+
+- **sparq-crdt:** on Unix, opening a journal by bare file name now syncs the current
+  directory. When comparing replicas, `missing_intervals` now scans only the dots of
+  each replica in turn instead of scanning every dot for every replica.
 
 - **sparq-fedplan:** two `StreamJoin`s that run at the same time no longer use the same
   temporary files, so none reads or deletes rows of the other. Values with line breaks or
@@ -580,6 +590,9 @@ Only container images were published. Use 0.2.1.
 
 - **sparq-lws-core:** with the embedded index, the server looks up the record and the access rules of
   a resource directly instead of through SPARQL queries. Reads, writes and pod queries take less time.
+
+- **sparq-lws-core:** in LWS mode, a request for the last bytes of an empty file
+  (`Range: bytes=-500`) gets the empty file instead of `416`.
 
 - **sparq-solid:** a very long list of triple patterns in a pod query is answered instead of
   overflowing the stack.
