@@ -5,10 +5,15 @@
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGNHYNnUxLEctS3Hgm5rL7by",
  "joined": "2026-12-31T04:25:04.209870+00:00",
- "hold_from": "2027-01-01T00:28:02.939987+00:00",
- "reruns": 0,
+ "hold_from": "2027-01-01T00:23:21.006398+00:00",
+ "reruns": 1,
  "built_with": "",
  "fixes_main": "",
- "note": "",
- "side_check_ok": ""
+ "note": "main changed one of its crates, so ci-fast was started again.",
+ "side_check_ok": "",
+ "requested": [
+  53061171830,
+  1
+ ],
+ "state": "waiting"
 }
