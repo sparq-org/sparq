@@ -103,15 +103,25 @@ pub(crate) fn cmd_federate(args: &[String]) {
         // Up to three requests for the description of a source leave time for the query.
         options.http = options.http.with_timeout(time / 4);
     }
-    // A mistake in the query shows before anything is sent.
-    if let Err(e) = Federation::new(&[]).explain(&options.sparql) {
+    // Validate SERVICE against the configured addresses before discovery or probes.
+    let configured: Vec<Member> = options
+        .urls
+        .iter()
+        .map(|url| Member {
+            url: url.clone(),
+            source: Arc::new(Endpoint::with_guard_native(url, options.guard.clone())),
+            capability: Capability::endpoint(),
+            descriptor: None,
+        })
+        .collect();
+    if let Err(e) = Federation::new(&configured).explain(&options.sparql) {
         crate::die_query(e.to_string());
     }
     let members: Vec<Member> = std::thread::scope(|scope| {
         let options = &options;
         let mut found = Vec::new();
-        for url in &options.urls {
-            found.push(scope.spawn(move || member(url, options)));
+        for source in configured {
+            found.push(scope.spawn(move || member(source, options)));
         }
         found.into_iter().map(|m| m.join().expect("reading a description panicked")).collect()
     });
@@ -150,17 +160,11 @@ pub(crate) fn cmd_federate(args: &[String]) {
 }
 
 /// The endpoint with its service description and statistics.
-fn member(url: &str, options: &Options) -> Member {
-    let source = Arc::new(Endpoint::with_guard_native(url, options.guard.clone()));
-    match Member::discover(url, source.clone(), &options.http) {
+fn member(configured: Member, options: &Options) -> Member {
+    match Member::discover(&configured.url, configured.source.clone(), &options.http) {
         Ok(member) => member,
         // The answer goes on without it and says so.
-        Err(_) if options.partial => Member {
-            url: url.into(),
-            source,
-            capability: Capability::endpoint(),
-            descriptor: None,
-        },
+        Err(_) if options.partial => configured,
         Err(e) => crate::die_query(e),
     }
 }

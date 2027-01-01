@@ -107,6 +107,25 @@ fn the_answer_joins_the_sources() {
 }
 
 #[test]
+fn service_uses_an_explicit_source_in_every_mode() {
+    let (shop, prices) = (endpoint(SHOP), endpoint(PRICES));
+    let query = format!("SELECT ?price {{ SERVICE <{prices}> {{ <urn:a> <urn:price> ?price }} }}");
+    for mode in [&[][..], &["--partial"], &["--explain"]] {
+        let args = [mode, &["--format", "csv", &query]].concat();
+        let (code, out, err) = run(&[&shop, &prices], &local(&args), "");
+        assert_eq!(code, Some(0), "{args:?}: {err}");
+        if mode.contains(&"--explain") {
+            assert!(out.contains(&prices) && !out.contains(&shop), "{out}");
+        } else {
+            assert_eq!(out, "price\r\n7\r\n");
+        }
+        let (code, out, err) = run(&[&shop], &local(&args), "");
+        assert_eq!((code, out.as_str()), (Some(1), ""));
+        assert!(err.contains("no member"), "{err}");
+    }
+}
+
+#[test]
 fn explain_shows_the_steps() {
     let (shop, prices) = (endpoint(SHOP), endpoint(PRICES));
     let (code, out, err) = run(&[&shop, &prices], &local(&["--explain", QUERY]), "");
