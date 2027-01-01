@@ -1,15 +1,13 @@
-//! Notation3 (N3) rule reasoning — a forward-chaining engine with EYE/cwm parity
-//! across the W3C N3 community-group test suite (reasoner manifest: 98.8% of run).
+//! Notation3 (N3) rule reasoning with forward chaining and goal-directed backward rules.
 //!
 //! N3 adds rules (`{ premise } => { conclusion }`), variables (`?x` and
 //! `@forAll`/`@forSome` quantifiers), first-class lists (`( … )` is a TERM, not
 //! rdf:first/rest structure), quoted formulae (`{ … }`; the empty formula `{}`
 //! IS the literal `true`) and **builtins** (`math:`, `string:`, `log:`, …) on
-//! top of Turtle. RDF-star / RDF 1.2 **quoted-triple terms** (`<< s p o >>` /
-//! `<<( s p o )>>`, GH #2012) are first-class [`Term::Triple`] values: rule
-//! premises match them structurally (variables inside the quotation bind,
-//! nesting included), rule heads derive them, and ground quoted triples intern
-//! into the dictionary through the content-addressed RDF 1.2 triple-term path. The engine: a parser (`parser`, with a STRICT Turtle mode),
+//! top of Turtle. The N3 parser accepts `<<( s p o )>>` and `<< s p o >>` as
+//! [`Term::Triple`]. Premises bind variables inside nested triple terms, and rule
+//! heads can derive them. Dictionary interning requires RDF-compatible components.
+//! The engine has a parser (`parser`, with a strict Turtle mode),
 //! a term model (`model`), and a semi-naive forward chainer that applies rules
 //! to a fixpoint. Premises are reordered so each builtin runs only after the
 //! atoms that can produce its inputs (cwm evaluates builtins "when ready").
@@ -85,17 +83,10 @@
 //!
 //! POLICY — import cycles: N3 is Turing-complete, so a `log:semantics` document
 //! whose closure re-imports a document active up the resolution stack — directly
-//! (A→A), indirectly (A→B→A), or via a re-used node in a diamond — would drive
-//! the closure recursion forever under a LIVE resolver. The engine tracks the
+//! (A→A) or indirectly (A→B→A) — can trigger recursive imports. The engine tracks the
 //! formulae whose closure is in progress and, on re-entering one already in
-//! progress, returns it UNCLOSED rather than recursing — cwm's "a document
-//! already being loaded is not re-loaded" behaviour — so reasoning always
-//! TERMINATES. A diamond that re-uses a shared document across SIBLING branches
-//! is NOT a cycle and still resolves on every branch.
-//!
-//! Next increments: full `log:conclusion` parity on deep multi-document
-//! closures (cwm_includes conclusion.n3 is the one remaining honest
-//! reasoner-suite fail).
+//! progress, returns it unclosed. Sibling branches can resolve the same document
+//! independently. A cut can cause negation or aggregation to fail (see [`reason_n3`]).
 
 // [FABLE-5] sq-zgbso.3 (epic sq-zgbso, issue #1582): OPT-IN id-level compiled-rule
 // evaluation for the scoped access-control N3 subset — see the module's own docs for the
@@ -105,6 +96,9 @@
 pub mod compiled;
 #[cfg(any(feature = "compiled-rules", feature = "datalog", feature = "rif-core"))]
 pub(crate) mod kernel;
+mod join_order;
+#[cfg(feature = "n3-shuttle")]
+pub mod generated;
 mod model;
 pub mod parser;
 // [OPUS-5] sq-xqchl.2 (GH #3143) — the crate's single N3 writer (terms, statements, and
@@ -464,6 +458,12 @@ mod fact_set {
             self.0.contains(row as &dyn Terms)
         }
 
+        /// The stored fact with these terms.
+        pub(super) fn get(&self, row: [&Term; 3]) -> Option<&SharedFact> {
+            let key = ProjectedFact::projected(row);
+            self.0.get(&key as &dyn Terms).map(HashedFact::row)
+        }
+
         pub(super) fn into_rows(self) -> Vec<[Term; 3]> {
             self.0.into_iter().map(|f| f.row.into_terms()).collect()
         }
@@ -612,11 +612,14 @@ enum Matches<T> {
 }
 
 impl<T: Copy> Matches<T> {
-    fn record<K: Eq + std::hash::Hash>(index: &mut HashMap<K, Self>, key: K, pos: T) {
+    /// Returns how many rows now share this endpoint.
+    fn record<K: Eq + std::hash::Hash>(index: &mut HashMap<K, Self>, key: K, pos: T) -> usize {
         index
             .entry(key)
             .and_modify(|hits| hits.push(pos))
-            .or_insert(Self::One(pos));
+            .or_insert(Self::One(pos))
+            .as_slice()
+            .len()
     }
 
     fn push(&mut self, pos: T) {
@@ -654,6 +657,8 @@ struct SharedTerm {
     value: OnceCell<Term>,
     hash: OnceCell<u64>,
     parts: OnceCell<Box<[OnceCell<Rc<SharedTerm>>]>>,
+    /// A term-depth allowance that the value is known to be within.
+    fits: std::cell::Cell<Option<usize>>,
 }
 
 impl SharedTerm {
@@ -773,6 +778,30 @@ impl BoundTerm {
         }
     }
 
+    /// The cell that remembers the last depth check of this value, or `None` for a
+    /// value that is as quick to check again.
+    fn fit_cell(&self) -> Option<&std::cell::Cell<Option<usize>>> {
+        match self.term() {
+            Term::List(ms) if ms.len() > 8 || !ms.iter().all(is_atomic) => {}
+            Term::Formula(_) | Term::Triple(_) => {}
+            _ => return None,
+        }
+        self.shared().map(|v| &v.fits)
+    }
+
+    /// Whether an earlier check found this value within an allowance of at most `room`.
+    fn known_to_fit(&self, room: usize) -> bool {
+        self.fit_cell()
+            .and_then(std::cell::Cell::get)
+            .is_some_and(|known| known <= room)
+    }
+
+    fn remember_fit(&self, room: usize) {
+        if let Some(cell) = self.fit_cell() {
+            cell.set(Some(room));
+        }
+    }
+
     /// A variable takes its binding verbatim. Only lists and triple terms
     /// need substitution, which checks the borrowed pattern before copying.
     fn operand<'a>(
@@ -822,6 +851,8 @@ type PostingIndex = HashMap<BoundTerm, Positions>;
 #[derive(Default)]
 struct Postings<const COLUMN: usize> {
     positions: OnceCell<PostingIndex>,
+    /// The most rows that share one endpoint.
+    longest: std::cell::Cell<usize>,
 }
 
 #[expect(
@@ -829,8 +860,30 @@ struct Postings<const COLUMN: usize> {
     reason = "the cached fingerprint is a pure function of the immutable term and never affects equality"
 )]
 impl<const COLUMN: usize> Postings<COLUMN> {
-    fn record(index: &mut PostingIndex, row: &SharedFact, pos: usize) {
-        Positions::record(index, row.column(COLUMN), pos);
+    fn record(
+        index: &mut PostingIndex,
+        longest: &std::cell::Cell<usize>,
+        row: &SharedFact,
+        pos: usize,
+    ) {
+        let shared = Positions::record(index, row.column(COLUMN), pos);
+        longest.set(longest.get().max(shared));
+    }
+
+    fn longest(&self, rows: &[SharedFact]) -> usize {
+        self.index(rows);
+        self.longest.get()
+    }
+
+    /// [`Self::places`], or `None` when it takes an index over more than `indexed` rows that
+    /// is not built yet.
+    fn places_within(
+        &self,
+        rows: &[SharedFact],
+        key: &BoundTerm,
+        indexed: usize,
+    ) -> Option<&[usize]> {
+        (self.positions.get().is_some() || rows.len() <= indexed).then(|| self.places(rows, key))
     }
 
     fn append(&mut self, row: &SharedFact, pos: usize) {
@@ -839,7 +892,7 @@ impl<const COLUMN: usize> Postings<COLUMN> {
             if COLUMN == 2 {
                 tests::OBJECT_UPDATES.set(tests::OBJECT_UPDATES.get() + 1);
             }
-            Self::record(index, row, pos);
+            Self::record(index, &self.longest, row, pos);
         }
     }
 
@@ -854,10 +907,18 @@ impl<const COLUMN: usize> Postings<COLUMN> {
                 if pos == sample && index.len() == sample {
                     index.reserve(rows.len() - pos);
                 }
-                Self::record(&mut index, row, pos);
+                Self::record(&mut index, &self.longest, row, pos);
             }
             index
         })
+    }
+
+    /// The positions of the rows with `key` at this end.
+    fn places(&self, rows: &[SharedFact], key: &BoundTerm) -> &[usize] {
+        self.index(rows)
+            .get(key)
+            .map(Positions::as_slice)
+            .unwrap_or_default()
     }
 
     fn matching<'a>(
@@ -865,12 +926,7 @@ impl<const COLUMN: usize> Postings<COLUMN> {
         rows: &'a [SharedFact],
         key: &BoundTerm,
     ) -> impl ExactSizeIterator<Item = &'a SharedFact> {
-        let positions = self
-            .index(rows)
-            .get(key)
-            .map(Positions::as_slice)
-            .unwrap_or_default();
-        positions.iter().map(|&i| &rows[i])
+        self.places(rows, key).iter().map(|&i| &rows[i])
     }
 }
 
@@ -912,6 +968,9 @@ fn is_atomic(t: &Term) -> bool {
 fn small_atom(t: &Term) -> bool {
     is_atomic(t) && BoundTerm::fits_inline(t)
 }
+
+/// Up to this many facts of one subject are compared one by one with a known object.
+const MANY_FACTS: usize = 8;
 
 impl FactIndex {
     // The index flag covers only the endpoints. Check the predicate too.
@@ -965,24 +1024,63 @@ impl FactIndex {
         p: &Term,
         o: &BoundTerm,
         prepare: impl FnOnce(usize, &BoundTerm),
-        visit: impl FnMut(&'a SharedFact) -> bool,
+        mut visit: impl FnMut(&'a SharedFact) -> bool,
+    ) -> bool {
+        self.visit_places(s, p, o, prepare, |_, fact| visit(fact))
+    }
+
+    /// Like [`Self::visit_candidates`], and `visit` also gets the position of each fact among
+    /// the rows of its predicate, or 0 where at most one fact can match.
+    fn visit_places<'a>(
+        &'a self,
+        s: &BoundTerm,
+        p: &Term,
+        o: &BoundTerm,
+        prepare: impl FnOnce(usize, &BoundTerm),
+        mut visit: impl FnMut(usize, &'a SharedFact) -> bool,
     ) -> bool {
         if !p.is_ground() {
-            return self.all.iter().all(visit);
+            return self.all.iter().all(|fact| visit(0, fact));
         }
         let Some(pred) = self.p.get(p) else {
             return true;
         };
         let rows = &pred.rows;
+        let mut at = |places: &[usize]| places.iter().all(|&i| visit(i, &rows[i]));
         if s.term().is_ground() {
             prepare(0, s);
-            pred.subjects.matching(rows, s).all(visit)
+            let places = pred.subjects.places(rows, s);
+            // With a known object too at most one of them matches.
+            if places.len() > MANY_FACTS && small_atom(s.term()) && small_atom(o.term()) {
+                let fact = self.all.get([s.term(), p, o.term()]);
+                return fact.is_none_or(|fact| visit(0, fact));
+            }
+            at(places)
         } else if o.term().is_ground() {
             prepare(2, o);
-            pred.objects.matching(rows, o).all(visit)
+            at(pred.objects.places(rows, o))
         } else {
-            rows.iter().all(visit)
+            rows.iter().enumerate().all(|(i, fact)| visit(i, fact))
         }
+    }
+
+    /// Whether matching `atom` for `rows` bindings like `b` may try `many` facts or more, as
+    /// far as the lengths of the posting lists tell.
+    fn may_try(&self, atom: &[Term; 3], b: &Binding, rows: usize, many: usize) -> bool {
+        let Some(pred) = self.p.get(&atom[1]) else {
+            return false;
+        };
+        let enough = |tried: usize| tried >= 8 && tried.saturating_mul(rows) >= many;
+        let known = |t: &Term| match t {
+            Term::Var(v) => b.get(v).is_some(),
+            _ => true,
+        };
+        enough(pred.rows.len())
+            && if known(&atom[0]) {
+                enough(pred.subjects.longest(&pred.rows))
+            } else {
+                !known(&atom[2]) || enough(pred.objects.longest(&pred.rows))
+            }
     }
 }
 
@@ -1809,7 +1907,9 @@ pub struct ProofStep {
 }
 
 /// Parse N3 `src`, run the rule closure, and return the entailed GROUND triples interned into
-/// `dict`. The rules/formulae/variables are consumed by reasoning; only ground facts remain.
+/// `dict`, including asserted facts. Deduplication precedes interning, so distinct
+/// N3 facts can yield identical ID triples. List values share `rdf:first` and
+/// `rdf:rest` chains whose triples follow the facts.
 ///
 /// Store-scoped negation-as-failure (`log:notIncludes`, `log:collectAllIn`, `log:forAllIn`
 /// over the current store) is STRATIFIED automatically: a rule that negates or aggregates
@@ -1835,9 +1935,9 @@ pub struct ProofStep {
 ///
 /// # Errors
 ///
-/// Returns an error for unsupported quantifier placements, parse failures,
-/// negation cycles, incomplete negation reads or terms without a dictionary
-/// representation. Use [`reason_n3_terms`] for a closure with universal facts.
+/// Returns an error for unsupported quantifier placements, parse failures, closure
+/// limits, negation cycles, incomplete negation reads or terms without a dictionary
+/// representation. Use [`reason_n3_terms`] for universal or formula-valued facts.
 pub fn reason_n3(dict: &mut Dict, src: &str) -> Result<Vec<[Id; 3]>, String> {
     reason_n3_in(dict, src, NegationCycles::Reject, &Truncation::top_level())
 }
@@ -2585,8 +2685,8 @@ pub fn reason_n3_proof_run(dict: &mut Dict, src: &str) -> Result<N3ProofRun, Str
 ///
 /// Output shape (**not** byte-compatible with EYE's own writer, which reconstructs
 /// `@prefix` declarations and has its own statement order): full `<…>` IRIs, one statement
-/// per line, closure statements SORTED (so the document is deterministic — the closure
-/// itself is an unordered set), then rules in document order.
+/// per line. By default, facts sorted by text precede forward rules and then backward
+/// rules in source order within each group. `@forAll` scoping can reorder them.
 ///
 /// Re-running this over its own output is a FIXPOINT for a monotone rule set whose
 /// conclusions mint no fresh existentials and whose output retains no unbound backward
@@ -2608,7 +2708,7 @@ pub fn reason_n3_proof_run(dict: &mut Dict, src: &str) -> Result<N3ProofRun, Str
 ///
 /// # Errors
 ///
-/// A parse error, or a closure fact or rule that has no lossless N3 form under the
+/// A parse or closure error, or a closure fact or rule that has no lossless N3 form under the
 /// document-wide variable bijection ([`serialize::NotRepresentable`]): a unit mixing a
 /// plain mention of an `@forAll` IRI with its universal (the one document-level declaration
 /// would capture it), units whose plain mentions and universals need each other first (a
@@ -2830,9 +2930,10 @@ fn query_terms_in(data: &str, query: &str, cuts: Truncation) -> Result<Vec<[Term
 /// DISTINCT node from any blank the answers already carry — cell labels are minted under a
 /// prefix proven fresh against them, so a projected `_:_l1` cannot merge with a list cell.
 ///
-/// Errors — additionally to [`reason_n3_query_terms`] — when an answer carries a quoted `{ … }`
-/// formula, which has no dictionary representation; use the term-level entry point for a query
-/// whose conclusion is formula-valued.
+/// # Errors
+///
+/// In addition to the errors of [`reason_n3_query_terms`], interning fails for terms
+/// without a dictionary representation, such as formulas and unbound variables.
 pub fn reason_n3_query(dict: &mut Dict, data: &str, query: &str) -> Result<Vec<[Id; 3]>, String> {
     let answers = query_terms_in(data, query, Truncation::top_level())?;
     ListExpander::new(&answers).intern_rows(dict, answers.iter())
@@ -3086,8 +3187,8 @@ pub struct StratifiedN3Closure {
 /// Run the rule closure STRATUM BY STRATUM: each `strata[i]` is a complete N3
 /// document (facts + rules), and the full term-level closure of the strata
 /// before it is carried forward IN MEMORY as additional input facts — no
-/// serialize/re-parse round-trip between strata (formula-valued facts, which
-/// a text round-trip cannot represent, carry over intact).
+/// serialize/re-parse round-trip between strata. Formula-valued facts carry over intact
+/// but cause an error if the final closure contains them when it is interned.
 ///
 /// Each document is itself stratified automatically (see [`reason_n3`]) and refuses a
 /// negation cycle of its own, even when an earlier stratum completes the negated
@@ -3319,7 +3420,7 @@ pub(crate) fn reason_n3_terms_proof(
 /// [`reason_n3`], nothing is interned: facts may contain `{ … }` formula terms
 /// (which have no dictionary representation) and survive here untouched.
 pub struct N3Closure {
-    /// The full ground closure: original facts plus every derivation (a set).
+    /// Distinct asserted and derived facts. These may include universals or formulas.
     pub facts: Vec<[Term; 3]>,
     /// Only the newly-derived triples, in derivation order.
     pub derived: Vec<[Term; 3]>,
@@ -3366,8 +3467,8 @@ pub fn reason_n3_terms_with_resolver(
 }
 
 /// As [`reason_n3_terms_with_resolver`], choosing what happens to rules that negate
-/// through a dependency cycle ([`NegationCycles`]). Every other N3 entry point REJECTS
-/// such a document; [`NegationCycles::FailClosed`] skips the affected rules and
+/// through a dependency cycle ([`NegationCycles`]). The default is to reject the
+/// document. [`NegationCycles::FailClosed`] skips the affected rules and
 /// [`NegationCycles::SinglePass`] (legacy, may fail open) runs them single-pass after the
 /// stratifiable rules. Both report the cycle in [`N3Closure::warnings`].
 pub fn reason_n3_terms_with_cycles(
@@ -4033,6 +4134,17 @@ fn run_closure_in(
         })
         .collect();
 
+    // A rule that is evaluated against all facts gives the same rows again until a fact it
+    // reads is new, so a round that added none of those skips it. `None` for a rule that
+    // may read any fact, and for a rule that the deltas drive.
+    let full_reads: Vec<Option<strata::Reads>> = rules
+        .iter()
+        .zip(&rule_meta)
+        .map(|(r, &(_, needs_full))| {
+            needs_full.then(|| strata::Reads::of(&r.premise, &backward_rules)).flatten()
+        })
+        .collect();
+
     // Conclusion EXISTENTIALS: blank labels in each rule's conclusion (fresh
     // instance per firing), and the conclusion's variables (the firing key —
     // one instantiation per distinct conclusion-relevant binding, so re-runs
@@ -4248,6 +4360,16 @@ fn run_closure_in(
                 delta.len().min(facts.all.capacity() - facts.all.len())
             };
             let delta_seeds = DeltaSeeds::new(&delta);
+            let changed = OnceCell::new();
+            let unchanged = |ri: usize| {
+                // After a cut every negation must reach [`negation_gate`] again.
+                !naive_round
+                    && truncated.get().is_none()
+                    && full_reads[ri].as_ref().is_some_and(|reads| {
+                        let facts = || delta.iter().map(|f| &**f);
+                        !changed.get_or_init(|| strata::Changed::of(facts())).touches(reads)
+                    })
+            };
             let mut new_delta = RoundDelta::default();
             for (ri, rule) in rules.iter().enumerate() {
                 if strata
@@ -4255,6 +4377,9 @@ fn run_closure_in(
                     .as_ref()
                     .is_some_and(|rs| rs[ri] != stratum)
                 {
+                    continue;
+                }
+                if unchanged(ri) {
                     continue;
                 }
                 let (joins, needs_full) = &rule_meta[ri];
@@ -5111,11 +5236,6 @@ impl Binding {
     fn iter(&self) -> impl Iterator<Item = (&str, &Term)> {
         self.map.iter().map(|(k, v)| (&**k, v.term()))
     }
-
-    /// Every bound value.
-    fn values(&self) -> impl Iterator<Item = &Term> {
-        self.map.values().map(BoundTerm::term)
-    }
 }
 
 impl bounded::Subst for Binding {
@@ -5148,6 +5268,8 @@ enum JoinMode<'d> {
 struct Premise<'a> {
     atoms: &'a [[Term; 3]],
     probes: Vec<AtomProbes>,
+    /// For each atom the end of its run of plain joins ([`join_order`]).
+    runs: OnceCell<Vec<usize>>,
     /// For a rule with premise universals (GH #6882).
     quantified: Option<Quantified<'a>>,
 }
@@ -5174,6 +5296,7 @@ impl<'a> Premise<'a> {
         Self {
             atoms,
             probes: Vec::new(),
+            runs: OnceCell::new(),
             quantified: None,
         }
     }
@@ -5369,8 +5492,10 @@ fn match_premise_admitted(
         JoinMode::All | JoinMode::Delta(..) => None,
     };
     let mut bindings: Vec<Binding> = vec![seed.clone()];
+    // The atoms before this one are matched.
+    let mut matched_to = 0;
     for (ai, pat) in premise.iter().enumerate() {
-        if Some(ai) == skip {
+        if Some(ai) == skip || ai < matched_to {
             continue;
         }
         if !bw.truncated.atom(pat, &bindings, counted) {
@@ -5837,6 +5962,18 @@ fn match_premise_admitted(
         } else {
             // Join atom: selective FactIndex lookup (no full scan) for each current binding,
             // PLUS goal-directed resolution against the backward (`<=`) rules.
+            match join_order::rest_of_run(plan, ai, skip, &bindings, facts, bw, counted) {
+                Ok(None) => {}
+                Ok(Some((rows, end))) => {
+                    bindings = rows;
+                    if bindings.is_empty() {
+                        break;
+                    }
+                    matched_to = end;
+                    continue;
+                }
+                Err(join_order::Refused) => return Vec::new(),
+            }
             let mut next = Vec::new();
             let keys = atom_keys(pat);
             if plan.probes.len() <= ai {
@@ -5944,8 +6081,18 @@ fn match_premise_admitted(
 ///
 /// A top-level run's own input is admitted by raising the limit to it
 /// ([`bounded::given_terms`]); parsed text is within the parser's nesting limit.
+///
+/// Every row that carries a long list or formula shares it. The first check walks it and
+/// the others read the result ([`BoundTerm::known_to_fit`]), so binding each member of a
+/// list next to the list itself takes time linear in its length.
 fn within_depth(b: &Binding, bw: &BwCtx) -> bool {
-    bw.settle(bounded::generated(&bw.truncated, b.values()))
+    let room = bounded::term_room(&bw.truncated);
+    let unknown = || b.map.values().filter(|v| !v.known_to_fit(room));
+    let fits = bw.settle(bounded::generated(&bw.truncated, unknown().map(BoundTerm::term)));
+    if fits {
+        unknown().for_each(|v| v.remember_fit(room));
+    }
+    fits
 }
 
 /// Whether a premise reads the fact store outside its join atoms, from each relation's
@@ -12928,6 +13075,44 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn a_long_term_is_checked_once_for_all_rows_that_carry_it() {
+        let n = 200;
+        let members: String = (0..n).map(|i| format!(":s{i} ")).collect();
+        let cells = |open: &str| {
+            let head = "@prefix : <urn:> . @prefix list: <http://www.w3.org/2000/10/swap/list#> .";
+            let src = format!("{head} :l :items {open} . :x :own :y .\n{{ :l :items ?l .");
+            [
+                format!("{src} ?l list:member ?m }} => {{ ?m a :Item }} ."),
+                format!("{src} ?m list:in ?l }} => {{ ?m a :Item }} ."),
+                format!("{src} ?l list:iterate (?i ?m) }} => {{ ?m :index ?i }} ."),
+            ]
+        };
+        let nested = format!("( {members}( {members}) )");
+        for list in [format!("( {members})"), nested] {
+            for src in cells(&list) {
+                let before = bounded::DEPTH_STEPS.get();
+                let mut dict = Dict::default();
+                assert!(reason_n3(&mut dict, &src).unwrap().len() >= n, "{src}");
+                let steps = bounded::DEPTH_STEPS.get() - before;
+                assert!(steps < 40 * n, "{steps} steps for {n} members: {src}");
+            }
+        }
+
+        // An answer holds for the allowance it was given under and for larger ones.
+        let run = Truncation::top_level();
+        let deep = BoundTerm::new(Term::List(vec![Term::List(vec![Term::List(Vec::new())])]));
+        assert!(!deep.known_to_fit(bounded::term_room(&run)));
+        deep.remember_fit(3);
+        assert!(deep.known_to_fit(3) && deep.known_to_fit(4) && !deep.known_to_fit(2));
+        // Rows of one fact share it, a short list or a leaf is checked again.
+        let row = SharedFact::new([Term::List(vec![]), deep.term().clone(), deep.term().clone()]);
+        row.column(2).remember_fit(3);
+        assert!(row.column(2).known_to_fit(3) && !row.column(1).known_to_fit(3));
+        row.column(0).remember_fit(3);
+        assert!(!row.column(0).known_to_fit(3) && row.0.slots[0].get().is_none());
+    }
+
     thread_local! {
         // Count full hashes of long leaves, including those inside list and triple keys.
         pub(super) static SHARED_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -13372,6 +13557,36 @@ mod tests {
         let probe = BoundTerm::new(list("en"));
         let hash = BoundTerm::fingerprint(probe.term());
         assert_ne!(probe, collision(list("fr"), hash));
+    }
+
+    #[test]
+    fn a_full_rule_is_skipped_while_nothing_it_reads_changes() {
+        let bodies = [
+            "?y :args ?l . ?l list:length ?z",
+            "?y :args ?l . ?l rdf:first ?z",
+            "?s log:notIncludes { ?y :next ?z }",
+            "?s log:includes { ?y :next ?z }",
+            "( ?v { ?y :next ?v } ?z ) log:collectAllIn ?s",
+            "?y :prev ?z",
+        ];
+        let visits = |body: &str, n: usize| {
+            let next: String = (0..n).map(|i| format!(":s{i} :next :s{} .", i + 1)).collect();
+            let src = format!(
+                "@prefix : <urn:> . @prefix log: <{LOG}> . @prefix list: <{LIST}> . {next}
+                 @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+                 :s0 :reached true . :s5 :args ( 1 2 ) .
+                 {{ ?a :prev ?b }} <= {{ ?b :next ?a }} .
+                 {{ ?x :reached true . ?x :next ?y }} => {{ ?y :reached true }} .
+                 {{ ?x :next ?y . {body} }} => {{ ?x :got ?z ; :step ?y }} ."
+            );
+            let before = JOIN_CANDIDATES.get();
+            reason_n3(&mut Dict::default(), &src).unwrap();
+            JOIN_CANDIDATES.get() - before
+        };
+        for body in bodies {
+            let (short, long) = (visits(body, 60), visits(body, 240));
+            assert!(long < 6 * short, "{short} and {long} candidates: {body}");
+        }
     }
 
     #[test]
@@ -17995,7 +18210,7 @@ mod tests {
                 "step {step}: the whole contents, as `canonical_new_firings` encodes them"
             );
             assert_eq!(
-                sorted(subst.values().map(|t| format!("{t:?}")).collect()),
+                sorted(subst.iter().map(|(_, t)| format!("{t:?}")).collect()),
                 sorted(reference.values().map(|t| format!("{t:?}")).collect()),
                 "step {step}: the values, as `within_depth` reads them"
             );

@@ -230,6 +230,15 @@ per-comparison reparsing. Forks start with an empty memo; dictionary appends ext
 initialized entries only for new temporal IDs. Cold mmap lookup still scans temporal
 flags and parses all cached temporal literals; selective cold-read performance remains
 unmeasured. See [cache work and benchmark scope](temporal-cache-work.md).
+
+`xsd:time`, the three duration datatypes and the Gregorian ones (`xsd:gYear`, ...) also
+compare by value, outside that cache: `"PT60M"^^xsd:duration = "PT1H"^^xsd:duration`.
+The order is the partial one of XSD, so `<` between `P1M` and `P30D` is an error, as is
+any comparison of a time with a zone against one without at most 14 hours away. `ORDER BY`,
+`MIN` and `MAX` place such pairs deterministically. Durations of all three datatypes sort
+together. `=` and `<` compare `xsd:hexBinary` and `xsd:base64Binary` by their bytes
+(`"FF"^^xsd:hexBinary = "ff"^^xsd:hexBinary`); `ORDER BY`, `MIN` and `MAX` sort them by
+their text.
 SECONDS preserves all validated
 fractional digits as an xsd:decimal result; this does not expand finite decimal
 arithmetic. See [exact temporal scope](../zk-query-proofs/references/exact-temporals.md).
@@ -268,7 +277,8 @@ Each alias must be fresh, including when the existing column is unbound.
 Use `GROUP BY ?x` to group on the original variable directly.
 The parser's default-off `sep-0002-algebra` feature exposes the ADJUST
 enum variant for visitors. Parsing that extension requires `sep-0002`,
-which is also off by default. The engine does not evaluate ADJUST.
+which is also off by default. The engine's feature `sep-0002` turns it on
+and evaluates ADJUST (see "Dates, times and durations" below).
 
 For incremental rule evaluation, `query_bgp_with_pattern_source(graph, patterns,
 (index, store), input, budget)` evaluates a basic graph pattern with one
@@ -305,6 +315,13 @@ SELECT/ASK entry points (each has `_prepared`, `_with_budget`, and `_view` varia
   Returning `std::ops::ControlFlow::Break(())` stops delivery and further probe work.
   A budget failure returns `Err` and leaves any partial document unclosed. A plan
   that might be retried under a cap finishes evaluation before it sends a chunk.
+- `query_json_part_prepared_with_budget(&Graph, &PreparedQuery, &QueryBudget, after: Position,
+  max_rows: Option<usize>, close, sink) -> Result<AnswerPart, String>` — one part of a SELECT
+  answer. A budget that runs out after the first row ends the part with `PartEnd::Stopped { reason,
+  next }` instead of an error. Pass `next` as `after` for the next part, and `Position::default()`
+  for the first. `PartEnd::Moved` means that the earlier rows are not the same any more. `close`
+  returns the text after the last row, at least `]}}`. This is the engine side of the server's
+  `partial=true`.
 - `ask(&Graph, &str) -> Result<bool, String>` — requires an ASK query.
 - `count(&Graph, &str) -> Result<usize, String>` — solution count without materialising terms.
 
@@ -356,8 +373,8 @@ An empty pair of templates prints as `INSERT { }` before `WHERE` or `USING`.
 - `update_in_place_capturing(&mut Graph, &str, &QueryBudget) -> Result<Vec<UpdateEffect>, String>`
   + `apply_effects(&mut Graph, &[UpdateEffect])` — apply once, capturing the RESOLVED delta, then
   replay it onto a second (e.g. durable mirror) graph WITHOUT re-executing the text. Use this when
-  mirroring a sequence of updates so non-deterministic functions (`NOW()`/`RAND()`/`UUID()`/`BNODE()`)
-  and `LOAD <remote>` are not re-rolled on the second graph (the server's `--persist` path uses it).
+  mirroring a sequence of updates so the mirror does not repeat `LOAD` reads from `file://`
+  or re-evaluate `NOW()`, `RAND()`, `UUID()` or `BNODE()`. The server uses this with `--persist`.
   Durable application syncs one journal frame, with graph creations and removals, before materialization and calls `finish_txn()`;
   WALs and named layout are flushed at checkpoint before retained frames are discarded.
   A failure after that commit point requires reopen and may recover the entire update.
@@ -545,16 +562,45 @@ subtype facets, including `xsd:byte` range, separately from arithmetic capacity.
 A huge valid integer can be numeric while an operation exceeds the existing
 `i64`/`i128` value tower. Integer casts use the existing `i64` output range and
 truncate toward zero; out-of-range casts become expression errors (unbound BIND
-or projected cells, excluded FILTER rows). `SUBSTR` requires valid integer or derived
+or projected cells, excluded FILTER rows). `xsd:string` of a double or float has plain
+digits from 0.000001 up to below 1000000 (`xsd:string(1.5e2)` is `"150"`) and the
+canonical form otherwise (`"1.0E7"`); `STR` keeps the form of the literal. `xsd:dateTime`
+of an `xsd:date` is its midnight. `SUBSTR` requires valid integer or derived
 integer start/length operands, rejecting decimal, float, double and invalid facets.
 This follows SPARQL's declared integer argument signature; the linked XPath
 `substring` function has a wider numeric signature, so this is an explicit
 SPARQL signature interpretation rather than a claim about all XPath calls.
 Its integer arguments clip
 its original one-based interval, so `SUBSTR("abcd", -1, 3)` yields `"a"`.
-Date accessors require typed dateTime operands, and calendar/timezone validation
-is shared with stored comparison caches. Valid `24:00:00` exposes next-day
-components and hour zero. Ill-typed or malformed Unicode literals
+
+**Dates, times and durations** can be calculated with if the cargo feature `sep-0002` is on.
+It is off in the library, and on in `sparq-cli`, `sparq-server` and the Python package. It
+follows SEP-0002, a proposal of the SPARQL community group, and the rules of XPath behind it.
+SPARQL 1.1 leaves room for such operators (§17.3.1), so another engine may report an error.
+
+| Expression | Result |
+| --- | --- |
+| `"2024-01-31"^^xsd:date + "P1M"^^xsd:yearMonthDuration` | `2024-02-29`, the last day of the shorter month |
+| `?end - ?start`, both `xsd:dateTime`, `xsd:date` or `xsd:time` | an `xsd:dayTimeDuration` such as `P1DT2H` |
+| `"PT2H"^^xsd:dayTimeDuration * 1.5` | `PT3H` |
+| `"PT2H"^^xsd:dayTimeDuration / 1.5` | `PT1H20M` |
+| `"P1D"^^xsd:dayTimeDuration / "PT1H"^^xsd:dayTimeDuration` | `24.0`, an `xsd:decimal` |
+| `YEAR`, `MONTH`, `DAY`, `TIMEZONE`, `TZ` of an `xsd:date` | as for an `xsd:dateTime` |
+| `HOURS`, `MINUTES`, `SECONDS`, `TIMEZONE`, `TZ` of an `xsd:time` | as for an `xsd:dateTime` |
+| `ADJUST("10:00:00Z"^^xsd:time, "PT2H"^^xsd:dayTimeDuration)` | `12:00:00+02:00`, the same instant in that time zone |
+| `xsd:time(?dateTime)` | the time of day |
+| `xsd:duration(?x)`, `xsd:dayTimeDuration(?x)`, `xsd:yearMonthDuration(?x)` | the duration in a string, or the part of a duration that the datatype can hold |
+
+A point of time keeps its time zone. `?end - ?start` is an error if only one of them has a time
+zone. An `xsd:duration` can be added to a point of time or to another duration, which XPath does
+not allow, but not multiplied. `P1M` minus `P1D` is an error, because a duration has one sign.
+`ADJUST` gives its time zone to a value without one, and takes whole minutes up to 14 hours.
+`SUM` and `AVG` take numbers only. `canonical_answers` keeps all of this an error, and so do
+proofs, which follow SPARQL 1.1.
+
+Date accessors require typed dateTime operands (or dates and times, as above), and
+calendar/timezone validation is shared with stored comparison caches. Valid `24:00:00`
+exposes next-day components and hour zero. Ill-typed or malformed Unicode literals
 fail soft. These controls target the published SPARQL 1.1 Recommendation and
 the current snapshot's datatype rules; they do not establish complete builtin conformance.
 Numeric integer facets retain XSD 1.1 sign handling (including `+1` and `-0` for
@@ -1020,8 +1066,35 @@ SPARQL Update `USING` identity behavior.
 - **`update` vs `update_in_place` vs `update_in_place_atomic`** — `update` returns a fresh `Graph`
   (input borrowed, untouched, atomic by construction); `update_in_place(&mut g, …)` mutates via the
   delta overlay (call `Graph::compact` periodically) but is NON-atomic on error; `update_in_place_atomic`
-  forks-and-seals so an in-place mutation is all-or-nothing. `LOAD` only resolves `file://`; set the
-  base dir with `with_load_base(path, || update(...))`.
+  forks-and-seals so an in-place mutation is all-or-nothing.
+- <a id="load"></a>**`LOAD`** reads nothing without permission. For `file://`, set the base directory:
+  `with_load_base(path, || update(...))`. For `http://` and `https://`, build with the feature
+  `load-http` (not in the default set, not on wasm) and name the hosts:
+
+  ```rust,ignore
+  use sparq_engine::{update_in_place, with_load_http, LoadHttp};
+  let policy = LoadHttp::new(true, ["data.example.org".to_string()]); // these hosts, and no others
+  with_load_http(policy, || update_in_place(&mut g, "LOAD <https://data.example.org/people.ttl>"))?;
+  ```
+
+  - The entries and address checks are those of `SERVICE` below, for redirects too, but permission
+    for one is none for the other. With `false` instead of `true`, every other host with a public
+    address is allowed too.
+  - When `with_load_http` installs a policy, the engine reads each HTTP document once before
+    the first operation.
+    If a read fails, the update makes no changes unless the failed operation is `LOAD SILENT`,
+    which skips that document. Without a policy or preloaded documents, the engine refuses
+    HTTP `LOAD` when it reaches that operation. In that case, `update_in_place` keeps earlier
+    changes, just as it does when a `file://` read fails.
+  - `max_bytes` (64 MiB) and `timeout` (30 seconds, or less with the deadline of the `QueryBudget`)
+    hold for all documents of an update together. The loaded triples count for `max_rows` and
+    `max_bytes` of the budget.
+  - `Content-Type` decides the format, then the extension, and otherwise it is Turtle. RDF/XML and
+    JSON-LD need the features `rdfxml` and `jsonld` of `sparq-core`. Named graphs in a document are
+    merged, as for a file.
+  - If updates run one at a time, read before it is their turn: `policy.read_documents(sparql,
+    &budget)?` gives `Some(documents)`, or `None` if the update names none, and
+    `with_loaded_documents(&documents, || update_in_place(...))` fetches nothing.
 - **SPARQL `SERVICE` federation** is the non-default `service` cargo feature (pulls `ureq`; off on
   wasm). Internally the SERVICE client (HTTP transport, SPARQL-Results JSON/XML parse, bound-join
   batching, SSRF egress policy) is housed in the `sparq-engine-service` sub-crate (published only to satisfy `sparq-engine`'s
@@ -1030,7 +1103,8 @@ SPARQL Update `USING` identity behavior.
   `…SERVICE_EGRESS_REFUSED_MARKER` / `…allowlist_entry_permits` paths below are unchanged and remain
   the supported surface. The XML results reader matches elements by namespace as well as name: an
   element in another namespace (or with an undeclared prefix) is ignored, and a response with no
-  `xmlns` at all is still read as results XML.
+  `xmlns` at all is still read as results XML. A response that ends early or
+  holds no `<results>` (an HTML page) is an error, not a shorter or empty answer.
   When enabled, outbound `SERVICE` fetches go through a **default-deny SSRF egress filter**:
   an endpoint that resolves to a loopback / RFC1918 / link-local (incl. the `169.254.169.254`
   cloud-metadata IP) / unique-local / unspecified address is refused (checked on the *resolved* IP,
@@ -1808,15 +1882,14 @@ SPARQL Update `USING` identity behavior.
   elided). Honest v1 boundaries — **no numeric narrowing** (`42^^xsd:integer` is the string `"42"`
   + a datatype field, not an `Int64`; a typed-column view is a follow-up) and **triple terms are
   stringified** to N-Triples in `value`. Import rejects malformed schemas, term kinds, and
-  incompatible field combinations instead of guessing. The intended on-ramp into
-  Polars/DuckDB/pandas; a
-  `sparq-py` `Graph.query_arrow() -> pyarrow.Table` PyO3 binding is a follow-up (bead `sq-lt1ml`).
+  incompatible field combinations instead of guessing. With the `arrow` feature on `sparq-py` and `pyarrow` installed,
+  `Graph.query_arrow(sparql)` returns a `pyarrow.Table`.
 
 ## See also
 
 - `rust-parallel-parsing` / `fused-decompress-parse` — fast/compressed RDF ingest into a `Graph`.
 - `hdt-format` — loading `.hdt` archives into a `Graph` (`sparq-hdt`).
-- `sparq-arrow` — opt-in Apache Arrow columnar import/export between a SELECT `QueryResult`
+- [`arrow-columnar`](../arrow-columnar/SKILL.md) — opt-in Apache Arrow columnar import/export between a SELECT `QueryResult`
   and a `RecordBatch` (one struct column per variable) for dataframe interoperability.
 - `sparql-formal-semantics` — the algebra/semantics reference for the SPARQL fragment.
 - `noir-circuit-patterns` / `verifiable-credentials-zk` / `mpc-protocols` — the ZK/MPC estate built

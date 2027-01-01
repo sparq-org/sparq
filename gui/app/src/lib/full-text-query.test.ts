@@ -59,7 +59,7 @@ test("buildSearchQuery: the search term re-parses to the same value", () => {
     const at = q.indexOf("text:matches ") + "text:matches ".length;
     const { value, end } = parseStringLiteral2(q, at);
     assert.equal(value, term, JSON.stringify(term));
-    assert.equal(q.slice(end), " ; text:score ?score .\n} ORDER BY DESC(?score) LIMIT 50");
+    assert.equal(q.slice(end), " ; text:score ?score .\n} ORDER BY DESC(?score) LIMIT 51");
     // The query keeps its fixed shape: the term adds no lines of its own.
     assert.equal(q.split("\n").length, 5, JSON.stringify(term));
   }
@@ -77,4 +77,11 @@ test("buildMatchingValuesQuery: the term stays one literal", () => {
     assert.equal(value, term, JSON.stringify(term));
     assert.equal(q.slice(end), " .\n} LIMIT 7");
   }
+});
+
+test("matching values returns each literal once, without limiting the subjects first", () => {
+  const query = buildMatchingValuesQuery("query", 0);
+  assert.match(query, /SELECT DISTINCT \?lit WHERE \{\s+\?s \?prop \?lit \./);
+  assert.match(query, /\} LIMIT 0$/);
+  assert.throws(() => buildMatchingValuesQuery("\uDC00", 10), /lone surrogate/);
 });

@@ -19,7 +19,8 @@ this file is the policy that stops that queue growing back unnoticed:
     of a merge cannot hold the runners the next pull request needs. OUTSIDE_THE_LANES is
     the complete list of exceptions. ci-main's short jobs take turns the same way, in
     groups of their own. The daily checks have DAILY_LANES to themselves.
-  * No job of a pull request may wait in a concurrency group that anything else uses.
+  * No job of a pull request may wait in a concurrency group that anything else uses, except
+    that the long suites in PULL_REQUEST_LANES wait for the same job of other pull requests.
 
 Run: python3 scripts/tests/test_pr_trigger_policy.py
 """
@@ -66,9 +67,6 @@ ALLOWED_ON_PULL_REQUEST = {
     "codeql.yml": "operationally disabled (docs/branch-protection.md): it claims no runner "
                   "on any trigger today, and PR code scanning is the posture the ruleset's "
                   "code_scanning rule assumes if it is ever re-enabled",
-    "lws-container.yml": "its registry steps are keyed to `github.event_name != "
-                         "'pull_request'`, so a push leg would publish `:latest` on every "
-                         "main push; moving it needs that rework first",
 }
 
 # The suites that run on main after merges: ci/post-merge.toml. It must name every suite of the
@@ -77,13 +75,15 @@ ALLOWED_ON_PULL_REQUEST = {
 TABLE = post_merge.suites()
 BESIDES_THE_RELEASE_SUITES = frozenset({
     "bench.yml", "container-scan.yml", "deploy-lint.yml",
-    "deploy-terraform-lint.yml", "docs-quality.yml", "pages.yml", "pkg-ingest.yml",
+    "deploy-terraform-lint.yml", "docs-quality.yml", "lws-container.yml", "pages.yml",
+    "pkg-ingest.yml",
     "supply-chain.yml", "vectorized-feature-off.yml"})
 # The long checks that no release waits for, with the hours between two runs.
 DAILY_CHECKS = dict.fromkeys((
     "asan.yml", "ci.yml", "datalog-souffle.yml", "differential.yml", "differential-update.yml",
     "feature-matrix.yml", "formal-verification.yml", "fuzz.yml", "kani.yml", "metamorph.yml",
-    "miri.yml", "nightly-full-sweep.yml", "shacl-diff-fuzz.yml"), 24) | {"mutants.yml": 672}
+    "miri.yml", "nightly-full-sweep.yml", "shacl-diff-fuzz.yml"), 24) | {
+        "feature-docs.yml": 168, "mutants.yml": 672}
 # What a daily check reads although no step names it: the build setup, for each that lists paths,
 # and the data of its tests.
 BUILD_SETUP = frozenset({
@@ -159,6 +159,10 @@ CI_MAIN_SHORT_COUNT = 2
 CI_MAIN_SHORT = "ci-main-short-"
 CI_MAIN_SHORTS = frozenset(
     f"{CI_MAIN_SHORT}{number}" for number in range(1, CI_MAIN_SHORT_COUNT + 1))
+
+# A long suite that no merge waits for, as `<file>:<job>`: on pull requests its runs take turns,
+# so that together they hold this many runners and `ci-fast` has the rest.
+PULL_REQUEST_LANES = {"zk-toolchain.yml:forge-suite": 3}
 
 # What runs after a merge without waiting for a lane, as `<file>:<job>`, and why. A new job
 # in one of these files is not covered by its neighbours' entries.
@@ -510,7 +514,7 @@ def sharing_problems(docs: dict[str, dict]) -> list[str]:
 
 
 def lane_group(name: str, lane: str, job_id: str, matrix: bool) -> str:
-    """The one accepted group: the lane for a run on main, else a name no other job has.
+    """Use the main lane, a declared pull request queue, or a group unique to the job.
 
     A suite of ci/post-merge.toml runs there by dispatch, any other workflow by a push. The job
     id is written out because `github.job` is empty until the job's steps run.
@@ -519,7 +523,22 @@ def lane_group(name: str, lane: str, job_id: str, matrix: bool) -> str:
            else f"format('{{0}}-{job_id}', github.run_id)")
     on_main = ("github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'"
                if name in TABLE else "github.event_name == 'push'")
-    return f"${{{{ {on_main} && {lane} || {own} }}}}"
+    turns = pull_request_turns(name, PULL_REQUEST_LANES.get(f"{name}:{job_id}", 0))
+    return f"${{{{ {on_main} && {lane} || {turns}{own} }}}}"
+
+
+def pull_request_turns(name: str, lanes: int) -> str:
+    """The part of a group that spreads the runs of pull requests over `lanes` groups.
+
+    Expressions have no arithmetic, so the last digit of the run number picks the group: one
+    condition for each group but the last."""
+    if not lanes:
+        return ""
+    picks = [" || ".join(f"endsWith(github.run_number, '{digit}')"
+                         for digit in range(lane, 10, lanes)) for lane in range(lanes - 1)]
+    places = "-".join(f"{{{place}}}" for place in range(lanes - 1))
+    return (f"github.event_name == 'pull_request' && format('{Path(name).stem}-pull-requests-"
+            f"{places}', {', '.join(picks)}) || ")
 
 
 def lanes_open_to(name: str) -> tuple[str, frozenset[str]]:
@@ -694,6 +713,57 @@ class RunnerLanes(unittest.TestCase):
                     inputs = triggers(self.docs[name])["workflow_dispatch"]["inputs"]
                     self.assertTrue({f"inputs.{field}" for field in inputs} & set(terms))
 
+    def test_forge_queues_preserve_pull_request_coverage(self):
+        doc = self.docs["zk-toolchain.yml"]
+        paths = triggers(doc)["pull_request"]["paths"]
+        for crate in ("sparq-zk-acir", "sparq-zk-query", "sparq-zk-query-wasm"):
+            self.assertIn(f"crates/{crate}/**", paths)
+        self.assertEqual(PULL_REQUEST_LANES["zk-toolchain.yml:forge-suite"], 3)
+        self.assertEqual(doc["concurrency"], {
+            "group": ("zk-toolchain-${{ github.ref }}"
+                      "${{ inputs.full_query_proofs && format('-{0}', github.run_id) || '' }}"),
+            "cancel-in-progress": "${{ github.ref != 'refs/heads/main' }}",
+        })
+        job = doc["jobs"]["forge-suite"]
+        self.assertEqual(job["concurrency"]["queue"], "max")
+        self.assertIs(job["concurrency"].get("cancel-in-progress", False), False)
+
+    def test_forge_concurrency_by_event(self):
+        doc = self.docs["zk-toolchain.yml"]
+        events = triggers(doc)
+        self.assertEqual(set(events), {"pull_request", "workflow_dispatch"})
+        sweep = events["workflow_dispatch"]["inputs"]["full_query_proofs"]
+        self.assertEqual(sweep["type"], "boolean")
+        self.assertIs(sweep["default"], False)
+        # A PR has no dispatch inputs. Only an explicit sweep gets a run-specific group.
+        suffix = "${{ inputs.full_query_proofs && format('-{0}', github.run_id) || '' }}"
+        for event, ref, full, expected in (
+            ("pull_request", "refs/pull/7/merge", None, "zk-toolchain-refs/pull/7/merge"),
+            ("workflow_dispatch", "refs/heads/main", sweep["default"], "zk-toolchain-refs/heads/main"),
+            ("workflow_dispatch", "refs/heads/topic", False, "zk-toolchain-refs/heads/topic"),
+            ("workflow_dispatch", "refs/heads/main", True, "zk-toolchain-refs/heads/main-42"),
+            ("workflow_dispatch", "refs/heads/topic", True, "zk-toolchain-refs/heads/topic-42"),
+        ):
+            with self.subTest(event=event, ref=ref, full=full):
+                group = doc["concurrency"]["group"].replace("${{ github.ref }}", ref)
+                self.assertEqual(group.replace(suffix, "-42" if full else ""), expected)
+
+    def test_the_runs_of_pull_requests_take_turns(self):
+        def group(number: int) -> str:
+            """Evaluate the part of the expression that pull requests use."""
+            text = pull_request_turns("suite.yml", lanes).split(" && ", 1)[1].removesuffix(" || ")
+            text = re.sub(r"endsWith\(github\.run_number, '(\d)'\)",
+                          lambda digit: str(str(number).endswith(digit[1])), text)
+            return eval(text.replace("||", "or"), {"format": lambda form, *a: form.format(*a)})
+
+        for lanes in {2, 3, *PULL_REQUEST_LANES.values()}:
+            groups = [group(number) for number in range(100, 120)]
+            self.assertEqual(len(set(groups)), lanes)
+            # Adjacent digits within one decade pick different groups. With three groups,
+            # runs ending in 9 and 0 share a queue across the decade boundary.
+            self.assertEqual({len(set(groups[i:i + 2])) for i in range(9)}, {2})
+        self.assertEqual(pull_request_turns("suite.yml", 0), "")
+
     def test_each_way_to_break_a_lane_is_reported(self):
         def store(docs):
             return docs["windows-store.yml"]["jobs"]["store-tests"]
@@ -738,6 +808,10 @@ class RunnerLanes(unittest.TestCase):
              lambda docs: regroup(store(docs), r"format\(.*\)", "github.job")),
             ("tauri-build: the group is",
              lambda docs: regroup(rows(docs), r"strategy\.job-index", "github.ref")),
+            # The runs of pull requests would not take turns.
+            ("forge-suite: the group is", lambda docs: regroup(
+                docs["zk-toolchain.yml"]["jobs"]["forge-suite"],
+                r"github\.event_name == 'pull_request' && format\(.*?'7'\)\) \|\| ", "")),
             ("waits for its own jobs", lambda docs: docs["gui.yml"].update(concurrency=a_lane)),
             ("no workflow-level group", lambda docs: docs["gui.yml"].pop("concurrency")),
             ("slsa-builder-pin-review.yml", lambda docs: docs["slsa-builder-pin-review.yml"].update({"on": {"push": None}})),
@@ -909,8 +983,8 @@ class Starter(unittest.TestCase):
             "issues": "write", "pull-requests": "read"})
         self.assertNotIn("needs", job)
         steps = job["steps"]
-        self.assertEqual(len(steps), 4)
-        checkout, start, alerts, retry = steps
+        self.assertEqual(len(steps), 5)
+        checkout, start, alerts, retry, train = steps
         self.assertRegex(checkout["uses"], r"^actions/checkout@[0-9a-f]{40}$")
         self.assertEqual(checkout["with"]["ref"], "main")
         self.assertEqual(checkout["with"]["fetch-depth"], 0)
@@ -920,6 +994,7 @@ class Starter(unittest.TestCase):
         self.assertEqual(start["env"], {**token, "ALL": "${{ inputs.all && 'yes' || '' }}"})
         self.assertEqual(alerts["env"], token)
         self.assertEqual(retry["env"], token)
+        self.assertEqual(train["env"], token)
 
     def test_a_failure_does_not_skip_later_steps_or_turn_the_job_green(self):
         job = self.doc["jobs"]["start"]
@@ -928,10 +1003,11 @@ class Starter(unittest.TestCase):
             "python3 scripts/post_merge_batch.py ${ALL:+--all}",
             "python3 scripts/nightly_alert.py --catch-up",
             "python3 scripts/retry_unstarted.py",
+            "python3 scripts/release_clock.py",
         ])
-        # The default success() would skip both steps after a failed start.
+        # The default success() would skip these steps after a failed start.
         self.assertEqual([s.get("if") for s in steps],
-                         [None, "${{ !cancelled() }}", "${{ !cancelled() }}"])
+                         [None] + ["${{ !cancelled() }}"] * 3)
         for holder in [job, *job["steps"]]:
             self.assertNotIn("continue-on-error", holder)
         # Each shell must pass the script's failure through to the runner.

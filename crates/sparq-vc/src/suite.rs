@@ -95,6 +95,9 @@ pub struct SigningKey {
 
 impl SigningKey {
     /// Generate a fresh Ed25519 signing key from the OS CSPRNG.
+    ///
+    /// # Panics
+    /// Panics if the operating system cannot supply random bytes.
     pub fn generate() -> SigningKey {
         let mut seed = [0u8; 32];
         rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut seed);
@@ -122,18 +125,15 @@ impl SigningKey {
 }
 
 /// The proof configuration (the proof options, minus the signature) supplied to a
-/// [`sign`] / [`verify`] call. Its canonical RDF form is hashed into `hashData`, so
-/// a verifier and a signer that disagree on any field produce a different hash and
-/// the signature fails — binding the signature to the verification method, purpose,
-/// time, and domain.
+/// [`sign`] / [`verify`] call. The signature binds the canonical RDF form.
+/// A supported compact purpose and its expanded IRI produce the same RDF.
 ///
-/// Fields are public and unchecked at construction; [`sign`], [`verify`], and
-/// their graph wrappers run [`ProofConfig::validate`] first and reject invalid
-/// options with [`VcError::InvalidProofOption`].
+/// Fields are unchecked at construction. Signing and verification reject invalid
+/// options with [`VcError::InvalidProofOption`]. Signing also requires time zones.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProofConfig {
     /// The `verificationMethod` — an absolute IRI such as a DID (`did:key:…`) or
-    /// fragment IRI (`did:web:…#key`) that resolves to the Ed25519 key. **Required.**
+    /// fragment IRI (`did:web:…#key`) identifying the suite's public key. **Required.**
     /// Hashed verbatim.
     pub verification_method: String,
     /// The proof purpose (`sec:proofPurpose`). Defaults to `assertionMethod`.
@@ -360,10 +360,11 @@ pub fn sign(
     sign_checked(triples, key, &checked)
 }
 
-/// Sign the content of a [`sparq_core::Graph`] (a named graph or a whole store's
-/// default graph) under `eddsa-rdfc-2022`. Materializes the graph's triples through
-/// [`sparq_canon::graph_triples`] and signs them as [`sign`] does — the resulting
-/// proof is the portable *"this endpoint asserted exactly this graph"* attestation.
+/// Sign only the default graph of a [`sparq_core::Graph`] under `eddsa-rdfc-2022`.
+/// [`sparq_canon::graph_triples`] omits named graphs.
+///
+/// Named graphs of `graph` are not signed, and [`verify_graph`] does not notice a change in
+/// them. Sign each one on its own ([`sparq_core::Graph::named_graph`]).
 ///
 /// # Errors
 ///
@@ -429,9 +430,8 @@ pub fn verify<R: DidResolver>(
     verify_checked(triples, proof, &checked, resolver)
 }
 
-/// Verify an `eddsa-rdfc-2022` proof over the content of a [`sparq_core::Graph`].
-/// The store-side counterpart of [`verify`]: materializes the graph's triples and
-/// checks the proof against them.
+/// Verify an `eddsa-rdfc-2022` proof against only the default graph of a
+/// [`sparq_core::Graph`]. Named graphs are ignored.
 ///
 /// # Errors
 ///
@@ -556,7 +556,8 @@ fn hash_data(triples: &[Triple], checked: &CheckedProofConfig<'_>) -> Result<Vec
     Ok(rdfc_hash_data::<Sha256>(triples, &config)?)
 }
 
-/// Compute Data Integrity `hashData` over two default graphs, proof config first.
+/// Pass the credential first and the proof configuration second. The returned
+/// `hashData` concatenates their digests in the reverse order, configuration first.
 /// RDFC-1.0 Appendix A serialization applies to blank-node hashing and final
 /// N-Quads. Use SHA-384 for P-384 and SHA-256 for P-256 and Ed25519.
 pub fn rdfc_hash_data<D: Digest>(

@@ -18,9 +18,9 @@ answers *"is it worth it?"* with a reproducible instrument → train → use A/B
 ## Run
 
 ```sh
-bench/pgo/run.sh            # all phases; each is cached/idempotent, so re-runs resume
-bench/pgo/run.sh clean      # remove all scratch (three release target dirs — real disk)
-bench/pgo/bolt.sh           # optional; self-gates on the >= 3% PGO verdict in the report
+bench/pgo/run.sh            # all phases, including fresh training and measurement
+bench/pgo/bolt.sh           # optional, checks the >= 3% PGO verdict in the report
+bench/pgo/run.sh clean      # remove scratch, including the report, when finished
 ```
 
 Phases (`run.sh <phase>...` to run a subset): `corpora`, `build-baseline`,
@@ -34,11 +34,11 @@ in the `run.sh` header.
 |---|---|---|
 | baseline | the shipped profile, untouched | `cargo build --release` into its own target dir |
 | instrument | same profile + `-Cprofile-generate` | explicit `--target` keeps build scripts uninstrumented |
-| train | real workloads, instrumented binaries | watdiv/sp2b/bsbm query mixes (`sparq-cli bench`), a decompress+parse+index `ingest full` leg, and the **`sparq-server` binary** on loopback HTTP (`serve_driver.py`; graceful `SIGTERM` so profiles flush) |
+| train | real workloads, instrumented binaries | watdiv/sp2b/bsbm query mixes (`sparq-cli bench`), an `ingest full` leg on uncompressed WatDiv N-Triples, and the **`sparq-server` binary** on loopback HTTP (`serve_driver.py`; graceful `SIGTERM` so profiles flush) |
 | merge | `llvm-profdata merge` | the rustup `llvm-tools` component (LLVM-matched) |
 | use | same profile + `-Cprofile-use` | third target dir |
 | measure | identical workloads on baseline vs PGO | queries: engine-internal min-of-`ITERS` (contention-robust); ingest: best wall-clock of `INGEST_ITERS`; serve: best-of-batches req/s + p50/p99 |
-| report | `report.py` → `REPORT.md` + `summary.json` | per-query delta table, per-suite + overall geomean, **hard correctness differential** (every variant must carry every baseline suite with an identical query-name set, and row counts + serve response bytes must be identical — exit 1 and no `summary.json` otherwise; tested by `test_report.py`), and the BOLT verdict |
+| report | `report.py` → `REPORT.md` + `summary.json` | per-query delta table, per-suite + overall geomean, **hard correctness differential** (every variant must carry every baseline suite with an identical query-name set, and row counts must match, as must response bytes when both serve reports exist — exit 1 and no `summary.json` otherwise; tested by `test_report.py`), and the BOLT verdict |
 
 `bolt.sh` (optional) re-links the PGO build with `--emit-relocs`, profiles it
 with `perf record` (LBR when available, `perf2bolt -nl` fallback), runs
@@ -54,7 +54,7 @@ cleanly (exit 2) where `llvm-bolt`/`perf` are unavailable.
   the report and labels it; adoption claims gate on the canonical quiet-box
   re-measure bead. Never copy numbers from a shared box into docs.
 - The correctness differential is a gate: a PGO/BOLT build that changes any
-  query's row count or the serve byte total fails the report, as does a variant
+  query's row count or a comparable serve byte total fails the report, as does a variant
   with missing/extra suites or queries (no silent intersection); a failed report
   removes `summary.json` so `bolt.sh` can never gate on stale numbers.
 - Corpora are the pinned deterministic generators already in-tree

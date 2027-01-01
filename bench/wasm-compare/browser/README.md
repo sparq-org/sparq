@@ -53,10 +53,16 @@ numbers, and never a hard failure (exit stays 0 for skips).
 
 Workload determinism: generators are read-only ports of
 `crates/sparq-wasm/test/{bench,mem}.cjs` (source cited in `workload.mjs`),
-sized by exact TRIPLE count; expected row counts are computed per shape and
-asserted on every engine. Query phases run on the 100k-triple Turtle store
+with target sizes rounded up to whole entities (7 triples for N-Triples,
+5 for Turtle). The harness checks the actual triple count and each query's
+expected rows. `scan-type` scans `ex:name`. Query phases run on the 100k-triple Turtle store
 (25k in `--quick`). Fixed phase order (N-Triples loads ascending, then
 Turtle, then queries) keeps `first` rows comparable across engines.
+
+After the first load and a calibration call, the harness takes the best of
+three loads (two at the largest tier, one in quick mode). After the first
+query call it runs two warmups, calibrates once and measures seven batches.
+Quick mode uses one warmup and three batches.
 
 ## Running it
 
@@ -66,8 +72,8 @@ cd bench/wasm-compare/browser
 npm ci
 npx playwright install chromium firefox webkit   # + `sudo npx playwright install-deps <engine>` for OS libs
 
-# the shipped bundle + wrapper must exist (or pass --build):
-#   repo root: npm ci --ignore-scripts;  js/: npm run build:wasm && npx tsc
+# the shipped bundle + wrapper must exist (--build fills in missing artifacts):
+#   repo root: npm ci --ignore-scripts;  js/: npm run build:wasm && npm run build:ts
 
 node run.mjs --engine chromium          # one engine
 node run.mjs                            # all: node + chromium + firefox + webkit
@@ -99,7 +105,7 @@ compare sparq against the pinned competitor stacks from
 `bench/competitors.json` — `oxigraph` (npm WASM, node + web builds) and
 `n3js-quadstore` (N3.js + quadstore + quadstore-comunica; Node runtime only)
 — on a reduced workload (text→store load + the five query shapes), one
-library per fresh process/browser:
+library per fresh process/browser at the 100k tier (25k with `--quick`):
 
 ```sh
 # gather-only competitor installs (never committed; exact pins in compare-workload.mjs):
@@ -108,7 +114,20 @@ npm install --no-save oxigraph@0.5.9 n3@2.1.1 quadstore@15.4.1 quadstore-comunic
 node compare.mjs                       # node runtime, all libraries
 node compare.mjs --runtime chromium    # in-browser (headless Chrome)
 node compare.mjs --runtime all --quick # smoke tier
+node compare.mjs --corpus sp2b         # or watdiv
 ```
+
+`--corpus` replaces the generated data by the per-commit tier of a published
+suite (`corpora.mjs`): its `gen.sh` makes the data once and keeps it, and the
+queries and row counts are the files in `bench/sp2b/` and `bench/watdiv/`. The
+first run downloads the suite's generator and needs `g++`, for WatDiv also
+Boost.
+
+With a corpus each query has a time limit that covers all its runs
+(`--query-timeout-ms`, one minute if not given). A library that exceeds it, or
+whose process or page dies, starts again without that query (`attempts.mjs`);
+the query is then listed under `unfinished` in the envelope and has no timing.
+A wrong row count is still a failure of the whole run.
 
 Same envelope/exit discipline as `run.mjs`, plus the bead invariant: **no
 latency row without row-count agreement** — per-library oracle checks before

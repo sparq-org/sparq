@@ -13,12 +13,10 @@ surface is covered separately in [`js/README.md`](../js/README.md) and the
 [`javascript-wasm`](../skills/javascript-wasm/SKILL.md) skill; the WASM-build
 differences are in [§ WASM](#wasm-compilation).
 
-> sparq is an **in-memory, immutable-index** engine optimised for load-once /
-> query-many over a fixed graph, with an append-only delta overlay for
-> incremental mutation. Oxigraph is a **persistent, transactional** store
-> (RocksDB or in-memory) with full SPARQL 1.1 Update transactions. They are not
-> drop-in replacements: if you need durable on-disk storage or MVCC
-> transactions, sparq does not (yet) provide them — see
+> sparq uses **immutable indexes** in memory by default. The `mmap` feature
+> supports on-disk stores. A delta overlay handles incremental changes.
+> Oxigraph supports transactions over RocksDB or in memory. sparq does
+> not expose Oxigraph's transaction API — see
 > [§ What sparq does NOT replace](#what-sparq-does-not-replace).
 
 ## oxrdf version compatibility (#1124)
@@ -27,7 +25,9 @@ sparq's workspace pins `oxrdf = { version = "0.3", … }`, which **resolves to
 `oxrdf 0.3.3`** — *exactly* the version Oxigraph 0.5 depends on. So `oxrdf::Term`
 / `NamedNode` / `Literal` / `Quad` values flow between an Oxigraph 0.5 store and
 sparq without conversion: there is **no type-incompatibility gap to bridge**, and
-no version bump is required on either side.
+no version bump is required on either side. When building both in this
+workspace, enable Oxigraph's `rdf-12` feature so its evaluator handles the
+same triple terms as the shared parser.
 
 Verify the resolved version in any checkout with:
 
@@ -53,22 +53,21 @@ batch of quads) into an immutable, fully-indexed `Graph` in one shot.
 
 ```rust
 // Oxigraph
-use oxigraph::store::Store;
+use oxigraph::{io::RdfFormat, store::Store};
 let store = Store::new()?;                       // empty, mutable
 store.load_from_reader(RdfFormat::Turtle, turtle.as_bytes())?;
 
 // sparq
 use sparq_core::Graph;
-let graph = Graph::load_str(turtle, "turtle")?;  // parse + index in one call
+let mut graph = Graph::load_str(turtle, "turtle")?;  // parse + index in one call
 // named graphs preserved (N-Quads / TriG / JSON-LD @graph):
 let dataset = Graph::load_dataset(nquads, "nquads")?;
 ```
 
 `Graph::load_str` folds named graphs into the default graph;
-`Graph::load_dataset` preserves them as queryable named graphs (the input must be
-a quad-bearing format). An **unrecognised `format` is an `Err`** — it is not
-silently parsed as Turtle. Accepted format strings and their aliases match the
-JS/WASM surface; see [§ Format strings](#format-strings).
+`Graph::load_dataset` preserves them as queryable named graphs. It also accepts
+triple formats, which load into the default graph. An **unrecognised `format`
+is an `Err`**. See [§ Format strings](#format-strings) for aliases and features.
 
 ## Quad insert / delete
 
@@ -94,8 +93,8 @@ let updated = sparq_engine::update(&graph, "INSERT DATA { <http://ex/s> <http://
 sparq_engine::update_in_place(&mut graph, "DELETE DATA { <http://ex/s> <http://ex/p> \"o\" }")?;
 ```
 
-The overlay is append-only: the dictionary only grows and deletes are tombstones
-until the graph is reloaded. This is the right shape for ingest-then-query and
+Deletes leave tombstones until `graph.compact()` or a reload. Compaction
+keeps dictionary IDs stable. This is the right shape for ingest-then-query and
 incremental top-ups, **not** for a high-churn transactional workload — that is an
 Oxigraph strength sparq does not match.
 
@@ -106,7 +105,12 @@ per-solution maps; sparq returns a single columnar `QueryResult { vars, rows }`.
 
 ```rust
 // Oxigraph — iterator of QuerySolution, lookup by Variable/name
-if let QueryResults::Solutions(solutions) = store.query("SELECT ?s ?o WHERE { ?s ?p ?o }")? {
+use oxigraph::sparql::{QueryResults, SparqlEvaluator};
+let results = SparqlEvaluator::new()
+    .parse_query("SELECT ?s ?o WHERE { ?s ?p ?o }")?
+    .on_store(&store)
+    .execute()?;
+if let QueryResults::Solutions(solutions) = results {
     for sol in solutions {
         let sol = sol?;
         let s = sol.get("s");       // Option<&Term>, keyed by variable
@@ -134,19 +138,16 @@ pub struct QueryResult {
 }
 ```
 
-`ASK` is a separate entry point returning a `bool`
-(`sparq_engine::ask(&graph, sparql)`), and `CONSTRUCT` / `DESCRIBE` return
-triples (`sparq_engine::construct(&graph, sparql) -> Vec<oxrdf::Triple>`, or
-`construct_ntriples` for a serialised string) rather than going through
-`QueryResult`.
+`sparq_engine::ask(&graph, sparql)` returns `Result<bool, String>`.
+Use `construct` for CONSTRUCT, `describe` for DESCRIBE or
+`sparq_engine::construct_or_describe(&graph, sparql)` for either.
+All three return `Result<Vec<oxrdf::Triple>, String>`. For N-Triples,
+`construct_ntriples` returns `Result<String, String>`.
 
-To recover an Oxigraph-style "lookup by variable name" per row, build a
-name→index map once from `vars` and index `row[idx]` — a few lines, applied at
-the one call site, instead of the per-row `HashMap` Oxigraph materialises. A
-first-class iterator-of-bindings adapter is tracked as a follow-up (linked to
-issue #1123); the columnar shape is intentional (it avoids a per-row map
-allocation on the hot path), so the adapter will be an *additional* accessor,
-not a replacement.
+For Oxigraph-style lookup by name, enable the `query-solution` feature of
+`sparq-engine` and iterate `res.solutions()`. Each solution borrows a row,
+so `sol.get("s")` returns an `Option<&Term>` without copying terms.
+With default features, look up the column once in `vars` as above.
 
 ## Named graphs
 
@@ -161,26 +162,27 @@ let res = query(&ds, "SELECT ?g ?s WHERE { GRAPH ?g { ?s ?p ?o } }")?;
 
 `GRAPH <iri>` / `GRAPH ?g`, `FROM` / `FROM NAMED`, and `GRAPH` blocks in Update
 all work over a dataset-loaded `Graph`. Note `Graph::len()` reports the
-**default graph** only; count a dataset with a `GRAPH ?g` query. The
+**default graph** only. For a dataset total, add the number of rows from
+`SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } }`. The
 default-graph fold of `load_str` matches Oxigraph's behaviour when you load
 quads into the default graph explicitly.
 
 ## Serialization
 
-Oxigraph's `store.dump_to_writer(format, …)` maps to the `sparq_engine::serialize`
-functions, which take a `&Graph` and return a `String`:
+For the equivalent of Oxigraph's `store.dump_to_writer(format, …)`, enable
+`serialize-rdf` on `sparq-engine`. The `sparq_engine::serialize` writers below
+take a `&Graph` and return a `String`.
 
 | Output | sparq function |
 | ------ | -------------- |
 | Turtle (default graph) | `serialize::graph_to_turtle(&g)` / `graph_to_turtle_pretty(&g)` |
-| N-Triples | `construct::construct_ntriples` (result graph) or the Turtle writer |
+| N-Triples | `sparq_engine::construct_ntriples(&g, sparql)` (result graph, no feature required) |
 | N-Quads (whole dataset) | `serialize::graph_to_nquads(&g)` |
-| TriG (whole dataset) | the pretty-TriG writer (`graph_to_turtle_pretty_with` family) |
+| TriG (whole dataset) | `serialize::graph_to_trig(&g)` / `graph_to_trig_pretty(&g)` |
 | JSON-LD 1.1 (expanded / flattened / compacted) | `serialize::graph_to_jsonld(&g, form)` / `graph_to_jsonld_compact(&g, ctx)` |
 
-The JSON-LD writers are dependency-free (they reuse the existing oxrdf term
-infrastructure). The same writer matrix is what the CLI, the HTTP server, and the
-WASM `Store.serialize` binding all call, so output is consistent across surfaces.
+The JSON-LD writers use `sparq-jsonld`. The CLI, HTTP server and WASM
+`Store.serialize` binding expose different subsets of the writers.
 
 ## WASM compilation
 
@@ -198,7 +200,7 @@ getrandom = { version = "0.3", features = ["wasm_js"] }
 ```toml
 # .cargo/config.toml (workspace root), for target wasm32-unknown-unknown
 [target.wasm32-unknown-unknown]
-rustflags = ['--cfg', 'getrandom_backend="wasm_js"']
+rustflags = ['--cfg', 'getrandom_backend="wasm_js"', '-C', 'target-feature=+simd128']
 ```
 
 With that in place the engine compiles to wasm32 cleanly. The published
@@ -209,8 +211,9 @@ documented in [its README](../crates/sparq-solid/README.md#wasm-support).
 
 ### Format strings
 
-`Graph::load_str` / `load_dataset` (and the WASM `Store.load`) accept these
-case-sensitive format strings and aliases (an unrecognised value errors):
+`Graph::load_str` and `load_dataset` accept these case-sensitive strings.
+The raw WASM `Store.load` shares the aliases for formats in its build.
+The TypeScript `SparqStore` wrapper uses the first name in each supported row.
 
 | Format | Accepted strings |
 | ------ | ---------------- |
@@ -219,18 +222,18 @@ case-sensitive format strings and aliases (an unrecognised value errors):
 | N-Quads | `nquads`, `n-quads`, `nq`, `application/n-quads` |
 | TriG | `trig`, `application/trig` |
 | JSON-LD | `jsonld`, `json-ld`, `application/ld+json` (opt-in `jsonld` feature) |
+| RDF/XML | `rdfxml`, `rdf-xml`, `application/rdf+xml` (`sparq-core` with `rdfxml` only) |
 
 ## What sparq does NOT replace
 
 Being honest about the boundary so a migration does not hit a wall:
 
-- **No durable on-disk store / transactions.** sparq's `Graph` is in-memory with
-  an append-only overlay; there is no RocksDB-style persistence layer or
-  MVCC/ACID transaction API. Oxigraph keeps that.
-- **No `REGEX` / `REPLACE` in the default build** (the engine's non-default
-  `regex` cargo feature is off, and it is off in the lean wasm bundle to keep the
-  binary small). Use `CONTAINS` / `STRSTARTS` / `STRENDS` or a `--features regex`
-  build.
+- **No Oxigraph-style transaction API.** For durable storage, enable
+  `mmap` on `sparq-core` and use `Graph::open_or_create(dir, &seed)`.
+  The server also supports `--persist DIR`.
+- **Lean WASM omits `REGEX` / `REPLACE`.** The `regex` feature is on by default
+  in `sparq-engine` and enabled in the npm bundles. For a custom WASM build,
+  enable it with `--features regex`.
 - **Federated `SERVICE`** is native-only and not exposed at the JS/WASM wrapper
   layer.
 - The **delta overlay is not a transaction manager** — it is an append-only

@@ -440,8 +440,17 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     name: zk forge + anchor suite (nargo/bb)
     runs-on: ubuntu-latest
+    # Only PR forge jobs share these three queues. The two suffix tests are disjoint:
+    # 0/3/6/9, 1/4/7 and the remaining 2/5/8. Each group runs one job at a time.
+    # Keep waiting jobs from other PRs when a new run arrives. Superseding an older
+    # run of the same PR remains the workflow-level concurrency policy.
     concurrency:
-      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-3' || format('{0}-forge-suite', github.run_id) }}
+      group: >-
+        ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-3'
+        || github.event_name == 'pull_request' && format('zk-toolchain-pull-requests-{0}-{1}',
+        endsWith(github.run_number, '0') || endsWith(github.run_number, '3') || endsWith(github.run_number, '6') || endsWith(github.run_number, '9'),
+        endsWith(github.run_number, '1') || endsWith(github.run_number, '4') || endsWith(github.run_number, '7'))
+        || format('{0}-forge-suite', github.run_id) }}
       queue: max
     # The estate proof sweep retains its independent timeout.
     timeout-minutes: 360

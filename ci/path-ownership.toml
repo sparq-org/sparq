@@ -98,6 +98,7 @@ wasm = [
   "sparq-zk-exact-wasm",
   "sparq-mpc-wasm",
   "sparq-policy-wasm",
+  "sparq-n3js-wasm",
   "sparq-introspect",
   "sparq-solid",
   # [FABLE-5] sq-98c: rlib-only wasm smoke — memmap2 target-gated out on wasm32.
@@ -244,11 +245,31 @@ crates = ["sparq-zk"]
 pattern = "zk/compose/compose_core/src/hashes.nr"
 crates = ["sparq-zk"]
 
+# The examples for the tests of `unlinkable.nr` and `delegated.nr`, compared with new ones by
+# crates/sparq-zk-unlinkable/tests/noir_example.rs.
+[[map]]
+pattern = "zk/compose/compose_core/src/unlinkable_example.nr"
+crates = ["sparq-zk-unlinkable"]
+
+[[map]]
+pattern = "zk/compose/compose_core/src/delegated_example.nr"
+crates = ["sparq-zk-unlinkable"]
+
 # The hash-based signature test vectors, read by sparq-zk's
 # tests/hbs_noir_vectors.rs (the Rust signer and the Noir verifier must agree).
 [[map]]
 pattern = "zk/compose/compose_core/src/hbs_vectors.nr"
 crates = ["sparq-zk"]
+
+# The powers of ten and the test texts for xsd:double, which sparq-zk-compose's
+# tests/double_literal.rs generates and compares.
+[[map]]
+pattern = "zk/compose/compose_core/src/double_powers.nr"
+crates = ["sparq-zk-compose"]
+
+[[map]]
+pattern = "zk/compose/compose_core/src/double_vectors.nr"
+crates = ["sparq-zk-compose"]
 
 # sq-j506: the V2-member unreachability guard
 # (crates/sparq-zk-compose/tests/v2_dual_leaf_members_unreachable.rs) compiles in
@@ -359,6 +380,17 @@ crates = ["sparq-conformance", "sparq-canon", "sparq-reason"]
 # against the native encoder. Matched before the site/** safe entry (first match wins).
 [[map]]
 pattern = "site/src/data/zk-age-operand-enc.generated.json"
+crates = ["sparq-zk-compose"]
+
+# The website's copies of the gate counts. sparq-zk-compose's tests/gate_count.rs runs
+# bench/zk-compose/scripts/gate_files.py, which compares them with the snapshot. Matched
+# before the site/** safe entry (first match wins).
+[[map]]
+pattern = "site/src/data/zk-circuit-costs.json"
+crates = ["sparq-zk-compose"]
+
+[[map]]
+pattern = "site/src/data/zk-sparql-catalog.generated.json"
 crates = ["sparq-zk-compose"]
 
 # The recorded CLI sessions the website replays; sparq-cli's tests/site_walkthrough.rs
@@ -709,9 +741,9 @@ crates = ["sparq-conformance"]
 pattern = "scripts/fetch-odrl-suite.sh"
 crates = ["sparq-policy"]
 
-# The generator behind sparq-shaclc's vendored parser artefacts and the SHA pin its
-# provenance-drift test asserts against: a change to the generator is a change to what
-# that test would expect after a regeneration.
+# The generator behind the vendored parser artefacts of sparq-shaclc and sparq-reason, and
+# the SHA pin their provenance tests assert against: a change to the generator is a change
+# to what those tests would expect after a regeneration.
 [[map]]
 pattern = "scripts/regen-shuttle-parsers.sh"
-crates = ["sparq-shaclc"]
+crates = ["sparq-shaclc", "sparq-reason"]

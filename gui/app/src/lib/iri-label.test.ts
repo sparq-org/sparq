@@ -20,3 +20,9 @@ test("abbreviateIri: a trailing separator or no separator keeps the IRI whole", 
   assert.equal(abbreviateIri("http://data.test/people/"), "http://data.test/people/");
   assert.equal(abbreviateIri("urn:isbn:123"), "urn:isbn:123");
 });
+
+test("a common namespace ending at a separator stays whole", () => {
+  for (const iri of ["http://xmlns.com/foaf/0.1/", "http://www.w3.org/2000/01/rdf-schema#"]) {
+    assert.equal(abbreviateIri(iri), iri);
+  }
+});

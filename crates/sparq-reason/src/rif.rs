@@ -1,7 +1,7 @@
 //! [RIF-Core](https://www.w3.org/TR/rif-core/) Horn rules (`rif-core`).
 //!
-//! [`Document::closure`] checks range restriction and lowers the resolved
-//! rules directly to the id-level kernel shared with Datalog and compiled N3.
+//! [`Document::closure`] checks range restriction and selects the shared id-level
+//! kernel or the N3 engine according to the rule forms below.
 //! [`Document::to_n3_source`] exports the same facts, implications and builtin
 //! calls as N3. Both entry points run the checks in [`Document::validate`].
 //!

@@ -6,8 +6,12 @@ ONLY — no production code. jeswr verdict on #912: "Yes please spike." -->
 > 🤖 **SPARQ agent** — design record for @jeswr's review. This is an exploratory spike, not
 > an implementation commitment.
 
-**Status:** SPIKE / design-for-review. **Bead:** sq-wmeg (#912). **Crate target:**
-`crates/sparq-reason` (opt-in). **Decision asked of this spike:** add an OWL 2 **EL**
+**Status:** decided and built, both as crates of their own:
+[`sparq-reason-el`](../crates/sparq-reason-el/README.md) and
+[`sparq-reason-ql`](../crates/sparq-reason-ql/README.md), which is still marked experimental. Their
+READMEs say what they cover. This record keeps the reasons. **Bead:** sq-wmeg (#912).
+
+**Decision asked of this spike:** add an OWL 2 **EL**
 consequence-based classifier, an OWL 2 **QL** query-rewriting reasoner, both, or neither —
 and if so, **which first**, with effort sizing and a dataset/perf target.
 

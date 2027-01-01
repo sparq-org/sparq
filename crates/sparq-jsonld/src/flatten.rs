@@ -105,7 +105,7 @@ fn flatten_node_map(node_map: crate::NodeMap) -> Json {
             continue;
         };
         let mut subjects: Vec<&str> = graph.subjects().collect();
-        subjects.sort_unstable();
+        subjects.sort();
         let mut graph_nodes = Vec::new();
         for sub in subjects {
             if let Some(node) = graph.get(sub) {
@@ -130,7 +130,7 @@ fn flatten_node_map(node_map: crate::NodeMap) -> Json {
             default_subjects.push(name.clone());
         }
     }
-    default_subjects.sort_unstable();
+    default_subjects.sort();
 
     let mut result = Vec::new();
     for sub in &default_subjects {

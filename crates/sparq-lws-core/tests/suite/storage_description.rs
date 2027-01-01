@@ -14,7 +14,7 @@ use solid_oidc_verifier::replay::InMemoryReplayStore;
 use solid_oidc_verifier::verifier::Verifier;
 use sparq_lws_core::app::{build_router_with_catalog, AppState};
 use sparq_lws_core::auth::AuthContext;
-use sparq_lws_core::describe::{ServiceCatalog, ServiceEntry};
+use sparq_lws_core::describe::{Capability, ServiceCatalog, ServiceEntry};
 use sparq_lws_core::ldp::content::{parse_to_triples, serialize_triples, RdfFormat};
 use sparq_lws_core::ldp::handler::LdpState;
 use sparq_lws_core::lws::{self, LwsConfig};
@@ -299,6 +299,36 @@ fn patch_supports(graph: &[Triple]) -> Vec<(String, Vec<String>)> {
         .collect::<Vec<_>>();
     supports.sort();
     supports
+}
+
+#[test]
+fn a_catalog_returns_what_was_registered() {
+    let entry = |fragment: &str| ServiceEntry {
+        fragment: fragment.into(),
+        type_term: "https://example.org/Service".into(),
+        endpoint: "https://pod.example/x".into(),
+        extras: Default::default(),
+    };
+    let ability = |term: &str| Capability {
+        type_term: term.into(),
+        extras: Default::default(),
+    };
+    let mut more = ServiceCatalog::default();
+    more.service(entry("b"))
+        .capability(ability("https://example.org/B"));
+    let mut catalog = ServiceCatalog::default();
+    catalog
+        .service(entry("a"))
+        .capability(ability("https://example.org/A"))
+        .extend(more);
+    let fragments: Vec<_> = catalog.services().iter().map(|s| &*s.fragment).collect();
+    assert_eq!(fragments, ["a", "b"]);
+    let terms: Vec<_> = catalog
+        .capabilities()
+        .iter()
+        .map(|c| &*c.type_term)
+        .collect();
+    assert_eq!(terms, ["https://example.org/A", "https://example.org/B"]);
 }
 
 #[tokio::test]
@@ -755,6 +785,13 @@ async fn root_query_link_tracks_mounted_feature_for_get_and_head() {
                 .collect::<Vec<_>>()
                 .join(",");
             assert_eq!(links.contains("<https://pod.example/sparql>; rel=\"http://www.w3.org/ns/solid/sparql#endpoint\""), cfg!(feature = "sparql-endpoint"));
+        }
+        for (method, path) in [("GET", "/other"), ("HEAD", "/other/"), ("POST", "/")] {
+            let (_, headers, _) = call(&app, method, path, &[], "").await;
+            for link in headers.get_all("link") {
+                let link = link.to_str().unwrap();
+                assert!(!link.contains("sparql#endpoint"), "{method} {path}: {link}");
+            }
         }
     }
 }

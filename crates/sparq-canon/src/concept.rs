@@ -57,20 +57,16 @@
 //! Recomputing the digest at the ingestion boundary catches defects and
 //! tampering **on the producer side**: sparq re-derives the declared digest with
 //! its own code path rather than trusting the name it was handed. It does *not*
-//! provide independence from RDFC-1.0 itself — `sparq-canon` delegates the
-//! canonicalization algorithm to the third-party `rdf-canon` crate, so if a
-//! producer is on the same lineage an algorithm-level bug there is reproduced
-//! identically on both sides and cancels out. Phrasings such as
+//! provide independence from the canonicalization algorithm. This crate uses
+//! a patched, vendored copy of `rdf-canon`. A producer using the same code
+//! can reproduce the same error on both sides. Phrasings such as
 //! "double-implementation verified" or "independently proven" are therefore
 //! **not** accurate for this surface.
 //!
 //! # Fail-closed contract
 //!
-//! Every one of the following is an `Err` with nothing accepted: a string that
-//! is not a `urn:concept:` URN; an unknown multibase prefix; a name-specific
-//! string longer than any well-formed multihash could encode to — checked
-//! *before* the body is decoded at all, so a hostile name cannot buy decoder
-//! work (`MAX_MULTIBASE_BODY_LEN`, in this module's source); a character
+//! Verification returns an error for a malformed `urn:concept:` URN, an
+//! unknown multibase prefix, a multibase body over 164 bytes, a character
 //! outside the declared alphabet or non-canonical padding; a malformed,
 //! non-minimal, or trailing-byte multihash; a declared length that disagrees
 //! with the digest that follows it or with the natural output size of the
@@ -296,8 +292,7 @@ pub enum ConceptError {
     NotConceptUrn,
     /// The multibase prefix character is not one this build implements.
     UnknownMultibase(char),
-    /// The multibase body is longer than any well-formed multihash encodes to
-    /// (rejected before it is decoded — see the [module docs](self)), or is not
+    /// The multibase body exceeds 164 bytes before decoding or is not
     /// valid text in its declared alphabet (bad character, or non-canonical
     /// trailing bits).
     Multibase(String),
@@ -308,7 +303,7 @@ pub enum ConceptError {
     /// The multihash declares a hash code this build cannot recompute.
     UnsupportedHash(u64),
     /// The record carries no quads. Fail-closed rather than hashing the empty
-    /// canonical document — see the [module docs](self).
+    /// canonical document — see the [module docs](crate::concept).
     EmptyRecord,
     /// The recomputed multihash differs from the one the URN declares. The
     /// record must not be indexed.
@@ -381,8 +376,9 @@ pub struct ConceptUrn {
 }
 
 impl ConceptUrn {
-    /// Parses `urn:concept:<multibase-multihash>`, failing closed on every
-    /// malformed or unrecognised part (see the [module docs](self)).
+    /// Parses a `urn:concept:` envelope. The URN prefix is case-insensitive.
+    /// Unknown hash codes are retained. [`verify_concept`] rejects them.
+    /// Invalid multibase and multihash encodings return errors.
     ///
     /// ```
     /// use sparq_canon::concept::ConceptUrn;
@@ -439,8 +435,7 @@ impl ConceptUrn {
         &self.multihash[self.digest_offset..]
     }
 
-    /// Re-encodes this URN in its original multibase alphabet. Round-trips
-    /// byte-exactly for any URN [`parse`](Self::parse) accepted.
+    /// Re-encodes the original multibase alphabet with a lowercase `urn:concept:` prefix.
     pub fn to_urn(&self) -> String {
         let mut s = String::from(URN_PREFIX);
         s.push_str(&self.multibase.encode(&self.multihash));
@@ -459,7 +454,7 @@ impl std::fmt::Display for ConceptUrn {
 /// envelope.
 ///
 /// The caller decides which quads make up `record` — see the
-/// [module docs](self) on what this module does not decide.
+/// [module docs](crate::concept) on what this module does not decide.
 ///
 /// ```
 /// use sparq_canon::concept::{concept_multihash, ConceptHash};
@@ -492,7 +487,7 @@ pub fn concept_multihash(record: &[Quad], hash: ConceptHash) -> Result<Vec<u8>, 
 ///
 /// Provided so a caller can mint names with the same envelope it verifies
 /// against; it does **not** make sparq the authority on the record's scope
-/// (see the [module docs](self)).
+/// (see the [module docs](crate::concept)).
 pub fn concept_urn(
     record: &[Quad],
     hash: ConceptHash,

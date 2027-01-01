@@ -4384,3 +4384,106 @@ fn justification_witness_supplies_multiple_values_on_both_sides_of_a_datatype() 
     assert_eq!(reasoner.consistency(), Consistency::Consistent);
     assert_eq!(reasoner.is_satisfiable("http://ex/Required"), Some(false));
 }
+
+/// The entailed subsumptions between named classes and the empty ones (`C0 empty`), sorted.
+fn hierarchy(body: &str) -> Vec<String> {
+    let (d, r) = run(body);
+    let c = r
+        .classification
+        .unwrap_or_else(|| panic!("{:?} {:?}", r.consistency, r.classification_unknown));
+    let name = |id| {
+        let iri = d.term(id).to_string();
+        iri.trim_matches(['<', '>']).replace("http://ex/", "")
+    };
+    let empty = c
+        .unsatisfiable
+        .iter()
+        .map(|&a| format!("{} empty", name(a)));
+    let subs = c.subsumptions.iter();
+    let subs = subs.map(|&(a, b)| format!("{} {}", name(a), name(b)));
+    let mut out: Vec<String> = empty.chain(subs).collect();
+    out.sort_unstable();
+    out
+}
+
+/// Fuzz ontologies, made small, whose class tests go on from one model of the ontology. What an
+/// earlier test's element caused must not count for a later one, and what was left to do when
+/// an element is taken out must still be done: each loses or gains a subsumption, or an empty
+/// class, otherwise. HermiT gives the same hierarchies.
+#[test]
+fn a_class_test_does_not_depend_on_the_tests_before_it() {
+    let cases = [
+        (
+            r#":C0 a owl:Class . :C1 a owl:Class . :C2 a owl:Class . :C3 a owl:Class .
+            :r0 a owl:ObjectProperty , owl:SymmetricProperty . :i0 a owl:NamedIndividual .
+            :C2 rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :r0 ; owl:someValuesFrom [ a owl:Class ; owl:intersectionOf ( :C3 :C0 ) ] ] .
+            :C3 owl:equivalentClass [ a owl:Restriction ; owl:onProperty :r0 ; owl:maxQualifiedCardinality "0"^^xsd:nonNegativeInteger ; owl:onClass [ a owl:Class ; owl:intersectionOf ( :C2 [ a owl:Restriction ; owl:onProperty [ owl:inverseOf :r0 ] ; owl:hasValue :i0 ] ) ] ] ."#,
+            vec!["C0 C3", "C1 C3", "C2 C3"],
+        ),
+        (
+            r#":C0 a owl:Class . :C1 a owl:Class . :C2 a owl:Class . :C3 a owl:Class .
+            :r0 a owl:ObjectProperty . :i0 a owl:NamedIndividual .
+            :C0 rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :r0 ; owl:allValuesFrom :C2 ] , :C3 , [ a owl:Class ; owl:oneOf ( :i0 ) ] .
+            [ a owl:Restriction ; owl:onProperty :r0 ; owl:allValuesFrom [ a owl:Class ; owl:oneOf ( :i0 ) ] ] rdfs:subClassOf :C3 .
+            :C3 rdfs:subClassOf :C1 ."#,
+            vec!["C0 C1", "C0 C3", "C3 C1"],
+        ),
+        (
+            r#":i0 a owl:NamedIndividual , [ a owl:Restriction ; owl:onProperty [ owl:inverseOf :r1 ] ; owl:maxQualifiedCardinality "2"^^xsd:nonNegativeInteger ; owl:onClass owl:Thing ] .
+            :C01 a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :r0 ; owl:maxCardinality "2"^^xsd:nonNegativeInteger ] .
+            :C00 a owl:Class ; rdfs:subClassOf [ a owl:Class ; owl:unionOf ( [ owl:complementOf :C00 ] :C01 ) ] .
+            :r0 a owl:ObjectProperty . :r1 a owl:ObjectProperty ; rdfs:subPropertyOf :r0 .
+            :a a owl:NamedIndividual , :C00 .
+            :C11 a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :r1 ; owl:hasValue :i1 ] .
+            :i1 a owl:NamedIndividual , [ a owl:Restriction ; owl:onProperty [ owl:inverseOf :r1 ] ; owl:maxQualifiedCardinality "1"^^xsd:nonNegativeInteger ; owl:onClass owl:Thing ] .
+            :a a :C11 .
+            :C22 a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :r1 ; owl:hasValue :i0 ] .
+            :a a :C22 . :i0 a :C33 .
+            :C33 a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :r1 ; owl:hasSelf true ] .
+            :i0 a [ a owl:Restriction ; owl:onProperty [ owl:inverseOf :r0 ] ; owl:maxQualifiedCardinality "1"^^xsd:nonNegativeInteger ; owl:onClass [ owl:complementOf :C31 ] ] .
+            :C31 a owl:Class . :a a :C33 ."#,
+            vec!["C00 C01", "C11 C00", "C11 C01", "C11 C22", "C11 C33"],
+        ),
+    ];
+    for (body, expected) in cases {
+        assert_eq!(hierarchy(body), expected, "{body}");
+    }
+}
+
+/// Fuzz ontologies, made small, where a nominal leaves an edge between an individual and a
+/// node of another tree: a graph with such an edge is a model only when the edge survives the
+/// unravelling. HermiT gives the same hierarchies.
+#[test]
+fn edges_between_trees_are_checked_before_a_model_is_accepted() {
+    let pre = ":C0 a owl:Class . :C1 a owl:Class . :C3 a owl:Class . :C4 a owl:Class .
+        :r0 a owl:ObjectProperty . :r1 a owl:ObjectProperty . :i0 a owl:NamedIndividual .";
+    let cases = [
+        // `i0` has two `r0`-successors, so also two `r1`-successors, but `r1` is functional.
+        (
+            r#":r0 rdfs:subPropertyOf :r1 . :r1 a owl:FunctionalProperty .
+            :C0 rdfs:subClassOf [ a owl:Restriction ; owl:onProperty [ owl:inverseOf :r0 ] ; owl:minQualifiedCardinality "2"^^xsd:nonNegativeInteger ; owl:onClass
+                [ a owl:Restriction ; owl:onProperty [ owl:inverseOf :r0 ] ; owl:hasValue :i0 ] ] ."#,
+            vec!["C0 empty"],
+        ),
+        // Every `C1` has `i0` as its `r0`-successor and another `C1` as its `r1`-successor:
+        // `i0` allows two of them, and `r1` between two is not asymmetric.
+        (
+            r#":r1 a owl:AsymmetricProperty .
+            :C1 rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :r1 ; owl:someValuesFrom :C1 ] ,
+                [ a owl:Restriction ; owl:onProperty :r0 ; owl:hasValue :i0 ] .
+            :C3 rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :r0 ; owl:someValuesFrom :C1 ] .
+            :i0 a [ a owl:Restriction ; owl:onProperty [ owl:inverseOf :r0 ] ; owl:maxQualifiedCardinality "2"^^xsd:nonNegativeInteger ; owl:onClass owl:Thing ] ."#,
+            vec!["C1 empty", "C3 empty"],
+        ),
+        // `r0` is inverse functional, so only one element has `i0` as its `r0`-successor.
+        (
+            r#":r0 a owl:InverseFunctionalProperty . :C0 owl:disjointWith :C4 .
+            [ a owl:Restriction ; owl:onProperty :r0 ; owl:maxQualifiedCardinality "2"^^xsd:nonNegativeInteger ; owl:onClass
+                [ a owl:Restriction ; owl:onProperty :r0 ; owl:hasValue :i0 ] ] rdfs:subClassOf :C3 ."#,
+            vec!["C0 C3", "C1 C3", "C4 C3"],
+        ),
+    ];
+    for (extra, expected) in cases {
+        assert_eq!(hierarchy(&format!("{pre} {extra}")), expected, "{extra}");
+    }
+}

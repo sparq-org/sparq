@@ -1,52 +1,15 @@
 //! `xsd:double` FILTER comparison building block over `sparq_ieee754`.
 //!
-//! STATUS (v1, empirical honesty): a gate-counted, tested BUILDING BLOCK,
-//! not yet composable into the proof manifest. The missing piece is the
-//! operand binding: an `xsd:double` literal's canonical lexical form (e.g.
-//! "1.0E1") would have to be re-derived from the f64 bit pattern in-circuit
-//! to anchor `operand_enc` the way `filter_int` does -- float-to-canonical-
-//! decimal printing in-circuit is unbudgeted and deferred (alternatives:
-//! a numeric value lane in the sparq-zk encoding; see README "sparq-zk API
-//! gaps"). Until then, hidden-operand double filters are outside the
-//! supported fragment; this module pins the comparison cost and the
-//! sparq_ieee754 integration the eventual circuit will reuse.
+//! `filter_f64_check` compares raw bits that nothing ties to a committed literal: a
+//! building block. `filter_f64_composable_check` reads whole numbers of up to 15 digits.
+//! Every other spelling of a double, such as `1.5E3`, `0.1` or `-INF`, is read by
+//! `double_literal`.
 //!
 //! IEEE semantics note (sparql-formal-semantics / xpath F&O): SPARQL numeric
 //! comparison over doubles follows IEEE 754 -- NaN is unordered against
 //! everything (all of lt/le/gt/ge/eq false, ne true), which is exactly the
 //! `sparq_ieee754` predicate contract (deliberately NOT std::cmp::Ord; see
 //! noir-circuit-patterns "Standard library traits").
-//!
-//! [FABLE-5] sq-lxi7 -- GENERAL fractional/scientific `xsd:double` fragment:
-//! STATUS **DEFERRED, NOT implemented; affordability UNRESOLVED (no gate claim)**.
-//! `filter_f64_composable_check` (below) covers only the INTEGER-VALUED fragment
-//! (exact `f64::from(u64)` for value < 2^53). The general fragment (fractional
-//! mantissas, scientific `1.5E3`, rounded values) needs a full in-circuit
-//! decimal->IEEE-754 round-to-nearest-even parser: arbitrary lexical form ->
-//! the 52-bit significand, with subnormal + overflow-to-(+/-)0 / (+/-)Inf and
-//! tie-to-even at the halfway boundary. The SOUND shape (noir-optimisation
-//! "push the compute into an unconstrained Brillig hint + an in-circuit
-//! verifier") is: witness the canonical mantissa digits + base-10 exponent and
-//! bind them to the canonical `xsd:double` token exactly as the integer member
-//! binds its digits -- the HARD sub-problem being reconstructing xsd:double's
-//! CANONICAL lexical form (single leading digit, mandatory '.', normalised 'E'
-//! exponent) for the blake3 bind -- then take the claimed IEEE `bits` as a
-//! Brillig hint and CONSTRAIN it by checking the committed value
-//! `V = mantissa * 10^exp` lies inside the RNE rounding interval of the real
-//! that `bits` denotes: a cross-base (10 vs 2) BIG-INTEGER interval comparison
-//! with correct tie-to-even. That big-integer interval check is precisely the
-//! part that "may blow the constraint budget": it MUST be `bb gates`-measured
-//! (per the noir-optimisation skill) BEFORE it is called affordable, and if the
-//! measured cost is prohibitive the honest outcome is to document the cost and
-//! REJECT -- never ship an unsound shortcut such as `mantissa * 10^exp` in f64
-//! (which silently loses RNE). This work item could not run that measurement:
-//! the pinned nargo/bb toolchain is absent from the impl environment (it lives
-//! only in the `zk-toolchain.yml` CI lane). So NO parser ships here; the
-//! integer-valued member stays the only composable double fragment, and an
-//! out-of-fragment (fractional/scientific) operand remains UNPROVABLE by the
-//! digit-only token rather than silently mis-bound. Left for a
-//! toolchain-equipped follow-up (measure -> ship-or-documented-reject +
-//! external audit, sq-qhy4).
 
 use crate::filter_int::{OP_EQ, OP_GE, OP_GT, OP_LE, OP_LT, OP_NE};
 use crate::hashes::{h2, TYPE_CODE_LITERAL};
@@ -57,7 +20,7 @@ use sparq_ieee754::f64;
 /// [`filter_f64_composable_check`] (operand-bound). All six predicates are
 /// evaluated unconditionally -- gate count must not depend on secret values
 /// (constant-shape rule; noir-circuit-patterns "Filters").
-fn f64_verdict(a: f64, b: f64, op: u32) -> bool {
+pub(crate) fn f64_verdict(a: f64, b: f64, op: u32) -> bool {
     if op == OP_LT {
         a.lt(b)
     } else if op == OP_LE {
@@ -104,19 +67,11 @@ fn f64_verdict(a: f64, b: f64, op: u32) -> bool {
 ///    `sparq_ieee754`; `b_bits` is the FILTER's constant double, NaN-handled by
 ///    the predicate contract).
 ///
-/// # Scope (HONEST deferral -- the general fractional/rounded fragment)
-/// This supports the INTEGER-VALUED `xsd:double` fragment written in plain
-/// canonical decimal-integer lexical form (`"42"`, `"1000"`), where decimal->f64
-/// is the exact, soundly-constrained `f64::from(u64)` path. The GENERAL fragment
-/// (fractional mantissas, scientific `1.5E3` notation, rounded values needing a
-/// full in-circuit decimal->IEEE parser with round-to-nearest-even over an
-/// arbitrary lexical form) remains DEFERRED -- that parser is the unbudgeted work
-/// the `filter_float` module docs and the README record. The fragment restriction
-/// is enforced HERE by the digit-only token (no '.', 'E', or sign), so an
-/// out-of-fragment operand is simply unprovable by this member rather than
-/// silently mis-bound. This refines the supported fragment honestly
-/// (noir-circuit-patterns "When to escalate") instead of shipping an unsound free
-/// `a_bits`.
+/// # Scope
+/// Whole numbers in plain decimal digits (`"42"`, `"1000"`), where decimal->f64 is the
+/// exact, constrained `f64::from(u64)` path. The digit-only token has no place for `.`,
+/// `E` or a sign, so another spelling is unprovable by this member rather than silently
+/// mis-bound. `double_literal::filter_double_check` takes every spelling.
 ///
 /// `D` is the value's decimal digit count (a circuit-family parameter, the blake3
 /// blackbox needs a comptime token length -- mirrors `filter_int_d{D}`). `D <= 15`

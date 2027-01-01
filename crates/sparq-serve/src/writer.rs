@@ -155,8 +155,8 @@ pub enum CommitGranularity {
 /// Configuration for the sequenced [`Writer`].
 #[derive(Clone, Debug)]
 pub struct WriterConfig {
-    /// Group-commit window: the first update to arrive opens the window; every
-    /// update arriving before it elapses joins the same batch → one generation.
+    /// Maximum collection time after the first update in a timed batch.
+    /// [`Self::granularity`] controls how the batch is split for publication.
     pub window: Duration,
     /// The window also closes as soon as this many updates are batched
     /// (back-pressure bound; values below 1 are treated as 1).
@@ -164,28 +164,13 @@ pub struct WriterConfig {
     /// Whether a window commits as one generation or as one generation per
     /// commuting run (module docs).
     pub granularity: CommitGranularity,
-    /// (sq-p7kk5) ADAPTIVE group-commit. When `false` (the default,
-    /// unchanged behaviour) the writer always waits the full [`window`](Self::window)
-    /// after the first update, absorbing any concurrent traffic that arrives within
-    /// it into one generation. That fixed wait is pure latency for a **serial /
-    /// low-concurrency** client (one in-flight update at a time — the interactive
-    /// LDP-CRUD shape): the client is blocked on its own ack, so nothing else can
-    /// arrive to fill the window, and it pays ~`window` per update no matter how fast
-    /// the engine is (the engine's `update_in_place` is ~15 µs; the 3 ms default
-    /// window is ~200× that — the measured update-path gap in sq-p7kk5).
+    /// By default the writer collects updates until the window expires, the batch
+    /// fills, a maintenance or restore command arrives, or the queue disconnects.
     ///
     /// When `true` the writer instead DRAINS whatever is already queued
     /// non-blocking (`try_recv`) after the first update and commits as soon as the
-    /// backlog is empty — **no timed wait**. A serial client commits in
-    /// engine-time (µs), not window-time (ms); a genuinely concurrent stream still
-    /// batches every update that had already piled up between the writer's
-    /// iterations, so group-commit amortisation under real load is preserved. It is
-    /// a strict LATENCY improvement with NO change to the mutation/durability
-    /// contract: application stays strict FIFO, per-update atomicity is unchanged,
-    /// every accepted update is still committed, and each committed generation is
-    /// still the serial order. Two clients whose requests genuinely overlap MAY land
-    /// in separate generations rather than one — that only affects epoch-tick
-    /// granularity (a Wave-B cache-key concern), never correctness or visibility.
+    /// backlog is empty. The same batch and command boundaries apply. Updates
+    /// stay in FIFO order, but readers may see more intermediate generations.
     ///
     /// [`max_batch`](Self::max_batch) still bounds a drained backlog. Off by default
     /// so the documented windowed contract is preserved for callers that rely on it;
@@ -239,8 +224,8 @@ pub trait ApplyUpdates: Send + 'static {
     /// (sq-vpx4) Fallible so an applier with a DURABLE side (e.g. the
     /// server's `--persist` mirror) can refuse a batch whose durable commit failed
     /// WITHOUT tearing down the writer thread. `Err(msg)` means "this batch did not
-    /// durably commit": the writer publishes NOTHING for it and fails every pending
-    /// submitter with [`WriteError::Unavailable`] — the fail-closed contract (never
+    /// durably commit". The writer publishes nothing. Rejected updates keep their
+    /// errors and the rest receive [`WriteError::Unavailable`]. The contract (never
     /// ack/publish a write that didn't durably commit) is preserved, but a transient
     /// I/O error (e.g. a brief `ENOSPC` that later clears) becomes a refused request
     /// the client can retry rather than a process-killing panic. The writer thread
@@ -301,15 +286,14 @@ pub trait ApplyUpdates: Send + 'static {
     }
 }
 
-/// Why a submitted update did not land in a published generation.
+/// Why the writer could not confirm a submission.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WriteError {
-    /// The update failed to apply and was skipped; the rest of its batch
-    /// proceeded (per-update atomicity — module docs). Carries the application
-    /// error (e.g. the SPARQL parse error).
+    /// The update failed during application or replay, or a failed snapshot fork
+    /// prevented the entire batch from proceeding. Carries the error message.
     Rejected(String),
-    /// The writer has shut down (or its thread panicked); the update was not
-    /// applied.
+    /// The writer stopped before acknowledging the request. A commit hook can
+    /// panic after publication, so the update may already be visible.
     Shutdown,
     /// (sq-vpx4) The update applied cleanly in memory but its batch
     /// could NOT be made durable ([`ApplyUpdates::seal`] returned `Err`, e.g. a
@@ -380,8 +364,8 @@ enum Cmd<U, S> {
 /// (sq-ft7u) The second type parameter `S` is the applier's SNAPSHOT type (e.g. the
 /// server's `Graph`): it is the payload of the out-of-band [`restore`](Self::restore) op, which
 /// installs a freshly-built snapshot as the new served lineage (the durable-restore primitive).
-/// It is inferred from the applier at [`spawn`](Self::spawn), so existing call sites that name
-/// only `Writer<U>` keep compiling via the `S = ()` default (no restore payload).
+/// [`spawn`](Self::spawn) infers `S` from the applier. The shorthand `Writer<U>`
+/// requires an applier with `Snapshot = ()`.
 pub struct Writer<U: Send + 'static, S: Send + Sync + 'static = ()> {
     /// `Some` until drop; dropping the sender is what tells the thread to drain.
     tx: Option<mpsc::Sender<Cmd<U, S>>>,
@@ -391,6 +375,9 @@ pub struct Writer<U: Send + 'static, S: Send + Sync + 'static = ()> {
 impl<U: Send + 'static, S: Send + Sync + 'static> Writer<U, S> {
     /// Spawns the writer thread over `ring`, owning `applier` as its snapshot
     /// production strategy.
+    ///
+    /// # Panics
+    /// Panics if the writer thread cannot be started.
     pub fn spawn<A>(
         ring: Arc<GenerationRing<A::Snapshot>>,
         applier: A,
@@ -441,6 +428,9 @@ impl<U: Send + 'static, S: Send + Sync + 'static> Writer<U, S> {
     ///   honest gap record and re-arms recording from the restored generation.
     /// - The hook runs on the writer thread: a panic in it kills the writer (submitters
     ///   see [`WriteError::Shutdown`]). Return, don't panic, on recoverable errors.
+    ///
+    /// # Panics
+    /// Panics if the writer thread cannot be started.
     pub fn spawn_with_commit_hook<A, H>(
         ring: Arc<GenerationRing<A::Snapshot>>,
         applier: A,
@@ -479,8 +469,8 @@ impl<U: Send + 'static, S: Send + Sync + 'static> Writer<U, S> {
     }
 
     /// Submits an update and **blocks until the generation containing it is
-    /// published**, returning that generation's number (the group-commit ack:
-    /// at most one window + one batch application of latency). `touched` is the
+    /// published**, returning its number after any commit hook runs. Earlier batches
+    /// can delay the acknowledgement. `touched` is the
     /// update's epoch tag — the pods (named graphs) it writes, whose epochs
     /// the publish bumps (commutativity grouping never trusts it; that comes
     /// from [`ApplyUpdates::footprint`]).
@@ -491,8 +481,10 @@ impl<U: Send + 'static, S: Send + Sync + 'static> Writer<U, S> {
     /// moment `submit` returns, and a client that round-trips `n` as a session
     /// token can be routed to any replica that has applied through `n`.
     ///
-    /// `Err(Rejected)` means *this* update failed and was skipped while its
-    /// batch proceeded; `Err(Shutdown)` means it was never applied.
+    /// # Errors
+    /// Returns [`WriteError::Rejected`] on fork or application failure,
+    /// [`WriteError::Unavailable`] on seal failure, or [`WriteError::Shutdown`]
+    /// if the writer stops. In the last case the update may already be published.
     pub fn submit(
         &self,
         update: U,
@@ -929,5 +921,181 @@ fn fail_batch_after_seal_error<U>(batch: Vec<Msg<U>>, mut errs: Vec<Option<Strin
                 None => Err(WriteError::Unavailable(reason.to_string())),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Log = Vec<&'static str>;
+
+    /// Keeps a log of what it applied. `bad` fails after it changed the working copy, `once`
+    /// fails from the second time on, and `+a`, `-a` stand for data written to and deleted from
+    /// graph `a`.
+    #[derive(Default)]
+    struct Scripted {
+        /// The number of the fork that fails, counted from 1.
+        failing_fork: usize,
+        forks: usize,
+        once: usize,
+    }
+
+    impl ApplyUpdates for Scripted {
+        type Snapshot = Log;
+        type Working = Log;
+        type Update = &'static str;
+
+        fn fork(&mut self, base: &Log) -> Result<Log, String> {
+            self.forks += 1;
+            if self.forks == self.failing_fork {
+                return Err("out of space".to_string());
+            }
+            Ok(base.clone())
+        }
+
+        fn apply(&mut self, working: &mut Log, update: &&'static str) -> Result<(), String> {
+            working.push(update);
+            self.once += usize::from(*update == "once");
+            match *update {
+                "bad" => Err("syntax error".to_string()),
+                "once" if self.once > 1 => Err("gone".to_string()),
+                _ => Ok(()),
+            }
+        }
+
+        fn seal(&mut self, working: Log) -> Result<Log, String> {
+            Ok(working)
+        }
+
+        fn footprint(&self, update: &&'static str) -> Footprint {
+            let graph = |sign| {
+                update.strip_prefix(sign).map(|name| TargetGraph::Named(name.into())).into_iter().collect()
+            };
+            let (inserts, deletes): (FxHashSet<_>, FxHashSet<_>) = (graph('+'), graph('-'));
+            if inserts.is_empty() && deletes.is_empty() {
+                return Footprint::Barrier;
+            }
+            Footprint::Data { inserts, deletes }
+        }
+    }
+
+    type Answer = Result<u64, WriteError>;
+
+    /// Every update touches the pod that has its name.
+    fn messages(updates: &[&'static str]) -> (Vec<Msg<&'static str>>, Vec<Receiver<Answer>>) {
+        updates
+            .iter()
+            .map(|&update| {
+                let (ack, answer) = mpsc::sync_channel(1);
+                (Msg { update, touched: vec![PodId::from(update)], ack: Some(ack) }, answer)
+            })
+            .unzip()
+    }
+
+    fn commit_batch(applier: &mut Scripted, updates: &[&'static str]) -> (Arc<Generation<Log>>, Vec<Answer>) {
+        let ring = GenerationRing::new(vec!["base"]);
+        let (batch, answers) = messages(updates);
+        commit(&ring, applier, batch, &mut None::<fn(&Generation<Log>, &Generation<Log>)>);
+        (ring.current(), answers.iter().map(|a| a.recv().expect("an answer")).collect())
+    }
+
+    /// Without a working copy nothing can be applied, whether the first copy fails or the one
+    /// that replaces a spoilt copy.
+    #[test]
+    fn a_failed_fork_refuses_every_update_of_the_batch() {
+        for failing_fork in [1, 2] {
+            let mut applier = Scripted { failing_fork, ..Default::default() };
+            let (current, answers) = commit_batch(&mut applier, &["a", "bad", "b"]);
+            assert_eq!(current.number(), 0);
+            let refused = Err(WriteError::Rejected("snapshot fork failed: out of space".to_string()));
+            assert_eq!(answers, [refused.clone(), refused.clone(), refused]);
+        }
+    }
+
+    /// The working copy is built again without a failed update. An update that then fails too is
+    /// refused, and the others still land.
+    #[test]
+    fn an_update_that_fails_when_it_is_repeated_is_refused() {
+        let mut applier = Scripted::default();
+        let (current, answers) = commit_batch(&mut applier, &["a", "once", "b", "bad", "c"]);
+        assert_eq!(*current.snapshot(), ["base", "a", "b", "c"]);
+        assert_eq!(applier.forks, 3);
+        let Err(WriteError::Rejected(reason)) = &answers[1] else { panic!("{:?}", answers[1]) };
+        assert!(reason.contains("replay") && reason.ends_with(": gone"), "{reason}");
+        assert_eq!(answers[3], Err(WriteError::Rejected("syntax error".to_string())));
+        for (landed, pod) in [(0, "a"), (2, "b"), (4, "c")] {
+            assert_eq!(answers[landed], Ok(1));
+            assert_eq!(current.epochs().epoch(&PodId::from(pod)), 1);
+        }
+        for pod in ["once", "bad"] {
+            assert_eq!(current.epochs().epoch(&PodId::from(pod)), 0);
+        }
+    }
+
+    /// Runs the writer over a queue that is already full and closed, and returns the size of
+    /// each generation.
+    fn generation_sizes(updates: &[&'static str], config: WriterConfig) -> Vec<usize> {
+        let ring = Arc::new(GenerationRing::new(Log::new()));
+        let (tx, rx) = mpsc::channel();
+        for msg in messages(updates).0 {
+            assert!(tx.send(Cmd::Update(msg)).is_ok());
+        }
+        drop(tx);
+        let mut sizes = Vec::new();
+        let hook = |from: &Generation<Log>, to: &Generation<Log>| {
+            assert_eq!(to.number(), from.number() + 1);
+            sizes.push(to.snapshot().len() - from.snapshot().len());
+        };
+        run(ring.clone(), Scripted::default(), config, rx, Some(hook));
+        assert_eq!(*ring.current().snapshot(), updates);
+        sizes
+    }
+
+    /// A batch ends when it is full, when the queue is empty, or when the window is over. This
+    /// window never is, so the clock plays no part.
+    #[test]
+    fn a_batch_takes_what_is_queued_up_to_its_maximum() {
+        let updates = ["+a", "+b", "+c", "+d", "+e"];
+        for adaptive_commit in [false, true] {
+            for (max_batch, sizes) in
+                [(0, vec![1; 5]), (1, vec![1; 5]), (2, vec![2, 2, 1]), (5, vec![5]), (6, vec![5])]
+            {
+                let config = WriterConfig {
+                    window: Duration::from_secs(3600),
+                    max_batch,
+                    adaptive_commit,
+                    ..Default::default()
+                };
+                assert_eq!(generation_sizes(&updates, config), sizes, "{max_batch} {adaptive_commit}");
+            }
+        }
+    }
+
+    /// A group ends before an update that deletes from a graph the group writes to, or the
+    /// other way round. Any other kind of update stands alone.
+    #[test]
+    fn commuting_updates_stay_together() {
+        let cases: [(&[&'static str], &[&[&'static str]]); 7] = [
+            (&[], &[]),
+            (&["+a", "+a", "-b", "+c"], &[&["+a", "+a", "-b", "+c"]]),
+            (&["+a", "-a", "-a", "+b"], &[&["+a"], &["-a", "-a", "+b"]]),
+            (&["-a", "+a", "+a", "-b"], &[&["-a"], &["+a", "+a", "-b"]]),
+            (&["x", "x"], &[&["x"], &["x"]]),
+            (&["+a", "x", "-a", "+b"], &[&["+a"], &["x"], &["-a", "+b"]]),
+            (&["-a", "x", "+a", "-b"], &[&["-a"], &["x"], &["+a", "-b"]]),
+        ];
+        for (updates, expected) in cases {
+            let groups = split_commute_groups(&Scripted::default(), messages(updates).0);
+            let groups: Vec<Vec<_>> =
+                groups.iter().map(|group| group.iter().map(|msg| msg.update).collect()).collect();
+            assert_eq!(groups, expected, "{updates:?}");
+        }
+        let config = WriterConfig {
+            window: Duration::from_secs(3600),
+            granularity: CommitGranularity::CommuteGroup,
+            ..Default::default()
+        };
+        assert_eq!(generation_sizes(&["+a", "+b", "-a", "x"], config), [2, 1, 1]);
     }
 }

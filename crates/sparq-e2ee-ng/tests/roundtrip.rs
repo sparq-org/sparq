@@ -662,6 +662,22 @@ fn delegation_narrows_only() {
         ),
         Err(Error::Delegation(_))
     ));
+    let until = |max_epoch| Delegation {
+        branches: None,
+        authority: vec![Authority::Read],
+        validity: child.validity,
+        max_epoch: Some(max_epoch),
+    };
+    // The same one is fine.
+    let same = delegate(&child, &admin, until(9)).unwrap();
+    assert_eq!(same.max_epoch, Some(Epoch(9)));
+    // It can end with the epoch of the grant, but not before that.
+    let Epoch(own) = child.epoch;
+    assert!(delegate(&child, &admin, until(own)).is_ok());
+    assert!(matches!(
+        delegate(&child, &admin, until(own - 1)),
+        Err(Error::Delegation(_))
+    ));
     // An unspecified ceiling inherits the parent's rather than escaping it.
     let grandchild = delegate(
         &child,
@@ -691,20 +707,50 @@ fn delegation_narrows_only() {
         Err(Error::Delegation(_))
     ));
 
-    // Widen validity -> rejected.
-    assert!(matches!(
-        delegate(
-            &parent,
-            &admin,
-            Delegation {
-                branches: None,
-                authority: vec![Authority::Read],
-                validity: Validity { not_before: 0, not_after: 999 },
-                max_epoch: None,
-            }
-        ),
-        Err(Error::Delegation(_))
-    ));
+    // The window may be the parent's own or one second long, but not wider or empty.
+    let whole = parent.validity;
+    for (not_before, not_after, ok) in [
+        (whole.not_before, whole.not_after, true),
+        (150, 150, true),
+        (151, 150, false),
+        (whole.not_before - 1, whole.not_after, false),
+        (whole.not_before, whole.not_after + 1, false),
+    ] {
+        let narrower = Delegation {
+            branches: None,
+            authority: vec![Authority::Read],
+            validity: Validity {
+                not_before,
+                not_after,
+            },
+            max_epoch: None,
+        };
+        match delegate(&parent, &admin, narrower) {
+            Ok(child) => assert!(ok, "{:?}", child.validity),
+            Err(e) => assert!(!ok && matches!(e, Error::Delegation(_)), "{e}"),
+        }
+    }
+}
+
+#[test]
+fn an_error_says_what_went_wrong_and_a_key_does_not_show_itself() {
+    let error = Error::Delegation("max_epoch exceeds parent max_epoch");
+    assert_eq!(
+        error.to_string(),
+        "invalid delegation: max_epoch exceeds parent max_epoch"
+    );
+    let key = RecipientSecretKey::from_bytes([0xAB; 32]);
+    assert_eq!(format!("{key:?}"), "RecipientSecretKey(REDACTED)");
+    assert_eq!(format!("{:?}", admin()), "SecretSigningKey(REDACTED)");
+    let public = admin().public();
+    let start: String = public.to_bytes()[..4]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(
+        format!("{public:?}"),
+        format!("PublicVerifyingKey({start}…)")
+    );
 }
 
 // --- branch-set delegation (design §4.2) ------------------------------------

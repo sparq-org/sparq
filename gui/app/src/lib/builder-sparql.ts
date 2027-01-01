@@ -104,6 +104,7 @@ const variable = (name: string) => `?${name}`;
 
 /** The reason a literal cannot be written, or null. */
 export function literalProblem({ value, datatype, language }: LiteralValue): string | null {
+  if (language !== undefined && datatype !== undefined) return "it has both a language and a datatype";
   if (language !== undefined && !isLangTag(language)) {
     return language === "" ? "it has no language tag" : `“${language}” is not a language tag`;
   }
@@ -130,6 +131,18 @@ export function termProblem(term: NodeTerm): string | null {
 
 // Lexical forms of the datatypes the filter form offers. A filter on a malformed value would
 // silently match nothing, so it is reported instead of written.
+const DATE = /^-?([0-9]{4,})-(0[1-9]|1[0-2])-([0-9]{2})/;
+const ZONE = /(?:Z|[+-](?:(?:0[0-9]|1[0-3]):[0-5][0-9]|14:00))?$/;
+const TIME = /T(?:(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]+)?|24:00:00(?:\.0+)?)/;
+
+function validDay([, year, month, day]: RegExpExecArray): boolean {
+  // Leap years repeat every 400 years, even for years beyond the numeric range.
+  const y = Number(year.slice(-4));
+  const leap = y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0);
+  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  return Number(day) >= 1 && Number(day) <= days[Number(month) - 1];
+}
+
 const LEXICAL: Record<string, { pattern: RegExp; name: string }> = {
   integer: { pattern: /^[+-]?[0-9]+$/, name: "a whole number" },
   decimal: { pattern: /^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)$/, name: "a decimal number" },
@@ -138,10 +151,9 @@ const LEXICAL: Record<string, { pattern: RegExp; name: string }> = {
     name: "a number",
   },
   boolean: { pattern: /^(?:true|false|0|1)$/, name: "true or false" },
-  date: { pattern: /^-?[0-9]{4,}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])(?:Z|[+-][0-9]{2}:[0-9]{2})?$/, name: "a date like 2024-05-31" },
+  date: { pattern: new RegExp(DATE.source + ZONE.source), name: "a date like 2024-05-31" },
   dateTime: {
-    pattern:
-      /^-?[0-9]{4,}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})?$/,
+    pattern: new RegExp(DATE.source + TIME.source + ZONE.source),
     name: "a date and time like 2024-05-31T12:00:00Z",
   },
 };
@@ -172,9 +184,14 @@ export function conditionProblem(condition: Condition): string | null {
       const problem = literalProblem(value);
       if (problem !== null) return problem;
       if (value.datatype?.startsWith(XSD)) {
-        const lexical = LEXICAL[value.datatype.slice(XSD.length)];
-        if (lexical && value.value === "") return "it has no value yet";
-        if (lexical && !lexical.pattern.test(value.value)) return `“${value.value}” is not ${lexical.name}`;
+        const type = value.datatype.slice(XSD.length);
+        if (!Object.hasOwn(LEXICAL, type)) return null;
+        const lexical = LEXICAL[type];
+        if (value.value === "") return "it has no value yet";
+        const match = lexical.pattern.exec(value.value);
+        if (!match || ((type === "date" || type === "dateTime") && !validDay(match))) {
+          return `“${value.value}” is not ${lexical.name}`;
+        }
       }
       return null;
     }
@@ -478,7 +495,7 @@ export function iriFromText(text: string, own: readonly PrefixBinding[]): string
   const local = trimmed.slice(colon + 1);
   if (colon < 0 || local.startsWith("//")) return trimmed;
   const known = [...own, ...COMMON_PREFIXES].find((p) => p.prefix === trimmed.slice(0, colon));
-  return known ? known.iri + local : trimmed;
+  return known ? known.iri + local.replace(/\\([_~.\-!$&'()*+,;=/?#@%])/g, "$1") : trimmed;
 }
 
 /** An IRI as the query writes it: shortened only when the prefixed name is exact. */
