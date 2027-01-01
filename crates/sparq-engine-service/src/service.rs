@@ -97,6 +97,10 @@
 
 use oxrdf::{BlankNode, Literal, NamedNode, NamedOrBlankNode, Term, Triple, Variable};
 
+#[cfg(all(feature = "service", not(target_arch = "wasm32")))]
+#[path = "cut.rs"]
+mod cut;
+
 /// Shorthand for the streaming row-sink contract (bead sq-my8wd.4): called once per
 /// parsed solution row, positionally projected over the result's variables (`None` =
 /// unbound). Returning `Err` ABORTS the parse and the error string is propagated to
@@ -413,6 +417,10 @@ pub fn with_service_bound_join_block_size<R>(n: usize, f: impl FnOnce() -> R) ->
 /// generic (it names no endpoint) so it is safe to surface to the client.
 pub const SERVICE_REMOTE_CAP_MARKER: &str = "SERVICE remote-request cap exceeded";
 
+/// Part of the error for an answer that the endpoint cut off at its limit of solutions. The same
+/// request for fewer bindings can still get a whole answer, so a bound join asks again.
+pub const SERVICE_CUT_MARKER: &str = "cut the answer off at its limit";
+
 /// The per-query SERVICE remote-request cap in force for the current scope, or `None`
 /// when no cap is active (the default). (sq-b93pv)
 #[cfg(feature = "service")]
@@ -506,12 +514,17 @@ pub fn render_values_block(vars: &[Variable], tuples: &[Vec<Term>]) -> String {
 /// to a single result document, so a local bnode label is meaningless to the remote
 /// endpoint — pushing it would silently change semantics. A **triple term** (RDF 1.2
 /// `<<( … )>>`) is conservatively excluded too: not every endpoint accepts it in
-/// VALUES, and a join key is rarely a triple term. When a join-key tuple contains
+/// VALUES, and a join key is rarely a triple term. The same goes for a literal with a
+/// base direction. When a join-key tuple contains
 /// any non-pushable term the caller abandons the bound-join for the verbatim path,
 /// preserving exact semantics.
 #[cfg(feature = "service")]
 pub fn pushable_term(t: &Term) -> bool {
-    matches!(t, Term::NamedNode(_) | Term::Literal(_))
+    match t {
+        Term::NamedNode(_) => true,
+        Term::Literal(l) => l.direction().is_none(),
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -855,6 +868,34 @@ mod srj_stream {
     }
 }
 
+/// The blank node that an answer calls `label`.
+///
+/// The result formats allow any text as a label, and Virtuoso, the server of DBpedia, writes
+/// `nodeID://b10014`. A label that Turtle doesn't allow is spelled with the characters that it
+/// does allow. Two labels never get the same spelling: every other character is written as a
+/// number, and a label that already looks like such a spelling is spelled too.
+#[cfg(feature = "service")]
+fn blank_node(label: &str) -> Result<BlankNode, String> {
+    const SPELLED: &str = "x--";
+    if label.is_empty() {
+        return Err("SERVICE: bad bnode: it has no label".into());
+    }
+    if !label.starts_with(SPELLED) {
+        if let Ok(node) = BlankNode::new(label) {
+            return Ok(node);
+        }
+    }
+    let mut spelled = String::from(SPELLED);
+    for byte in label.bytes() {
+        if byte.is_ascii_alphanumeric() {
+            spelled.push(char::from(byte));
+        } else {
+            spelled.push_str(&format!("_{byte:02x}"));
+        }
+    }
+    BlankNode::new(&spelled).map_err(|e| format!("SERVICE: bad bnode {label:?}: {e}"))
+}
+
 /// Reconstruct one term from an SRJ binding value object. Mirrors the conformance
 /// suite's `srj_term` (uri / bnode / literal / SPARQL-1.2 triple terms). Public so
 /// `sparq-fedclient` decodes remote results with the same function as SERVICE.
@@ -869,10 +910,8 @@ pub fn srj_term(val: &serde_json::Value) -> Result<Term, String> {
             ))
         }
         Some("bnode") => {
-            let id = get("value").unwrap_or_default();
-            Ok(Term::BlankNode(
-                BlankNode::new(id).map_err(|e| format!("SERVICE: bad bnode {id:?}: {e}"))?,
-            ))
+            let label = get("value").unwrap_or_default();
+            Ok(Term::BlankNode(blank_node(label)?))
         }
         // Both "literal" and the legacy "typed-literal" (pre-2013 endpoints) map here.
         Some("literal") | Some("typed-literal") | None => {
@@ -1013,11 +1052,7 @@ impl SrxValue {
             "uri" => Ok(Term::NamedNode(
                 NamedNode::new(&text).map_err(|e| format!("SERVICE: bad IRI {text:?}: {e}"))?,
             )),
-            "bnode" => {
-                Ok(Term::BlankNode(BlankNode::new(&text).map_err(|e| {
-                    format!("SERVICE: bad bnode {text:?}: {e}")
-                })?))
-            }
+            "bnode" => Ok(Term::BlankNode(blank_node(&text)?)),
             _ => literal(
                 text,
                 self.lang.as_deref(),
@@ -2075,6 +2110,9 @@ const RESOLVED_ADDRS_CAP: usize = 16;
 impl HttpTransport {
     /// POST `query` to `endpoint` through the SSRF-guarded agent and return the response, or
     /// the SERVICE error text for a transport failure or a non-2xx status.
+    ///
+    /// Redirects are followed here, because ureq repeats a POST as a GET, which loses the query.
+    /// Every new address passes the same resolver.
     fn post(
         &self,
         endpoint: &str,
@@ -2084,7 +2122,7 @@ impl HttpTransport {
         // `Agent::with_parts`; the resolver carries the default-deny SSRF policy exactly as in
         // ureq 2 (the resolved-and-vetted IP is the dialled IP — no DNS-rebinding re-resolve).
         let config = ureq::Agent::config_builder()
-            .timeout_global(Some(self.timeout))
+            .max_redirects(0)
             .user_agent(concat!("sparq-engine/", env!("CARGO_PKG_VERSION")))
             // No proxy from the environment: through a proxy, the proxy resolves and dials the
             // destination, so the resolver below would vet the proxy's address instead of it.
@@ -2095,27 +2133,68 @@ impl HttpTransport {
             ureq::unversioned::transport::DefaultConnector::new(),
             EgressFilterResolver,
         );
-        // POST with the query in an `application/x-www-form-urlencoded` `query=` field
-        // (SPARQL Protocol §2.1.2 "query via POST with URL-encoded parameters") — the
-        // most broadly supported method and not subject to URL-length limits.
-        agent
-            .post(endpoint)
+        let started = std::time::Instant::now();
+        let mut target = endpoint.to_owned();
+        let mut with_query = true;
+        for _ in 0..=MAX_REDIRECTS {
+            let time_left = Some(self.timeout.saturating_sub(started.elapsed()));
             // Prefer JSON, but accept XML — some endpoints ignore `Accept` and only emit
             // SPARQL-Results-XML, which `parse_results` now handles (bead sq-ycu).
-            .header(
-                "Accept",
-                "application/sparql-results+json, application/sparql-results+xml;q=0.9",
-            )
-            .send_form([("query", query)])
-            .map_err(|e| match e {
+            let accept = "application/sparql-results+json, application/sparql-results+xml;q=0.9";
+            // POST with the query in an `application/x-www-form-urlencoded` `query=` field
+            // (SPARQL Protocol §2.1.2 "query via POST with URL-encoded parameters") — the
+            // most broadly supported method and not subject to URL-length limits.
+            let sent = if with_query {
+                let request = agent.post(&target).header("Accept", accept);
+                request
+                    .config()
+                    .timeout_global(time_left)
+                    .build()
+                    .send_form([("query", query)])
+            } else {
+                let request = agent.get(&target).header("Accept", accept);
+                request.config().timeout_global(time_left).build().call()
+            };
+            let response = sent.map_err(|e| match e {
                 // ureq-3 surfaces non-2xx as `Error::StatusCode`; treat both transport and HTTP
                 // errors uniformly (the caller decides SILENT vs propagate).
                 ureq::Error::StatusCode(code) => {
-                    format!("SERVICE: endpoint {endpoint} returned HTTP {code}")
+                    format!("SERVICE: endpoint {target} returned HTTP {code}")
                 }
-                e => format!("SERVICE: request to {endpoint} failed: {e}"),
-            })
+                e => format!("SERVICE: request to {target} failed: {e}"),
+            })?;
+            let status = response.status().as_u16();
+            if !response.status().is_redirection() {
+                let header = |name| response.headers().get(name)?.to_str().ok();
+                cut::check(&target, query, status, header)?;
+                return Ok(response);
+            }
+            target = response
+                .headers()
+                .get("location")
+                .and_then(|location| redirect_target(&target, location.to_str().ok()?))
+                .ok_or_else(|| format!("SERVICE: endpoint {target} returned HTTP {status}"))?;
+            // 303 names a page that already holds the answer.
+            with_query &= status != 303;
+        }
+        Err(format!(
+            "SERVICE: endpoint {endpoint} redirects more than {MAX_REDIRECTS} times"
+        ))
     }
+}
+
+#[cfg(all(feature = "service", not(target_arch = "wasm32")))]
+const MAX_REDIRECTS: usize = 5;
+
+/// The absolute form of a `Location`, which may leave out the scheme and the host.
+#[cfg(all(feature = "service", not(target_arch = "wasm32")))]
+fn redirect_target(from: &str, location: &str) -> Option<String> {
+    let mut to = location.parse::<ureq::http::Uri>().ok()?.into_parts();
+    if to.scheme.is_none() {
+        let from = from.parse::<ureq::http::Uri>().ok()?.into_parts();
+        (to.scheme, to.authority) = (from.scheme, from.authority);
+    }
+    Some(ureq::http::Uri::from_parts(to).ok()?.to_string())
 }
 
 #[cfg(all(feature = "service", not(target_arch = "wasm32")))]
@@ -2483,6 +2562,60 @@ mod tests {
         assert!(parse_srx(&srx(max)).is_ok());
         let err = parse_srx(&srx(max + 1)).unwrap_err();
         assert!(err.contains("nests triple terms"), "{err}");
+    }
+
+    #[test]
+    fn a_blank_node_can_have_any_label() {
+        // Virtuoso's spelling, and labels that could get mixed up with ours.
+        let labels = [
+            "nodeID://b10014",
+            "nodeID://b10015",
+            "nodeID:__b10014",
+            "x--nodeID_3a_2f_2fb10014",
+            "x--b0",
+            "b0",
+            "a b",
+            "a_20b",
+            "é.",
+            "-",
+        ];
+        let json: Vec<String> = labels
+            .iter()
+            .map(|l| format!(r#"{{"b":{{"type":"bnode","value":"{l}"}}}}"#))
+            .collect();
+        let json = format!(
+            r#"{{"head":{{"vars":["b"]}},"results":{{"bindings":[{0},{0}]}}}}"#,
+            json.join(",")
+        );
+        let xml: String = labels
+            .iter()
+            .map(|l| format!(r#"<result><binding name="b"><bnode>{l}</bnode></binding></result>"#))
+            .collect();
+        let xml = format!(
+            r#"<sparql xmlns="http://www.w3.org/2005/sparql-results#"><head><variable name="b"/></head>
+               <results>{xml}{xml}</results></sparql>"#
+        );
+        let from_json = parse_srj(&json).unwrap().rows;
+        let from_xml = parse_srx(&xml).unwrap().rows;
+        assert_eq!(from_json, from_xml);
+        let nodes: Vec<String> = from_json
+            .iter()
+            .map(|row| match &row[0] {
+                Some(Term::BlankNode(node)) => node.as_str().to_owned(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        // The same label is the same node, another label is another node.
+        let (first, second) = nodes.split_at(labels.len());
+        assert_eq!(first, second);
+        let different: std::collections::BTreeSet<&String> = first.iter().collect();
+        assert_eq!(different.len(), labels.len(), "{first:?}");
+        // An ordinary label stays as it is, and every other one is valid in Turtle.
+        assert_eq!(first[5], "b0");
+        assert_eq!(first[0], "x--nodeID_3a_2f_2fb10014");
+        for node in first {
+            assert!(BlankNode::new(node).is_ok(), "{node}");
+        }
     }
 
     #[test]
@@ -4701,6 +4834,117 @@ mod tests {
             )
             .unwrap_or_else(|e| panic!("fetch_reader must succeed: {e}"));
             assert!(body.contains("streamed"), "body must contain the literal: {body}");
+        }
+
+        /// Answers one request per entry of `answers` and returns the request lines with the bodies.
+        fn serve(answers: Vec<String>) -> (u16, std::thread::JoinHandle<Vec<String>>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let served = std::thread::spawn(move || {
+                let answer_next = |answer: String| {
+                    let mut reader = BufReader::new(listener.accept().unwrap().0);
+                    let (mut request, mut length) = (String::new(), 0);
+                    reader.read_line(&mut request).unwrap();
+                    loop {
+                        let mut line = String::new();
+                        reader.read_line(&mut line).unwrap();
+                        if line.trim().is_empty() {
+                            break;
+                        }
+                        if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                            length = n.trim().parse().unwrap();
+                        }
+                    }
+                    let mut body = vec![0; length];
+                    std::io::Read::read_exact(&mut reader, &mut body).unwrap();
+                    reader.get_mut().write_all(answer.as_bytes()).unwrap();
+                    format!("{} {}", request.trim(), String::from_utf8(body).unwrap())
+                };
+                answers.into_iter().map(answer_next).collect()
+            });
+            (port, served)
+        }
+
+        fn answer(status: u16, location: &str) -> String {
+            let body = r#"{"head":{"vars":[]},"results":{"bindings":[]}}"#;
+            format!(
+                "HTTP/1.1 {status} X\r\n{location}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        }
+
+        #[test]
+        fn an_answer_that_is_cut_off_fails() {
+            let many = "SELECT * { ?s ?p ?o }";
+            let few = "SELECT * { ?s ?p ?o } LIMIT 5";
+            for (header, query, error) in [
+                ("X-SPARQL-MaxRows: 5\r\n", many, Some(SERVICE_CUT_MARKER)),
+                ("X-SPARQL-MaxRows: 5\r\n", few, None),
+                ("X-SQL-State: S1TAT\r\n", few, Some("ran out of time")),
+                ("", many, None),
+            ] {
+                let (port, served) = serve(vec![answer(200, header)]);
+                let fetched = with_service_egress_allow([format!("127.0.0.1:{port}")], || {
+                    HttpTransport::with_budget(None).fetch(&format!("http://127.0.0.1:{port}/"), query)
+                });
+                match error {
+                    None => assert!(fetched.unwrap().contains("bindings"), "{header}"),
+                    Some(error) => assert!(fetched.unwrap_err().contains(error), "{header}"),
+                }
+                served.join().unwrap();
+            }
+        }
+
+        #[test]
+        fn a_redirect_keeps_the_query() {
+            for status in [301, 302, 303, 307, 308] {
+                let (port, served) = serve(vec![
+                    answer(status, "Location: /new?graph=a\r\n"),
+                    answer(200, ""),
+                ]);
+                let fetched = with_service_egress_allow([format!("127.0.0.1:{port}")], || {
+                    let endpoint = format!("http://127.0.0.1:{port}/old");
+                    HttpTransport::with_budget(None).fetch(&endpoint, "ASK {}")
+                });
+                assert!(fetched.unwrap().contains("bindings"), "{status}");
+                let repeated = if status == 303 {
+                    "GET /new?graph=a HTTP/1.1 "
+                } else {
+                    "POST /new?graph=a HTTP/1.1 query=ASK+%7B%7D"
+                };
+                assert_eq!(served.join().unwrap()[1], repeated, "{status}");
+            }
+        }
+
+        #[test]
+        fn a_redirect_meets_the_egress_policy() {
+            let (port, served) = serve(vec![answer(302, "Location: http://127.0.0.1:9/\r\n")]);
+            let fetched = with_service_egress_allow([format!("127.0.0.1:{port}")], || {
+                HttpTransport::with_budget(None)
+                    .fetch(&format!("http://127.0.0.1:{port}/"), "ASK {}")
+            });
+            assert!(fetched.unwrap_err().contains(SERVICE_EGRESS_REFUSED_MARKER));
+            served.join().unwrap();
+        }
+
+        #[test]
+        fn a_redirect_without_an_end_or_a_target_fails() {
+            let again = || answer(302, "Location: /\r\n");
+            for (answers, message) in [
+                (
+                    vec![again(), again(), again(), again(), again(), again()],
+                    "more than 5 times",
+                ),
+                (vec![answer(302, "")], "returned HTTP 302"),
+            ] {
+                let (port, served) = serve(answers);
+                let fetched = with_service_egress_allow([format!("127.0.0.1:{port}")], || {
+                    HttpTransport::with_budget(None)
+                        .fetch(&format!("http://127.0.0.1:{port}/"), "ASK {}")
+                });
+                assert!(fetched.unwrap_err().contains(message));
+                served.join().unwrap();
+            }
         }
     }
 }
