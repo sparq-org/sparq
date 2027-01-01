@@ -51,6 +51,7 @@
 use std::collections::BTreeSet;
 
 /// The configured SERVICE egress allowlist. Empty = deny ALL SERVICE (the default).
+/// `ServerConfig::load_allow`, the hosts for `LOAD <http://…>`, is a separate list of this type.
 ///
 /// Stored as a normalised, deduplicated, sorted set so two configs built from the
 /// same inputs in any order compare equal (handy for tests) and the startup log is
@@ -98,7 +99,7 @@ impl ServiceAllowlist {
         }
         if let Some(suffix) = e.strip_prefix("*.") {
             if suffix.is_empty() || suffix.contains('*') {
-                return Err(format!("invalid SERVICE allow pattern {raw:?}: expected '*.<suffix>'"));
+                return Err(format!("invalid host pattern {raw:?}: expected '*.<suffix>'"));
             }
             // Engine form: leading dot. Matches the apex + any subdomain. A trailing
             // `:port` (sq-a7jw4) is carried through so the wildcard is
@@ -108,7 +109,7 @@ impl ServiceAllowlist {
         }
         if e.contains('*') {
             return Err(format!(
-                "invalid SERVICE allow entry {raw:?}: '*' is only supported as a leading '*.' suffix wildcard"
+                "invalid host pattern {raw:?}: '*' is only supported as a leading '*.' suffix wildcard"
             ));
         }
         self.exact.insert(Self::normalize_host(&e));

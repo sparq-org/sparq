@@ -165,6 +165,8 @@ appears.
 `SERVICE <iri>` reaches nothing unless its host is allowlisted via `--service-allow` (repeatable),
 `--service-allow-file`, or `SPARQ_SERVICE_ALLOW`. The header comment names this an SSRF guard:
 "a `SERVICE` clause turns attacker-controlled query text into an outbound request from this host."
+`LOAD <http://…>` in an update (feature `load-http`, off by default) is refused in the same way unless its host is in
+`--load-allow` or `SPARQ_LOAD_ALLOW`, a separate list.
 Maps to threat-model boundary **B4** (`research/threat-model.md`).
 
 ## P-14 — Availability limits (QueryBudget + body/concurrency caps)

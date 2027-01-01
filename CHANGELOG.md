@@ -9,16 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **HTTP and HTTPS `LOAD`** in updates is available with the opt-in `load-http` feature of
+  `sparq-engine` and `sparq-server`. The server (`--load-allow`) and Rust's strict policy
+  (`LoadHttp::new(true, hosts)`) allow only listed hosts. In Rust, `LoadHttp::new(false, hosts)`
+  also allows other hosts with public addresses. Both modes use the address checks of
+  `SERVICE` and limit download size and time (#8083).
+
+- **sparq-server, sparq-cli:** the feature `terse-vectors` resolves `V("phrase")` in a terse
+  query to the entity with that label. If no label matches, it takes the entity nearest to a
+  vector that the client sends, from the store in `--terse-vectors` (#3231).
+
 - **More built-ins in N3 rules**, as in the EYE reasoner. `log:equalTo` gives a variable its
   value from the other side, `( ?x ?y ) list:append ( 1 2 3 )` gives every way to cut the
   list, and `list:memberAt` and `list:remove` are new. (#2874)
 - **N3 rules that conclude `false`**, such as `{ ?x a :Cat, :Dog } => false.` The run fails
   when the premise holds and names its values, as EYE's inference fuse does. Before, every
   document with such a rule failed with "non-ground term in closure". (#2874)
-
-- **sparq-server, sparq-cli:** the feature `terse-vectors` resolves `V("phrase")` in a terse
-  query to the entity with that label. If no label matches, it takes the entity nearest to a
-  vector that the client sends, from the store in `--terse-vectors` (#3231).
 
 - **sparq-cli:** `ask` (opt-in feature `ask`) answers a question in plain language over a data
   file or an index directory. A model behind the endpoint in `SPARQ_NLQ_ENDPOINT_URL` writes
@@ -30,16 +36,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   constant memory, for objects that are too large for one envelope (format `s1`).
 
 ### Fixed
-
-- **Numbers and dates in N3 rules**, found by comparing random calls with the EYE reasoner.
-  `math:integerQuotient` rounds down for a negative divisor too: `(-7 -2)` gives 3, not 4.
-  `math:exponentiation` over integers and decimals binds nothing where there is no finite
-  value, such as `(0 -2)`, instead of `"inf"^^xsd:decimal`. `math:rounded` no longer moves
-  a double that lies just below a half or past 2^52. A literal with the datatype
-  `xsd:double` or `xsd:float` is computed as one also when its text has no exponent, so
-  that `("0.1"^^xsd:double 0.2) math:sum` gives a double. The words `nan`, `inf` and
-  `infinity` are not numbers. `time:day` reads the day of a date with a time zone, and
-  `time:timeZone` its time zone. (#2874)
 
 - **sparq-server:** requests that the SPARQL Protocol and the Graph Store HTTP Protocol describe
   and the server got wrong. The W3C's protocol tests now run against it. (#2874)
@@ -66,6 +62,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **sparq-prov:** with a clock, `prov_from_proof` puts `prov:generatedAtTime` on each fact that a
   rule generated. Before, it stood on the rule's activity, which made that activity a
   `prov:Entity` as well, and PROV allows nothing to be both.
+- **Numbers and dates in N3 rules**, found by comparing random calls with the EYE reasoner.
+  `math:integerQuotient` rounds down for a negative divisor too: `(-7 -2)` gives 3, not 4.
+  `math:exponentiation` over integers and decimals binds nothing where there is no finite
+  value, such as `(0 -2)`, instead of `"inf"^^xsd:decimal`. `math:rounded` no longer moves
+  a double that lies just below a half or past 2^52. A literal with the datatype
+  `xsd:double` or `xsd:float` is computed as one also when its text has no exponent, so
+  that `("0.1"^^xsd:double 0.2) math:sum` gives a double. The words `nan`, `inf` and
+  `infinity` are not numbers. `time:day` reads the day of a date with a time zone, and
+  `time:timeZone` its time zone. (#2874)
+
 - **Datalog rules** (`sparq-reason`, feature `datalog`): a string or an IRI in a rule now
   decodes its escapes as Turtle does, so `"a\nb"` or `"say \"hi\""` matches the data. A lone
   `-` or `+`, a relative IRI, and an `AGGREGATE` output that is also an `ON` variable are now
