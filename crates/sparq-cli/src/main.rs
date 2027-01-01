@@ -6,6 +6,8 @@ use sparq_core::dict::{Dict, Id};
 use std::io::Read;
 use std::time::Instant;
 
+#[cfg(feature = "ask")]
+mod ask;
 #[cfg(feature = "reason-profile")]
 mod reason_profile;
 #[cfg(feature = "federate")]
@@ -340,6 +342,8 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("query") => cmd_query(&args),
+        #[cfg(feature = "ask")]
+        Some("ask") => ask::cmd_ask(&args),
         Some("reason") => cmd_reason(&args),
         // (sq-2ch27, Phase E6) `classify` materializes the OWL 2 EL subsumption lattice
         // (`sparq-reason-el`, `rbox` on / `cdomain` off — complete for the E1+E2 fragment, with
@@ -1715,6 +1719,14 @@ fn cmd_query_mmap(args: &[String]) {
     let out_fmt = out_format_flag(args);
     let shapes = shapes_flag(args);
 
+    let g = open_index(dir);
+    // The mmap-backed Graph borrows its on-disk permutations for the whole of `g`'s scope;
+    // `emit_query_results` takes `&g` and finishes before `g` drops, so the borrow is sound.
+    with_query_services(g, shapes, |g| emit_query_results(g, sparql, count_only, out_fmt));
+}
+
+/// Opens an index directory memory-mapped and reports its size on stderr.
+fn open_index(dir: &str) -> sparq_core::Graph {
     let t = Instant::now();
     // Read-only (a shared lock): several readers may query one index side by side.
     let g = sparq_core::Graph::open_read_only(std::path::Path::new(dir))
@@ -1730,9 +1742,7 @@ fn cmd_query_mmap(args: &[String]) {
         g.heap_bytes() as f64 / 1e9,
         g.dict().heap_bytes() as f64 / 1e9,
     );
-    // The mmap-backed Graph borrows its on-disk permutations for the whole of `g`'s scope;
-    // `emit_query_results` takes `&g` and finishes before `g` drops, so the borrow is sound.
-    with_query_services(g, shapes, |g| emit_query_results(g, sparql, count_only, out_fmt));
+    g
 }
 
 /// Whether `format` is an RDF serialization this CLI accepts. Kept in lock-step
@@ -3046,12 +3056,7 @@ fn emit_bindings(
             Ok(b) => b,
             Err(e) => die_query(e),
         };
-        match out_fmt {
-            OutFormat::Json => println!("{}", sparq_server::results::ask_to_json(value)),
-            OutFormat::Xml => print!("{}", sparq_server::results::ask_to_xml(value)),
-            _ => println!("{value}"),
-        }
-        return;
+        return print_boolean(value, out_fmt);
     }
 
     // SELECT -> the solution bindings. JSON reuses the engine's fast direct serialiser; the
@@ -3067,15 +3072,27 @@ fn emit_bindings(
         Ok(r) => r,
         Err(e) => die_query(e),
     };
+    print_rows(&r, out_fmt);
+}
+
+fn print_boolean(value: bool, out_fmt: OutFormat) {
     match out_fmt {
-        OutFormat::Table => print!("{}", select_to_table(&r)),
-        OutFormat::Tsv => print!("{}", sparq_server::results::select_to_tsv(&r)),
-        OutFormat::Csv => print!("{}", sparq_server::results::select_to_csv(&r)),
-        OutFormat::Xml => print!("{}", sparq_server::results::select_to_xml(&r)),
+        OutFormat::Json => println!("{}", sparq_server::results::ask_to_json(value)),
+        OutFormat::Xml => print!("{}", sparq_server::results::ask_to_xml(value)),
+        _ => println!("{value}"),
+    }
+}
+
+fn print_rows(r: &sparq_engine::QueryResult, out_fmt: OutFormat) {
+    match out_fmt {
+        OutFormat::Table => print!("{}", select_to_table(r)),
+        OutFormat::Tsv => print!("{}", sparq_server::results::select_to_tsv(r)),
+        OutFormat::Csv => print!("{}", sparq_server::results::select_to_csv(r)),
+        OutFormat::Xml => print!("{}", sparq_server::results::select_to_xml(r)),
         // A SELECT has no graph form, so N-Triples is meaningless for bindings — fall back
         // to TSV (the closest line-oriented bindings format) rather than error.
-        OutFormat::NTriples => print!("{}", sparq_server::results::select_to_tsv(&r)),
-        OutFormat::Json => unreachable!("json handled above"),
+        OutFormat::NTriples => print!("{}", sparq_server::results::select_to_tsv(r)),
+        OutFormat::Json => println!("{}", sparq_engine::json::to_sparql_json(r)),
     }
 }
 

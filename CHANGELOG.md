@@ -52,6 +52,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   query to the entity with that label. If no label matches, it takes the entity nearest to a
   vector that the client sends, from the store in `--terse-vectors` (#3231).
 
+- **sparq-cli:** `ask` (opt-in feature `ask`) answers a question in plain language over a data
+  file or an index directory. A model behind the endpoint in `SPARQ_NLQ_ENDPOINT_URL` writes
+  the SPARQL query, and the answer is printed with it (#2488).
+- **sparq-nlq:** `Nlq::translate` returns the checked query without running it. The error for
+  an endpoint whose reply is not JSON has the HTTP status.
+
 - **sparq-lws-crypt:** `StreamSealer` and `StreamOpener` seal and open bytes of any length in
   constant memory, for objects that are too large for one envelope (format `s1`).
 
@@ -94,10 +100,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the error of `Store.parseShaclCompact` gives the line and column of that name, not of
   what follows it.
 
+- **sparq-engine:** `xsd:string` writes a double or float of a million or more, or below
+  0.000001, as XPath defines it (`1.0E7`, before `10000000`), and `xsd:dateTime` of an
+  `xsd:date` gives its midnight instead of an error.
+
 - **sparq-fedplan:** two `StreamJoin`s that run at the same time no longer use the same
   temporary files, so none reads or deletes rows of the other. Values with line breaks or
   control characters come back from such a file as they were, and never make two different
   join keys equal.
+
+- **sparq-lws-core (LWS):** after a change that could not be put back at once, a container listing no longer stays without
+  `Last-Modified` until the next change to the container.
 
 ## [0.2.1] - 2026-12-31
 
@@ -288,6 +301,10 @@ Only container images were published. Use 0.2.1.
   or assignees or one that no request can match, a duty with several actions, an action,
   target, assignee or constraint stated for the whole policy, and an inherited policy that is
   not in the document. State these on each rule.
+
+- **sparq-core** keeps less in memory for each term. The cached values of numbers and dates
+  now take one bit and a running count for a term without such a value, where at most a
+  quarter of the terms have one. Until now every term had room for a number (#3189).
 
 - **Workspace Rust callers** now use `p256` 0.14. The JOSE, SAML and SSI helpers
   in `sparq-lws-authn` and its suites use `p256::PublicKey`. The ECDSA helpers in
@@ -579,6 +596,10 @@ Only container images were published. Use 0.2.1.
   no pairs says that the requester is in none. A node of class `odrl:Duty` linked as a rule is refused.
 
 - **sparq-engine:** `MIN` and `MAX` over very long values stop at the query's deadline.
+
+- **sparq-engine:** durations, `xsd:time` and the Gregorian datatypes such as `xsd:gYear` compare by value in filters, joins,
+  `ORDER BY`, `MIN` and `MAX`. They compared by their text, so `"PT60M"^^xsd:duration` was not equal to `"PT1H"^^xsd:duration`
+  and came after it. Two values without an order, such as `P1M` and `P30D`, are now an error in `<`.
 
 - **sparq-lws-core (`odrl-authz`):** an attached policy that prohibits reading a document also closes its old versions and its
   trashed copy.

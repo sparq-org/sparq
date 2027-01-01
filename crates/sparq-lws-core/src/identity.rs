@@ -466,6 +466,35 @@ fn if_none_match_hits(raw: Option<&[u8]>, etag: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn only_a_valid_handle_is_looked_up() {
+        use crate::store::{sparq::InMemorySparqClient, CompositeStore, InMemoryBlobStore};
+        const BASE: &str = "https://pod.example";
+        let store = CompositeStore::new(InMemorySparqClient::new(), InMemoryBlobStore::new());
+        let body = || bytes::Bytes::from_static(b"<urn:s> <urn:p> <urn:o> .");
+        // Even if a document is stored under the name.
+        for (handle, status) in [
+            ("alice", StatusCode::OK),
+            ("alice/", StatusCode::NOT_FOUND),
+            ("alice/key", StatusCode::NOT_FOUND),
+            ("Alice", StatusCode::NOT_FOUND),
+            ("al%69ce", StatusCode::NOT_FOUND),
+            ("", StatusCode::NOT_FOUND),
+        ] {
+            let iri = reserved_doc_iri(BASE, handle);
+            store.write(&iri, body(), "text/turtle").await.unwrap();
+            let config = IdentityConfig::new(BASE, None).unwrap();
+            let gate = IdentityGate {
+                serving: Some(config.clone()),
+                ldp: Arc::new(LdpState::new(store.clone(), BASE)),
+            };
+            let path = format!("/{handle}");
+            let response =
+                serve_identity_request(&gate, &config, &Method::GET, &path, None, None).await;
+            assert_eq!(response.status(), status, "{path}");
+        }
+    }
+
     #[test]
     fn config_derives_default_host_and_origin() {
         let c = IdentityConfig::new("https://pod.example", None).unwrap();
@@ -552,6 +581,20 @@ mod tests {
             &"a".repeat(65), // too long
         ] {
             assert!(!is_valid_handle(bad), "{bad:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn a_handle_has_at_most_64_characters() {
+        assert!(is_valid_handle(&"a".repeat(64)));
+        assert!(!is_valid_handle(&"a".repeat(65)));
+    }
+
+    #[test]
+    fn a_percent_sign_without_two_digits_is_kept() {
+        assert_eq!(percent_decode_lossy("/%41%2f"), "/A/");
+        for kept in ["/%", "/%4", "/a%", "/%4g", "/%g4", "%"] {
+            assert_eq!(percent_decode_lossy(kept), kept);
         }
     }
 
