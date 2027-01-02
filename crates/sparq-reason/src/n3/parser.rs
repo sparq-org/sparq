@@ -2,7 +2,7 @@
 //!
 //! This recursive-descent parser supports the following N3 constructs.
 //! - `@prefix`/`@base`, prefixed names, `<iri>`, `a` (= rdf:type)
-//! - literals: `"s"`, `"s"^^<dt>`, `"s"@lang`, integers, decimals, doubles, `true`/`false`
+//! - literals: `"s"`, `"s"^^<dt>`, `"s"@lang`, `"s"@lang--rtl`, integers, decimals, doubles, `true`/`false`
 //! - `_:blank`, `?var` (universally-quantified N3 variables)
 //! - `{ … }` formulae (graph terms), `( … )` collections (RDF lists)
 //! - `<< s p o >>` / `<<( s p o )>>` triple terms in N3 (nested,
@@ -23,6 +23,7 @@
 //! prefixes must be declared, and PN_LOCAL/LANGTAG/escape rules are enforced
 //! (the TurtleTests suite passes 297/297 in this mode).
 
+use sparq_core::dict::split_lang_dir;
 use std::borrow::Cow;
 
 use super::model::{Rule, Term};
@@ -45,7 +46,17 @@ pub const XSD_DECIMAL: &str = "http://www.w3.org/2001/XMLSchema#decimal";
 pub const XSD_DOUBLE: &str = "http://www.w3.org/2001/XMLSchema#double";
 pub const XSD_BOOLEAN: &str = "http://www.w3.org/2001/XMLSchema#boolean";
 pub(super) const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
-pub(super) const RDF_LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
+const RDF_LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
+const RDF_DIR_LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#dirLangString";
+
+/// The datatype of a literal with this language tag, which may end with a base direction
+/// (`ar--rtl`), as in the dictionary.
+pub(super) fn language_datatype(lang: &str) -> &'static str {
+    match split_lang_dir(lang) {
+        (_, Some(_)) => RDF_DIR_LANG_STRING,
+        (_, None) => RDF_LANG_STRING,
+    }
+}
 
 /// An N3 document split by the parser into facts and rules.
 pub struct Parsed {
@@ -1609,12 +1620,13 @@ impl<'a> Parser<'a> {
         out
     }
 
-    /// LANGTAG: `@[a-zA-Z]+('-'[a-zA-Z0-9]+)*`. The canonical form is lowercase.
+    /// LANGTAG: `@[a-zA-Z]+('-'[a-zA-Z0-9]+)*`, then perhaps `--ltr` or `--rtl`, the base direction
+    /// of RDF 1.2. The canonical form is lowercase.
     fn language_tag(&mut self) -> Result<String, String> {
         self.i += 1;
         let mut lang = self.read_name()?;
         let valid = !lang.is_empty()
-            && lang.split('-').enumerate().all(|(k, part)| {
+            && split_lang_dir(&lang).0.split('-').enumerate().all(|(k, part)| {
                 !part.is_empty()
                     && part.bytes().all(|c| {
                         c.is_ascii_alphabetic() || (k > 0 && c.is_ascii_digit())
@@ -1796,7 +1808,7 @@ impl<'a> Parser<'a> {
             self.node(Term::Lit(val, dt, None))
         } else if self.peek() == Some(b'@') {
             let lang = self.language_tag()?;
-            let dt = self.new_string(&[RDF_LANG_STRING])?;
+            let dt = self.new_string(&[language_datatype(&lang)])?;
             self.node(Term::Lit(val, dt, Some(lang)))
         } else {
             let dt = self.new_string(&[XSD_STRING])?;

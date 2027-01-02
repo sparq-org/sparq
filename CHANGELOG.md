@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **sparq-reason (N3):** the parser reads a literal with a base direction, `"x"@ar--rtl`, as the
+  Turtle loader does. Before, one such literal made the whole document an error. `log:langlit` makes
+  one from the language `"ar--rtl"`. (#2874)
 - **sparq-reason (N3):** the parser no longer gives a node without a label (`[ ]`, a step of a
   path, an IRI under `@forSome`) a label that the document uses itself, which made two nodes one.
   `@forSome` declares another node in each formula, and for each IRI with the same local name. A

@@ -69,7 +69,7 @@ impl Builder<'_> {
             "blank" => self.terms.push(Term::Blank(a.to_string())),
             "var" => self.terms.push(Term::Var(a.to_string())),
             "string" => self.literal(a, parser::XSD_STRING, None),
-            "lang" => self.literal(a, parser::RDF_LANG_STRING, Some(b.to_string())),
+            "lang" => self.literal(a, parser::language_datatype(b), Some(b.to_string())),
             "typed" => {
                 let datatype = std::mem::take(&mut self.iri);
                 self.literal(a, &datatype, None);
