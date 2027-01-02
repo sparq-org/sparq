@@ -22,6 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **sparq-engine:** with `id-filter-fastpath`, `=` and `!=` between a graph name and an IRI
+  give the same answers as without the feature.
+
 - **sparq-reason (N3):** the parser reads a literal with a base direction, `"x"@ar--rtl`, as the
   Turtle loader does. Before, one such literal made the whole document an error. `log:langlit` makes
   one from the language `"ar--rtl"`. (#2874)
