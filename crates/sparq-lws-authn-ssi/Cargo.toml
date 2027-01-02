@@ -22,3 +22,6 @@ serde_json = "1"
 [dev-dependencies]
 axum = "0.8"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
+
+[lints]
+workspace = true

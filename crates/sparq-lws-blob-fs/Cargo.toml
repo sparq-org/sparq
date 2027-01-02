@@ -11,3 +11,6 @@ publish = false
 
 [dependencies]
 sparq-lws-blob-key = { path = "../sparq-lws-blob-key" }
+
+[lints]
+workspace = true

@@ -9,3 +9,6 @@ repository.workspace = true
 homepage.workspace = true
 publish = false
 readme = "README.md"
+
+[lints]
+workspace = true

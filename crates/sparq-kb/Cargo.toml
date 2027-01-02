@@ -131,3 +131,6 @@ required-features = ["validate"]
 name = "literature-pilot"
 path = "src/bin/literature_pilot.rs"
 required-features = ["literature-live"]
+
+[lints]
+workspace = true

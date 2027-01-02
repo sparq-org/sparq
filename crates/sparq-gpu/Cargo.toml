@@ -38,3 +38,6 @@ bytemuck = { version = "1", features = ["derive"] }
 # CPU parallel baselines in examples/gpu_bench.rs only — the library itself does not
 # need a thread pool.
 rayon = { workspace = true }
+
+[lints]
+workspace = true

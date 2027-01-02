@@ -106,3 +106,6 @@ rand = "0.10"
 # serde-free (hand-built `format!`); serde_json is a dev-dependency so it never enters
 # the library, its dependents, or the wasm bundle (`sparq-text-wasm`).
 serde_json = "1"
+
+[lints]
+workspace = true

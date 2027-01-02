@@ -190,3 +190,6 @@ test = true
 [[test]]
 name = "geosparql_benchmark"
 required-features = ["geosparql_rewrite", "geof_accessors"]
+
+[lints]
+workspace = true

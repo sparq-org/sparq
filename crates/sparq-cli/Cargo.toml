@@ -273,3 +273,6 @@ zstd.workspace = true
 # emitted document is genuinely valid, parseable JSON with the expected keys (a stronger
 # assertion than substring checks). Dev-deps never enter the shipped binary or its MSRV.
 serde_json = "1"
+
+[lints]
+workspace = true

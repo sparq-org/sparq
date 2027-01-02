@@ -85,3 +85,6 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 [dev-dependencies]
 # sq-lxw27: metric-law coverage for deterministic dictionary ranking.
 proptest = "1"
+
+[lints]
+workspace = true

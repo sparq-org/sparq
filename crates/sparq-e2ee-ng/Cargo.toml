@@ -71,3 +71,6 @@ default = []
 # `crdt`: replay a branch into a SPARQL-CRDT dataset. Off by default, so that a relay
 # built on this crate links no CRDT and no RDF code.
 crdt = ["dep:sparq-crdt"]
+
+[lints]
+workspace = true

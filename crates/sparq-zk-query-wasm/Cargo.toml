@@ -39,3 +39,6 @@ getrandom_latest = { package = "getrandom", version = "0.4" }
 name = "live"
 path = "tests/live.rs"
 test = false
+
+[lints]
+workspace = true

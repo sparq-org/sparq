@@ -36,3 +36,6 @@ wasm-bindgen-test = "0.3"
 # `js build:fedplan-wasm` passes `--profile release-wasm`, for which wasm-pack reads this block.
 # The level matches sparq-wasm; see the note there (#3081).
 wasm-opt = ["-O"]
+
+[lints]
+workspace = true

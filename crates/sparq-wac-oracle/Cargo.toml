@@ -39,5 +39,5 @@ odrl-bridge = ["dep:sparq-policy", "sparq-solid/odrl-bridge"]
 # self-check in `escalation_corpus.rs` does not trip `-D warnings` (unexpected_cfgs) on
 # the NORMAL build. `cargo kani` sets this cfg itself; under a normal build the harness is
 # stripped. Mirrors crates/sparq-core/Cargo.toml.
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+[lints]
+workspace = true

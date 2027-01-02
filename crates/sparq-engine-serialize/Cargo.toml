@@ -81,3 +81,6 @@ required-features = ["serialize-rdf", "streaming-serialization"]
 [[example]]
 name = "turtle_vs_oxttl"
 required-features = ["serialize-rdf"]
+
+[lints]
+workspace = true

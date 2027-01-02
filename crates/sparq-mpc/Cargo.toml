@@ -146,3 +146,6 @@ sparq-trust = { path = "../sparq-trust", version = "0.2.2", features = [
 ] }
 # The reference for the automata of `text_regex`.
 regex = "1"
+
+[lints]
+workspace = true

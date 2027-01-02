@@ -56,3 +56,6 @@ host = ["dep:serde_json", "sparq-core/untrusted-rdf"]
 # Golden-file tests serialize FormDescription to canonical pretty JSON.
 proptest = "1"
 serde_json = "1"
+
+[lints]
+workspace = true

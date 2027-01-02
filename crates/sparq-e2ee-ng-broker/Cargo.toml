@@ -41,3 +41,6 @@ tempfile = "3"
 [[bin]]
 name = "sparq-e2ee-ng-brokerd"
 path = "src/main.rs"
+
+[lints]
+workspace = true

@@ -195,3 +195,6 @@ spargebra = { workspace = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 # Directory-backed input is exercised by the Solid working-copy tests.
 sparq-core = { path = "../sparq-core", version = "0.2.2", features = ["mmap"] }
+
+[lints]
+workspace = true

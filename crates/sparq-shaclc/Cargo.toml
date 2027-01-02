@@ -47,3 +47,6 @@ sparq-shacl = { path = "../sparq-shacl", features = ["scs"] }
 # Grammar-drift check: recompute the grammar's SHA-256 against the pin
 # recorded at generation time (same crate+version sparq-canon already vets).
 sha2 = "0.10"
+
+[lints]
+workspace = true

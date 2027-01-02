@@ -92,3 +92,6 @@ required-features = ["vc-api"]
 oxttl.workspace = true
 hex = "0.4"
 proptest = "1"
+
+[lints]
+workspace = true

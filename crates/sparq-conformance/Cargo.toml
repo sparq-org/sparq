@@ -334,3 +334,6 @@ mimalloc = "0.1"
 [[example]]
 name = "bench_jsonld"
 required-features = ["jsonld-suite"]
+
+[lints]
+workspace = true

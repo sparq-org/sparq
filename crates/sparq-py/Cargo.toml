@@ -124,3 +124,6 @@ antijoin-static-decline = ["sparq-engine/antijoin-static-decline"]
 # cargo feature) gains the Arrow columnar export. Pulls sparq-arrow's RecordBatch
 # projection + the arrow C Data Interface used to hand the batch to pyarrow zero-copy.
 arrow = ["dep:sparq-arrow", "dep:arrow-array", "dep:arrow-schema"]
+
+[lints]
+workspace = true

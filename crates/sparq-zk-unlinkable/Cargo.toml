@@ -14,3 +14,6 @@ publish = false
 oxrdf = { workspace = true }
 sparq-zk = { path = "../sparq-zk" }
 sparq-zk-compose = { path = "../sparq-zk-compose" }
+
+[lints]
+workspace = true

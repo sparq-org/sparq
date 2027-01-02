@@ -54,3 +54,6 @@ sparq-engine = { path = "../sparq-engine", default-features = false }
 [dev-dependencies]
 # sq-hggpo: generate derivation shapes for structural PROV-O properties.
 proptest = "1"
+
+[lints]
+workspace = true

@@ -67,3 +67,6 @@ oxttl = { workspace = true }
 name = "fedplan"
 harness = false
 required-features = ["fedplan"]
+
+[lints]
+workspace = true

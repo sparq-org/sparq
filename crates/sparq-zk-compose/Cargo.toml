@@ -79,3 +79,6 @@ sparq-zk-unlinkable = { path = "../sparq-zk-unlinkable" }
 [[example]]
 name = "result_experiment"
 required-features = ["successful-results"]
+
+[lints]
+workspace = true

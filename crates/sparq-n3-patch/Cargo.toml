@@ -23,3 +23,6 @@ readme = "README.md"
 oxrdf.workspace = true
 oxttl.workspace = true
 sparq-jsonld = { path = "../sparq-jsonld", default-features = false }
+
+[lints]
+workspace = true

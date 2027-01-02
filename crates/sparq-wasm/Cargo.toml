@@ -234,3 +234,6 @@ wasm-opt = ["-O"]
 # Both that file and the lean npm script disable Cargo stripping to preserve
 # `target_features` for wasm-opt's SIMD validation. The raw `wasm_bundle_bytes`
 # gate keeps the workspace profile's `strip = "symbols"`.
+
+[lints]
+workspace = true

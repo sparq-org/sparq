@@ -47,3 +47,6 @@ rustix = { version = "1", features = ["fs"] }
 # Check refusal even if another crate enables the extension.
 spargebra = { workspace = true, features = ["sep-0002"] }
 tempfile = "3"
+
+[lints]
+workspace = true

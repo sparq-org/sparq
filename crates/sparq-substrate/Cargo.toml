@@ -130,5 +130,5 @@ required-features = ["overhead"]
 # one for the merge join (`--features join`). The Kani model checker injects the `kani` cfg;
 # register it so the normal `-D warnings` build does not trip `unexpected_cfgs` (same pattern
 # as sparq-vectors / sparq-core).
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+[lints]
+workspace = true

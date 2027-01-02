@@ -49,3 +49,6 @@ sha2 = "0.10"
 
 [dev-dependencies]
 # (none — the direct unit tests need only the crate's own deps.)
+
+[lints]
+workspace = true

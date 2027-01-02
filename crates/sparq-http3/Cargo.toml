@@ -56,3 +56,6 @@ tower-http = { version = "0.7", default-features = false, features = ["set-heade
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

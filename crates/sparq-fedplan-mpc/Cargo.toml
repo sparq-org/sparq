@@ -50,3 +50,6 @@ sparq-mpc = { path = "../sparq-mpc", optional = true }
 [dev-dependencies]
 # The variable type in `sparq_mpc::FederatedQuery`, for the end-to-end test and the doc example.
 oxrdf = { workspace = true }
+
+[lints]
+workspace = true

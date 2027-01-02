@@ -99,3 +99,6 @@ proptest = "1"
 [[example]]
 name = "arrow_interop"
 required-features = ["arrow"]
+
+[lints]
+workspace = true

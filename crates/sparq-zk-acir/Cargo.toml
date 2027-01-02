@@ -25,3 +25,6 @@ sha2 = { version = "0.10", features = ["compress"] }
 [dev-dependencies]
 sparq-query-protocol = { path = "../sparq-query-protocol" }
 tempfile = "3"
+
+[lints]
+workspace = true

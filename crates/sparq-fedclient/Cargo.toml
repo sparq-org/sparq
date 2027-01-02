@@ -134,3 +134,6 @@ sparq-lws-core = { path = "../sparq-lws-core", default-features = false, feature
 [[example]]
 name = "federate"
 required-features = ["pattern_probe"]
+
+[lints]
+workspace = true
