@@ -1544,6 +1544,42 @@ mod tests {
     }
 
     #[test]
+    fn four_issuers_endorse_threshold_inputs() {
+        use crate::signed_outcome::issuer::{endorse, verify, Endorsements, Issuers};
+        for (salaries, expected) in [
+            ([30_000, 28_000, 26_000, 24_000], true),
+            ([25_000; 4], false),
+        ] {
+            let (signed, terms, query) = signed_run(salaries, 7);
+            let mut signatures = Endorsements::new();
+            let mut issuers = Issuers::new();
+            for ((flatmate, value), opening) in four_flatmates(salaries)
+                .iter()
+                .zip(salaries)
+                .zip(&signed.openings)
+            {
+                let key = HolderSigningKey::generate();
+                let holder = flatmate.holder.id();
+                let signature = endorse(&terms, holder, value, *opening.nonce(), &key).unwrap();
+                signatures.insert(holder.clone(), signature);
+                issuers.insert(
+                    holder.clone(),
+                    (flatmate.issuer_key.clone(), key.public_key()),
+                );
+            }
+            let mut seen = crate::InMemorySeenChallenges::new();
+            verify_signed_response(&signed.response, &signed.outcome, &query, &terms, &mut seen)
+                .unwrap();
+            assert_eq!(
+                verify(&terms, &signed.outcome, &issuers, &signatures).unwrap(),
+                crate::key_set_digest(&signed.response.statement.disclosed_key_set)
+            );
+            assert_eq!(signed.response.verdict(), expected);
+            assert_eq!(seen.len(), 1);
+        }
+    }
+
+    #[test]
     fn a_signed_run_verifies_once_and_passes_an_audit() {
         use crate::InMemorySeenChallenges;
         for salaries in [[30_000, 28_000, 26_000, 24_000], [1, 2, 3, 4]] {

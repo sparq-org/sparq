@@ -752,3 +752,104 @@ fn refusal_messages_do_not_name_hidden_predicates() {
     assert!(message.contains("1 place"), "{message}");
     assert!(!message.contains("salary") && !message.contains("bonus"));
 }
+
+#[test]
+fn assemble_signed_inputs() {
+    use sparq_fedplan_mpc::plan_inputs::InputPolicy;
+    use sparq_mpc::{ValidityWindow, WORD_BYTES};
+    let view = View::agreed();
+    let plan = view.plan();
+    let parameters = view.accept_as_verifier(&plan.commitment).unwrap();
+    let mut signed = run(&view.accept_as_holder(0, &plan.commitment).unwrap());
+    signed.outcome.commitments.reverse();
+    let mut seen = InMemorySeenChallenges::new();
+    let issuer = HolderSigningKey::generate();
+    let terms = view.terms(&parameters);
+    let endorsements = signed
+        .openings
+        .iter()
+        .map(|opening| {
+            let signature = sparq_mpc::signed_outcome::issuer::endorse(
+                &terms,
+                opening.holder(),
+                40_000,
+                *opening.nonce(),
+                &issuer,
+            )
+            .unwrap();
+            (opening.holder().clone(), signature)
+        })
+        .collect();
+    let policy = InputPolicy::for_plan(
+        &view.inputs(),
+        &plan.commitment,
+        Some(3),
+        challenge(),
+        ValidityWindow::new(10, 20).unwrap(),
+        NAMES
+            .map(|name| {
+                (
+                    HolderId::new(name),
+                    ("did:example:hr#1".into(), issuer.public_key()),
+                )
+            })
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    assert_eq!(policy.parameters(), parameters);
+    let statement = policy
+        .assemble(
+            &query(&parameters.as_parameters()),
+            &signed.response,
+            (&signed.outcome, &endorsements),
+            15,
+            &mut seen,
+        )
+        .unwrap();
+    assert_eq!(seen.len(), 1);
+    let expected = sparq_mpc::FederatedStatement::new(
+        challenge(),
+        *terms.query(),
+        sparq_mpc::key_set_digest(&["did:example:hr#1".into()]),
+        ValidityWindow::new(10, 20).unwrap(),
+        signed
+            .outcome
+            .commitments
+            .iter()
+            .map(|c| {
+                sparq_mpc::HolderSegment::new(
+                    c.holder.clone(),
+                    vec![c.commitment],
+                    Vec::new(),
+                    0,
+                    vec![true],
+                )
+                .unwrap()
+            })
+            .collect(),
+    )
+    .unwrap();
+    statement
+        .bind_public_inputs(&expected.reconstruct_public_inputs())
+        .unwrap();
+    let bytes = statement.reconstruct_public_inputs();
+    assert_eq!(
+        &bytes[WORD_BYTES..2 * WORD_BYTES],
+        view.terms(&parameters).query().as_be_bytes()
+    );
+    assert_eq!(statement.holders().len(), NAMES.len());
+    for (segment, name) in statement.holders().iter().zip(NAMES) {
+        let holder = HolderId::new(name);
+        assert_eq!(segment.holder(), &holder);
+        let signed = signed
+            .outcome
+            .commitments
+            .iter()
+            .find(|c| c.holder == holder)
+            .unwrap();
+        assert_eq!(segment.commitments(), &[signed.commitment]);
+        assert_eq!(segment.attribution(), &[true]);
+        assert!(segment.rows().is_empty());
+    }
+}
