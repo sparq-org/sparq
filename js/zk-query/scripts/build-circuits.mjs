@@ -125,9 +125,11 @@ async function build({ plan, example }, staging, nargo, bb) {
   if (!update && (!entry || candidate.acirSha256 !== entry.acirSha256 || candidate.vkSha256 !== entry.vkSha256)) throw new Error('native catalogue rebuild differs from pinned program or key');
   writeFileSync(join(staging, acir), bytes);
   writeFileSync(join(staging, vk), key.toString('hex') + '\n');
+  if (cached) restored++;
   return candidate;
 }
 
+let restored = 0;
 mkdirSync(cache, { recursive: true, mode: 0o700 });
 const staging = mkdtempSync(join(packageDir, '.catalogue-stage-'));
 try {
@@ -147,6 +149,7 @@ try {
     if (failed.length) throw new AggregateError(failed.map(result => result.reason), 'native catalogue build refused');
   } finally { rmSync(bins, { recursive: true, force: true }); }
 
+  console.log(`Catalogue: ${restored} validated cache hits across ${plans.size} plans`);
   const names = [];
   for (const planHash of plans.keys()) {
     const candidate = candidates.get(planHash);

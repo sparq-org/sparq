@@ -263,6 +263,25 @@ test('a generator-only ABI change refuses a partial refresh with stale omitted p
   assert.deepEqual(f.calls(), []);
 });
 
+test('a changed catalogue reuses only the unchanged plan from the previous cache', t => {
+  const f = fixture(t);
+  // Prepare the new pins elsewhere. Simulate a clean checkout with only the
+  // old cache restored, so existing package assets cannot bypass compilation.
+  f.abi(indexedAbi, cases[0]);
+  assertPass(f.build({ update: true, cache: 'new-pins' }));
+  const expected = f.snapshot();
+  for (const entry of f.table().entries) {
+    f.removeAsset(entry.acir);
+    f.removeAsset(entry.vk);
+  }
+  const result = f.build();
+  assertPass(result);
+  const changed = `query_${planHash(cases[0])}`;
+  assert.deepEqual(f.calls(), [`compile ${changed}`, `write_vk ${changed}`]);
+  assert.match(result.stdout, /1 validated cache hits across 2 plans/);
+  assert.deepEqual(f.snapshot(), expected);
+});
+
 test('an unchanged pin refresh does not replace the catalogue', t => {
   const f = fixture(t);
   const previous = f.snapshot();

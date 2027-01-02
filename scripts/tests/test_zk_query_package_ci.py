@@ -101,6 +101,27 @@ class PackageExecution(unittest.TestCase):
         self.assertEqual(jobs["query-package"]["if"], "github.event_name != 'pull_request'")
         self.assertEqual(jobs["query-agreement-shard"]["if"],
                          "github.event_name != 'pull_request'")
+        self.assertEqual(jobs["query-agreement-shard"]["strategy"]["max-parallel"], 2)
+
+    def test_catalogue_cache_can_restore_an_older_table_with_the_same_tools(self):
+        job = self.doc["jobs"]["query-package"]
+        self.assertEqual(job["env"]["QUERY_CACHE_SCOPE"],
+                         "${{ inputs.query_cache_trial && github.sha || 'shared' }}")
+        steps = {s.get("name"): s for s in job["steps"]}
+        cache = steps["Cache native query catalogue compilations"]["with"]
+        prefix, = cache["restore-keys"].strip().splitlines()
+        self.assertTrue(cache["key"].startswith(prefix))
+        for term in ("env.QUERY_CACHE_SCOPE", "runner.os", "runner.arch", "toolchain.pins.json",
+                     "build-circuits.mjs", "artifact.mjs", "cache.mjs"):
+            self.assertIn(term, prefix)
+        self.assertNotIn("catalogue.json", prefix)
+        self.assertIn("js/zk-query/assets/catalogue.json", cache["key"][len(prefix):])
+        live = steps["Build and exercise the split query prover package offline"]
+        self.assertIn("ci-timings.mjs", live["run"])
+        self.assertNotIn("if", live)
+        self.assertNotIn("continue-on-error", live)
+        self.assertEqual(job["steps"][-1]["name"], "Verify query package ledger")
+        self.assertEqual(gate.check_query_workflow(ROOT, self.doc), [])
 
 
 if __name__ == "__main__":

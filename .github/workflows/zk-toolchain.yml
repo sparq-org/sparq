@@ -63,6 +63,10 @@ on:
         description: Re-run only the work units matching this regular expression (a partial run, never full evidence)
         type: string
         default: ''
+      query_cache_trial:
+        description: Isolate the Node catalogue cache by commit for repeat timings
+        type: boolean
+        default: false
   # THE ONE HEAVY LANE THAT STAYS ON PULL REQUESTS, and only for the ZK VERIFIER and the
   # CIRCUITS it proves: a forged proof that verifies must be caught BEFORE it merges, because
   # no post-merge revert un-publishes a soundness claim. `forge-suite` is the only job that
@@ -135,7 +139,7 @@ env:
 jobs:
   query-package:
     name: Noir query Node package contracts
-    # Post-merge only: the package contracts rebuild the whole catalogue (hours), and a
+    # Post-merge only: the package contracts verify the full catalogue, and a
     # regression in them cannot accept a forged proof. forge-suite is the pre-merge leg.
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
@@ -152,6 +156,7 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_PROFILE_RELEASE_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
+      QUERY_CACHE_SCOPE: ${{ inputs.query_cache_trial && github.sha || 'shared' }}
       SPARQ_ZK_LIVE_LEDGER: ${{ github.workspace }}/.zk-query-package-${{ github.run_id }}-${{ github.run_attempt }}.txt
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -175,7 +180,11 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: /tmp/sparq-query-catalogue
-          key: query-catalogue-${{ runner.os }}-${{ hashFiles('js/zk-query/assets/catalogue.json', 'js/zk-query/scripts/build-circuits.mjs', 'js/zk-query/scripts/artifact.mjs', 'js/zk-query/scripts/cache.mjs') }}
+          # A changed catalogue may reuse individual complete-<input digest>
+          # entries. The builder still verifies every program and key against its pins.
+          key: query-catalogue-${{ env.QUERY_CACHE_SCOPE }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('js/zk-query/assets/toolchain.pins.json', 'js/zk-query/scripts/build-circuits.mjs', 'js/zk-query/scripts/artifact.mjs', 'js/zk-query/scripts/cache.mjs') }}-${{ hashFiles('js/zk-query/assets/catalogue.json') }}
+          restore-keys: |
+            query-catalogue-${{ env.QUERY_CACHE_SCOPE }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('js/zk-query/assets/toolchain.pins.json', 'js/zk-query/scripts/build-circuits.mjs', 'js/zk-query/scripts/artifact.mjs', 'js/zk-query/scripts/cache.mjs') }}-
       - name: Build and exercise the split query prover package offline
         run: |
           set -euo pipefail
@@ -184,10 +193,16 @@ jobs:
           # The runner context is unavailable in job-level env.
           export SPARQ_QUERY_TEST_DIR="$RUNNER_TEMP/query-package-evidence"
           npm ci --prefix js/zk-query --ignore-scripts
+          echo "Building package host at $(date -u +%T)"
           node js/zk-query/scripts/build.mjs
+          echo "Building catalogue at $(date -u +%T)"
           node js/zk-query/scripts/build-circuits.mjs
+          echo "Building issuance reference at $(date -u +%T)"
           cargo build --locked -p sparq-zk-query-wasm --example issuance_reference
           export SPARQ_ISSUANCE_REFERENCE="$GITHUB_WORKSPACE/target/debug/examples/issuance_reference"
+          export SPARQ_QUERY_TIMINGS="$RUNNER_TEMP/query-timings.jsonl"
+          export NODE_OPTIONS="--test-reporter=spec --test-reporter-destination=stdout --test-reporter=$GITHUB_WORKSPACE/js/zk-query/scripts/ci-timings.mjs --test-reporter-destination=stderr"
+          trap 'if [[ -f "$SPARQ_QUERY_TIMINGS" ]]; then cat "$SPARQ_QUERY_TIMINGS"; fi' EXIT
           python3 js/zk-query/scripts/offline.py cargo test --locked -p sparq-zk-query-wasm --test live -- --test-threads=1
       - name: Verify query package ledger
         run: python3 scripts/check-zk-toolchain-gate.py --verify-ledger "${{ github.workspace }}/.zk-query-package-${{ github.run_id }}-${{ github.run_attempt }}.txt" --profile query-package
@@ -249,6 +264,8 @@ jobs:
       queue: max
     strategy:
       fail-fast: false
+      # Leave room for the package and the sequential forge and hosted jobs.
+      max-parallel: 2
       matrix:
         shard: [1, 2, 3]
     runs-on: ubuntu-latest
