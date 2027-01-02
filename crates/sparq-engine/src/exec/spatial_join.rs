@@ -7,8 +7,8 @@
 //!
 //! As with constant windows, the provider must agree with the deterministic
 //! geof functions it serves. Check every other conjunct for calls that could
-//! abort or observe how often they run: any extension function except a
-//! registered geof one. Leave captured bindings, checked
+//! abort or observe how often they run, including calls with size limits.
+//! Leave captured bindings, checked
 //! operands and proof traces to the ordinary plan. Under these conditions
 //! skipping a non-match and moving a local filter cannot change an answer or
 //! hide a query error. A conjunction passes only when every operand is
@@ -86,12 +86,26 @@ fn accepts(
 
 /// A provider that serves a join vouches for all registered `geof:` functions, so
 /// the other conjuncts may call them too. The edge itself relies on the same.
-fn can_skip(call: &Function) -> bool {
+fn can_skip(call: &Function, args: &[Expression]) -> bool {
     match call {
         Function::Custom(iri) => {
             let iri = iri.as_str();
-            iri.starts_with(GEOF_NS) && functions::lookup(iri).is_some()
+            // A registered function can return a term exceeding a byte budget.
+            budget::max_bytes().is_none()
+                && iri.starts_with(GEOF_NS)
+                && functions::lookup(iri).is_some()
         }
+        // A box miss can discard a whole pair before BIND or FILTER runs.
+        // Like eval_function_inner, exempt only a literal REGEX pattern
+        // from the computed-pattern bound. REPLACE also limits its output.
+        Function::Regex => {
+            can_skip_call(call) && matches!(args.get(1), Some(Expression::Literal(_)))
+        }
+        Function::Replace
+        | Function::Concat
+        | Function::UCase
+        | Function::LCase
+        | Function::EncodeForUri => false,
         _ => can_skip_call(call),
     }
 }

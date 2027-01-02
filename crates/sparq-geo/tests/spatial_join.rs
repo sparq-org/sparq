@@ -598,6 +598,9 @@ fn more_components_filters_and_limits() {
     });
 }
 
+#[path = "spatial_join/patterns.rs"]
+mod patterns;
+
 #[test]
 fn other_geof_calls_keep_the_join() {
     let g = layers(

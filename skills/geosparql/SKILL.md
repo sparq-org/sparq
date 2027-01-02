@@ -202,7 +202,12 @@ Those conjuncts may call any registered `geof:` function, for example to keep
 one side within a fixed region. A `BIND` in the same group is evaluated after the
 join, for the pairs that are left.
 An absent function registration, a different dictionary, or a filter or `BIND`
-whose evaluation order matters keeps the ordinary plan.
+whose evaluation order matters keeps the ordinary plan. For example, the
+engine must still report a size error for a computed `REGEX` pattern or a
+string expanded by `REPLACE`, even if the boxes do not intersect. A literal
+`REGEX` pattern can still use the join. With an explicit `max_bytes`, an
+additional `geof:` call also keeps the ordinary plan because its return
+value must pass the size check.
 
 With `geosparql_rewrite`, write the topology relation as a triple pattern. The
 rewrite combines asserted matches with matches from the corresponding `geof:`

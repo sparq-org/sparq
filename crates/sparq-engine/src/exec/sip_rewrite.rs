@@ -418,20 +418,23 @@ pub(super) fn can_skip_call(f: &spargebra::algebra::Function) -> bool {
 /// EXISTS can re-enter arbitrary graph evaluation, including a failing SERVICE.
 /// Inspect even short-circuit arms, since later solutions can reach them.
 pub(super) fn can_skip_expression(expr: &Expression) -> bool {
-    can_skip_expression_if(expr, can_skip_call)
+    can_skip_expression_if(expr, |f, _| can_skip_call(f))
 }
 
 /// [`can_skip_expression`] for a caller that knows more about some of the calls.
 pub(super) fn can_skip_expression_if(
     expr: &Expression,
-    can_skip: impl Fn(&spargebra::algebra::Function) -> bool,
+    can_skip: impl Fn(&spargebra::algebra::Function, &[Expression]) -> bool,
 ) -> bool {
     struct Skippable<F>(F);
-    impl<F: Fn(&spargebra::algebra::Function) -> bool> crate::algebra_walk::Visitor for Skippable<F> {
+    impl<F> crate::algebra_walk::Visitor for Skippable<F>
+    where
+        F: Fn(&spargebra::algebra::Function, &[Expression]) -> bool,
+    {
         fn expression(&mut self, e: &Expression) -> bool {
             match e {
                 Expression::Exists(_) => false,
-                Expression::FunctionCall(f, _) => (self.0)(f),
+                Expression::FunctionCall(f, args) => (self.0)(f, args),
                 _ => true,
             }
         }
