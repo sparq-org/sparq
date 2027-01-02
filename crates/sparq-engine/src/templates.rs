@@ -134,13 +134,12 @@ impl ParamType {
                 Some(b) => typed(&b.to_string(), "boolean"),
                 None => Err(wrong("a JSON boolean")),
             },
-            ParamType::Integer => match v.as_i64() {
-                Some(i) => typed(&i.to_string(), "integer"),
-                None => Err(wrong("a JSON integer")),
-            },
+            ParamType::Integer if v.is_i64() || v.is_u64() => typed(&v.to_string(), "integer"),
+            ParamType::Integer => Err(wrong("a JSON integer")),
             ParamType::Decimal => match v.as_f64() {
-                // serde_json's Number renders a canonical lexical form; reuse it so
-                // `1.5` stays `1.5` (not a float re-render).
+                // JSON may write an exponent, which `xsd:decimal` has not. Rust writes
+                // every float without one.
+                Some(f) if v.is_f64() => typed(&f.to_string(), "decimal"),
                 Some(_) => typed(&v.to_string(), "decimal"),
                 None => Err(wrong("a JSON number")),
             },
@@ -190,7 +189,7 @@ fn auto_term(name: &str, v: &Value) -> Result<Term, String> {
         Value::String(s) => Ok(value::string(s)),
         Value::Bool(b) => typed(&b.to_string(), "boolean"),
         Value::Number(n) => {
-            if n.as_i64().is_some() {
+            if n.is_i64() || n.is_u64() {
                 typed(&n.to_string(), "integer")
             } else {
                 typed(&n.to_string(), "double")
@@ -581,6 +580,50 @@ mod tests {
         assert_eq!(ParamType::parse(dt).unwrap().as_str(), dt);
         assert!(ParamType::parse("intt").is_err());
         assert!(ParamType::parse("not an iri:").is_err());
+    }
+
+    #[test]
+    fn json_numbers_keep_their_value() {
+        for (declared, number, want) in [
+            (
+                ParamType::Decimal,
+                json!(1.5),
+                "\"1.5\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+            ),
+            (
+                ParamType::Decimal,
+                json!(-7),
+                "\"-7\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+            ),
+            (
+                ParamType::Decimal,
+                json!(1e-7),
+                "\"0.0000001\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+            ),
+            (
+                ParamType::Decimal,
+                json!(1e21),
+                "\"1000000000000000000000\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+            ),
+            (
+                ParamType::Integer,
+                json!(u64::MAX),
+                "\"18446744073709551615\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+            ),
+            (
+                ParamType::Auto,
+                json!(u64::MAX),
+                "\"18446744073709551615\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+            ),
+            (
+                ParamType::Auto,
+                json!(1e21),
+                "\"1e+21\"^^<http://www.w3.org/2001/XMLSchema#double>",
+            ),
+        ] {
+            assert_eq!(declared.term_for("p", &number).unwrap().to_string(), want);
+        }
+        assert!(ParamType::Integer.term_for("p", &json!(1.0)).is_err());
     }
 
     // Template::new — parses a query, records name/text/description/params/kind.

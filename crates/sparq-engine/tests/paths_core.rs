@@ -207,3 +207,137 @@ fn seeded_random_graph_agrees_with_recursive_reference() {
         assert_eq!(got, expected, "differential mismatch in {mode:?} mode");
     }
 }
+
+/// Every walk of 1 to `most` edges from `from`.
+fn walks(edges: &[(usize, usize)], from: usize, most: usize) -> Vec<Vec<usize>> {
+    let mut all = Vec::new();
+    let mut last = vec![vec![from]];
+    for _ in 0..most {
+        last = last
+            .iter()
+            .flat_map(|walk| {
+                let next = edges.iter().filter(|edge| edge.0 == walk[walk.len() - 1]);
+                next.map(|edge| [&walk[..], &[edge.1]].concat())
+            })
+            .collect();
+        all.extend(last.clone());
+    }
+    all
+}
+
+/// Paths are the walks that visit no node twice, but for the end of a cycle.
+#[test]
+fn paths_are_the_simple_walks_for_every_restriction() {
+    let mut state = 7_u64;
+    let mut below = |n: usize| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) as usize % n
+    };
+    for _ in 0..150 {
+        let size = 2 + below(4);
+        let edges: BTreeSet<_> = (0..=below(8)).map(|_| (below(size), below(size))).collect();
+        let edges: Vec<_> = edges.into_iter().collect();
+        let names: Vec<_> = edges
+            .iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect();
+        let g = graph(
+            &names
+                .iter()
+                .map(|(a, b)| (&a[..], &b[..]))
+                .collect::<Vec<_>>(),
+        );
+        let mut endpoint = || (below(2) == 0).then(|| below(size));
+        let (start, end) = (endpoint(), endpoint());
+        for (mode, cyclic, most) in [
+            (PathMode::Shortest, false, None),
+            (PathMode::Shortest, true, None),
+            (PathMode::Shortest, false, Some(2)),
+            (PathMode::Shortest, true, Some(1)),
+            (PathMode::All, false, Some(3)),
+            (PathMode::All, true, Some(4)),
+            (PathMode::All, false, Some(0)),
+        ] {
+            let mut expected = Vec::new();
+            for from in (0..size).filter(|n| start.is_none_or(|start| start == *n)) {
+                for to in
+                    (0..size).filter(|n| end.is_none_or(|end| end == *n) && (*n == from) == cyclic)
+                {
+                    let mut simple = walks(&edges, from, most.unwrap_or(size));
+                    simple.retain(|walk| {
+                        let (last, before) = walk.split_last().unwrap();
+                        let nodes: BTreeSet<_> = before.iter().collect();
+                        *last == to
+                            && nodes.len() == before.len()
+                            && (cyclic || !nodes.contains(last))
+                    });
+                    let least = simple.iter().map(Vec::len).min();
+                    simple.retain(|walk| mode == PathMode::All || Some(walk.len()) == least);
+                    expected.extend(simple);
+                }
+            }
+            expected.sort();
+            let request = PathSpec {
+                mode,
+                cyclic,
+                start: start.map(|n| Endpoint::Node(iri(&n.to_string()))),
+                end: end.map(|n| Endpoint::Node(iri(&n.to_string()))),
+                via: Via::Predicate(via()),
+                max_length: most,
+            };
+            let found = enumerate_paths(&g, &request).unwrap();
+            assert!(found
+                .windows(2)
+                .all(|pair| pair[0].nodes.len() <= pair[1].nodes.len()));
+            let mut found: Vec<Vec<usize>> = found
+                .iter()
+                .map(|path| {
+                    node_names(path)
+                        .iter()
+                        .map(|n| n.parse().unwrap())
+                        .collect()
+                })
+                .collect();
+            found.sort();
+            assert_eq!(found, expected, "{edges:?} {request:?}");
+        }
+    }
+}
+
+#[test]
+fn a_shortest_search_visits_each_node_once() {
+    let names: Vec<_> = (0..24).map(|n| n.to_string()).collect();
+    let mut edges = vec![("apart", "end")];
+    for from in &names {
+        edges.extend(
+            names
+                .iter()
+                .filter(|to| *to != from)
+                .map(|to| (&from[..], &to[..])),
+        );
+    }
+    let g = graph(&edges);
+    assert!(
+        enumerate_paths(&g, &spec(PathMode::Shortest, "0", Some("end"), None))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// Between 20 nodes that are all connected there are far too many paths to look at each.
+#[test]
+fn an_end_that_no_edge_reaches_ends_the_search_at_once() {
+    let names: Vec<_> = (0..20).map(|n| n.to_string()).collect();
+    let pairs = names
+        .iter()
+        .flat_map(|a| names.iter().map(move |b| (&a[..], &b[..])));
+    let mut edges: Vec<_> = pairs.filter(|(a, b)| a != b).collect();
+    edges.push(("source", "0"));
+    let g = graph(&edges);
+    for end in ["missing", "source"] {
+        let paths = enumerate_paths(&g, &spec(PathMode::All, "1", Some(end), Some(19))).unwrap();
+        assert!(paths.is_empty(), "{end}");
+    }
+}

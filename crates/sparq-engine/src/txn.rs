@@ -76,6 +76,8 @@ enum WriteKey {
     AllNamed,
     /// The whole dataset was rewritten wholesale (`CLEAR ALL` / `DROP ALL`).
     All,
+    /// One named graph was created (`CREATE GRAPH g`).
+    Created(Term),
 }
 
 impl WriteKey {
@@ -96,7 +98,11 @@ impl WriteKey {
             // A named write of any kind vs an all-named wholesale rewrite.
             (Triple(Some(_), _), AllNamed) | (AllNamed, Triple(Some(_), _)) => true,
             (Slot(_), AllNamed) | (AllNamed, Slot(_)) | (AllNamed, AllNamed) => true,
+            // A drop that did not see the new graph would remove it.
+            (Created(n1), Slot(n2)) | (Slot(n2), Created(n1)) => n1 == n2,
+            (Created(_), AllNamed) | (AllNamed, Created(_)) => true,
             // Default-graph and named-graph writes never collide; AllNamed never touches default.
+            // Creating a graph takes nothing from others that create or fill it.
             _ => false,
         }
     }
@@ -127,8 +133,9 @@ impl WriteSet {
                 UpdateEffect::Clear(target) | UpdateEffect::Drop(target) => {
                     self.slots.insert(target_key(target));
                 }
-                // CREATE of an empty graph touches no data — it cannot lose-update anyone.
-                UpdateEffect::Create(_) => {}
+                UpdateEffect::Create(graph) => {
+                    self.slots.insert(WriteKey::Created(graph.clone()));
+                }
             }
         }
     }

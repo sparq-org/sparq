@@ -246,3 +246,68 @@ fn reader_is_isolated_from_concurrent_committers() {
         assert_eq!(count_all(&m.begin_read()), BASE_COUNT + N, "iter {it}: a new read sees every commit");
     }
 }
+
+#[test]
+fn a_transaction_that_only_creates_a_graph_is_published() {
+    let names = |manager: &TransactionManager| {
+        let snapshot = manager.snapshot();
+        let mut names: Vec<_> = snapshot
+            .named()
+            .iter()
+            .map(|(name, _)| name.to_string())
+            .collect();
+        names.sort();
+        names
+    };
+    let manager = TransactionManager::new(Graph::new());
+    let mut first = manager.begin_write();
+    let mut second = manager.begin_write();
+    first.update("CREATE GRAPH <urn:g1>").unwrap();
+    second.update("CREATE GRAPH <urn:g2>").unwrap();
+    assert_eq!(first.commit(), Ok(1));
+    assert_eq!(names(&manager), ["<urn:g1>"]);
+    // The second one starts from the state before the first.
+    assert_eq!(second.commit(), Ok(2));
+    assert_eq!(names(&manager), ["<urn:g1>", "<urn:g2>"]);
+    assert_eq!(manager.begin_write().commit(), Ok(2));
+}
+
+/// Whether a transaction that drops or fills graphs can commit after another one that began at
+/// the same time has created `<urn:new>`.
+#[test]
+fn a_graph_is_not_dropped_by_a_transaction_that_did_not_see_it() {
+    for (update, commits) in [
+        ("DROP NAMED", false),
+        ("CLEAR NAMED", false),
+        ("DROP ALL", false),
+        ("DROP SILENT GRAPH <urn:new>", false),
+        ("DROP GRAPH <urn:old>", true),
+        ("DROP DEFAULT", true),
+        ("CREATE GRAPH <urn:new>", true),
+        (
+            "INSERT DATA { GRAPH <urn:new> { <urn:s> <urn:p> 1 } }",
+            true,
+        ),
+    ] {
+        for creates_first in [true, false] {
+            let mut graph = Graph::new();
+            sparq_engine::update_in_place(&mut graph, "CREATE GRAPH <urn:old>").unwrap();
+            let manager = TransactionManager::new(graph);
+            let mut creates = manager.begin_write();
+            let mut other = manager.begin_write();
+            creates.update("CREATE GRAPH <urn:new>").unwrap();
+            other.update(update).unwrap();
+            let (first, second) = if creates_first {
+                (creates, other)
+            } else {
+                (other, creates)
+            };
+            first.commit().unwrap();
+            assert_eq!(
+                second.commit().is_ok(),
+                commits,
+                "{update}, {creates_first}"
+            );
+        }
+    }
+}

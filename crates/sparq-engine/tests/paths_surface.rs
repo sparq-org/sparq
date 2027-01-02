@@ -134,3 +134,72 @@ fn explain_renders_endpoint_restrictions() {
     assert!(object.contains(" start=?x { "), "{object}");
     assert!(subject.contains(" start=?s { "), "{subject}");
 }
+
+#[test]
+fn shortest_paths_keep_to_the_maximum_length() {
+    for (most, rows) in [(0, 0), (1, 0), (2, 4), (3, 4)] {
+        assert_eq!(
+            query_paths(&diamond(), &format!("{PATHS} MAX LENGTH {most}"))
+                .unwrap()
+                .len(),
+            rows,
+            "{most}"
+        );
+    }
+}
+
+#[test]
+fn via_takes_one_iri_or_a_pattern() {
+    for path in [
+        "^ex:p",
+        "ex:p/ex:p",
+        "ex:p|ex:q",
+        "ex:p+",
+        "ex:p?",
+        "!ex:p",
+        "?p",
+    ] {
+        let error = query_paths(
+            &diamond(),
+            &PATHS.replace("VIA ex:p", &format!("VIA {path}")),
+        )
+        .unwrap_err();
+        assert!(
+            error.contains(&format!("{{ ?from {path} ?to }}")),
+            "{path}: {error}"
+        );
+        assert!(query_paths(&diamond(), &PATHS.replace("= ex:a", &format!("= {path}"))).is_err());
+    }
+    let back = "PREFIX ex: <http://ex/> PATHS SHORTEST START ?s = ex:d END ?e = ex:a VIA { ?from ^ex:p ?to }";
+    assert_eq!(query_paths(&diamond(), back).unwrap().len(), 4);
+}
+
+#[test]
+fn every_column_has_its_own_name() {
+    let columns = |text: &str| {
+        let result = query_paths(&diamond(), text)?;
+        assert!(result.rows.iter().all(|row| row.len() == result.vars.len()));
+        Ok::<_, String>(
+            result
+                .vars
+                .iter()
+                .map(|v| v.as_str().to_owned())
+                .collect::<Vec<_>>(),
+        )
+    };
+    assert!(columns("PATHS SHORTEST START ?s END ?s VIA <http://ex/p>")
+        .unwrap_err()
+        .contains("?s"));
+    assert!(
+        columns("PATHS SHORTEST START ?node END ?e VIA <http://ex/p>")
+            .unwrap_err()
+            .contains("?node")
+    );
+    assert_eq!(
+        columns(
+            "PATHS SHORTEST CYCLIC START ?s END ?s VIA { ?from <http://ex/p>|^<http://ex/p> ?to }"
+        )
+        .unwrap(),
+        ["s", "pathIndex", "hopIndex", "node", "edge"]
+    );
+}

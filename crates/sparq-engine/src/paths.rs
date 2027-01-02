@@ -5,7 +5,7 @@ use oxrdf::{Literal, NamedNode, Term, Variable};
 use spargebra::algebra::GraphPattern;
 use spargebra::{Query, SparqlParser};
 use sparq_core::{dict::Id, store::Perm, Graph};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Selects shortest-path or bounded all-path enumeration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -61,7 +61,7 @@ pub struct PathSpec {
     pub end: Option<Endpoint>,
     /// Predicate or graph pattern defining the directed edge relation.
     pub via: Via,
-    /// Maximum edge count. Required for [`PathMode::All`].
+    /// Maximum edge count. Longer paths are left out. Required for [`PathMode::All`].
     pub max_length: Option<usize>,
 }
 
@@ -97,22 +97,23 @@ pub fn enumerate_paths(graph: &Graph, spec: &PathSpec) -> Result<Vec<PathSolutio
     }
 
     let starts = endpoint_ids(graph, spec.start.as_ref(), adjacency.keys().copied())?;
-    let ends = endpoint_ids(graph, spec.end.as_ref(), sinks.iter().copied())?;
+    let mut ends = endpoint_ids(graph, spec.end.as_ref(), sinks.iter().copied())?;
+    ends.retain(|end| sinks.contains(end));
+    if ends.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut paths = Vec::new();
-    if spec.cyclic {
-        for start in starts {
-            if spec.end.as_ref().is_some() && !ends.contains(&start) {
-                continue;
-            }
-            enumerate_pair(&adjacency, start, start, spec, &mut paths);
-        }
-    } else {
-        for start in starts {
-            for &end in &ends {
-                if start != end {
-                    enumerate_pair(&adjacency, start, end, spec, &mut paths);
-                }
-            }
+    for start in starts {
+        let targets = if !spec.cyclic {
+            ends.clone()
+        } else if spec.end.is_none() || ends.contains(&start) {
+            BTreeSet::from([start])
+        } else {
+            continue;
+        };
+        match spec.mode {
+            PathMode::Shortest => shortest(&adjacency, start, targets, spec, &mut paths),
+            PathMode::All => all_paths(&adjacency, start, &targets, spec, &mut paths),
         }
     }
 
@@ -214,7 +215,7 @@ fn endpoint_ids(
     graph: &Graph,
     endpoint: Option<&Endpoint>,
     all: impl Iterator<Item = Id>,
-) -> Result<Vec<Id>, String> {
+) -> Result<BTreeSet<Id>, String> {
     match endpoint {
         None => Ok(all.collect()),
         Some(Endpoint::Node(term)) => Ok(graph.id_of(term).into_iter().collect()),
@@ -224,12 +225,12 @@ fn endpoint_ids(
     }
 }
 
-/// Materializes an endpoint pattern into the sorted, deduplicated id set it selects.
+/// Materializes an endpoint pattern into the id set it selects.
 fn endpoint_pattern_ids(
     graph: &Graph,
     source: &str,
     variable: &Variable,
-) -> Result<Vec<Id>, String> {
+) -> Result<BTreeSet<Id>, String> {
     let name = variable.as_str();
     let select = format!("SELECT ?{} WHERE {{ {} }}", name, source);
     let parsed = SparqlParser::new()
@@ -266,81 +267,104 @@ fn endpoint_pattern_ids(
             ids.insert(id);
         }
     }
-    Ok(ids.into_iter().collect())
+    Ok(ids)
 }
 
-fn enumerate_pair(
+/// Adds every shortest path from `start` to each of the `targets`, up to the maximum length.
+fn shortest(
     adjacency: &BTreeMap<Id, Vec<Id>>,
     start: Id,
-    end: Id,
+    mut targets: BTreeSet<Id>,
     spec: &PathSpec,
     output: &mut Vec<Vec<Id>>,
 ) {
-    match spec.mode {
-        PathMode::Shortest => shortest(adjacency, start, end, output),
-        PathMode::All => {
-            let mut path = vec![start];
-            all_paths(
-                adjacency,
-                end,
-                spec.max_length.expect("validated above"),
-                &mut path,
-                output,
-            );
-        }
+    if !spec.cyclic {
+        targets.remove(&start);
     }
-}
-
-fn shortest(adjacency: &BTreeMap<Id, Vec<Id>>, start: Id, end: Id, output: &mut Vec<Vec<Id>>) {
-    let mut queue = VecDeque::from([vec![start]]);
-    let mut found_length = None;
-    while let Some(path) = queue.pop_front() {
-        let edges = path.len() - 1;
-        if found_length.is_some_and(|minimum| edges >= minimum) {
-            continue;
-        }
-        let current = *path.last().expect("paths are non-empty");
-        let Some(nexts) = adjacency.get(&current) else {
-            continue;
-        };
-        for &next in nexts {
-            if next == end {
-                let mut found = path.clone();
-                found.push(next);
-                found_length = Some(edges + 1);
-                output.push(found);
-            } else if !path.contains(&next) {
-                let mut extended = path.clone();
-                extended.push(next);
-                queue.push_back(extended);
+    // Breadth first: the distance of each node and the nodes one step before it. In a
+    // cyclic search `start` gets its distance when the first cycle closes.
+    let mut before: BTreeMap<Id, (usize, Vec<Id>)> = BTreeMap::new();
+    let mut frontier = vec![start];
+    let mut distance = 0;
+    while !frontier.is_empty()
+        && !targets.is_empty()
+        && spec.max_length.is_none_or(|most| distance < most)
+    {
+        distance += 1;
+        let mut reached = Vec::new();
+        for node in frontier {
+            for &next in adjacency.get(&node).into_iter().flatten() {
+                if next == start && !spec.cyclic {
+                    continue;
+                }
+                let (at, from) = before.entry(next).or_insert_with(|| {
+                    reached.push(next);
+                    (distance, Vec::new())
+                });
+                if *at == distance {
+                    from.push(node);
+                }
             }
         }
+        for node in &reached {
+            if targets.remove(node) {
+                let mut backwards = vec![vec![*node]];
+                for _ in 0..distance {
+                    backwards = backwards
+                        .into_iter()
+                        .flat_map(|path| {
+                            let from = &before[path.last().expect("paths are non-empty")].1;
+                            from.iter().map(move |&node| {
+                                let mut path = path.clone();
+                                path.push(node);
+                                path
+                            })
+                        })
+                        .collect();
+                }
+                output.extend(backwards.into_iter().map(|mut path| {
+                    path.reverse();
+                    path
+                }));
+            }
+        }
+        frontier = reached;
     }
 }
 
+/// Adds every simple path from `start` to each of the `targets`, up to the maximum length.
 fn all_paths(
     adjacency: &BTreeMap<Id, Vec<Id>>,
-    end: Id,
-    maximum: usize,
-    path: &mut Vec<Id>,
+    start: Id,
+    targets: &BTreeSet<Id>,
+    spec: &PathSpec,
     output: &mut Vec<Vec<Id>>,
 ) {
-    if path.len() > maximum {
-        return;
-    }
-    let current = *path.last().expect("paths are non-empty");
-    let Some(nexts) = adjacency.get(&current) else {
-        return;
-    };
-    for &next in nexts {
-        if next == end {
-            path.push(next);
+    let maximum = spec.max_length.expect("validated above");
+    let mut path = vec![start];
+    // The position among the next nodes, for each node of the path.
+    let mut positions = vec![0];
+    while let (Some(node), Some(position)) = (path.last(), positions.last_mut()) {
+        let nexts = adjacency.get(node).filter(|_| path.len() <= maximum);
+        let Some(&next) = nexts.and_then(|nexts| nexts.get(*position)) else {
+            path.pop();
+            positions.pop();
+            continue;
+        };
+        *position += 1;
+        let closes = next == start;
+        if (closes && !spec.cyclic) || (!closes && path.contains(&next)) {
+            continue;
+        }
+        path.push(next);
+        let found = targets.contains(&next);
+        if found {
             output.push(path.clone());
+        }
+        if closes || (found && targets.len() == 1) {
             path.pop();
-        } else if !path.contains(&next) {
-            path.push(next);
-            all_paths(adjacency, end, maximum, path, output);
-            path.pop();
+        } else {
+            positions.push(0);
         }
     }
 }

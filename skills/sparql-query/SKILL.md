@@ -407,8 +407,13 @@ Prepared (parse/plan once, execute many):
   (+ `_with_budget`). `bind` substitutes a typed value into a free placeholder variable via a pure
   **algebra rewrite** (`Variable` -> term node), NEVER string concatenation, so a hostile bound
   value cannot alter query structure. Convenience term constructors: `params::value::{iri, string,
-  lang_string, typed, blank}`. Fail-closed (rejects an unknown placeholder, a `BIND`/aggregate/
-  `VALUES` output, or a blank node in a predicate/graph slot). The placeholder name may be written
+  lang_string, typed, blank}`. A bound `SELECT` or `DESCRIBE` variable keeps its column, which
+  holds the value. Nested `SELECT` queries that use the placeholder also return the value
+  in their projected column, so two such queries can still share that column in `MINUS`.
+  Projecting the same name in an unrelated subquery does not bind it there.
+  The binder rejects unknown placeholders and `BIND`, `GROUP BY`, aggregate and `VALUES`
+  outputs, including inside `EXISTS`. A blank node is accepted only in a `CONSTRUCT` or
+  `INSERT` template. This restriction also applies to `BOUND(?p)`. The placeholder name may be written
   `who`, `?who`, or `$who`. **Always prefer this over building a query string from untrusted input.**
 
 Extension functions (SPARQL 17.6) and dataset views:
@@ -675,7 +680,8 @@ These fixes do not establish complete conformance for every correlated algebra f
 **Materialized full paths** (opt-in `paths` feature) — unlike standard SPARQL property paths,
 this programmatic API returns every intermediate node and edge. `Shortest` returns all tied
 minimum-length paths per endpoint pair; `All` requires a finite `max_length` and returns simple
-paths up to that bound. Set `cyclic: true` to request only non-empty paths returning to their start.
+paths up to that bound. `Shortest` takes a `max_length` too and then leaves out longer paths.
+Set `cyclic: true` to request only non-empty paths returning to their start.
 
 ```rust
 // Cargo.toml: sparq-engine = { version = "0.1", features = ["paths"] }
@@ -703,7 +709,8 @@ the endpoint variable declared just before `=` is the one the pattern must bind,
 
 `PathSpec::via` also accepts `Via::Pattern`, whose SPARQL group graph pattern must bind the
 reserved `?from` and `?to` endpoint variables. The pattern is evaluated once to materialize the
-edge relation. In the dedicated syntax, write `VIA { ?from ex:knows/ex:memberOf ?to }`. Because a
+edge relation. In the dedicated syntax, write `VIA { ?from ex:knows/ex:memberOf ?to }`; without
+braces `VIA` takes one predicate IRI and refuses a property path. Because a
 pattern has no single predicate term, each returned `?edge` is the canonicalized pattern source as
 an `xsd:string` literal (and therefore contains no blank nodes).
 
