@@ -1,0 +1,7 @@
+{
+  "commands": [
+    "cargo run --locked -j2 -p sparq-conformance --bin sparq-conformance-scoreboard -- --report target/conformance-scoreboard.md --json bench/conformance-scoreboard.generated.json"
+  ],
+  "inputs": "0b81ab5400173cc5592fcc6a5ade6eeff36112abb379738034037e00343a7589",
+  "outputs": "4ee0ad9f2b65dfb871dc2b40db4c222b15727691410c6160f69f7d6f5c29745b"
+}

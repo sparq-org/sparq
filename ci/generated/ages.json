@@ -1,0 +1,7 @@
+{
+  "commands": [
+    "cargo run --locked -j2 -p sparq-zk-compose --example site_age_operand_enc"
+  ],
+  "inputs": "aad9022d72e600e6ee330d4d118f23b7f33a7c7ce80e3774cf53993636da4032",
+  "outputs": "f17d1d829774748a981ba9d77cd836d8fd6c6dfb2818f3189437e58d40da41be"
+}

@@ -40,6 +40,7 @@ import fnmatch
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tomllib
@@ -94,7 +95,7 @@ _TEST_FEATURES = {"sparq-lws-core": "sparq-lws-core/authn-saml"}
 #: itself. On the full tier they always run.
 GUARD_SUITES = ("scripts.tests.test_ci_fast_scope", "scripts.tests.test_path_ownership",
                 "scripts.tests.test_ci_exact_evaluator_paths",
-                "scripts.tests.test_ci_new_failure")
+                "scripts.tests.test_ci_new_failure", "scripts.tests.test_generated")
 _GUARD_INPUTS = ("scripts/", ".github/workflows/", ".github/actions/")
 #: A crate joins the workspace by its directory alone. Its manifest runs the guards, so a
 #: new sensitive crate that is missing from `_FULL_TIER` turns this check red.
@@ -785,6 +786,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"affected: {' '.join(p.affected) or 'none'}")
     if args.base:
         print("\nrun locally:")
+        print(f"  python3 scripts/generated.py check --base {shlex.quote(args.base)}")
         print("\n".join(f"  {line}" for line in _local_commands(values)))
         return 0
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
