@@ -1065,9 +1065,13 @@ async fn an_evaluation_or_response_past_the_working_limit_is_refused() {
 
 #[tokio::test]
 async fn narrow_rows_count_against_the_working_limit_at_their_size_in_memory() {
+    // One visible urn:p triple joins the thousand from /many. A plain count
+    // can fold the product. Comparing subjects requires both sides of each pair.
+    let pairs = "?a <urn:p> ?b . ?c <urn:p> ?d";
+    let folded = format!("SELECT (COUNT(*) AS ?n) FROM <{UNION}> WHERE {{ {pairs} }}");
+    let materialized =
+        format!("SELECT (COUNT(*) AS ?n) FROM <{UNION}> WHERE {{ {pairs} FILTER(?a != ?c) }}");
     // A million rows of at most four ids: up to 16 MB of ids, 32 MB of rows.
-    let count =
-        format!("SELECT (COUNT(*) AS ?n) FROM <{UNION}> WHERE {{ ?a <urn:p> ?b . ?c <urn:p> ?d }}");
     for (max_working_bytes, status) in [
         (24 << 20, StatusCode::PAYLOAD_TOO_LARGE),
         (64 << 20, StatusCode::OK),
@@ -1078,7 +1082,17 @@ async fn narrow_rows_count_against_the_working_limit_at_their_size_in_memory() {
         };
         let harness = Harness::with_limits(Harness::seeded().await, limits);
         write_many(&harness).await;
-        assert_eq!(harness.direct_query(&count).await.status(), status);
+        let rows = json(harness.direct_query(&folded).await).await;
+        assert_eq!(binding_values(&rows, "n"), ["1002001"]);
+
+        let response = harness.direct_query(&materialized).await;
+        assert_eq!(response.status(), status);
+        if status == StatusCode::OK {
+            assert_eq!(binding_values(&json(response).await, "n"), ["1001000"]);
+        } else {
+            let detail = to_bytes(response.into_body(), 4096).await.unwrap();
+            assert_eq!(detail.as_ref(), b"query working set limit exceeded");
+        }
     }
 }
 

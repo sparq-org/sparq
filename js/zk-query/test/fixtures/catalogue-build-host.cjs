@@ -12,7 +12,8 @@ exports.hostCall = (operation, payload) => {
   if (operation === 'testIssuerKeygen') return JSON.stringify({ publicKey: 'fixture-issuer' });
   if (operation === 'request') return JSON.stringify(input);
   if (operation !== 'plan') throw new Error(`unexpected host operation ${operation}`);
-  const planHash = sha256(input.query);
+  const version = existsSync(join(__dirname, 'plan-version')) ? read('plan-version') : '';
+  const planHash = sha256(version + input.query);
   const packageName = `query_${planHash}`;
   const planAbi = `scan-abi-${planHash}`;
   return JSON.stringify({

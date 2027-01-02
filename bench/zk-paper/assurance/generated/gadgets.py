@@ -93,11 +93,18 @@ def pair(op, i, seed):
             ([0, 0], [0, b]),
         ][i]
         # Natural join, 0 marks an unbound cell. Keep all compatible pairs.
-        out = sorted(x or y for x in left for y in right if not x or not y or x == y)
-        base = f"ops_core::join({table(left, 2)}, {table(right, 2)}, [0], [0], "
+        matches = sorted(
+            (x or y, [l, r])
+            for l, x in enumerate(left)
+            for r, y in enumerate(right)
+            if not x or not y or x == y
+        )
+        out = [value for value, _ in matches]
+        pairs = [indices for _, indices in matches] + [[0, 0]] * (4 - len(out))
+        base = f"core::ops_closed_join::join({table(left, 2)}, {table(right, 2)}, [0], [0], {pairs}, "
         ok = base + table(out) + ");"
         bad = base + table(out[:-1] if out else [a]) + ");"
-        reason = "join completeness or capacity" if out else "join extra binding"
+        reason = "operator length"
         meta.update(left=left, right=right)
     elif op == "values":
         xs = [a, b, a, c] if i < 3 else [0, b, 0, a]

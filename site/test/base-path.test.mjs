@@ -36,7 +36,7 @@ test("empty string -> root-relative '' (the Tauri webview export)", () => {
 test("an explicit '/'-leading prefix is honoured (a custom deploy root)", () => {
   process.env[KEY] = "/demo";
   assert.equal(basePath(), "/demo");
-  assert.equal(withBasePath("/coi-serviceworker.js"), "/demo/coi-serviceworker.js");
+  assert.equal(withBasePath("/logo.svg"), "/demo/logo.svg");
 });
 
 test("a trailing slash on the prefix is stripped (no double slash on compose)", () => {

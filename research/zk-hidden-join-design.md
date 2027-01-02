@@ -1,6 +1,10 @@
 <!-- [OPUS-4.8] Design-for-review authored by Opus 4.8 (Fable 5 unavailable) — re-review when Fable returns. -->
 # In-circuit hidden cross-credential JOIN (shared join key never disclosed)
 
+> **Archived code.** This document is about the manifest verifier and its circuits, which left sparq
+> on 2 January 2027. They are not sound and must not be used for real proofs. The code is in
+> [sparq-zk-compose-archive](https://github.com/sparq-org/sparq-zk-compose-archive).
+
 Design record for bead **sq-bwwl** (`area:sparq-zk-compose`, `security`, `zk`):
 prove that two scan sub-proofs share a value at a chosen pair of slots —
 `row_a[slot_i] == row_b[slot_j]` — **without disclosing the joined term

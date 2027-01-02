@@ -18,7 +18,7 @@ use crate::{
     Error,
 };
 
-pub const METHOD: &str = "urn:sparq:vcq:method:noir-query:v1";
+pub const METHOD: &str = "urn:sparq:vcq:method:noir-query:v2";
 /// Provisional method identifier for both indexed profiles, including full openings.
 pub const INDEXED_METHOD: &str = "urn:sparq:vcq:method:noir-query-pos:v1";
 /// The method identifier of an opening profile. Every profile outside the
@@ -119,6 +119,7 @@ pub(crate) fn shaped_plan(
     if let Some(quad_bounds) = quad_bounds {
         plan = plan.with_credential_quad_bounds(quad_bounds)?;
     }
+    plan.check_final_shape()?;
     plan.validated_access()?;
     Ok(plan)
 }
@@ -304,6 +305,9 @@ impl Request {
         quad_bounds: Option<&[u32]>,
         table_rows: Option<&[u32]>,
     ) -> Result<Self, Error> {
+        let entries = members.iter();
+        let entries = entries.map(|m| (&m.issuer, &m.verification_method, m.key));
+        crate::revealed::check_methods(&entries.collect::<Vec<_>>())?;
         let leaves = members
             .iter()
             .map(crate::ecdsa::TrustMember::digest)

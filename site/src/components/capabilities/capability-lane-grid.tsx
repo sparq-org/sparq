@@ -120,8 +120,7 @@ function PrivacyCaveatStrip() {
         <span className="font-semibold text-foreground">
           Research-grade, labelled as such.
         </span>{" "}
-        The v1 ZK verifier is not externally audited — sound as landed under its
-        stated threat model, pending re-review. MPC runs as a faithful in-tab
+        The zero-knowledge proof methods are not externally audited. MPC runs as a faithful in-tab
         simulation of the native protocol, not a proof of correctness. Indicative
         engineering, not an audited cryptographic guarantee.
       </span>

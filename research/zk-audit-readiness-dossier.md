@@ -8,6 +8,12 @@
 
 # ZK audit-readiness dossier (WS-2) — circuit inventory + per-claim verification-status map
 
+> **Archived code.** This document is about the manifest verifier and its circuits, which left sparq
+> on 2 January 2027. They are not sound and must not be used for real proofs. The code is in
+> [sparq-zk-compose-archive](https://github.com/sparq-org/sparq-zk-compose-archive).
+
+<!-- a separate note (MD028) -->
+
 > 🤖 **SPARQ agent** — research/design-for-review record. Author: Opus 4.8 (Fable
 > unavailable — flag for re-review when Fable returns). **Evidence assembly for the OPEN
 > external-audit gate `sq-qhy4`.** This document **claims nothing sound, secure, audited,
@@ -22,8 +28,8 @@
 **No external accredited cryptographer has reviewed any part of sparq's bespoke
 cryptography.** Every soundness-relevant statement below is phrased as an *obligation to be
 verified*, not an established property. The relying-party truth is the published posture in
-[`SECURITY.md`](../SECURITY.md) §"`sparq-zk` and `sparq-zk-compose` — ZK verifier:
-remediated, but NOT externally audited", and it is **not overridden by anything here**:
+[`SECURITY.md`](../SECURITY.md) §"`sparq-zk` and `sparq-zk-compose`: research code,
+NOT externally audited", and it is **not overridden by anything here**:
 
 - The **original** internal audit ([`research/zk-soundness-audit.md`](./zk-soundness-audit.md),
   2026-06-13) found the v1 verifier **BROKEN** — 12 findings — because the verifier-side

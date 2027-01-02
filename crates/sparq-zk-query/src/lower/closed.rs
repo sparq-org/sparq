@@ -1,6 +1,9 @@
 //! Closed-world lowering; correlated scans implement substitution before evaluation.
 
-use super::Builder;
+use super::{
+    scalar::{Consumer, Site},
+    Builder,
+};
 use crate::{
     plan::*,
     plan_closed::{ClosedOperator as C, Predicate},
@@ -22,6 +25,43 @@ pub(super) fn handles(pattern: &GraphPattern, outer: bool) -> bool {
         G::Filter { expr, .. } => has_exists(expr) || super::closed_arith::has_arithmetic(expr),
         G::Project { .. } => !outer,
         _ => false,
+    }
+}
+
+/// The value is a number, or an error.
+fn numeric_result(e: &Expression) -> bool {
+    use Expression as E;
+    matches!(
+        e,
+        E::Add(..)
+            | E::Subtract(..)
+            | E::Multiply(..)
+            | E::Divide(..)
+            | E::UnaryMinus(_)
+            | E::UnaryPlus(_)
+    )
+}
+
+/// Every value of the predicate is a Boolean, or an error.
+fn boolean_predicate(predicate: &Predicate, plan: &Plan) -> bool {
+    fn boolean(e: &Expr, plan: &Plan) -> bool {
+        match e {
+            Expr::Term(Slot::Parameter(p)) => matches!(
+                &plan.parameters[*p as usize],
+                Parameter::Term(oxrdf::Term::Literal(l))
+                    if l.datatype() == oxrdf::vocab::xsd::BOOLEAN
+            ),
+            Expr::Term(Slot::Variable(v)) => {
+                plan.variable_names[*v as usize] == "#expression-error"
+            }
+            Expr::Call(TermOp::If, args) => args[1..].iter().all(|e| boolean(e, plan)),
+            Expr::Call(op, _) => op.boolean(),
+            _ => true,
+        }
+    }
+    match predicate {
+        Predicate::Expression(e) => boolean(e, plan),
+        _ => true,
     }
 }
 
@@ -70,7 +110,7 @@ impl Builder {
             return false;
         }
         let schema = self.schema(input);
-        let certain = self.certain(input);
+        let certain = self.certain(input, false);
         let shared: Vec<Var> = bound
             .iter()
             .filter_map(|name| self.plan.variable_names.iter().position(|v| v == name))
@@ -79,16 +119,17 @@ impl Builder {
             .collect();
         !shared.is_empty() && shared.iter().all(|v| certain.contains(v))
     }
-    /// Variables bound in every row of `id` (conservative: unknown forms bind none).
-    fn certain(&self, id: NodeId) -> Vec<Var> {
+    /// Variables bound in every row of `id` (conservative: unknown forms bind
+    /// none). The semijoin rule knows only the first forms, `every` more.
+    fn certain(&self, id: NodeId, every: bool) -> Vec<Var> {
         let node = &self.plan.nodes[id as usize];
         let mut vars = match &node.operator {
             Operator::Scan(_) | Operator::Closed(C::GraphScan { .. } | C::DatasetScan { .. }) => {
                 node.output.variables.clone()
             }
-            Operator::Join(a, b) | Operator::Closed(C::Join { left: a, right: b }) => {
-                let mut v = self.certain(*a);
-                v.extend(self.certain(*b));
+            Operator::Join(a, b) => {
+                let mut v = self.certain(*a, every);
+                v.extend(self.certain(*b, every));
                 v
             }
             Operator::Filter(a, _)
@@ -103,7 +144,54 @@ impl Builder {
                 }
                 | C::Extend { input: a, .. }
                 | C::BindBoolean { input: a, .. },
-            ) => self.certain(*a),
+            ) => self.certain(*a, every),
+            _ if !every => vec![],
+            Operator::Values(rows) => {
+                let columns = node.output.variables.iter().enumerate();
+                let bound = columns.filter(|(i, _)| rows.iter().all(|row| row[*i].is_some()));
+                bound.map(|(_, &v)| v).collect()
+            }
+            Operator::Closed(C::Scan { .. } | C::PathMatch { .. } | C::PathNegated { .. }) => {
+                node.output.variables.clone()
+            }
+            Operator::Slice { input: a, .. }
+            | Operator::Ordered { input: a, .. }
+            | Operator::Concat { groups: a, .. }
+            | Operator::Closed(
+                C::LeftJoin { left: a, .. }
+                | C::Minus { left: a, .. }
+                | C::Compute { input: a, .. }
+                | C::Substitute { input: a, .. },
+            ) => self.certain(*a, true),
+            Operator::Closed(C::Union { left, right }) => {
+                let mut v = self.certain(*left, true);
+                let right = self.certain(*right, true);
+                v.retain(|v| right.contains(v));
+                v
+            }
+            Operator::Closed(C::Capture {
+                input,
+                parent: Some(parent),
+                ..
+            }) => {
+                let mut v = self.certain(*input, true);
+                v.extend(self.certain(*parent, true));
+                v
+            }
+            Operator::Closed(C::Graph {
+                input, selector, ..
+            }) => {
+                let mut v = self.certain(*input, true);
+                if let Slot::Variable(name) = selector {
+                    v.push(*name);
+                }
+                v
+            }
+            Operator::Closed(C::Group { input, keys, .. }) => {
+                let mut v = self.certain(*input, true);
+                v.retain(|v| keys.contains(v));
+                v
+            }
             _ => vec![],
         };
         vars.retain(|v| node.output.variables.contains(v));
@@ -163,25 +251,46 @@ impl Builder {
         row: u32,
         parent: Option<NodeId>,
     ) -> Result<NodeId, Error> {
+        self.plan.check_capture(input, row)?;
         let vars = parent.map_or_else(|| self.schema(input), |p| self.merged_schema(input, p));
         self.closed_push(C::Capture { input, row, parent }, vars)
     }
 
-    // Substitution can remove occurrences but never adds them. Count every
-    // public VALUES row, including duplicates and UNDEF, before rounding.
+    // Follow row-preserving or reducing operators without resizing an
+    // earlier table that may already have its own capture skeleton.
     fn bound_public_rows(&mut self, id: NodeId) -> Result<u32, Error> {
-        let input = match self.plan.nodes[id as usize].operator {
-            Operator::Closed(C::Substitute { input, .. }) => input,
-            _ => id,
-        };
-        let rows = match &self.plan.nodes[input as usize].operator {
-            Operator::Values(rows) => rows.len().max(1) as u32,
-            Operator::Unit | Operator::Closed(C::Unit { .. }) => 1,
-            _ => return Ok(self.plan.nodes[id as usize].output.capacity),
-        };
-        let capacity = crate::capacity::row_bucket(rows)?;
+        let mut node = &self.plan.nodes[id as usize];
+        let mut capacity = node.output.capacity;
+        loop {
+            if let Some(input) = super::row_bound_input(&node.operator) {
+                node = &self.plan.nodes[input as usize];
+                capacity = capacity.min(node.output.capacity);
+            } else {
+                // Duplicates and UNDEF each contribute one occurrence.
+                let rows = match &node.operator {
+                    Operator::Values(rows) => rows.len().max(1) as u32,
+                    Operator::Unit | Operator::Closed(C::Unit { .. }) => 1,
+                    _ => break,
+                };
+                capacity = capacity.min(crate::capacity::row_bucket(rows)?);
+                break;
+            }
+        }
         self.plan.nodes[id as usize].output.capacity = capacity;
         Ok(capacity)
+    }
+
+    fn capture_rows(&mut self, id: NodeId) -> Result<u32, Error> {
+        let rows = self.bound_public_rows(id)?;
+        // ASK paths can already have a complete private member domain.
+        // Install it before unrolling one capture per outer slot.
+        if self.private_members {
+            self.plan.reserve_members(id);
+        } else if !self.plan.member_domains.contains_key(&(id as usize)) {
+            return Ok(rows);
+        }
+        self.plan.apply_member_bounds()?;
+        Ok(self.plan.nodes[id as usize].output.capacity)
     }
 
     // Joining one captured occurrence cannot enlarge the right input.
@@ -252,22 +361,22 @@ impl Builder {
                 // The predicate array must match the input table. Size that
                 // table before duplicating the body for each possible row.
                 let mut rights = vec![];
-                for row in 0..self.bound_public_rows(input)? {
+                for row in 0..self.capture_rows(input)? {
                     let capture = self.capture(input, row, context)?;
                     rights.push(self.closed_in(body, Some(capture), graph)?);
                 }
                 Predicate::Exists(rights)
             }
-            E::Not(a) if has_exists(a) || super::closed_arith::has_arithmetic(a) => {
+            E::Not(a) if has_exists(a) || super::closed_arith::has_exact_comparison(a) => {
                 Predicate::Not(Box::new(self.closed_predicate(a, input, context, graph)?))
             }
-            E::And(a, b) if has_exists(e) || super::closed_arith::has_arithmetic(e) => {
+            E::And(a, b) if has_exists(e) || super::closed_arith::has_exact_comparison(e) => {
                 Predicate::And(
                     Box::new(self.closed_predicate(a, input, context, graph)?),
                     Box::new(self.closed_predicate(b, input, context, graph)?),
                 )
             }
-            E::Or(a, b) if has_exists(e) || super::closed_arith::has_arithmetic(e) => {
+            E::Or(a, b) if has_exists(e) || super::closed_arith::has_exact_comparison(e) => {
                 Predicate::Or(
                     Box::new(self.closed_predicate(a, input, context, graph)?),
                     Box::new(self.closed_predicate(b, input, context, graph)?),
@@ -276,12 +385,28 @@ impl Builder {
             _ if has_exists(e) => {
                 return Err(Error::Unsupported("EXISTS in a value expression".into()))
             }
-            _ if super::closed_arith::has_arithmetic(e) => {
-                Predicate::Arithmetic(self.closed_arithmetic(e)?)
+            _ if super::closed_arith::has_exact_comparison(e) => {
+                // The public fallback only knows local columns. A read of
+                // the outer row anywhere in a remaining tree is not UNDEF.
+                if let Some(outer) = context {
+                    let mut reads = Vec::new();
+                    expression_variables(e, &mut reads);
+                    if self
+                        .schema(outer)
+                        .iter()
+                        .any(|&v| reads.contains(&self.plan.variable_names[v as usize]))
+                    {
+                        return Err(Error::Unsupported(format!("arithmetic expression {e}")));
+                    }
+                }
+                self.arithmetic_predicate(e, input)?
             }
+            _ if context.is_none() => Predicate::Expression(self.filter_expression(e, input)?),
             _ => Predicate::Expression(self.expression(e)?),
         })
     }
+    // A computed aggregate operand has the same checked value and error
+    // semantics as BIND. Only the consumer of a failed binding differs.
     pub(super) fn closed_filter(
         &mut self,
         input: NodeId,
@@ -289,15 +414,34 @@ impl Builder {
         context: Option<NodeId>,
         graph: Option<u32>,
     ) -> Result<NodeId, Error> {
-        let predicate = self.filter_predicate(expr, input, context, graph)?;
-        self.closed_push(
-            C::Filter {
-                input,
-                predicate,
-                context,
-            },
-            self.schema(input),
-        )
+        if context.is_none() && !has_exists(expr) {
+            if let Some(filtered) = self.computed_filter(input, expr)? {
+                return Ok(filtered);
+            }
+        }
+        let output = self.schema(input);
+        let (input, expr) = self.predicate_columns(input, context, expr, Consumer::Boolean)?;
+        let schema = self.schema(input);
+        let hidden = schema != output;
+        let filter = if hidden && matches!(expr, Expression::Variable(_)) {
+            let predicate = self.expression(&expr)?;
+            self.push(Operator::Filter(input, predicate), schema)?
+        } else {
+            let predicate = self.filter_predicate(&expr, input, context, graph)?;
+            self.closed_push(
+                C::Filter {
+                    input,
+                    predicate,
+                    context,
+                },
+                schema,
+            )?
+        };
+        if hidden {
+            self.push(Operator::Project(filter), output)
+        } else {
+            Ok(filter)
+        }
     }
 
     fn left_join(
@@ -318,6 +462,75 @@ impl Builder {
         )
     }
 
+    fn right_only(&self, e: &Expression, left: NodeId, context: Option<NodeId>) -> bool {
+        let mut reads = Vec::new();
+        expression_variables(e, &mut reads)
+            && [Some(left), context].into_iter().flatten().all(|id| {
+                self.schema(id)
+                    .iter()
+                    .all(|&v| !reads.contains(&self.plan.variable_names[v as usize]))
+            })
+    }
+
+    /// Every group beneath EXISTS starts from the outer solution. Its terms are
+    /// not columns of the operands, so the domains overlap wherever that
+    /// solution binds a variable. Likewise a GRAPH name that both operands bind.
+    /// Overlapping domains leave the rows without a compatible one.
+    fn minus(
+        &mut self,
+        left: NodeId,
+        right: NodeId,
+        mut context: Option<NodeId>,
+    ) -> Result<NodeId, Error> {
+        let schema = self.schema(left);
+        let other = self.schema(right);
+        let mut overlap = false;
+        let mut undecided = false;
+        while let Some(outer) = context {
+            let (shared, certain) = match &self.plan.nodes[outer as usize].operator {
+                Operator::Closed(C::GraphSeed {
+                    context: parent,
+                    selector,
+                    ..
+                }) => {
+                    context = Some(*parent);
+                    let Slot::Variable(name) = selector else {
+                        continue;
+                    };
+                    (
+                        schema.contains(name) && other.contains(name),
+                        self.certain(left, true).contains(name)
+                            && self.certain(right, true).contains(name),
+                    )
+                }
+                _ => {
+                    context = None;
+                    (
+                        !self.schema(outer).is_empty(),
+                        !self.certain(outer, true).is_empty(),
+                    )
+                }
+            };
+            overlap |= shared && certain;
+            undecided |= shared;
+        }
+        if overlap {
+            let predicate = Predicate::Not(Box::new(Predicate::SemiJoin(right)));
+            let filter = C::Filter {
+                input: left,
+                predicate,
+                context: None,
+            };
+            return self.closed_push(filter, schema);
+        }
+        if undecided {
+            return Err(Error::Unsupported(
+                "MINUS beside an outer solution that can be empty".into(),
+            ));
+        }
+        self.closed_push(C::Minus { left, right }, schema)
+    }
+
     fn union_branch(&mut self, previous: Option<NodeId>, right: NodeId) -> Result<NodeId, Error> {
         let Some(left) = previous else {
             return Ok(right);
@@ -328,7 +541,7 @@ impl Builder {
     /// Filter compatible merges per left occurrence. Rejoining a surviving
     /// extension to its own singleton is the identity, and an empty selection
     /// produces exactly that singleton. A padded capture contributes nothing.
-    fn optional_exists(
+    fn optional_filter(
         &mut self,
         left: NodeId,
         right: NodeId,
@@ -336,15 +549,43 @@ impl Builder {
         context: Option<NodeId>,
         graph: Option<u32>,
     ) -> Result<NodeId, Error> {
+        // A condition that reads only left bindings can be checked once
+        // per left row. A right binding could fill an unbound left column,
+        // so evaluate shared reads on the actual compatible merge below.
+        let mut reads = Vec::new();
+        if expression_variables(expr, &mut reads)
+            && (super::scalar::needs_merge(expr)
+                || self.undecided_condition(expr, left, right, context))
+            && reads.iter().all(|name| {
+                self.schema(right)
+                    .iter()
+                    .all(|&v| self.plan.variable_names[v as usize] != *name)
+            })
+        {
+            let (prepared, condition) =
+                self.prepare_columns(left, context, expr, Site::Merge, Consumer::Boolean)?;
+            if matches!(condition, Expression::Variable(_)) {
+                let flag = self.expression(&condition)?;
+                let joined = self.left_join(prepared, right, Some(flag), context)?;
+                return self.push(Operator::Project(joined), self.merged_schema(left, right));
+            }
+        }
         let mut slots = match &self.plan.nodes[left as usize].operator {
             Operator::Unit | Operator::Closed(C::Unit { .. }) => 1,
             Operator::Values(rows) if rows.len() <= 1 => 1,
-            _ => self.plan.capacity.rows_per_table,
+            _ if self.private_members => self.capture_rows(left)?,
+            _ => self.plan.nodes[left as usize].output.capacity,
         };
-        // Scoped EXISTS needs a capture for each candidate merge. When
-        // the full square cannot fit, unroll only the public VALUES buckets.
-        let compact = graph.is_some() && (slots as usize).pow(2) >= super::MAX_NODES;
-        if compact {
+        // One captured occurrence and at most one public VALUES row
+        // have at most one compatible merge. A fallback replaces a
+        // failed merge. Keep the normal buckets for EXISTS captures.
+        let singleton = !has_exists(expr)
+            && matches!(&self.plan.nodes[right as usize].operator, Operator::Values(rows) if rows.len() <= 1);
+        // Bound the left side before expanding a large square or a
+        // singleton merge. A preceding FILTER cannot add occurrences to
+        // its VALUES input. Private member bounds were installed above.
+        let compact = (slots as usize).pow(2) >= super::MAX_NODES;
+        if compact || (singleton && slots > 1 && !self.private_members) {
             slots = self.bound_public_rows(left)?;
         }
         let mut output = None;
@@ -358,6 +599,13 @@ impl Builder {
             if compact {
                 self.bound_singleton_merge(one, right, merged)?;
             }
+            if compact || singleton {
+                if singleton {
+                    self.plan.nodes[merged as usize].output.capacity = 1;
+                }
+                self.optional_rows
+                    .insert(merged, self.plan.nodes[merged as usize].output.capacity);
+            }
             let passing = self.closed_filter(merged, expr, context, graph)?;
             let branch = self.left_join(one, passing, None, None)?;
             // Filtering and singleton fallback cannot exceed the merge
@@ -365,6 +613,9 @@ impl Builder {
             let capacity = self.plan.nodes[merged as usize].output.capacity;
             self.plan.nodes[passing as usize].output.capacity = capacity;
             self.plan.nodes[branch as usize].output.capacity = capacity;
+            if compact {
+                self.optional_rows.insert(branch, capacity);
+            }
             output = Some(self.union_branch(output, branch)?);
         }
         Ok(output.expect("positive row capacity"))
@@ -384,12 +635,23 @@ impl Builder {
         graph: Option<u32>,
     ) -> Result<NodeId, Error> {
         use GraphPattern as G;
+        if context.is_none() && graph.is_none() {
+            if let Some(ordered) = self.ordered(pattern, false)? {
+                return Ok(ordered);
+            }
+        }
         match pattern {
             G::Path {
                 subject,
                 path,
                 object,
-            } => self.path_pattern(subject, path, object, context.map(|node| (node, graph))),
+            } => self.path_pattern(
+                subject,
+                path,
+                object,
+                context.map(|node| (node, graph)),
+                false,
+            ),
             G::Group { .. } if context.is_some() => Err(Error::Unsupported(
                 "correlated GROUP BY / aggregate substitution".into(),
             )),
@@ -398,8 +660,19 @@ impl Builder {
                 variables,
                 aggregates,
             } => {
-                let input = self.closed_in(inner, context, graph)?;
-                self.closed_group(input, variables, aggregates)
+                let input = self.member_input(|b| b.closed_in(inner, context, graph))?;
+                use super::scalar::AggregateEvaluation;
+                let public = graph.is_none()
+                    && matches!(
+                        self.plan.nodes[input as usize].operator,
+                        Operator::Values(_)
+                    );
+                let lexical = match self.aggregate_evaluation(pattern, public)? {
+                    AggregateEvaluation::Folded(output) => return Ok(output),
+                    AggregateEvaluation::Lexical => true,
+                    AggregateEvaluation::Keys => false,
+                };
+                self.closed_group(input, variables, aggregates, lexical)
             }
             G::LeftJoin {
                 left,
@@ -409,8 +682,36 @@ impl Builder {
                 // Both operands read the same outer solution before joining.
                 let a = self.closed_in(left, context, graph)?;
                 let b = self.closed_in(right, context, graph)?;
-                if let Some(e) = expression.as_ref().filter(|e| has_exists(e)) {
-                    return self.optional_exists(a, b, e, context, graph);
+                if let Some(e) = expression {
+                    // An empty group adds no bindings. Evaluate the lifted
+                    // condition on the captured right table once, retaining
+                    // the left join for the empty fallback.
+                    if !has_exists(e)
+                        && matches!(
+                            self.plan.nodes[a as usize].operator,
+                            Operator::Closed(C::Unit { .. })
+                        )
+                    {
+                        self.bound_public_rows(a)?;
+                        self.bound_public_rows(b)?;
+                        let passing = self.closed_filter(b, e, context, graph)?;
+                        return self.left_join(a, passing, None, context);
+                    }
+                    let merge = has_exists(e)
+                        || super::scalar::needs_merge(e)
+                        || super::closed_arith::has_arithmetic(e)
+                        || self.undecided_condition(e, a, b, context);
+                    // Only the right side can bind these variables. Test
+                    // each right row once instead of once per left row.
+                    if merge && !has_exists(e) && self.right_only(e, a, context) {
+                        self.bound_public_rows(a)?;
+                        self.bound_public_rows(b)?;
+                        let passing = self.closed_filter(b, e, context, graph)?;
+                        return self.left_join(a, passing, None, context);
+                    }
+                    if merge {
+                        return self.optional_filter(a, b, e, context, graph);
+                    }
                 }
                 // The OPTIONAL condition is evaluated for each pair of slots.
                 self.bound_public_rows(a)?;
@@ -419,35 +720,17 @@ impl Builder {
                     .as_ref()
                     .map(|e| self.expression(e))
                     .transpose()?;
-                // An empty group contributes no bindings. Evaluate the lifted
-                // condition over the right table with the same capture, once
-                // outside the pair loop. Keep the left join for empty fallback.
-                if matches!(
-                    self.plan.nodes[a as usize].operator,
-                    Operator::Closed(C::Unit { .. })
-                ) {
-                    if let Some(expr) = condition {
-                        let passing = self.closed_push(
-                            C::Filter {
-                                input: b,
-                                predicate: Predicate::Expression(expr),
-                                context,
-                            },
-                            self.schema(b),
-                        )?;
-                        return self.left_join(a, passing, None, context);
-                    }
-                }
                 self.left_join(a, b, condition, context)
             }
-            G::Minus { left, right } | G::Union { left, right } => {
+            G::Minus { left, right } => {
                 let a = self.closed_in(left, context, graph)?;
                 let b = self.closed_in(right, context, graph)?;
-                if matches!(pattern, G::Minus { .. }) {
-                    self.closed_push(C::Minus { left: a, right: b }, self.schema(a))
-                } else {
-                    self.union_branch(Some(a), b)
-                }
+                self.minus(a, b, context)
+            }
+            G::Union { left, right } => {
+                let a = self.closed_in(left, context, graph)?;
+                let b = self.closed_in(right, context, graph)?;
+                self.union_branch(Some(a), b)
             }
             G::Extend {
                 inner,
@@ -464,13 +747,58 @@ impl Builder {
                         "EXISTS substitution into BIND target".into(),
                     ));
                 }
+                if context.is_none() {
+                    if let Some(expr) = self.private_predicate(expression, input) {
+                        return self.bind_column(input, var, expr);
+                    }
+                }
+                if context.is_none()
+                    && super::scalar::computed(expression)
+                    && !has_exists(expression)
+                {
+                    return self.compute(input, var, expression);
+                }
                 let mut vars = self.schema(input);
                 vars.push(var);
                 vars.sort_unstable();
                 vars.dedup();
                 // Classify after lowering. A folded unary sign is a term,
                 // and a failed conversion is a missing slot, even in BIND.
-                let mut predicate = self.closed_predicate(expression, input, context, graph)?;
+                let (input, prepared) = if matches!(expression, Expression::Variable(_)) {
+                    (input, expression.clone())
+                } else if context.is_some()
+                    && (numeric_result(expression)
+                        || matches!(expression, Expression::If(..) | Expression::Coalesce(..)))
+                {
+                    // Without variables the value is a constant of the plan.
+                    if let Some(Expr::Term(value)) = self.constant_scalar(expression)? {
+                        return self.closed_push(
+                            C::Extend {
+                                input,
+                                variable: var,
+                                value,
+                                context,
+                            },
+                            vars,
+                        );
+                    }
+                    if numeric_result(expression) {
+                        return Err(Error::Unsupported(format!(
+                            "arithmetic expression {expression}"
+                        )));
+                    }
+                    self.predicate_columns(input, context, expression, Consumer::Term)?
+                } else {
+                    self.predicate_columns(input, context, expression, Consumer::Term)?
+                };
+                let mut predicate = match &prepared {
+                    // An alias copies the term, including numeric values for
+                    // which the comparison key cannot represent an EBV.
+                    Expression::Variable(_) | Expression::Literal(_) | Expression::NamedNode(_) => {
+                        Predicate::Expression(self.expression(&prepared)?)
+                    }
+                    _ => self.closed_predicate(&prepared, input, context, graph)?,
+                };
                 if let Predicate::Expression(Expr::Term(value)) = predicate {
                     return self.closed_push(
                         C::Extend {
@@ -481,6 +809,13 @@ impl Builder {
                         },
                         vars,
                     );
+                }
+                // BindBoolean stores an effective Boolean value. Any other
+                // value would be replaced by it.
+                if !boolean_predicate(&predicate, &self.plan) {
+                    return Err(Error::Unsupported(format!(
+                        "captured BIND of a value {expression}"
+                    )));
                 }
                 if super::closed_arith::has_arithmetic(expression) {
                     crate::disclosure::fold_closed(&mut predicate, &mut self.plan);
@@ -595,7 +930,6 @@ impl Builder {
                 }
             }
             G::Join { .. } => self.closed_join(pattern, context, graph),
-            G::Reduced { inner } => self.closed_in(inner, context, graph),
             G::Distinct { inner } if context.is_some() => {
                 let a = self.closed_in(inner, context, graph)?;
                 self.push(Operator::Distinct(a), self.schema(a))
@@ -681,18 +1015,32 @@ fn uncorrelated_shape(p: &GraphPattern, bound: &mut Vec<String>) -> bool {
 }
 /// Collect direct variable reads. Return false for expressions requiring broader scope.
 pub(super) fn expression_variables(e: &Expression, out: &mut Vec<String>) -> bool {
+    visit_variables(&mut e.clone(), &mut |v| out.push(v.as_str().into()))
+}
+
+pub(super) fn visit_variables(
+    e: &mut Expression,
+    visit: &mut impl FnMut(&mut spargebra::term::Variable),
+) -> bool {
+    use Expression as E;
+    let mut local = true;
+    visit_leaves(e, &mut |leaf| match leaf {
+        E::Variable(v) => visit(v),
+        E::Bound(v) => {
+            visit(v);
+            local = false;
+        }
+        E::Exists(_) => local = false,
+        _ => (),
+    });
+    local
+}
+
+/// Visit each variable, constant, BOUND and EXISTS of the expression.
+pub(super) fn visit_leaves(e: &mut Expression, visit: &mut impl FnMut(&mut Expression)) {
     use Expression as E;
     match e {
-        E::Variable(v) => {
-            out.push(v.as_str().into());
-            true
-        }
-        E::Bound(v) => {
-            out.push(v.as_str().into());
-            false
-        }
-        E::Exists(_) => false,
-        E::NamedNode(_) | E::Literal(_) => true,
+        E::Variable(_) | E::Bound(_) | E::Exists(_) | E::NamedNode(_) | E::Literal(_) => visit(e),
         E::Or(a, b)
         | E::And(a, b)
         | E::Equal(a, b)
@@ -704,19 +1052,23 @@ pub(super) fn expression_variables(e: &Expression, out: &mut Vec<String>) -> boo
         | E::Add(a, b)
         | E::Subtract(a, b)
         | E::Multiply(a, b)
-        | E::Divide(a, b) => expression_variables(a, out) & expression_variables(b, out),
-        E::UnaryPlus(a) | E::UnaryMinus(a) | E::Not(a) => expression_variables(a, out),
-        E::In(a, bs) => bs.iter().fold(expression_variables(a, out), |local, b| {
-            local & expression_variables(b, out)
-        }),
-        E::If(a, b, c) => {
-            expression_variables(a, out)
-                & expression_variables(b, out)
-                & expression_variables(c, out)
+        | E::Divide(a, b) => {
+            visit_leaves(a, visit);
+            visit_leaves(b, visit);
         }
-        E::Coalesce(args) | E::FunctionCall(_, args) => args
-            .iter()
-            .fold(true, |local, a| local & expression_variables(a, out)),
+        E::UnaryPlus(a) | E::UnaryMinus(a) | E::Not(a) => visit_leaves(a, visit),
+        E::In(a, list) => {
+            visit_leaves(a, visit);
+            list.iter_mut().for_each(|b| visit_leaves(b, visit));
+        }
+        E::If(a, b, c) => {
+            visit_leaves(a, visit);
+            visit_leaves(b, visit);
+            visit_leaves(c, visit);
+        }
+        E::Coalesce(args) | E::FunctionCall(_, args) => {
+            args.iter_mut().for_each(|a| visit_leaves(a, visit));
+        }
     }
 }
 fn has_membership(e: &Expression) -> bool {

@@ -202,38 +202,22 @@ fn nested_exists_corpus_results_and_hidden_matches_are_bound() {
 }
 #[test]
 fn closed_string_reads_follow_the_shared_equality_contract() {
-    for (body, value, identities, lexical_len) in [
+    for (body, value) in [
         (
             "FILTER(?x = \"other\")",
             "\"a plain string longer than the scalar key bucket\"",
-            true,
-            0,
         ),
         (
             "FILTER(?x IN (\"other\", \"missing\"))",
             "\"a plain string longer than the scalar key bucket\"",
-            true,
-            0,
         ),
-        ("BIND(?x = \"other\" AS ?ok)", "\"short\"", true, 0),
-        (
-            "OPTIONAL {?s <urn:q> ?y FILTER(?x = ?y)}",
-            "\"short\"",
-            true,
-            0,
-        ),
-        ("FILTER(?x < \"z\")", "\"short\"", false, 5),
-        (
-            "FILTER(?x = \"other\" && ?x < \"z\")",
-            "\"short\"",
-            false,
-            5,
-        ),
+        ("BIND(?x = \"other\" AS ?ok)", "\"short\""),
+        ("OPTIONAL {?s <urn:q> ?y FILTER(?x = ?y)}", "\"short\""),
+        ("FILTER(?x < \"z\")", "\"short\""),
+        ("FILTER(?x = \"other\" && ?x < \"z\")", "\"short\""),
         (
             "FILTER(?x = 2)",
             "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
-            true,
-            1,
         ),
     ] {
         // Keep the string operand private for the in-circuit BIND control.
@@ -243,7 +227,7 @@ fn closed_string_reads_follow_the_shared_equality_contract() {
                 &format!("SELECT {projection} {{?s <urn:p> ?x {body}}}"),
                 Bounds {
                     credentials: 1,
-                    quads_per_credential: 4,
+                    quads_per_credential: 8,
                     rows_per_table: 4,
                 },
             )
@@ -251,20 +235,14 @@ fn closed_string_reads_follow_the_shared_equality_contract() {
             &issuer_registry(),
         )
         .unwrap();
-        let credentials = vec![signed(triple("<urn:s>", "<urn:p>", value), "urn:issuer", 3)];
+        // The second triple supplies the OPTIONAL candidate.
+        let graph = triple("<urn:s>", "<urn:p>", value) + &triple("<urn:s>", "<urn:q>", value);
+        let credentials = vec![signed(graph, "urn:issuer", 3)];
         let trace = graphs::evaluate(&plan, &credentials).unwrap();
         let package = codegen::generate_suite_fixture(&plan).unwrap();
         let source = &package.files[&format!("{}/src/main.nr", package.name)];
-        // Identity-mode sites never compile the string value branch, so they are profiled.
-        let checkers: &[&str] = if identities {
-            &["check_identity_profiled"]
-        } else {
-            &["check_with_parameters", "check_profiled"]
-        };
         assert!(
-            checkers
-                .iter()
-                .any(|c| source.contains(&format!("core::ops_core_reads::{c}("))),
+            source.contains("core::ops_core_reads::check_profiled("),
             "{body}"
         );
         let witness = witness_closed::prover_toml(
@@ -286,18 +264,12 @@ fn closed_string_reads_follow_the_shared_equality_contract() {
             .flat_map(|line| line.split("lexical_len=").skip(1))
             .map(|value| value.split([',', '}']).next().unwrap().parse().unwrap())
             .collect();
+        let lexical_len = value.split('"').nth(1).unwrap().len();
         assert!(lengths.contains(&lexical_len), "{body}: {reads:?}");
-        if lexical_len == 0 {
-            assert!(
-                reads.iter().all(|line| !line.contains("bound=true")),
-                "{body}"
-            );
-        } else {
-            assert!(
-                reads.iter().any(|line| line.contains("bound=true")),
-                "{body}"
-            );
-        }
+        assert!(
+            reads.iter().any(|line| line.contains("bound=true")),
+            "{body}"
+        );
     }
 }
 #[test]
@@ -483,12 +455,11 @@ fn compact_profile_credential_executes() {
     }
     let raw_key = |n| {
         format!(
-            "key = [{}]",
+            "key = \"0x00{}\"",
             sparq_merkle_suite::comparison_key(&oxrdf::Literal::from(n))
                 .iter()
-                .map(u8::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
         )
     };
     assert_eq!(witness.matches(&raw_key(1i64)).count(), 1);
@@ -630,7 +601,7 @@ fn negated_literal_comparisons_check_cross_family_openings() {
         let package = codegen::generate_suite_fixture(&plan).unwrap();
         let workspace = closed_native::Workspace::new(&package);
         let root = workspace.0.path();
-        for (text, expected) in [("1970-01-01", true), ("x", false)] {
+        for (text, valid) in [("1970-01-01", true), ("x", false)] {
             let value = format!("\"{text}\"^^<{XSD}date>");
             let credentials = [signed(
                 triple("<urn:s>", "<urn:p>", &value),
@@ -638,7 +609,7 @@ fn negated_literal_comparisons_check_cross_family_openings() {
                 3,
             )];
             let trace = graphs::evaluate(&plan, &credentials).unwrap();
-            assert_eq!(trace.result, ResultValue::Ask(expected), "{query} {value}");
+            assert_eq!(trace.result, ResultValue::Ask(valid), "{query} {value}");
             let witness = witness_closed::prover_toml(
                 &plan,
                 &credentials,
@@ -660,11 +631,7 @@ fn negated_literal_comparisons_check_cross_family_openings() {
             let (first, _) = rows.split_once('}').unwrap();
             assert!(first.contains("bound=true") && first.contains("kind=3"));
             let none = "key=[0,0,";
-            let (from, to) = if expected {
-                (typed, none)
-            } else {
-                (none, typed)
-            };
+            let (from, to) = if valid { (typed, none) } else { (none, typed) };
             assert!(first.contains(from), "{query} {value}");
             let changed = read.replacen(first, &first.replacen(from, to, 1), 1);
             let wrong = witness.replacen(read, &changed, 1);

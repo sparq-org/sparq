@@ -194,6 +194,8 @@ pub(crate) mod distinct_pushdown;
 
 mod sip_rewrite;
 use self::sip_rewrite::*;
+#[cfg(feature = "algebra-rewrite")]
+pub(crate) use self::sip_rewrite::{can_skip_call, is_cast};
 
 // ---- Extension-function registry (SPARQL 17.6) --------------------------------
 //
@@ -634,7 +636,7 @@ pub use self::entry::*;
 pub(crate) mod answer_part;
 #[path = "stream_pipeline.rs"]
 pub(crate) mod stream_pipeline;
-use self::stream_pipeline::{JoinSink, Sink};
+use self::stream_pipeline::{JoinSink, Probe, Sink};
 
 mod dispatch;
 pub(crate) use self::dispatch::*;
@@ -743,6 +745,8 @@ mod integers;
 mod integers_tests;
 #[cfg(not(any(target_arch = "wasm32", feature = "vectorized")))]
 mod id_groups;
+#[cfg(not(target_arch = "wasm32"))]
+mod folded_joins;
 /// Whether the differentials of this crate walk every combination of their axes.
 ///
 /// Set `SPARQ_FULL_DIFFERENTIALS` for that. The suites that run after a merge set it; the
@@ -895,8 +899,7 @@ mod builtin_memo_tests;
 /// behaviour; a row that the engine cannot yet satisfy correctly would be `#[ignore]`d
 /// with a comment + a filed bead rather than asserting the wrong value as "expected".
 ///
-/// The table shape (a variant-indexed list of probes, driven once) mirrors
-/// `sparq-zk-compose/tests/forge_gates.rs`'s gate-indexed map.
+/// The table is a variant-indexed list of probes, driven once.
 #[cfg(test)]
 mod builtin_error_paths;
 #[cfg(test)]

@@ -1119,7 +1119,7 @@ fn validity_present_unusable_bound_refused() {
     check_validity(open(fixtures::bad_until::<16>()), 150, period());
 }
 
-#[test(should_fail_with = "quads not strictly increasing")]
+#[test(should_fail_with = "field order")]
 fn validity_changed_key_refused() {
     let mut c = fixtures::validity::<16>();
     for i in 0..16 {
@@ -1272,7 +1272,7 @@ fn another_credential_blank_scope_refused() {
     assert(same_term(sa, sb), "blank scope");
 }
 
-#[test(should_fail_with = "quads not strictly increasing")]
+#[test(should_fail_with = "field order")]
 fn duplicate_input_quad_refused() {
     let mut c = fixtures::base::<16>();
     c.raw[1] = c.raw[0];

@@ -1041,15 +1041,16 @@ mod tests {
 
     /// #5090: a rule that DERIVES a schema triple (a sub-property of an RDFS schema property),
     /// or a schema property carrying a domain, must feed back into the schema closure. Each
-    /// case is one of the issue's four shapes; the materializer must reach the full fixpoint.
+    /// case but the last is one of the issue's four shapes; the materializer must reach the full fixpoint.
     #[test]
     fn derived_schema_triples_reach_the_fixpoint() {
         let x = |l: &str| format!("http://ex/{l}");
-        let (ty, sc, sp, dom) = (
+        let (ty, sc, sp, dom, rng) = (
             rdf::TYPE.as_str(),
             rdfs::SUB_CLASS_OF.as_str(),
             rdfs::SUB_PROPERTY_OF.as_str(),
             rdfs::DOMAIN.as_str(),
+            rdfs::RANGE.as_str(),
         );
         // (asserted, must-be-entailed)
         type Case = (Vec<[String; 3]>, Vec<[String; 3]>);
@@ -1089,6 +1090,23 @@ mod tests {
                     [x("a"), x("p"), x("b")],
                 ],
                 vec![[x("a"), x("q"), x("b")]],
+            ),
+            // The asserted schema still applies to what a derived schema triple proves.
+            (
+                vec![
+                    [x("spo"), sp.into(), sp.into()],
+                    [x("r"), x("spo"), x("p")],
+                    [x("p"), sp.into(), x("q")],
+                    [x("p"), dom.into(), x("C")],
+                    [x("q"), rng.into(), x("D")],
+                    [x("D"), sc.into(), x("E")],
+                    [x("a"), x("r"), x("b")],
+                ],
+                vec![
+                    [x("a"), x("q"), x("b")],
+                    [x("a"), ty.into(), x("C")],
+                    [x("b"), ty.into(), x("E")],
+                ],
             ),
         ];
         for (i, (input, expected)) in cases.into_iter().enumerate() {

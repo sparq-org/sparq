@@ -428,19 +428,19 @@ fn minimum_row_bucket_retains_the_exact_native_key() {
         .unwrap();
     assert_eq!(
         generate(&exact.plan).unwrap().name,
-        "query_65423409a3f6f97b63f4dcb828687478d49782023f2669b79bf0d963d412f033"
+        "query_3fb3172b07e42c2e56ce03dfe484695692042c653883165f479611b7620eaa94"
     );
     assert_eq!(
         generate(&rounded.plan).unwrap().name,
-        "query_84db884431f7b091d40a8838b7817629135fa8dacaa4fee97d4a107c996a9403"
+        "query_615a571bdf057e9b1dae166dee967e662b09db7adf79ff4f1183ca8ea72bdd68"
     );
     assert_eq!(
         format!("{:x}", Sha256::digest(&exact.verification_key)),
-        "2f4f1092b0b9eeffef31841fc0f27a741d74a358e1d4d04c9f9c85e334c5acaa"
+        "60b744257a5f2c1825accd278a5730ad3aea447484a2167fac2b26031f7425e2"
     );
     assert_eq!(
         format!("{:x}", Sha256::digest(&rounded.verification_key)),
-        "1984e448c881d707ba0e236a9a7356337de4a7da807155ebeab365587d82158b"
+        "448f24ee0bd7524b598cec1a78dbeb647ecc3e1a1bf326ddee51c4b444e46b4d"
     );
     support::complete(gate);
 }
@@ -1683,7 +1683,10 @@ fn construct_preparation_and_request_use_the_final_projection_bucket() {
     struct Admission;
     impl NativeBackend for Admission {
         fn compile(&self, plan: &Plan, _: &Path) -> Result<(serde_json::Value, Vec<u8>), Error> {
-            assert_eq!(Layout::new(plan).rows, 6);
+            assert_eq!(
+                Layout::new(plan).rows,
+                3 * plan.result_schema().capacity as usize
+            );
             Ok((serde_json::Value::Null, plan.hash().to_vec()))
         }
         fn prove(
@@ -1703,7 +1706,7 @@ fn construct_preparation_and_request_use_the_final_projection_bucket() {
     let query = "CONSTRUCT { <urn:a> <urn:p> ?v . <urn:b> <urn:p> ?v . <urn:c> <urn:p> ?v }
                  WHERE { VALUES ?v { 1 } }";
     let bounds = Bounds {
-        rows_per_table: 32,
+        rows_per_table: 64,
         ..B
     };
     let prepare = |rows: Option<&[u32]>| {
@@ -1716,27 +1719,30 @@ fn construct_preparation_and_request_use_the_final_projection_bucket() {
             rows,
         )
     };
-    let narrow = [32, 32, 2];
-    let prepared = prepare(Some(&narrow)).unwrap();
-    let stored = authenticated_stored(&stored(&prepared, query, 9, "urn:verifier", None));
-    let request = |rows: Option<&[u32]>| {
-        Request::new_authenticated_with_envelope_profile_and_table_rows(
-            stored.clone(),
-            bounds,
-            prepared.verification_key.clone(),
-            canonical_policy(),
-            None,
-            Default::default(),
-            rows,
-        )
-    };
-    let plan = request(Some(&narrow)).unwrap().plan().unwrap();
-    assert_eq!(plan.hash(), prepared.plan.hash());
-    assert_eq!(Layout::new(&plan).rows, 6);
-    for rows in [None, Some([2, 2, 32].as_slice()), Some([32; 3].as_slice())] {
-        let expected = Error::Capacity("CONSTRUCT row-template pairs".into());
-        assert_eq!(prepare(rows).unwrap_err(), expected);
-        assert_eq!(request(rows).unwrap_err(), expected);
+    // With three template triples the 32-row projection fits the 128-pair
+    // limit. A 64-row projection exceeds it even with small input tables.
+    for (projection, pairs) in [([64, 64, 2], 6), ([2, 2, 32], 96)] {
+        let prepared = prepare(Some(&projection)).unwrap();
+        let stored = authenticated_stored(&stored(&prepared, query, 9, "urn:verifier", None));
+        let request = |rows: Option<&[u32]>| {
+            Request::new_authenticated_with_envelope_profile_and_table_rows(
+                stored.clone(),
+                bounds,
+                prepared.verification_key.clone(),
+                canonical_policy(),
+                None,
+                Default::default(),
+                rows,
+            )
+        };
+        let plan = request(Some(&projection)).unwrap().plan().unwrap();
+        assert_eq!(plan.hash(), prepared.plan.hash());
+        assert_eq!(Layout::new(&plan).rows, pairs);
+        for rows in [None, Some([2, 2, 64].as_slice()), Some([64; 3].as_slice())] {
+            let expected = Error::Capacity("CONSTRUCT row-template pairs".into());
+            assert_eq!(prepare(rows).unwrap_err(), expected);
+            assert_eq!(request(rows).unwrap_err(), expected);
+        }
     }
 }
 
@@ -2439,11 +2445,6 @@ fn check_native_release(query: &str) {
         .with_crs_path(&crs);
     let digest = request.digest();
     let trace = evaluate(digest);
-    fixture_support::assert_digest_refused(
-        &prover,
-        &render(&trace, digest),
-        &render(&evaluate([8; 32]), [8; 32]),
-    );
     let mut changed = trace.clone();
     changed.tables[0].rows.pop().unwrap();
     fixture_support::assert_execution_refused(
@@ -2540,15 +2541,15 @@ fn issuer_policy_binds_reference_and_preserves_listed_bytes() {
         canonical_policy(),
     )
     .unwrap();
-    // Captured from the listed-only implementation.
+    // The digests of a listed policy cover the plan and the method identifier.
     assert_eq!(listed.issuer_policy(), &IssuerPolicy::Listed);
     assert_eq!(
         hex(listed.plan().unwrap().hash()),
-        "0x38a0ed6243ac211c44698b108013c7877ddc1532a13b99d8dad26bfd16d4905d"
+        "0x7bcae061c2f0738acb771bf900b0e2f3b1b00118e557532c2928eabed93b7bba"
     );
     assert_eq!(
         hex(listed.digest()),
-        "0x32011923f00696583c5971e300fdd582dde806a2377eaf4e0569d312e170c520"
+        "0x67b7c836fa5af670414c3d7bc10d79baf4d9afc0d6ab0f4ba89e1c6d3e38119b"
     );
     let revealed = listed
         .clone()
@@ -2556,7 +2557,7 @@ fn issuer_policy_binds_reference_and_preserves_listed_bytes() {
         .unwrap();
     assert_eq!(
         hex(revealed.digest()),
-        "0x9a8d2dee9bffcd8488d77c88dece722c7e9fbe5722162266d6c205c7cfa5c8bb"
+        "0x4bc2d44d01ea6438eeb5076ca54ec1ac224403cab089ebfb0cac635499bbf46c"
     );
     let content = encode_trust_list(&canonical_policy().trust_members);
     let url = "https://example.org/keys";
@@ -2822,7 +2823,6 @@ fn issuer_policies_verify_bound_slots_before_consuming_the_challenge() {
             "scan completeness or capacity",
         );
         fixture_support::assert_result_refused(&driver, &trace, |changed| render(changed, digest));
-        fixture_support::assert_digest_refused(&driver, &input, &render(&trace, [8; 32]));
         let presentation = prove(&holder).unwrap();
         let verifier = stored.with_issuer_evidence(&content).unwrap();
         let store = Store::default();
@@ -2839,8 +2839,9 @@ fn issuer_policies_verify_bound_slots_before_consuming_the_challenge() {
                     &audience,
                     &store,
                     || NOW,
-                    |keys| {
-                        assert_eq!(keys, [data[0].issuer, data[1].issuer]);
+                    |signers| {
+                        let members = [0, 1].map(|i| data[i].trust_member().unwrap());
+                        assert_eq!(signers, members);
                         expected.expect("unverified keys must never reach the verifier decision")
                     },
                 )

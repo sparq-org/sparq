@@ -357,18 +357,15 @@ class Campaign(unittest.TestCase):
                     ),
                 )
 
-    def test_result_control_rejects_stale_binding_or_changed_private_table(self):
+    def test_result_control_rejects_a_changed_private_table(self):
         target = self.out / "target"
         target.mkdir()
         (target / "noir.gz").touch()
         pkg = self.out / "pkg"
         pkg.mkdir()
-        honest = "result = true\nstatement_binding = 1\nt0 = {len = 1}\n"
+        honest = "result = true\nt0 = {len = 1}\n"
         (pkg / "Prover.toml").write_text(honest)
-        for altered in [
-            honest.replace("true", "false"),
-            "result = false\nstatement_binding = 2\nt0 = {len = 0}\n",
-        ]:
+        for altered in [honest, "result = false\nt0 = {len = 0}\n"]:
             (pkg / "Result.toml").write_text(altered)
             with self.assertRaisesRegex(ValueError, "unexpected result control"):
                 measure.controls(self.out, "pkg", [])
@@ -442,7 +439,7 @@ class Campaign(unittest.TestCase):
             entry()
         rows[0]["answer_verify_s"] = 0
         for row in (rows[0], rows[5]):
-            row["controls"] = ["table", "result", "request_digest", "credential"]
+            row["controls"] = ["table", "result", "credential"]
         self.assertTrue(entry()["paired"])
         with self.assertRaisesRegex(ValueError, "unexpected output controls"):
             measure.evidence(rows, ["a"], {"a": {"operator_controls": ["avg"]}})

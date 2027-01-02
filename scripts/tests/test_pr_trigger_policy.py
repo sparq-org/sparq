@@ -182,12 +182,15 @@ MUTANT_RUNNERS = 2
 # `forge-suite` job has a longer limit than these but does not come near it.)
 ALONE_IN_A_LANE = frozenset({
     "zk-toolchain.yml:query-package", "zk-toolchain.yml:query-hosted",
+    "zk-toolchain.yml:query-agreement-shard",
     "zk-exact-evaluator.yml:exact-evaluator"})
 # Jobs of those workflows that a merge never starts, and the one event that does. post-merge.yml
 # starts the suites by `workflow_dispatch` too, but sets no input.
 NOT_STARTED_BY_A_MERGE = {
     "gui.yml:tauri-e2e-probe": "workflow_dispatch",
+    "zk-toolchain.yml:query-shard": "workflow_dispatch",
     "zk-toolchain.yml:query-full": "workflow_dispatch",
+    "zk-toolchain.yml:query-partial": "workflow_dispatch",
     "zk-exact-evaluator.yml:evaluator-guards": "pull_request",
     "zk-exact-evaluator.yml:verifier-tests": "pull_request",
     "nightly-full-sweep.yml:push-refreshed-baselines": "workflow_dispatch",
@@ -717,12 +720,33 @@ class RunnerLanes(unittest.TestCase):
             self.assertIn(f"crates/{crate}/**", paths)
         self.assertEqual(PULL_REQUEST_LANES["zk-toolchain.yml:forge-suite"], 3)
         self.assertEqual(doc["concurrency"], {
-            "group": "zk-toolchain-${{ github.ref }}",
+            "group": ("zk-toolchain-${{ github.ref }}"
+                      "${{ inputs.full_query_proofs && format('-{0}', github.run_id) || '' }}"),
             "cancel-in-progress": "${{ github.ref != 'refs/heads/main' }}",
         })
         job = doc["jobs"]["forge-suite"]
         self.assertEqual(job["concurrency"]["queue"], "max")
         self.assertIs(job["concurrency"].get("cancel-in-progress", False), False)
+
+    def test_forge_concurrency_by_event(self):
+        doc = self.docs["zk-toolchain.yml"]
+        events = triggers(doc)
+        self.assertEqual(set(events), {"pull_request", "workflow_dispatch"})
+        sweep = events["workflow_dispatch"]["inputs"]["full_query_proofs"]
+        self.assertEqual(sweep["type"], "boolean")
+        self.assertIs(sweep["default"], False)
+        # A PR has no dispatch inputs. Only an explicit sweep gets a run-specific group.
+        suffix = "${{ inputs.full_query_proofs && format('-{0}', github.run_id) || '' }}"
+        for event, ref, full, expected in (
+            ("pull_request", "refs/pull/7/merge", None, "zk-toolchain-refs/pull/7/merge"),
+            ("workflow_dispatch", "refs/heads/main", sweep["default"], "zk-toolchain-refs/heads/main"),
+            ("workflow_dispatch", "refs/heads/topic", False, "zk-toolchain-refs/heads/topic"),
+            ("workflow_dispatch", "refs/heads/main", True, "zk-toolchain-refs/heads/main-42"),
+            ("workflow_dispatch", "refs/heads/topic", True, "zk-toolchain-refs/heads/topic-42"),
+        ):
+            with self.subTest(event=event, ref=ref, full=full):
+                group = doc["concurrency"]["group"].replace("${{ github.ref }}", ref)
+                self.assertEqual(group.replace(suffix, "-42" if full else ""), expected)
 
     def test_the_runs_of_pull_requests_take_turns(self):
         def group(number: int) -> str:

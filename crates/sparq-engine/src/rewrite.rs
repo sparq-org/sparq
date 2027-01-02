@@ -4,7 +4,7 @@
 //! `spargebra` algebra, applied once by [`crate::PreparedQuery::parse`] (and the
 //! EXPLAIN parse sites) BEFORE evaluation. It is the fix for the SP2Bench
 //! complex-shape latency deficit (design record:
-//! `research/sp2bench-complex-shape-deficit.md` §2.1 / §2.5 / §4). Two rewrites:
+//! `research/sp2bench-complex-shape-deficit.md` §2.1 / §2.5 / §4). Three rewrites:
 //!
 //! **(a) Equality substitution** — `FILTER(?v = <iri>)` (also `<iri> = ?v` and
 //! `sameTerm(?v, <iri>)`) whose `?v` occurs in the group's triple patterns folds
@@ -29,6 +29,8 @@
 //! `B`; both are excluded here). No variable of a `SERVICE` is certain, as its
 //! solutions may leave any binding out.
 //!
+//! **(c) Unused parts**: what nothing reads is left out: see `unused`.
+//!
 //! **Conservatism is load-bearing.** Any shape that does not *exactly* meet a
 //! rewrite's conditions is returned VERBATIM — the un-rewritten algebra is the
 //! current behaviour, so declining is always safe. The pass never crosses an
@@ -42,7 +44,25 @@ use spargebra::term::{NamedNodePattern, TermPattern, TriplePattern};
 use spargebra::Query;
 use std::borrow::Cow;
 
-/// Rewrites a parsed query's graph pattern with the two result-equivalent
+#[cfg(test)]
+mod test_queries;
+mod unused;
+
+/// The join of two patterns that a rewrite put side by side. As in the parser, triple
+/// patterns come into one list, which is what the fast ways of the executor look for.
+fn join(left: GraphPattern, right: GraphPattern) -> GraphPattern {
+    use GraphPattern as G;
+    match (left, right) {
+        (G::Bgp { patterns }, other) | (other, G::Bgp { patterns }) if patterns.is_empty() => other,
+        (G::Bgp { patterns: mut all }, G::Bgp { patterns }) => {
+            all.extend(patterns);
+            G::Bgp { patterns: all }
+        }
+        (left, right) => G::Join { left: Box::new(left), right: Box::new(right) },
+    }
+}
+
+/// Rewrites a parsed query's graph pattern with the result-equivalent
 /// rewrites (see the module docs), moving an unchanged query through verbatim.
 /// See [`rewrite_query_ref`] for explicit change reporting.
 pub fn rewrite_query(query: Query) -> Query {
@@ -56,6 +76,16 @@ pub fn rewrite_query(query: Query) -> Query {
 /// only changed ancestors and their retained fields/siblings are materialized.
 /// Dataset clauses, base IRIs and CONSTRUCT templates are preserved verbatim.
 pub fn rewrite_query_ref(query: &Query) -> Option<Query> {
+    // An OPTIONAL that is gone no longer stops the other rewrites, and they can leave a
+    // variable that nothing reads any more.
+    let first = unused::leave_out(query);
+    match rewrite_patterns(first.as_ref().unwrap_or(query)) {
+        Some(rewritten) => Some(unused::leave_out(&rewritten).unwrap_or(rewritten)),
+        None => first,
+    }
+}
+
+fn rewrite_patterns(query: &Query) -> Option<Query> {
     match query {
         Query::Select {
             dataset,
@@ -721,7 +751,7 @@ mod tests {
     #[test]
     fn iri_equality_folds_and_drops_filter() {
         let raw = parse(&format!(
-            "{PFX} SELECT ?s ?v WHERE {{ ?s a ex:Thing . ?s ?p ?v . FILTER(?p = ex:target) }}"
+            "{PFX} SELECT ?s ?p ?v WHERE {{ ?s a ex:Thing . ?s ?p ?v . FILTER(?p = ex:target) }}"
         ));
         let rw = rewrite_query(raw.clone());
         assert_ne!(rw, raw, "IRI-equality FILTER must be rewritten");
@@ -796,7 +826,7 @@ mod tests {
     #[test]
     fn residual_conjunct_kept() {
         let raw = parse(&format!(
-            "{PFX} SELECT ?s ?v WHERE {{ ?s ?p ?v . FILTER(?p = ex:target && ?v != ex:skip) }}"
+            "{PFX} SELECT ?s ?p ?v WHERE {{ ?s ?p ?v . FILTER(?p = ex:target && ?v != ex:skip) }}"
         ));
         let rw = rewrite_query(raw.clone());
         let dbg = format!("{:?}", pattern_of(&rw));
@@ -1210,7 +1240,7 @@ mod tests {
         }
 
         // Check the innermost allocation too, and compare the entire chain with
-        // the public borrowed entry point's output (not just the local helper).
+        // the output for a whole query (not just the local helper).
         let mut current = &rewritten;
         while let G::Extend { inner, .. } = current {
             let G::Join { left, .. } = inner.as_ref() else {
@@ -1227,9 +1257,9 @@ mod tests {
             pattern: raw,
             base_iri: None,
         };
-        let output = rewrite_query_ref(&query).expect("nested filters must rewrite");
+        let output = rewrite_patterns(&query).expect("nested filters must rewrite");
         assert_eq!(pattern_of(&output), &rewritten);
-        assert!(rewrite_query_ref(&output).is_none());
+        assert!(rewrite_patterns(&output).is_none());
     }
 
     #[test]
@@ -1427,12 +1457,12 @@ mod tests {
             "?s ex:p ?v FILTER(?v > 7)",
             "?s ex:p ?v FILTER(?v = 1)",
             "?s ?p ?v FILTER(?p = ex:a && ?p = ex:b)",
-            "?s ex:p ?v OPTIONAL { ?z ?v ?w } FILTER(?v = ex:a)",
-            "?s ex:p ?v OPTIONAL { ex:other ex:q ?bag } FILTER(!bound(?bag))",
+            "?s ex:p ?v OPTIONAL { ex:other ?v ?w } FILTER(?v = ex:a)",
+            "?s ex:p ?v OPTIONAL { ex:other ex:q ?w } FILTER(!bound(?w))",
             "?s ex:p ?v FILTER EXISTS { ?x ?p ?o FILTER(?p = ex:a) }",
         ] {
             let raw = parse(&format!(
-                "{PFX} CONSTRUCT {{ ?s ex:copy ?v }} WHERE {{ {body} }}"
+                "{PFX} CONSTRUCT {{ ?s ex:copy ?v, ?w }} WHERE {{ {body} }}"
             ));
             assert!(rewrite_query_ref(&raw).is_none(), "{body}");
             let Query::Construct { template, .. } = &raw else {

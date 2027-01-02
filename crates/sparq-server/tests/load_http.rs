@@ -55,6 +55,16 @@ impl Remote {
                         ),
                         "/jsonld" => ("200 OK", "application/ld+json", r#"{"@id": "x", "http://e/p": {"@id": "y"}}"#),
                         "/context" => ("200 OK", "application/ld+json", r#"{"@context": "/c", "@id": "x", "p": 1}"#),
+                        "/graphs" => (
+                            "200 OK",
+                            "application/trig",
+                            "<x> <http://e/p> <y> . <a> { <x> <http://e/p> <y> } <b> { <x> <http://e/p> <y> }",
+                        ),
+                        "/graph.jsonld" => (
+                            "200 OK",
+                            "application/ld+json",
+                            r#"{"@id": "a", "@graph": [{"@id": "x", "http://e/p": {"@id": "y"}}]}"#,
+                        ),
                         "/slow" => {
                             std::thread::sleep(Duration::from_millis(1500));
                             ("200 OK", "text/turtle", DOCUMENT)
@@ -157,6 +167,28 @@ async fn loads_from_an_allowed_host() {
     assert_eq!(sparq.update(&update).await.status(), 204);
     assert_eq!(sparq.triples().await, 5);
     assert_eq!(remote.requests(), 1);
+}
+
+#[tokio::test]
+async fn a_dataset_keeps_its_graphs() {
+    let remote = Remote::new();
+    let mut documents = vec![("/graphs", 3)];
+    if cfg!(feature = "jsonld") {
+        documents.push(("/graph.jsonld", 1));
+    }
+    for (path, triples) in documents {
+        let sparq = Sparq::new(remote.allowed()).await;
+        let url = remote.url(path);
+        // A document with named graphs doesn't fit into one graph.
+        let into = format!("{INSERT} ; LOAD <{url}> INTO GRAPH <http://e/g>");
+        assert_eq!(sparq.update(&into).await.status(), 400, "{path}");
+        assert_eq!(sparq.triples().await, 0, "{path}");
+        // The second operation sees the graph that the document names.
+        let copy = format!("COPY <{}> TO <http://e/copy>", remote.url("/a"));
+        let update = format!("LOAD <{url}> ; {copy}");
+        assert_eq!(sparq.update(&update).await.status(), 204, "{path}");
+        assert_eq!(sparq.triples().await, triples + 1, "{path}");
+    }
 }
 
 #[cfg(all(feature = "rdfxml", feature = "jsonld"))]

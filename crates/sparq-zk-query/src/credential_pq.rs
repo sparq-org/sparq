@@ -241,6 +241,9 @@ pub fn trust_member_digest(member: &PqTrustMember) -> Result<Word, Error> {
 }
 
 fn trust_set(members: &[PqTrustMember]) -> Result<Vec<Word>, Error> {
+    let entries = members.iter();
+    let entries = entries.map(|m| (&m.issuer, &m.verification_method, m.key_word));
+    crate::revealed::check_methods(&entries.collect::<Vec<_>>())?;
     members.iter().map(trust_member_digest).collect()
 }
 
@@ -327,7 +330,9 @@ pub fn assemble_dataset(
         .enumerate()
         .map(|(i, c)| c.cells(i as u32))
         .collect::<Result<Vec<_>, _>>()?;
-    credential::assemble_dataset(&opened, &issuers, request_digest)
+    let mut dataset = credential::assemble_dataset(&opened, &issuers, request_digest)?;
+    dataset.vocabulary = crate::lexical::vocabulary(credentials.iter().map(|c| c.quads()))?;
+    Ok(dataset)
 }
 
 /// Hash-based presentations carry no disclosed signatures.

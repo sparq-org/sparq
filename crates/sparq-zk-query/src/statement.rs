@@ -22,7 +22,6 @@ pub(crate) const REVEALED_BLOCKS: [&str; 4] = [
     "revealed_methods",
     "revealed_issuers",
 ];
-const STATEMENT_DOMAIN: u64 = 0x4e5153544d5431;
 const CREDENTIAL_DOMAIN: u64 = 0x4e5143454c4c31;
 const DATASET_DOMAIN: &[u8; 16] = b"NQ/SUPPLIED/V1\0\0";
 
@@ -294,10 +293,10 @@ pub struct Layout {
 impl Layout {
     pub fn new(plan: &Plan) -> Self {
         Self {
-            rows: if plan.form() == ResultForm::Construct {
-                plan.graph_capacity()
-            } else {
-                plan.capacity().rows_per_table as usize
+            rows: match plan.form() {
+                ResultForm::Construct => plan.graph_capacity(),
+                ResultForm::Select => plan.result_schema().capacity as usize,
+                ResultForm::Ask => plan.capacity().rows_per_table as usize,
             },
             credentials: plan.capacity().credentials as usize,
             variables: if plan.form() == ResultForm::Construct {
@@ -337,12 +336,10 @@ impl Layout {
                     }
                 },
             ),
-            ("statement_binding", Abi::Field),
         ]
     }
     fn groups_authenticated(&self) -> Vec<(&'static str, Abi)> {
         let mut groups = self.groups();
-        let binding = groups.pop().expect("statement binding");
         groups.push(("result_digest", Abi::array(Abi::UInt(8), 32)));
         groups.extend(Self::envelope_groups());
         groups.push((
@@ -351,7 +348,6 @@ impl Layout {
         ));
         groups.push(("revealed_count", Abi::UInt(32)));
         groups.extend(REVEALED_BLOCKS.map(|name| (name, Abi::array(Abi::Field, self.credentials))));
-        groups.push(binding);
         groups
     }
     fn envelope_groups() -> Vec<(&'static str, Abi)> {
@@ -372,9 +368,11 @@ impl Layout {
             ("earliest_created", Abi::UInt(64)),
         ]
     }
-    pub(crate) fn envelope_arguments() -> String {
+    /// The policy words of the optional checks, as call arguments.
+    pub(crate) fn policy_arguments() -> String {
         Self::envelope_groups()
             .iter()
+            .filter(|(name, _)| !matches!(*name, "issuer_root" | "issuer_depth"))
             .map(|(name, _)| *name)
             .collect::<Vec<_>>()
             .join(", ")
@@ -446,7 +444,6 @@ impl Layout {
         };
         words.push(number(u64::from(count)));
         words.extend(blocks.into_iter().flatten());
-        words.push(binding(&words)?);
         Ok(words)
     }
     pub fn audit_authenticated_artifact(&self, artifact: &serde_json::Value) -> Result<(), Error> {
@@ -469,9 +466,7 @@ impl Layout {
         if statement.result_digest != [0; 32] {
             return Err(Error::Invalid("supplied-cell result digest".into()));
         }
-        let mut words = self.reconstruct_words(plan, statement, encoder, 0)?;
-        words.push(binding(&words)?);
-        Ok(words)
+        self.reconstruct_words(plan, statement, encoder, 0)
     }
     fn reconstruct_words(
         &self,
@@ -544,7 +539,9 @@ impl Layout {
                 if rows.iter().any(|r| r.len() != expected.len()) {
                     return Err(Error::Invalid("result row width".into()));
                 }
-                if rows.windows(2).any(|rs| row_key(&rs[0]) > row_key(&rs[1])) {
+                if plan.result_schema().order == crate::plan::CanonicalOrder::TermEncoding
+                    && rows.windows(2).any(|rs| row_key(&rs[0]) > row_key(&rs[1]))
+                {
                     return Err(Error::Invalid("result order".into()));
                 }
                 self.append_table(&mut words, rows)?;
@@ -642,13 +639,6 @@ pub(crate) fn cell_words(c: Cell) -> [Word; 8] {
 fn absorb(state: Fr, word: Word) -> Result<Fr, Error> {
     Ok(poseidon2::hash(&[state, field(word)?]))
 }
-pub fn binding(words: &[Word]) -> Result<Word, Error> {
-    let mut state = Fr::from(STATEMENT_DOMAIN);
-    for &word in words {
-        state = absorb(state, word)?;
-    }
-    Ok(field_to_be_bytes_32(&state))
-}
 
 /// Salted commitment for the draft supplied-cell opening. The suite lane
 /// replaces the private message derivation with its authenticated messages.
@@ -744,6 +734,12 @@ fn structure(value: &serde_json::Value, expected: &[(&str, Abi)]) -> bool {
 mod literal_tests {
     use super::*;
 
+    fn noir_field(source: &str, prefix: &str) -> Fr {
+        let (_, tail) = source.split_once(prefix).expect("Noir field constant");
+        let (literal, _) = tail.split_once(';').unwrap();
+        field_from_hex_str_strict(literal).unwrap()
+    }
+
     #[test]
     fn noir_issuer_vocabulary_matches_the_suite() {
         use crate::{
@@ -757,17 +753,8 @@ mod literal_tests {
         ] {
             let term = oxrdf::NamedNode::new_unchecked(iri).into();
             let expected = crate::credential::SuiteEncoder.encode(&term).unwrap().enc;
-            let literal = source
-                .split_once(&format!("pub global {constant}: Field = "))
-                .unwrap()
-                .1
-                .split_once(';')
-                .unwrap()
-                .0;
-            assert_eq!(
-                field(expected).unwrap(),
-                field_from_hex_str_strict(literal).unwrap()
-            );
+            let prefix = format!("pub global {constant}: Field = ");
+            assert_eq!(field(expected).unwrap(), noir_field(source, &prefix));
         }
     }
 
@@ -782,43 +769,20 @@ mod literal_tests {
             .encode(&zero.into())
             .unwrap()
             .key;
-        for source in [
-            include_str!("../../../zk/noir-query/core/src/ops_core_expr.nr"),
-            include_str!("../../../zk/noir-query/core/src/ops_core_tests.nr"),
-        ] {
-            let literal = source
-                .split("let zero: Field = ")
-                .nth(1)
-                .unwrap()
-                .split(';')
-                .next()
-                .unwrap();
-            assert_eq!(
-                field(expected).unwrap(),
-                field_from_hex_str_strict(literal).unwrap()
-            );
-        }
+        let numeric = include_str!("../../../zk/noir-query/core/src/ops_closed_numeric.nr");
+        let tests = include_str!("../../../zk/noir-query/core/src/ops_core_tests.nr");
+        let prefix = noir_field(numeric, "pub global PREFIX:Field=");
+        let bias = noir_field(numeric, "pub global OFFSET:Field=");
+        let zero = field(expected).unwrap();
+        assert_eq!(zero, prefix + bias);
+        assert_eq!(zero, noir_field(tests, "let zero: Field = "));
     }
 
     #[test]
     fn noir_temporal_scalar_layout_matches_native_suite_keys() {
         let source = include_str!("../../../zk/noir-query/core/src/ops_core_expr.nr");
-        let scale = source
-            .split("let payload_scale:Field = ")
-            .nth(1)
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap();
-        let prefix = source
-            .split("let prefix=class as Field*")
-            .nth(1)
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap();
-        let scale = field_from_hex_str_strict(scale).unwrap();
-        let prefix = field_from_hex_str_strict(prefix).unwrap();
+        let scale = noir_field(source, "let payload_scale:Field = ");
+        let prefix = noir_field(source, "let prefix=class as Field*");
         for (datatype, text) in [
             ("date", "1970-01-01"),
             ("date", "2024-03-01Z"),
@@ -848,33 +812,14 @@ mod literal_tests {
         let source = include_str!("../../../zk/noir-query/core/src/ops_core_statement.nr");
         let declarations: Vec<_> = source
             .lines()
-            // `VECTOR_` constants are the expected words of the Noir tests.
-            .filter(|line| line.starts_with("global ") && !line.starts_with("global VECTOR_"))
+            .filter(|line| line.starts_with("global "))
             .collect();
-        assert_eq!(declarations.len(), 4);
-        for (name, domain, bytes) in [
-            ("STATEMENT_DOMAIN", STATEMENT_DOMAIN, *b"\0NQSTMT1"),
-            ("CREDENTIAL_DOMAIN", CREDENTIAL_DOMAIN, *b"\0NQCELL1"),
-        ] {
-            assert_eq!(domain, u64::from_be_bytes(bytes));
-            let declaration = declarations
-                .iter()
-                .find(|line| line.starts_with(&format!("global {name}:")))
-                .unwrap();
-            let literal = declaration.split_once('=').unwrap().1.trim();
-            assert_eq!(
-                u64::from_str_radix(
-                    literal
-                        .strip_suffix(';')
-                        .unwrap()
-                        .strip_prefix("0x")
-                        .unwrap(),
-                    16
-                )
-                .unwrap(),
-                domain
-            );
-        }
+        assert_eq!(declarations.len(), 3);
+        assert_eq!(CREDENTIAL_DOMAIN, u64::from_be_bytes(*b"\0NQCELL1"));
+        assert_eq!(
+            noir_field(source, "global CREDENTIAL_DOMAIN: Field = "),
+            Fr::from(CREDENTIAL_DOMAIN)
+        );
         for (name, expected) in [
             ("DATASET_DOMAIN", DATASET_DOMAIN.as_slice()),
             (

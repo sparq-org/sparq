@@ -61,6 +61,7 @@ paths = [
   ".github/actions/wasm-bindgen/**",
   "scripts/zk_query_ci.py",
   "scripts/check-zk-toolchain-gate.py",
+  "scripts/check-noir-dependency-aliases.py",
   "scripts/tests/test_zk_query_ci.py",
   "scripts/tests/test_zk_query_package_ci.py",
   "scripts/tests/test_zk_toolchain_gate.py",
