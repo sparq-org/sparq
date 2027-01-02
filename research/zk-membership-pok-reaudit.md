@@ -220,6 +220,10 @@ Regression: `tests.nr` `reduction_no_wrap_*` (accepts honest top-bucket boundary
 low-quotient max; rejects the two wrap-window forge values). The `s < L` scalar
 needs no reduction binding (a signer output, range-checked only) — unaffected.
 
+**Since 2026-12-31** the `hidden_issuer_*` members check signatures with `signature.nr`. The
+same bound is in its `check_reduction`, with tests at both ends and for the wrap itself. The
+`result_*` programs keep `issuer.nr`.
+
 ### 4. (load-bearing) hidden-issuer on-curve / identity / `< L` guards — INTERNALLY MITIGATED (sq-qhy4 pending)
 
 `schnorr_verify` (`issuer.nr`) asserts `pk` and `R` on-curve (twist/small-subgroup

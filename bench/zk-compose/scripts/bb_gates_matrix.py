@@ -1,16 +1,14 @@
 #!/usr/bin/env python3
-# [OPUS-4.8] written while Fable 5 unavailable — re-review when Fable returns.
-#
 # sq-ot3x: per-config bb-gates benchmark MATRIX (each commitment method x circuit).
 #
 # Builds bench/zk-compose/bb_gates_matrix.json — the maintainer-requested (#769)
 # comparison surface: for every (commitment-method, circuit) CONFIGURATION, is the
-# pair LEGAL (dispatch-compatible under the unwired resolver rule — NOT a claim the
-# config is wired end-to-end and provable today; see the caveat below), and — for
+# pair LEGAL (the resolver admits it — NOT a claim that every such config can be
+# proved and verified end to end today; see the caveat below), and — for
 # the circuit — what is its ultra_honk bb-gates
 # `circuit_size`. So the maintainer can compare, e.g., the string-canonical
-# blake3-token FILTER lane (filter_int = 17,416 gates) against the dual-leaf
-# value lane (filter_value_dl_int = 3,033 gates) it unlocks, and see exactly which
+# blake3-token FILTER lane (filter_int) against the dual-leaf value lane
+# (filter_value_dl_int) it unlocks, and see exactly which
 # configs each method admits.
 #
 # TWO axes, joined from two regression-gated sources of truth — NOTHING is
@@ -51,15 +49,13 @@
 #     against `value-only` (which dropped the lexical handle).
 #
 # HONESTY is load-bearing:
-#   * `legal: true` means DISPATCH-COMPATIBLE, NOT end-to-end provable today. A
-#     legal cell records that the (method, circuit) pair is *admitted* by the
-#     resolver rule — design-level (structural) legality — and nothing more. It
-#     does NOT assert the config can currently be committed, proved, and verified
-#     end to end: `resolve_circuit` is NOT yet wired into `verify_manifest`, so no
-#     dual-leaf config is an operational path.
-#     Only `string-canonical` is implemented end-to-end today. This is the SAME
-#     structural, unwired meaning the README honesty note and the Rust gate's
-#     doc-comment (crates/sparq-zk-compose/tests/bb_gates_matrix.rs) use.
+#   * `legal: true` means DISPATCH-COMPATIBLE, NOT end-to-end provable. A legal
+#     cell records that the resolver admits the (method, circuit) pair, and nothing
+#     more. `verify_manifest` does consult `resolve_circuit`, so an illegal pair is
+#     refused there. Which legal pairs a test proves and verifies end to end is a
+#     separate question: `string-canonical`, and with the `dual-leaf` feature the
+#     V2 scan, join and value-FILTER members (the `live_v2_*_verifies_end_to_end`
+#     tests in crates/sparq-zk-compose/tests/e2e.rs).
 #   * NON-CANONICAL. bb-gates are measured on the work-box; they are a comparison
 #     tool, NOT a canonical performance number (AGENTS.md; the bead: "NON-canonical
 #     on work-box"). The circuit_size values here are exactly the snapshot's.
@@ -75,12 +71,14 @@
 #     circuit's intrinsic `circuit_size` is recorded ONCE on the circuit row.
 #
 # It does NOT require live `bb`/`nargo`: every number comes off the committed
-# snapshot, so the harness is deterministic and non-flaky (CI-safe). To refresh
-# the underlying gate counts, re-run bench/zk-compose/scripts/gate_counts.sh and
-# re-baseline the snapshot; this generator then re-joins the new numbers.
+# snapshot, so the harness is deterministic and non-flaky (CI-safe).
+#
+# bench/zk-compose/scripts/gate_files.py calls this module and writes the file, with
+# every other file that is built from the snapshot. Use that one after a change.
 #
 # Usage:
-#   bench/zk-compose/scripts/bb_gates_matrix.py > bench/zk-compose/bb_gates_matrix.json
+#   bench/zk-compose/scripts/bb_gates_matrix.py            # to stdout
+#   bench/zk-compose/scripts/bb_gates_matrix.py --check    # is the committed file current?
 
 from __future__ import annotations
 
@@ -94,6 +92,8 @@ SNAPSHOT_JSON = os.path.normpath(
         HERE, "..", "..", "..", "crates", "sparq-zk-compose", "tests", "gate_count_snapshot.json"
     )
 )
+# The committed file `--check` compares against.
+MATRIX_JSON = os.path.normpath(os.path.join(HERE, "..", "bb_gates_matrix.json"))
 
 # The commitment methods (crates/sparq-zk/src/commit.rs `CommitmentMethod` +
 # registry.rs `ZK_SCHEME_*`). `value-only` is the feature-gated research dial
@@ -104,20 +104,18 @@ SNAPSHOT_JSON = os.path.normpath(
 # `production_selectable` mirrors `CommitmentMethod::is_production_selectable()`:
 # whether the method is a non-superseded, non-research member of the
 # `CommitmentMethod` enum / `ZK_SCHEME_*`
-# registry that a production config is allowed to name — NOT a claim it is
-# operationally usable end-to-end today. `dual-leaf-v2` is registry-selectable but
-# `resolve_circuit` is not wired into `verify_manifest`, so it is not yet an
-# operational path (see the header HONESTY note); `dual-leaf` (v1) is SUPERSEDED and
-# admitted only for already-issued graphs; `value-only` is a research dial and never
-# selectable in production.
+# registry that a production config is allowed to name — NOT a claim that it is audited
+# or that every circuit can be used with it (see the header HONESTY note). `dual-leaf`
+# (v1) is SUPERSEDED and admitted only for already-issued graphs; `value-only` is a
+# research dial and never selectable in production.
 METHODS = [
     {
         "key": "string-canonical",
         "iri": "https://sparq.dev/ns/zk#poseidon2-rdfc10-v1",
         "production_selectable": True,
         "removes_inv_vl": False,
-        "note": "Conservative default + back-compat anchor; the only method "
-        "implemented end-to-end today. Retains the in-circuit INV-VL invariant "
+        "note": "Conservative default + back-compat anchor, and the only method that "
+        "needs no opt-in feature. Retains the in-circuit INV-VL invariant "
         "for the value-FILTER lane.",
     },
     {
@@ -145,7 +143,7 @@ METHODS = [
         "outside the reachable value-handle band, and a dedicated bit-domain "
         "xsd:boolean member (filter_value_dl_bool) that constrains its handle and its "
         "bound to {0, 1} in-circuit. Dedicated component-witnessed scan/join members "
-        "have their own dispatch row. REMOVES INV-VL exactly as v1 does — the versioning changes constant "
+        "have their own dispatch row, each compiled for one size only. REMOVES INV-VL exactly as v1 does — the versioning changes constant "
         "derivation, not the trust model (CR-G8 / sq-qhy4). Opt-in (`dual-leaf` "
         "feature).",
     },
@@ -181,10 +179,13 @@ RESULT_PREFIXES = ("result_v1_", "result_v2_", "result_v3_", "result_v4_", "resu
 # sq-j506: the V2 DUAL-LEAF component-witnessed members. Their relation recomputes
 # each leaf from witnessed V2 components, so only a V2 dual-leaf commitment has the
 # leaf shape they prove over — the string-lane rule below would wrongly admit them
-# for string-canonical and for V1 dual-leaf. No `CircuitId` names these members yet,
-# so this row records the leaf shape their relation proves over and not a resolver
-# rule that exists today.
+# for string-canonical and for V1 dual-leaf. `CircuitId::ScanV2Dl` and
+# `CircuitId::JoinEqV2Dl` name them, and `resolve_circuit` applies the same rule.
 V2_DUAL_LEAF_PREFIXES = ("scan_v2dl_", "join_eq_v2dl_")
+
+# Members that recompute the commitment of a whole graph from opaque term encodings. The
+# leaves of a V2 dual-leaf graph have another form, so these members don't fit it.
+WHOLE_GRAPH_PREFIXES = ("scan_k", "join_eq_na", "derivation_k", "sameas_k", "n3_k")
 
 
 def lane_of(member: str) -> str:
@@ -204,7 +205,7 @@ def legality(method_key: str, lane: str, member: str = "") -> dict:
         )
     elif member.startswith(V2_DUAL_LEAF_PREFIXES):
         legal = method_key == "dual-leaf-v2"
-    elif member.startswith(("scan_k", "join_eq_na")):
+    elif member.startswith(WHOLE_GRAPH_PREFIXES):
         legal = method_key in ("string-canonical", "dual-leaf")
     elif lane == "value":
         # The V1 string-lane compatibility policy never admits value members.
@@ -219,9 +220,7 @@ def legality(method_key: str, lane: str, member: str = "") -> dict:
     return {"legal": False, "reason": REASON_ILLEGAL_PAIR}
 
 
-def main() -> int:
-    with open(SNAPSHOT_JSON, encoding="utf-8") as fh:
-        snapshot = json.load(fh)
+def build_matrix(snapshot: dict) -> dict:
     members: dict[str, int] = snapshot["members"]
 
     matrix: dict[str, dict] = {}
@@ -284,16 +283,16 @@ def main() -> int:
             )
         comparison[datatype] = entry
 
-    out = {
-        "_comment": "[OPUS-4.8] sq-ot3x per-config bb-gates benchmark matrix "
+    return {
+        "_comment": "sq-ot3x per-config bb-gates benchmark matrix "
         "(commitment method x circuit). GENERATED by "
         "bench/zk-compose/scripts/bb_gates_matrix.py; gated by "
         "crates/sparq-zk-compose/tests/bb_gates_matrix.rs. circuit_size is JOINED "
         "from the regression-gated snapshot "
         "(crates/sparq-zk-compose/tests/gate_count_snapshot.json); legality mirrors "
         "the fail-closed legacy dispatch rule (crates/sparq-zk-compose/src/dispatch.rs, "
-        "sq-cfmv). Re-run gate_counts.sh + this generator after an intentional "
-        "circuit change. Do NOT hand-edit.",
+        "sq-cfmv). After an intentional circuit change run "
+        "bench/zk-compose/scripts/gate_files.py. Do NOT hand-edit.",
         "_honesty": "NON-CANONICAL bb-gates measured on the work-box — a comparison "
         "tool, not a canonical performance number. The whole ZK estate is NOT "
         "externally audited (sq-qhy4). dual-leaf / value-only carry the documented "
@@ -318,10 +317,29 @@ def main() -> int:
         },
     }
 
-    json.dump(out, sys.stdout, indent=2, sort_keys=False)
-    sys.stdout.write("\n")
+
+def render(matrix: dict) -> str:
+    return json.dumps(matrix, indent=2) + "\n"
+
+
+def main(argv: list[str]) -> int:
+    with open(SNAPSHOT_JSON, encoding="utf-8") as fh:
+        text = render(build_matrix(json.load(fh)))
+    if argv[1:] == ["--check"]:
+        try:
+            with open(MATRIX_JSON, encoding="utf-8") as fh:
+                current = fh.read() == text
+        except FileNotFoundError:
+            current = False
+        print(f"bb_gates_matrix --check: {MATRIX_JSON} is {'current' if current else 'OUT OF DATE'}",
+              file=sys.stdout if current else sys.stderr)
+        return 0 if current else 1
+    if argv[1:]:
+        print(f"usage: {argv[0]} [--check]", file=sys.stderr)
+        return 2
+    sys.stdout.write(text)
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main(sys.argv))

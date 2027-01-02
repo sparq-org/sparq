@@ -67,9 +67,11 @@
 # tests/federation_features/* (loopback ureq path) + the exec `service_exec_tests` canned-transport
 # module — which did NOT move. So `cargo test -p sparq-engine --features service` still runs real
 # federated tests; the moved in-src parser/egress/transport unit tests run in the new-crate leg.
+# `load-http` (LOAD over HTTP) is in this leg because it shares the HTTP client, and one of its
+# tests (tests/load_http.rs) checks that neither feature gives permission for the other.
 - name: "sparq-engine (service)"
   crate: "sparq-engine"
-  features: "service"
+  features: "service,load-http"
   test: true
 
 # sq-lsp7k.2.2: LOCAL rows-returning SERVICE handlers. The whole
@@ -94,6 +96,13 @@
 - name: "sparq-engine (service + service-local)"
   crate: "sparq-engine"
   features: "service,service-local,algebra-rewrite"
+  test: true
+
+# Dates, times and durations in arithmetic, functions and casts. The scalar program
+# evaluates the operators in a place of its own, so it is on too.
+- name: "sparq-engine (sep-0002)"
+  crate: "sparq-engine"
+  features: "sep-0002,scalar-program"
   test: true
 
 # sq-vya1: SPARQL window functions + the custom-aggregate registry.
@@ -183,6 +192,12 @@
 - name: "sparq-engine (query-solution)"
   crate: "sparq-engine"
   features: "query-solution"
+  test: true
+
+# #3376: tests/read_trace.rs needs `read-trace`, which no other leg enables.
+- name: "sparq-engine (read-trace)"
+  crate: "sparq-engine"
+  features: "read-trace"
   test: true
 
 # sq-rp3um: parameterized prepared queries — safe value binding to

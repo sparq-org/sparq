@@ -122,7 +122,8 @@ free(): void                                         // also Symbol.dispose
 `checkOwlDl(tbox, abox?, options?: OwlDlOptions)` returns a promise with the OWL 2 DL
 profile, consistency, unsatisfiable classes and inferred subsumptions. An undecided answer
 includes its reason and the triples involved when available. The reasoner loads a separate
-WASM bundle on first use.
+WASM bundle on first use. The raw JSON interface rejects duplicate option names.
+Both `maxNodes` and `maxJustificationChecks` must fit an unsigned 32-bit integer.
 
 `openOwlDlSession()` returns a session for successive draft checks. Call
 `session.check(tbox, abox?, options?)` synchronously to get the same result plus `reuse`
@@ -179,12 +180,14 @@ bytes)` is the opt-in persistent constructor: the same in-memory pod behind a jo
 decorator. `snapshot()` returns the bytes to persist (`undefined` for a pod built with `new`), and
 `snapshotRevision()` is a monotonic mutation counter so a host can skip a flush when nothing moved.
 
-The Solid host's persistence journal also records `Store::append` insert lines without
-reading the target. Journal format version 2 replays these append records after their
-resource is created; the decoder still accepts version 1 snapshots. Insert-only PATCH
+The Solid host's persistence journal has one record for each resource, where the resource was
+created, with the body that the pod holds: a replacement takes the place of the old body, and
+`Store::append` insert lines join it without reading the target. A pod that is nearly full
+therefore fits in its limits again when it is restored. Snapshots of earlier versions, with
+separate append records and superseded bodies, are folded in the same way before the replay.
+Insert-only PATCH
 journals a child creation after it commits, or the append if another writer created
-the child first. A replacement or delete folds away earlier append records when
-no retained container dependency prevents that fold. Insert-only PATCH without Read
+the child first. Insert-only PATCH without Read
 refuses every `If-Match` and
 `If-None-Match` header, including `*`, before looking up the target. Reader-triggered
 folding and complete merged-body caching use the core store's snapshot rules
@@ -203,9 +206,9 @@ IndexedDB) and the flush policy stay in the host. A `Store` that awaits a JS pro
 is not available: the trait is `Send + Sync` and every `JsValue` is `!Send`. The encoding folds
 superseded writes and deleted resources away, so it tracks current contents rather than full
 history. Restart replays the writes, so `Last-Modified` becomes the replay instant, while the
-body-derived `ETag` of a full write is unchanged. Replayed inserts receive fresh
-opaque ETags; a pre-restart `If-None-Match` for those resources receives a fresh
-representation. An owner ACL is provisioned only when the
+body-derived `ETag` of a full write is unchanged. A resource with inserted lines had an
+opaque `ETag` and gets a body-derived one; a pre-restart `If-None-Match` for it receives a
+fresh representation. An owner ACL is provisioned only when the
 restored pod has none, so a restart never reverts an ACL the owner edited; a snapshot that cannot be
 decoded or replayed is refused rather than booting a partly-populated pod.
 
@@ -522,6 +525,34 @@ const store = Store.load('<a> <b> <c> .', 'ntriples');
 - **Errors are JS exceptions.** Every fallible `Store` method (`load*`, `query`, `ask`, `update`, `applyDelta`, `validate`, …) maps a Rust `Err(String)` to a thrown `Error` (wasm-bindgen `JsError`) carrying the engine message (parse error with position, malformed SPARQL, an unrecognised format, a query form routed to the wrong method — e.g. CONSTRUCT through `query`). Wrap calls in `try/catch`; there are no silent failures.
 - **`.free()` — when and on what.** wasm linear memory is NOT GC'd: call `.free()` on every `Store` you create, AND on each cursor object (`QueryChunks` / the `queryCursor` / `queryQuadsChunks` handles) once drained or abandoned. After `.free()` the handle (and any cursor it spawned) must not be touched. In the high-level wrapper use `store.free()` or `using store = await SparqStore.from…()` (`Symbol.dispose`); for the raw `Store`, `break`ing out of a streaming `for…of` over a cursor still requires freeing that cursor. Leaking handles grows the 4 GB wasm heap until the tab/process OOMs.
 
+## Replacing Comunica (`packages/comunica-compat`)
+
+A package with the `QueryEngine` of [Comunica](https://comunica.dev/), for programs that are written
+against it. It is private: built and tested in this repository, not published on npm. Use it also when one
+query has to read several sources, or a source on the web, because `SparqStore` answers only for itself.
+
+```js
+import { QueryEngine } from '@sparq-org/comunica-compat'; // was: '@comunica/query-sparql'
+
+const engine = new QueryEngine();
+const bindings = await engine.queryBindings('SELECT * WHERE { ?s ?p ?o } LIMIT 10', {
+  sources: [store, 'https://example.org/data.ttl', { type: 'sparql', value: 'https://example.org/sparql' }],
+});
+const rows = await bindings.toArray();
+```
+
+- **Same methods and context as Comunica**: `queryBindings`, `queryQuads`, `queryBoolean`, `queryVoid`,
+  `query`, `explain`, `resultToString`; sources and `destination` can be RDF/JS stores, a `SparqStore`,
+  SPARQL endpoints, pattern fragments, documents and text. `@sparq-org/comunica-compat/file` also reads
+  local files.
+- **One source is the fast case.** A single `SparqStore` runs the query itself, and a single endpoint
+  gets it unchanged. Otherwise the quads that the query needs are copied into a store first, so an
+  RDF/JS store that is queried often is better loaded into a `SparqStore` once.
+- **`SERVICE` and JavaScript functions** (`extensionFunctions`, `extensionAggregators`,
+  `serviceExecutors`) work here, though the engine's WebAssembly build has neither.
+- **Tests.** `npm run test:comunica` runs Comunica's own tests at a pinned commit, `npm run test:w3c` the
+  SPARQL tests of the W3C. `suite/expected-failures.json` says what differs and why.
+
 ## Gotchas / feature flags / prerequisites
 
 - **ESM only, Node >= 18.** The package is `"type": "module"`; `init()` is idempotent and runs automatically on the first `SparqStore.from*` call (in Node it reads the wasm bytes from disk; in the browser/Deno it `fetch`es relative to the module). One runtime dep: `fzstd` (~8 KB, dynamically imported only when decoding zstd).
@@ -546,6 +577,26 @@ const store = Store.load('<a> <b> <c> .', 'ntriples');
 - **`explainAnalyze` wall times read 0 on wasm32.** There is no monotonic clock in the wasm bundle, so the per-operator trace reports 0 for every wall time; the per-operator **row counts are exact**. `explainAnalyze` executes the query (SELECT/ASK only) — CONSTRUCT/DESCRIBE/UPDATE are rejected; use `explain` (a non-executing dry run that accepts every query form) for those.
 - **Bundle size.** `build:wasm` and `build:wasm:node` use the workspace `release-wasm` profile with `crates/sparq-wasm/npm.toml` to optimise the query engine, JSON-LD, SHACL and pattern parsing for size. Storage and join kernels keep their workspace settings. The `wasm-opt` level comes from `[package.metadata.wasm-pack.profile.custom]` in the crate's `Cargo.toml`; wasm-pack ignores the `release` block for `--profile release-wasm`. Run `node --test test/wasm-budget.test.mjs` from `js/` after `npm run build` to check both shipped engines against the Solid Suite SDK budget, raw and gzipped. The separate `wasm_bundle_bytes` ratchet measures the lean Cargo artifact before wasm-bindgen and wasm-opt.
 - **Benchmarking the bundle vs the JS/WASM ecosystem (sq-hmd7l.17).** `bench/wasm-compare/run.sh --bundle-only` is the DETERMINISTIC shipped-bundle-bytes comparison vs the pinned `oxigraph` npm artifact (the one wasm metric that can be canonical without a quiet box); `bench/wasm-compare/browser/` holds the per-phase browser harness (sq-3ul2n.1: Chromium/Firefox/WebKit + Node, shipped bundle only) and `compare.mjs`, the cross-library latency comparison (sparq vs oxigraph-npm vs N3.js+quadstore) on the same oracle-checked workload — no latency row without row-count agreement. Competitor packages are gather-only installs; first-read gap record `research/gap-wasm-2026-07.md`.
+
+## Replacing N3.js (`packages/n3-compat`)
+
+A package with the API of [N3.js](https://github.com/rdfjs/N3.js), for programs that are written
+against it. It is private: built and tested in this repository, not published on npm. Import it where
+the program imports `n3`; module paths (`lib/…`) and types are the same.
+
+- **What sparq does.** The lexer and parser are the bundle `crates/sparq-n3js-wasm`, a port of those of
+  N3.js, so quads, tokens and errors are the same. The store and the rule engine are rewritten in
+  JavaScript on typed arrays, for the same results in the same order. Terms, writer and stream classes
+  are N3.js as it is.
+- **Nothing to load first.** The WebAssembly module is part of the JavaScript and is compiled at the
+  first use of a parser. That needs Chrome or Edge 115 or later, any Firefox or Safari with
+  WebAssembly, and `'wasm-unsafe-eval'` if the page has a content security policy.
+- **Results differ** where N3.js's rule engine misses conclusions, and in a few rare cases that the
+  README lists.
+- **Size.** A program that uses only `Parser` gets a larger bundle than with N3.js, and one that uses
+  only `Store` a smaller one. Measure your own bundle if size decides.
+- **Tests.** `npm run test:upstream` runs N3.js's own suite at a pinned commit, and `npm test` compares
+  random documents, stores, rules and streams with N3.js.
 
 ## See also
 

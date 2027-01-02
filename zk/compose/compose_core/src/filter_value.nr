@@ -52,11 +52,9 @@
 //!
 //! `VALUE_HOOK` arrives as a `Field`. A `Field` is NOT a `u64`: a prover could
 //! supply a value congruent to a small number mod the BN254 modulus (modular
-//! wrap -- reject-list (i)). So before any comparison this member RANGE-
-//! DECOMPOSES `VALUE_HOOK` into the typed `u64` domain (`assert_max_bit_size::<64>()`,
-//! the in-circuit range proof used across this stack) and the SAME
-//! range-decomposed value feeds BOTH the operand binding (`value_component`) AND
-//! the typed comparison -- so A1 binds "the same in-range value the comparison
+//! wrap -- reject-list (i)). So this member checks that `VALUE_HOOK` has at most 64
+//! bits (`order::assert_64_bits`), and the SAME checked value feeds BOTH the operand
+//! binding (`value_component`) AND the comparison -- so A1 binds "the same in-range value the comparison
 //! uses", not merely "the same field". Omitting B1 would silently downgrade
 //! in-range-ness from a prover-side circuit guarantee to an issuer/ingest
 //! assumption (the S5.4 (2) escalation). This member does NOT omit it.
@@ -83,17 +81,7 @@
 //! inputs (the binding_consistency edge).
 
 use crate::hashes::{h3, TYPE_CODE_LITERAL};
-use sparq_ieee754::f64;
-
-/// Comparison operator selectors (public input) -- identical encoding to
-/// `filter_int` (`OP_LT=0 .. OP_NE=5`), reused so the host/verifier op mapping
-/// is shared across the value lane and the blake3 lane.
-pub global OP_LT: u32 = 0;
-pub global OP_LE: u32 = 1;
-pub global OP_GT: u32 = 2;
-pub global OP_GE: u32 = 3;
-pub global OP_EQ: u32 = 4;
-pub global OP_NE: u32 = 5;
+use crate::order::{assert_64_bits, compare, compare_doubles, read_double};
 
 /// A reserved "no language" tag constant for the value lane's `LANG_CONST`
 /// slot, mirroring the host `sparq_zk::dual_leaf::LANG_NONE`. A real lang tag
@@ -105,37 +93,17 @@ pub global OP_NE: u32 = 5;
 /// construction.
 pub global LANG_NONE: Field = 1;
 
-/// Range-decompose `v` (a `Field` witness) into a `u64`, proving it lies in the
-/// `u64` domain with NO modular wrap (B1). `assert_max_bit_size::<64>()` is the
-/// in-circuit range proof (the idiom used across this stack, e.g. the vendored
-/// `json_parser`): it constrains `v < 2^64`, so the subsequent `v as u64` is the
-/// exact value with no truncation / modular reduction. A prover supplying a
-/// `VALUE_HOOK` congruent to a small value mod the BN254 modulus is UNPROVABLE.
-fn range_decompose_u64(v: Field) -> u64 {
-    v.assert_max_bit_size::<64>();
-    v as u64
-}
-
-/// Evaluate the comparison verdict for `value <op> bound`. Both arms are paid
-/// unconditionally (flatten_cfg; noir-optimisation S13). Shared with the blake3
-/// lane's verdict shape so the disclosed `expected` semantics are identical.
-fn integer_verdict(value: u64, op: u32, bound: u64) -> bool {
-    assert(op <= OP_NE, "unknown comparison operator");
-    let lt = value < bound;
-    let eq = value == bound;
-    if op == OP_LT {
-        lt
-    } else if op == OP_LE {
-        lt | eq
-    } else if op == OP_GT {
-        !lt & !eq
-    } else if op == OP_GE {
-        !lt
-    } else if op == OP_EQ {
-        eq
-    } else {
-        !eq
-    }
+/// The leaf of a literal with this value handle has to be the committed one (A1). No
+/// in-circuit blake3: `lexical_component` is a witness that the leaf pins.
+pub(crate) fn check_leaf(
+    operand_enc: Field,
+    value_handle: Field,
+    lexical_component: Field,
+    datatype_const: Field,
+) {
+    let value_component = h3(value_handle, datatype_const, LANG_NONE);
+    let leaf = h3(value_component, lexical_component, TYPE_CODE_LITERAL);
+    assert_eq(leaf, operand_enc, "dual-leaf operand encoding mismatch");
 }
 
 /// Dual-leaf value-FILTER over a committed NON-NEGATIVE `xsd:integer`.
@@ -159,76 +127,23 @@ fn integer_verdict(value: u64, op: u32, bound: u64) -> bool {
 ///   datatype value collision (integer 5 vs the bits for 5.0) cannot occur.
 pub fn filter_value_dl_int(
     operand_enc: Field,
-    op: u32,
-    bound: u64,
+    op: Field,
+    bound: Field,
     expected: bool,
     value_hook: Field,
     lexical_component: Field,
     datatype_const: Field,
 ) {
-    // B1: range-decompose VALUE_HOOK to the typed u64 domain, no modular wrap.
-    // The SAME decomposed value feeds the binding AND the comparison.
-    let value: u64 = range_decompose_u64(value_hook);
-
-    // value_component = h3(VALUE_HOOK, DATATYPE_CONST, LANG_NONE).
-    // Rebind from the RANGE-DECOMPOSED value (cast back to Field) so the bound
-    // handle is provably the in-range one the comparison uses, not a free field.
-    let value_canonical: Field = value as Field;
-    let value_component = h3(value_canonical, datatype_const, LANG_NONE);
-
-    // leaf = h3(value_component, lexical_component, TYPE_CODE_LITERAL).
-    let leaf = h3(value_component, lexical_component, TYPE_CODE_LITERAL);
-
-    // A1: bind to the scan-anchored committed leaf. No in-circuit blake3.
-    assert_eq(leaf, operand_enc, "dual-leaf operand encoding mismatch");
-
-    // B2/B3: the typed comparison verdict, asserted equal to the disclosed one.
-    let result = integer_verdict(value, op, bound);
-    assert_eq(result, expected, "filter verdict mismatch");
+    // B1: the handle that the leaf binds is the number that the comparison reads, in range.
+    assert_64_bits(value_hook);
+    assert_64_bits(bound);
+    check_leaf(operand_enc, value_hook, lexical_component, datatype_const);
+    assert(compare(op, value_hook, bound) == expected, "filter verdict mismatch");
 }
 
 // =====================================================================
 // xsd:double value-lane member (sq-2ezsx) -- the IEEE-bit canonical bind.
 // =====================================================================
-
-/// The canonical IEEE-754 quiet-NaN bit pattern the double value lane folds ALL
-/// NaN payloads to (sign | exponent-all-ones | top-mantissa-bit). SPARQL/XPath
-/// numeric equality treats every NaN as one unordered class, so the value handle
-/// must NOT distinguish NaN payloads -- otherwise two terms that compare EQUAL
-/// under `=` could carry distinct value handles (a many-to-one-on-the-value-but-
-/// not-on-the-hook hazard). `+0.0` is `0`; `-0.0` (`0x8000000000000000`) folds to
-/// `+0.0` for the same reason (`-0.0 = +0.0` numerically). Every OTHER double has
-/// a unique bit pattern, so canonicalising only these two classes makes the value
-/// handle single-valued per SPARQL-numeric value -- the B4 the integer class got
-/// for free (`research/zk-field-native-encoding.md` S3.2 / the sq-2ezsx note).
-global F64_CANONICAL_NAN: u64 = 0x7ff8000000000000;
-global F64_NEG_ZERO_BITS: u64 = 0x8000000000000000;
-/// `exponent == 0x7ff` (all ones) shifted into place -- the NaN/inf exponent.
-global F64_EXP_ALL_ONES: u64 = 0x7ff0000000000000;
-global F64_MANTISSA_MASK: u64 = 0x000fffffffffffff;
-
-/// Fold an `xsd:double` bit pattern to its SPARQL-numeric CANONICAL bit pattern:
-/// any NaN -> `F64_CANONICAL_NAN`, `-0.0` -> `+0.0`, everything else unchanged.
-/// This is the explicit IEEE-bit bind (B4) the dual-leaf double class needs: the
-/// `value_component` is keyed on the CANONICAL bits, so two bit-distinct but
-/// numerically-equal terms (`-0.0`/`+0.0`; distinct NaN payloads) collapse to ONE
-/// value handle -- the many-to-one-on-the-term property the `lexical_component`
-/// disambiguates for identity ops (reject-list (v), enforced by the dispatch
-/// matrix sq-cfmv). Pure `u64` bit arithmetic; no float decode.
-fn canonical_f64_bits(bits: u64) -> u64 {
-    // NaN iff exponent is all ones AND the mantissa is non-zero.
-    let exp_all_ones = (bits & F64_EXP_ALL_ONES) == F64_EXP_ALL_ONES;
-    let mantissa_nonzero = (bits & F64_MANTISSA_MASK) != 0;
-    let is_nan = exp_all_ones & mantissa_nonzero;
-    let is_neg_zero = bits == F64_NEG_ZERO_BITS;
-    if is_nan {
-        F64_CANONICAL_NAN
-    } else if is_neg_zero {
-        0
-    } else {
-        bits
-    }
-}
 
 /// Dual-leaf value-FILTER over a committed `xsd:double` (sq-2ezsx).
 ///
@@ -243,7 +158,7 @@ fn canonical_f64_bits(bits: u64) -> u64 {
 /// The integer class got B4 for free (one value <-> one `u64` magnitude). The
 /// double class is MANY-TO-ONE on the term: `-0.0`/`+0.0` are numerically equal,
 /// and every NaN is one unordered class with `2^52 - 1` payloads. So this member
-/// CANONICALISES the witnessed bits ([`canonical_f64_bits`]) BEFORE forming the
+/// CANONICALISES the witnessed bits (`order::Double::canonical_bits`) BEFORE forming the
 /// `value_component`, and binds the leaf with the canonical bits. A prover who
 /// witnesses `-0.0`'s bits and a committed leaf built from `+0.0`'s bits is
 /// PROVABLE (they are the same value), and a NaN-payload swap cannot change the
@@ -251,13 +166,13 @@ fn canonical_f64_bits(bits: u64) -> u64 {
 /// blake3 family enforces lexically and that reject-list (v) requires.
 ///
 /// ## B1 is the bit-range bind, not a magnitude range
-/// `VALUE_HOOK` arrives as a `Field`; `assert_max_bit_size::<64>()` pins it to the
+/// `VALUE_HOOK` arrives as a `Field`; `order::read_double` pins it to the
 /// 64-bit IEEE domain (no modular wrap -- reject-list (i)), and the SAME 64-bit
-/// value feeds BOTH the leaf binding and the typed `f64` comparison.
+/// value feeds BOTH the leaf binding and the comparison.
 ///
 /// - `operand_enc`     : PUBLIC. The scan-anchored dual-leaf double encoding.
 /// - `op`, `b_bits`    : PUBLIC. The FILTER operator + constant double (as IEEE
-///   bits; NaN-handled by the `sparq_ieee754` predicate contract).
+///   bits; NaN is neither below, above nor equal to anything, `order::compare_doubles`).
 /// - `expected`        : PUBLIC. The disclosed verdict.
 /// - `value_hook`      : PRIVATE. The IEEE-754 double bit pattern (a `Field`).
 /// - `lexical_component`: PRIVATE. The OFF-circuit blake3 lexical hash, carried
@@ -267,96 +182,51 @@ fn canonical_f64_bits(bits: u64) -> u64 {
 ///   `value_component` so a cross-datatype value collision cannot occur.
 pub fn filter_value_dl_f64(
     operand_enc: Field,
-    op: u32,
-    b_bits: u64,
+    op: Field,
+    b_bits: Field,
     expected: bool,
     value_hook: Field,
     lexical_component: Field,
     datatype_const: Field,
 ) {
-    assert(op <= OP_NE, "unknown comparison operator");
-    // B1: range-decompose VALUE_HOOK to the 64-bit IEEE domain (no modular wrap).
-    value_hook.assert_max_bit_size::<64>();
-    let raw_bits: u64 = value_hook as u64;
-
-    // B4: fold to the SPARQL-numeric canonical bits BEFORE binding -- so the value
-    // handle is single-valued per numeric value (-0.0/+0.0 and NaN payloads
-    // collapse). The leaf is bound with the CANONICAL bits.
-    let canon_bits = canonical_f64_bits(raw_bits);
-
-    // value_component = h3(canonical VALUE_HOOK, DATATYPE_CONST, LANG_NONE).
-    let value_canonical: Field = canon_bits as Field;
-    let value_component = h3(value_canonical, datatype_const, LANG_NONE);
-
-    // leaf = h3(value_component, lexical_component, TYPE_CODE_LITERAL).
-    let leaf = h3(value_component, lexical_component, TYPE_CODE_LITERAL);
-
-    // A1: bind to the scan-anchored committed leaf. No in-circuit blake3.
-    assert_eq(leaf, operand_enc, "dual-leaf operand encoding mismatch");
-
-    // B2/B3: the IEEE comparison verdict over the canonical value. Comparing the
-    // canonical bits is sound: f64's predicates already treat -0.0 == +0.0 and a
-    // NaN as unordered, and the canonical NaN/zero compare identically to any
-    // member of their class.
-    let a = f64::new(canon_bits);
-    let b = f64::new(b_bits);
-    let result = f64_verdict(a, b, op);
-    assert_eq(result, expected, "filter verdict mismatch");
-}
-
-/// The IEEE-754 double comparison verdict for `a <op> b`. All six predicates are
-/// paid unconditionally (constant-shape rule); shared with `filter_float`'s
-/// `f64_verdict` shape so the disclosed `expected` semantics are identical across
-/// the blake3 double lane and the dual-leaf double lane.
-fn f64_verdict(a: f64, b: f64, op: u32) -> bool {
-    if op == OP_LT {
-        a.lt(b)
-    } else if op == OP_LE {
-        a.le(b)
-    } else if op == OP_GT {
-        a.gt(b)
-    } else if op == OP_GE {
-        a.ge(b)
-    } else if op == OP_EQ {
-        a.eq(b)
-    } else {
-        a.ne(b)
-    }
+    // B1: `read_double` refuses handles of more than 64 bits.
+    let value = read_double(value_hook);
+    // B4: the leaf binds the canonical bits.
+    check_leaf(operand_enc, value.canonical_bits(), lexical_component, datatype_const);
+    let result = compare_doubles(op, value, read_double(b_bits));
+    assert(result == expected, "filter verdict mismatch");
 }
 
 // =====================================================================
 // xsd:decimal value-lane member (sq-2ezsx) -- the canonical-scale bind.
 // =====================================================================
 
-/// Sign-aware fixed-point comparison verdict over two `(neg, magnitude)` operands
-/// at a COMMON scale -- the dual-leaf decimal analogue of `filter_signed`'s
-/// `signed_verdict` (kept local so `filter_value` does not depend on the blake3
-/// lane). `(true, 0)` is normalised to `(false, 0)` by the caller (no `-0`). All
-/// six predicates evaluated unconditionally.
-fn signed_scaled_verdict(v_neg: bool, v_mag: u64, b_neg: bool, b_mag: u64, op: u32) -> bool {
-    let eq = (v_neg == b_neg) & (v_mag == b_mag);
-    let lt = if v_neg & !b_neg {
-        true
-    } else if !v_neg & b_neg {
-        false
-    } else if v_neg & b_neg {
-        v_mag > b_mag
+/// A number of up to 64 bits with a sign, as one field element.
+fn signed(negative: bool, size: Field) -> Field {
+    assert_64_bits(size);
+    if negative {
+        -size
     } else {
-        v_mag < b_mag
-    };
-    if op == OP_LT {
-        lt
-    } else if op == OP_LE {
-        lt | eq
-    } else if op == OP_GT {
-        !lt & !eq
-    } else if op == OP_GE {
-        !lt
-    } else if op == OP_EQ {
-        eq
-    } else {
-        !eq
+        size
     }
+}
+
+/// The relation of the lanes whose handle has a sign.
+fn check_signed(
+    operand_enc: Field,
+    op: Field,
+    bound: Field,
+    expected: bool,
+    value_neg: bool,
+    value_size: Field,
+    lexical_component: Field,
+    datatype_const: Field,
+) {
+    // A sign on zero is not the canonical spelling. The handle would be the same.
+    assert(!value_neg | (value_size != 0), "negative zero is not canonical");
+    let value = signed(value_neg, value_size);
+    check_leaf(operand_enc, value, lexical_component, datatype_const);
+    assert(compare(op, value, bound) == expected, "filter verdict mismatch");
 }
 
 /// Dual-leaf value-FILTER over a committed `xsd:decimal` at a FIXED canonical
@@ -383,7 +253,7 @@ fn signed_scaled_verdict(v_neg: bool, v_mag: u64, b_neg: bool, b_mag: u64, op: u
 /// fraction width != `FD` so sparq's own ingest cannot self-desync.
 ///
 /// ## B1 -- range-decompose the scaled magnitude
-/// `value_hook_scaled` arrives as a `Field`; `assert_max_bit_size::<64>()` pins it
+/// `value_hook_scaled` arrives as a `Field`; `order::assert_64_bits` pins it
 /// to `u64` (no modular wrap -- reject-list (i)). The SAME range-decomposed value
 /// feeds the binding AND the comparison.
 ///
@@ -403,54 +273,25 @@ fn signed_scaled_verdict(v_neg: bool, v_mag: u64, b_neg: bool, b_mag: u64, op: u
 ///   collision cannot occur.
 pub fn filter_value_dl_decimal(
     operand_enc: Field,
-    op: u32,
+    op: Field,
     bound_neg: bool,
-    bound_scaled: u64,
+    bound_scaled: Field,
     expected: bool,
     value_neg: bool,
     value_hook_scaled: Field,
     lexical_component: Field,
     datatype_const: Field,
 ) {
-    assert(op <= OP_NE, "unknown comparison operator");
-    // B1: range-decompose the scaled magnitude to u64, no modular wrap.
-    value_hook_scaled.assert_max_bit_size::<64>();
-    let value_scaled: u64 = value_hook_scaled as u64;
-
-    // No "-0": a negative sign on a zero scaled magnitude is not a canonical
-    // decimal value handle (it would be a second encoding of 0).
-    if value_neg {
-        assert(value_scaled != 0, "negative zero is not canonical");
-    }
-
-    // value_component = h3(VALUE_HOOK, DATATYPE_CONST, LANG_NONE), where VALUE_HOOK
-    // is the SIGNED scaled magnitude. Fold the sign into the value handle so a
-    // sign flip changes the handle (and thus the committed leaf): the signed value
-    // handle is `value_scaled` for non-negative, `-value_scaled` (field negation)
-    // for negative -- a single field per signed value at this scale. The B4 scale
-    // bind lives in `datatype_const` (the host folds FD into it).
-    let signed_value: Field = if value_neg {
-        0 - (value_scaled as Field)
-    } else {
-        value_scaled as Field
-    };
-    let value_component = h3(signed_value, datatype_const, LANG_NONE);
-
-    // leaf = h3(value_component, lexical_component, TYPE_CODE_LITERAL).
-    let leaf = h3(value_component, lexical_component, TYPE_CODE_LITERAL);
-
-    // A1: bind to the scan-anchored committed leaf. No in-circuit blake3.
-    assert_eq(leaf, operand_enc, "dual-leaf operand encoding mismatch");
-
-    // B2/B3: the sign-aware fixed-point comparison verdict at scale FD.
-    let result = signed_scaled_verdict(
-        value_neg & (value_scaled != 0),
-        value_scaled,
-        bound_neg & (bound_scaled != 0),
-        bound_scaled,
+    check_signed(
+        operand_enc,
         op,
+        signed(bound_neg, bound_scaled),
+        expected,
+        value_neg,
+        value_hook_scaled,
+        lexical_component,
+        datatype_const,
     );
-    assert_eq(result, expected, "filter verdict mismatch");
 }
 
 // =====================================================================
@@ -468,8 +309,7 @@ pub fn filter_value_dl_decimal(
 /// `(value_neg, value_hook_scaled)` exactly like the decimal member's scaled
 /// magnitude. Binds the operand with TWO Poseidon2 permutations, carries
 /// `lexical_component` as a FREE witness, and takes the verdict from the
-/// UNCHANGED [`signed_scaled_verdict`] -- NO in-circuit blake3, no new
-/// comparison machinery.
+/// same comparison -- NO in-circuit blake3.
 ///
 /// ## ONE relation serves BOTH lanes (the `datatype_const` is PUBLIC)
 /// `xsd:date` is its OWN lane, but only by its lane CONSTANT: the host picks
@@ -497,7 +337,7 @@ pub fn filter_value_dl_decimal(
 /// XSD `timeOnTimeline` order.
 ///
 /// ## B1 -- range-decompose the scaled epoch
-/// `value_hook_scaled` arrives as a `Field`; `assert_max_bit_size::<64>()` pins
+/// `value_hook_scaled` arrives as a `Field`; `order::assert_64_bits` pins
 /// it to `u64` (no modular wrap -- reject-list (i)). The SAME range-decomposed
 /// value feeds the binding AND the comparison.
 ///
@@ -517,56 +357,32 @@ pub fn filter_value_dl_decimal(
 ///   selects the dateTime lane or the date lane, and folds the scale (B4).
 pub fn filter_value_dl_datetime(
     operand_enc: Field,
-    op: u32,
+    op: Field,
     bound_neg: bool,
-    bound_scaled_epoch: u64,
+    bound_scaled_epoch: Field,
     expected: bool,
     value_neg: bool,
     value_hook_scaled: Field,
     lexical_component: Field,
     datatype_const: Field,
 ) {
-    assert(op <= OP_NE, "unknown comparison operator");
-    // B1: range-decompose the scaled epoch to u64, no modular wrap.
-    value_hook_scaled.assert_max_bit_size::<64>();
-    let value_scaled: u64 = value_hook_scaled as u64;
-
-    // No "-0": a negative sign on a zero scaled epoch is not a canonical value
-    // handle (it would be a second encoding of the epoch instant itself). The
-    // host encoder reports a zero magnitude as non-negative, so an honest witness
-    // never trips this.
-    if value_neg {
-        assert(value_scaled != 0, "negative zero is not canonical");
-    }
-
-    // value_component = h3(VALUE_HOOK, DATATYPE_CONST, LANG_NONE), where VALUE_HOOK
-    // is the SIGNED scaled epoch: `value_scaled` for a non-negative instant,
-    // `-value_scaled` (field negation) for a pre-epoch one -- a single field per
-    // signed instant at this scale, matching the host's `if neg { -mag } else { mag }`.
-    let signed_value: Field = if value_neg {
-        0 - (value_scaled as Field)
-    } else {
-        value_scaled as Field
-    };
-    let value_component = h3(signed_value, datatype_const, LANG_NONE);
-
-    // leaf = h3(value_component, lexical_component, TYPE_CODE_LITERAL).
-    let leaf = h3(value_component, lexical_component, TYPE_CODE_LITERAL);
-
-    // A1: bind to the scan-anchored committed leaf. No in-circuit blake3.
-    assert_eq(leaf, operand_enc, "dual-leaf operand encoding mismatch");
-
-    // B2/B3: the UNCHANGED sign-aware fixed-point verdict, here over the scaled
-    // epoch -- the XSD timeOnTimeline order on the Z-only hookable domain.
-    let result = signed_scaled_verdict(
-        value_neg & (value_scaled != 0),
-        value_scaled,
-        bound_neg & (bound_scaled_epoch != 0),
-        bound_scaled_epoch,
+    check_signed(
+        operand_enc,
         op,
+        signed(bound_neg, bound_scaled_epoch),
+        expected,
+        value_neg,
+        value_hook_scaled,
+        lexical_component,
+        datatype_const,
     );
-    assert_eq(result, expected, "filter verdict mismatch");
 }
+
+use crate::order::{OP_EQ, OP_GE, OP_LT, OP_NE};
+
+// Used by the tests only.
+global F64_CANONICAL_NAN: u64 = 0x7ff8000000000000;
+global F64_NEG_ZERO_BITS: u64 = 0x8000000000000000;
 
 #[test]
 fn accepts_true_ge_18() {
@@ -646,6 +462,12 @@ fn rejects_modular_wrap_value_hook() {
     filter_value_dl_int(operand_enc, OP_GE, 0, true, value_hook, lexical, dt);
 }
 
+#[test(should_fail_with = "call to assert_max_bit_size")]
+fn rejects_a_bound_of_65_bits() {
+    let operand_enc = h3(h3(18, 0xabc, LANG_NONE), 0xdef, TYPE_CODE_LITERAL);
+    filter_value_dl_int(operand_enc, OP_LT, 0x10000000000000000, true, 18, 0xdef, 0xabc);
+}
+
 #[test(should_fail_with = "unknown comparison operator")]
 fn rejects_unknown_op() {
     let value_hook: Field = 18;
@@ -673,7 +495,7 @@ fn f64_accepts_true_lt() {
     let dt: Field = 0xabc;
     let lexical: Field = 0xdef;
     let operand_enc = f64_operand_enc(bits, dt, lexical);
-    filter_value_dl_f64(operand_enc, OP_LT, three, true, bits as Field, lexical, dt);
+    filter_value_dl_f64(operand_enc, OP_LT, three as Field, true, bits as Field, lexical, dt);
 }
 
 #[test]
@@ -684,7 +506,7 @@ fn f64_accepts_false_when_not_lt() {
     let dt: Field = 0xabc;
     let lexical: Field = 0xdef;
     let operand_enc = f64_operand_enc(bits, dt, lexical);
-    filter_value_dl_f64(operand_enc, OP_LT, three, false, bits as Field, lexical, dt);
+    filter_value_dl_f64(operand_enc, OP_LT, three as Field, false, bits as Field, lexical, dt);
 }
 
 #[test]
@@ -698,7 +520,7 @@ fn f64_neg_zero_collapses_to_pos_zero_for_the_value_handle() {
     let operand_enc = f64_operand_enc(0, dt, lexical); // committed under +0.0.
     // value = -0.0, FILTER value == +0.0 -> true (and the leaf binds).
     let pos_zero: u64 = 0;
-    filter_value_dl_f64(operand_enc, OP_EQ, pos_zero, true, F64_NEG_ZERO_BITS as Field, lexical, dt);
+    filter_value_dl_f64(operand_enc, OP_EQ, pos_zero as Field, true, F64_NEG_ZERO_BITS as Field, lexical, dt);
 }
 
 #[test]
@@ -713,7 +535,7 @@ fn f64_distinct_nan_payloads_share_the_value_handle() {
     // A signalling-NaN payload (low mantissa bits set), distinct from canonical.
     let other_nan: u64 = 0x7ff0000000000001;
     // value (NaN) != bound (NaN) -> true (IEEE: NaN unordered against everything).
-    filter_value_dl_f64(operand_enc, OP_NE, F64_CANONICAL_NAN, true, other_nan as Field, lexical, dt);
+    filter_value_dl_f64(operand_enc, OP_NE, F64_CANONICAL_NAN as Field, true, other_nan as Field, lexical, dt);
 }
 
 #[test(should_fail_with = "filter verdict mismatch")]
@@ -724,7 +546,7 @@ fn f64_rejects_lying_verdict() {
     let dt: Field = 0xabc;
     let lexical: Field = 0xdef;
     let operand_enc = f64_operand_enc(bits, dt, lexical);
-    filter_value_dl_f64(operand_enc, OP_LT, three, true, bits as Field, lexical, dt);
+    filter_value_dl_f64(operand_enc, OP_LT, three as Field, true, bits as Field, lexical, dt);
 }
 
 #[test(should_fail_with = "dual-leaf operand encoding mismatch")]
@@ -738,10 +560,10 @@ fn f64_rejects_unbound_value_hook() {
     let operand_enc = f64_operand_enc(committed, dt, lexical);
     let attacker: u64 = 0x4000000000000000; // 2.0
     let three: u64 = 0x4008000000000000;
-    filter_value_dl_f64(operand_enc, OP_LT, three, true, attacker as Field, lexical, dt);
+    filter_value_dl_f64(operand_enc, OP_LT, three as Field, true, attacker as Field, lexical, dt);
 }
 
-#[test(should_fail_with = "call to assert_max_bit_size")]
+#[test(should_fail_with = "parts of another double")]
 fn f64_rejects_modular_wrap_value_hook() {
     // B1: a value_hook past the 64-bit IEEE domain (2^64) must be rejected, not
     // silently reduced mod p.
@@ -970,4 +792,96 @@ fn datetime_rejects_unknown_op() {
     let lexical: Field = 0xdef;
     let operand_enc = datetime_operand_enc(false, 1_000, dt, lexical);
     filter_value_dl_datetime(operand_enc, 6, false, 1_000, true, false, 1_000, lexical, dt);
+}
+
+// ---- every operator, for values below, equal to and above the bound ----
+
+// The verdicts in the order of the operator numbers: lt, le, gt, ge, eq, ne.
+global BELOW: [bool; 6] = [true, true, false, false, false, true];
+global EQUAL: [bool; 6] = [false, true, false, true, true, false];
+global ABOVE: [bool; 6] = [false, false, true, true, false, true];
+global UNORDERED: [bool; 6] = [false, false, false, false, false, true];
+
+global DT: Field = 0xabc;
+global LEXICAL: Field = 0xdef;
+global U64_MAX: u64 = 0xffffffffffffffff;
+
+fn integer_verdicts(value: u64, bound: u64, verdicts: [bool; 6]) {
+    let hook = value as Field;
+    let enc = h3(h3(hook, DT, LANG_NONE), LEXICAL, TYPE_CODE_LITERAL);
+    for op in 0..6 {
+        filter_value_dl_int(enc, op as Field, bound as Field, verdicts[op], hook, LEXICAL, DT);
+    }
+}
+
+#[test]
+fn integer_every_verdict() {
+    integer_verdicts(17, 18, BELOW);
+    integer_verdicts(18, 18, EQUAL);
+    integer_verdicts(19, 18, ABOVE);
+    integer_verdicts(U64_MAX, U64_MAX, EQUAL);
+    integer_verdicts(U64_MAX, 0, ABOVE);
+}
+
+fn f64_verdicts(bits: u64, bound_bits: u64, verdicts: [bool; 6]) {
+    let enc = f64_operand_enc(bits, DT, LEXICAL);
+    for op in 0..6 {
+        filter_value_dl_f64(enc, op as Field, bound_bits as Field, verdicts[op], bits as Field, LEXICAL, DT);
+    }
+}
+
+#[test]
+fn f64_every_verdict() {
+    let two: u64 = 0x4000000000000000;
+    let three: u64 = 0x4008000000000000;
+    let minus_two: u64 = 0xc000000000000000;
+    let infinity: u64 = 0x7ff0000000000000;
+    let minus_infinity: u64 = 0xfff0000000000000;
+    f64_verdicts(two, three, BELOW);
+    f64_verdicts(three, three, EQUAL);
+    f64_verdicts(three, two, ABOVE);
+    f64_verdicts(minus_two, two, BELOW);
+    // Infinity has the exponent of NaN, but it is ordered.
+    f64_verdicts(infinity, infinity, EQUAL);
+    f64_verdicts(infinity, three, ABOVE);
+    f64_verdicts(minus_infinity, minus_two, BELOW);
+    f64_verdicts(F64_CANONICAL_NAN, three, UNORDERED);
+    f64_verdicts(three, F64_CANONICAL_NAN, UNORDERED);
+    f64_verdicts(F64_CANONICAL_NAN, F64_CANONICAL_NAN, UNORDERED);
+}
+
+#[test(should_fail_with = "unknown comparison operator")]
+fn f64_rejects_unknown_op() {
+    let two: u64 = 0x4000000000000000;
+    let enc = f64_operand_enc(two, DT, LEXICAL);
+    filter_value_dl_f64(enc, 6, two as Field, false, two as Field, LEXICAL, DT);
+}
+
+// The same cases for the two lanes with a sign.
+fn signed_verdicts(neg: bool, value: u64, bound_neg: bool, bound: u64, verdicts: [bool; 6]) {
+    let hook = value as Field;
+    let decimal = decimal_operand_enc(neg, value, DT, LEXICAL);
+    let instant = datetime_operand_enc(neg, value, DT, LEXICAL);
+    for op in 0..6 {
+        let expected = verdicts[op];
+        filter_value_dl_decimal(decimal, op as Field, bound_neg, bound as Field, expected, neg, hook, LEXICAL, DT);
+        filter_value_dl_datetime(instant, op as Field, bound_neg, bound as Field, expected, neg, hook, LEXICAL, DT);
+    }
+}
+
+#[test]
+fn decimal_and_datetime_every_verdict() {
+    signed_verdicts(false, 249, false, 250, BELOW);
+    signed_verdicts(false, 250, false, 250, EQUAL);
+    signed_verdicts(false, 251, false, 250, ABOVE);
+    signed_verdicts(true, 251, true, 250, BELOW);
+    signed_verdicts(true, 250, true, 250, EQUAL);
+    signed_verdicts(true, 249, true, 250, ABOVE);
+    // The same number with another sign.
+    signed_verdicts(true, 250, false, 250, BELOW);
+    signed_verdicts(false, 250, true, 250, ABOVE);
+    // A bound of minus zero is zero.
+    signed_verdicts(false, 0, true, 0, EQUAL);
+    signed_verdicts(false, 0, false, 0, EQUAL);
+    signed_verdicts(true, U64_MAX, false, 0, BELOW);
 }

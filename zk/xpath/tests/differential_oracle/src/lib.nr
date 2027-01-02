@@ -29,53 +29,106 @@
 // is still byte-positional; making it codepoint-positional for a PRIVATE string stays
 // open as sq-hjvte in the noir_XPath face repo.
 
+use std::hint::black_box;
 use xpath::{
-    cast_double_to_integer, compare_double_int_eq, compare_double_int_ge,
-    compare_double_int_gt, compare_double_int_le, compare_double_int_lt,
-    compare_int_double_eq, compare_int_double_ge, compare_int_double_gt,
-    compare_int_double_le, compare_int_double_lt, contains, datetime_from_components,
-    datetime_less_than, day_from_datetime, ends_with, hours_from_datetime,
-    minutes_from_datetime, month_from_datetime, numeric_divide_int,
-    numeric_divide_int_as_double, round_double, seconds_from_datetime, starts_with,
-    string_length, substring, XsdDouble, year_from_datetime,
+    abs_double, abs_float, abs_int, adjust_date_to_timezone, adjust_datetime_to_timezone,
+    adjust_time_to_timezone, anyuri_equal, anyuri_greater_than, anyuri_less_than, avg_int,
+    avg_int_partial, boolean_equal, boolean_ge, boolean_greater_than, boolean_le,
+    boolean_less_than, boolean_to_string, cast_double_to_float, cast_double_to_integer,
+    cast_float_to_integer, cast_integer_to_double, cast_integer_to_float, ceil_double, ceil_float,
+    ceil_int, codepoint_equal, compare, compare_double_float_eq, compare_double_float_ge,
+    compare_double_float_gt, compare_double_float_le, compare_double_float_lt,
+    compare_double_int_eq, compare_double_int_ge, compare_double_int_gt, compare_double_int_le,
+    compare_double_int_lt, compare_float_double_eq, compare_float_double_ge,
+    compare_float_double_gt, compare_float_double_le, compare_float_double_lt,
+    compare_float_int_eq, compare_float_int_ge, compare_float_int_gt, compare_float_int_le,
+    compare_float_int_lt, compare_int_double_eq, compare_int_double_ge, compare_int_double_gt,
+    compare_int_double_le, compare_int_double_lt, compare_int_float_eq, compare_int_float_ge,
+    compare_int_float_gt, compare_int_float_le, compare_int_float_lt, concat_bytes, contains,
+    date_add_duration, date_add_ym_duration, date_equal, date_from_components_with_tz, date_ge,
+    date_greater_than, date_le, date_less_than, date_subtract_duration, date_subtract_ym_duration,
+    datetime_add_duration, datetime_add_ym_duration, datetime_difference, datetime_equal,
+    datetime_from_components, datetime_from_components_with_tz, datetime_ge,
+    datetime_greater_than, datetime_le, datetime_less_than, datetime_subtract_duration,
+    datetime_subtract_ym_duration, datetime_timezone_offset, datetime_to_epoch_microseconds,
+    day_from_date, day_from_datetime, distinct_values, duration_add, duration_divide,
+    duration_divide_by_duration, duration_equal, duration_from_microseconds, duration_ge,
+    duration_greater_than, duration_le, duration_less_than, duration_multiply, duration_negate,
+    duration_subtract, duration_to_microseconds, encode_for_uri, ends_with, floor_double,
+    floor_float, floor_int, fn_boolean_from_integer, fn_boolean_from_string, fn_not,
+    fn_number_from_bool, fn_number_from_string, fn_string_from_integer, gyear_equal,
+    hours_from_datetime, hours_from_time, integer_to_string, lang_matches, logical_and,
+    logical_or, lower_case, matches_anchored, matches_literal, matches_prefix, max_int,
+    max_int_partial, max_int_seq, microseconds_from_datetime, microseconds_from_time, min_int,
+    min_int_partial, min_int_seq, minutes_from_datetime, minutes_from_time, month_from_date,
+    month_from_datetime, normalize_space, numeric_add_double, numeric_add_float, numeric_add_int,
+    numeric_divide_double, numeric_divide_float, numeric_divide_int, numeric_divide_int_as_double,
+    numeric_equal_double, numeric_equal_float, numeric_equal_int, numeric_ge_double,
+    numeric_ge_float, numeric_ge_int, numeric_greater_than_double, numeric_greater_than_float,
+    numeric_greater_than_int, numeric_le_double, numeric_le_float, numeric_le_int,
+    numeric_less_than_double, numeric_less_than_float, numeric_less_than_int,
+    numeric_multiply_double, numeric_multiply_float, numeric_multiply_int,
+    numeric_subtract_double, numeric_subtract_float, numeric_subtract_int,
+    numeric_unary_minus_int, numeric_unary_plus_int, replace_literal, round_double, round_float,
+    round_int, seconds_from_datetime, seconds_from_time, sha256_hex, sha384_hex, sha512_hex,
+    starts_with, string_equal, string_ge, string_greater_than, string_le, string_length,
+    string_less_than, string_to_boolean, string_to_integer, substring, substring_after,
+    substring_before, subtract_dates, subtract_times, sum_int, sum_int_partial, time_add_duration,
+    time_equal, time_from_microseconds_with_tz, time_ge, time_greater_than, time_le,
+    time_less_than, time_subtract_duration, timezone_from_date, timezone_from_datetime,
+    timezone_from_time, upper_case, XsdDouble, XsdFloat, XsdGYear, XsdYearMonthDuration,
+    year_from_date, year_from_datetime, ym_duration_add, ym_duration_divide,
+    ym_duration_divide_by_duration, ym_duration_equal, ym_duration_ge, ym_duration_greater_than,
+    ym_duration_le, ym_duration_less_than, ym_duration_multiply, ym_duration_negate,
+    ym_duration_subtract,
 };
+
+unconstrained fn witness<T>(value: T) -> T {
+    value
+}
+
+/// Hides a value from the compiler, so that the circuit has to work out the answer.
+fn input<T>(value: T) -> T {
+    // Safety: any value is allowed here, just as a prover may pick any input.
+    unsafe { witness(black_box(value)) }
+}
 
 /// fn:string-length -- CODEPOINTS, not bytes, and stopping at the NUL terminator.
 /// Oracle: SPARQL `STRLEN(<literal>)`.
 #[test]
 fn differential_oracle_string_length() {
     // STRLEN("hello") -> 5
-    let s0: str<5> = "hello";
+    let s0: str<5> = input("hello");
     assert(string_length::<5>(s0) == 5);
     // STRLEN("") -> 0
-    let s1: str<0> = "";
+    let s1: str<0> = input("");
     assert(string_length::<0>(s1) == 0);
     // STRLEN("hello") -> 5
-    let s2: str<10> = "hello\0\0\0\0\0";
+    let s2: str<10> = input("hello\0\0\0\0\0");
     assert(string_length::<10>(s2) == 5);
     // STRLEN("\u{e9}") -> 1
-    let s3: str<2> = "é";
+    let s3: str<2> = input("é");
     assert(string_length::<2>(s3) == 1);
     // STRLEN("a\u{e9}") -> 2
-    let s4: str<3> = "aé";
+    let s4: str<3> = input("aé");
     assert(string_length::<3>(s4) == 2);
     // STRLEN("na\u{ef}ve") -> 5
-    let s5: str<6> = "naïve";
+    let s5: str<6> = input("naïve");
     assert(string_length::<6>(s5) == 5);
     // STRLEN("\u{65e5}\u{672c}\u{8a9e}") -> 3
-    let s6: str<9> = "日本語";
+    let s6: str<9> = input("日本語");
     assert(string_length::<9>(s6) == 3);
     // STRLEN("\u{1d11e}") -> 1
-    let s7: str<4> = "𝄞";
+    let s7: str<4> = input("𝄞");
     assert(string_length::<4>(s7) == 1);
     // STRLEN("e\u{301}") -> 2
-    let s8: str<3> = "é";
+    let s8: str<3> = input("é");
     assert(string_length::<3>(s8) == 2);
     // STRLEN("\u{fb00}") -> 1
-    let s9: str<3> = "ﬀ";
+    let s9: str<3> = input("ﬀ");
     assert(string_length::<3>(s9) == 1);
     // STRLEN("\u{65e5}\u{672c}\u{8a9e}") -> 3
-    let s10: str<15> = "日本語\0\0\0\0\0\0";
+    let s10: str<15> = input("日本語\0\0\0\0\0\0");
     assert(string_length::<15>(s10) == 3);
 }
 
@@ -83,68 +136,68 @@ fn differential_oracle_string_length() {
 #[test]
 fn differential_oracle_starts_with() {
     // STRSTARTS("hello", "ell") -> false
-    let h0: str<5> = "hello";
-    let n0: str<3> = "ell";
+    let h0: str<5> = input("hello");
+    let n0: str<3> = input("ell");
     assert(starts_with::<5, 3>(h0, n0) == false);
     // STRSTARTS("hello", "hel") -> true
-    let h1: str<5> = "hello";
-    let n1: str<3> = "hel";
+    let h1: str<5> = input("hello");
+    let n1: str<3> = input("hel");
     assert(starts_with::<5, 3>(h1, n1) == true);
     // STRSTARTS("hello", "llo") -> false
-    let h2: str<5> = "hello";
-    let n2: str<3> = "llo";
+    let h2: str<5> = input("hello");
+    let n2: str<3> = input("llo");
     assert(starts_with::<5, 3>(h2, n2) == false);
     // STRSTARTS("hello", "") -> true
-    let h3: str<5> = "hello";
-    let n3: str<0> = "";
+    let h3: str<5> = input("hello");
+    let n3: str<0> = input("");
     assert(starts_with::<5, 0>(h3, n3) == true);
     // STRSTARTS("hello", "zzz") -> false
-    let h4: str<5> = "hello";
-    let n4: str<3> = "zzz";
+    let h4: str<5> = input("hello");
+    let n4: str<3> = input("zzz");
     assert(starts_with::<5, 3>(h4, n4) == false);
     // STRSTARTS("hello", "llo") -> false
-    let h5: str<10> = "hello\0\0\0\0\0";
-    let n5: str<3> = "llo";
+    let h5: str<10> = input("hello\0\0\0\0\0");
+    let n5: str<3> = input("llo");
     assert(starts_with::<10, 3>(h5, n5) == false);
     // STRSTARTS("hello", "llo") -> false
-    let h6: str<5> = "hello";
-    let n6: str<6> = "llo\0\0\0";
+    let h6: str<5> = input("hello");
+    let n6: str<6> = input("llo\0\0\0");
     assert(starts_with::<5, 6>(h6, n6) == false);
     // STRSTARTS("hello", "hell") -> true
-    let h7: str<10> = "hello\0\0\0\0\0";
-    let n7: str<4> = "hell";
+    let h7: str<10> = input("hello\0\0\0\0\0");
+    let n7: str<4> = input("hell");
     assert(starts_with::<10, 4>(h7, n7) == true);
     // STRSTARTS("na\u{ef}ve", "\u{ef}") -> false
-    let h8: str<6> = "naïve";
-    let n8: str<2> = "ï";
+    let h8: str<6> = input("naïve");
+    let n8: str<2> = input("ï");
     assert(starts_with::<6, 2>(h8, n8) == false);
     // STRSTARTS("na\u{ef}ve", "na") -> true
-    let h9: str<6> = "naïve";
-    let n9: str<2> = "na";
+    let h9: str<6> = input("naïve");
+    let n9: str<2> = input("na");
     assert(starts_with::<6, 2>(h9, n9) == true);
     // STRSTARTS("na\u{ef}ve", "ve") -> false
-    let h10: str<6> = "naïve";
-    let n10: str<2> = "ve";
+    let h10: str<6> = input("naïve");
+    let n10: str<2> = input("ve");
     assert(starts_with::<6, 2>(h10, n10) == false);
     // STRSTARTS("\u{65e5}\u{672c}\u{8a9e}", "\u{672c}") -> false
-    let h11: str<9> = "日本語";
-    let n11: str<3> = "本";
+    let h11: str<9> = input("日本語");
+    let n11: str<3> = input("本");
     assert(starts_with::<9, 3>(h11, n11) == false);
     // STRSTARTS("\u{65e5}\u{672c}\u{8a9e}", "\u{65e5}") -> true
-    let h12: str<9> = "日本語";
-    let n12: str<3> = "日";
+    let h12: str<9> = input("日本語");
+    let n12: str<3> = input("日");
     assert(starts_with::<9, 3>(h12, n12) == true);
     // STRSTARTS("\u{65e5}\u{672c}\u{8a9e}", "\u{8a9e}") -> false
-    let h13: str<9> = "日本語";
-    let n13: str<3> = "語";
+    let h13: str<9> = input("日本語");
+    let n13: str<3> = input("語");
     assert(starts_with::<9, 3>(h13, n13) == false);
     // STRSTARTS("\u{1d11e}", "\u{1d11e}") -> true
-    let h14: str<4> = "𝄞";
-    let n14: str<4> = "𝄞";
+    let h14: str<4> = input("𝄞");
+    let n14: str<4> = input("𝄞");
     assert(starts_with::<4, 4>(h14, n14) == true);
     // STRSTARTS("lo", "hello") -> false
-    let h15: str<10> = "lo\0\0\0\0\0\0\0\0";
-    let n15: str<5> = "hello";
+    let h15: str<10> = input("lo\0\0\0\0\0\0\0\0");
+    let n15: str<5> = input("hello");
     assert(starts_with::<10, 5>(h15, n15) == false);
 }
 
@@ -152,68 +205,68 @@ fn differential_oracle_starts_with() {
 #[test]
 fn differential_oracle_ends_with() {
     // STRENDS("hello", "ell") -> false
-    let h0: str<5> = "hello";
-    let n0: str<3> = "ell";
+    let h0: str<5> = input("hello");
+    let n0: str<3> = input("ell");
     assert(ends_with::<5, 3>(h0, n0) == false);
     // STRENDS("hello", "hel") -> false
-    let h1: str<5> = "hello";
-    let n1: str<3> = "hel";
+    let h1: str<5> = input("hello");
+    let n1: str<3> = input("hel");
     assert(ends_with::<5, 3>(h1, n1) == false);
     // STRENDS("hello", "llo") -> true
-    let h2: str<5> = "hello";
-    let n2: str<3> = "llo";
+    let h2: str<5> = input("hello");
+    let n2: str<3> = input("llo");
     assert(ends_with::<5, 3>(h2, n2) == true);
     // STRENDS("hello", "") -> true
-    let h3: str<5> = "hello";
-    let n3: str<0> = "";
+    let h3: str<5> = input("hello");
+    let n3: str<0> = input("");
     assert(ends_with::<5, 0>(h3, n3) == true);
     // STRENDS("hello", "zzz") -> false
-    let h4: str<5> = "hello";
-    let n4: str<3> = "zzz";
+    let h4: str<5> = input("hello");
+    let n4: str<3> = input("zzz");
     assert(ends_with::<5, 3>(h4, n4) == false);
     // STRENDS("hello", "llo") -> true
-    let h5: str<10> = "hello\0\0\0\0\0";
-    let n5: str<3> = "llo";
+    let h5: str<10> = input("hello\0\0\0\0\0");
+    let n5: str<3> = input("llo");
     assert(ends_with::<10, 3>(h5, n5) == true);
     // STRENDS("hello", "llo") -> true
-    let h6: str<5> = "hello";
-    let n6: str<6> = "llo\0\0\0";
+    let h6: str<5> = input("hello");
+    let n6: str<6> = input("llo\0\0\0");
     assert(ends_with::<5, 6>(h6, n6) == true);
     // STRENDS("hello", "hell") -> false
-    let h7: str<10> = "hello\0\0\0\0\0";
-    let n7: str<4> = "hell";
+    let h7: str<10> = input("hello\0\0\0\0\0");
+    let n7: str<4> = input("hell");
     assert(ends_with::<10, 4>(h7, n7) == false);
     // STRENDS("na\u{ef}ve", "\u{ef}") -> false
-    let h8: str<6> = "naïve";
-    let n8: str<2> = "ï";
+    let h8: str<6> = input("naïve");
+    let n8: str<2> = input("ï");
     assert(ends_with::<6, 2>(h8, n8) == false);
     // STRENDS("na\u{ef}ve", "na") -> false
-    let h9: str<6> = "naïve";
-    let n9: str<2> = "na";
+    let h9: str<6> = input("naïve");
+    let n9: str<2> = input("na");
     assert(ends_with::<6, 2>(h9, n9) == false);
     // STRENDS("na\u{ef}ve", "ve") -> true
-    let h10: str<6> = "naïve";
-    let n10: str<2> = "ve";
+    let h10: str<6> = input("naïve");
+    let n10: str<2> = input("ve");
     assert(ends_with::<6, 2>(h10, n10) == true);
     // STRENDS("\u{65e5}\u{672c}\u{8a9e}", "\u{672c}") -> false
-    let h11: str<9> = "日本語";
-    let n11: str<3> = "本";
+    let h11: str<9> = input("日本語");
+    let n11: str<3> = input("本");
     assert(ends_with::<9, 3>(h11, n11) == false);
     // STRENDS("\u{65e5}\u{672c}\u{8a9e}", "\u{65e5}") -> false
-    let h12: str<9> = "日本語";
-    let n12: str<3> = "日";
+    let h12: str<9> = input("日本語");
+    let n12: str<3> = input("日");
     assert(ends_with::<9, 3>(h12, n12) == false);
     // STRENDS("\u{65e5}\u{672c}\u{8a9e}", "\u{8a9e}") -> true
-    let h13: str<9> = "日本語";
-    let n13: str<3> = "語";
+    let h13: str<9> = input("日本語");
+    let n13: str<3> = input("語");
     assert(ends_with::<9, 3>(h13, n13) == true);
     // STRENDS("\u{1d11e}", "\u{1d11e}") -> true
-    let h14: str<4> = "𝄞";
-    let n14: str<4> = "𝄞";
+    let h14: str<4> = input("𝄞");
+    let n14: str<4> = input("𝄞");
     assert(ends_with::<4, 4>(h14, n14) == true);
     // STRENDS("lo", "hello") -> false
-    let h15: str<10> = "lo\0\0\0\0\0\0\0\0";
-    let n15: str<5> = "hello";
+    let h15: str<10> = input("lo\0\0\0\0\0\0\0\0");
+    let n15: str<5> = input("hello");
     assert(ends_with::<10, 5>(h15, n15) == false);
 }
 
@@ -221,68 +274,68 @@ fn differential_oracle_ends_with() {
 #[test]
 fn differential_oracle_contains() {
     // CONTAINS("hello", "ell") -> true
-    let h0: str<5> = "hello";
-    let n0: str<3> = "ell";
+    let h0: str<5> = input("hello");
+    let n0: str<3> = input("ell");
     assert(contains::<5, 3>(h0, n0) == true);
     // CONTAINS("hello", "hel") -> true
-    let h1: str<5> = "hello";
-    let n1: str<3> = "hel";
+    let h1: str<5> = input("hello");
+    let n1: str<3> = input("hel");
     assert(contains::<5, 3>(h1, n1) == true);
     // CONTAINS("hello", "llo") -> true
-    let h2: str<5> = "hello";
-    let n2: str<3> = "llo";
+    let h2: str<5> = input("hello");
+    let n2: str<3> = input("llo");
     assert(contains::<5, 3>(h2, n2) == true);
     // CONTAINS("hello", "") -> true
-    let h3: str<5> = "hello";
-    let n3: str<0> = "";
+    let h3: str<5> = input("hello");
+    let n3: str<0> = input("");
     assert(contains::<5, 0>(h3, n3) == true);
     // CONTAINS("hello", "zzz") -> false
-    let h4: str<5> = "hello";
-    let n4: str<3> = "zzz";
+    let h4: str<5> = input("hello");
+    let n4: str<3> = input("zzz");
     assert(contains::<5, 3>(h4, n4) == false);
     // CONTAINS("hello", "llo") -> true
-    let h5: str<10> = "hello\0\0\0\0\0";
-    let n5: str<3> = "llo";
+    let h5: str<10> = input("hello\0\0\0\0\0");
+    let n5: str<3> = input("llo");
     assert(contains::<10, 3>(h5, n5) == true);
     // CONTAINS("hello", "llo") -> true
-    let h6: str<5> = "hello";
-    let n6: str<6> = "llo\0\0\0";
+    let h6: str<5> = input("hello");
+    let n6: str<6> = input("llo\0\0\0");
     assert(contains::<5, 6>(h6, n6) == true);
     // CONTAINS("hello", "hell") -> true
-    let h7: str<10> = "hello\0\0\0\0\0";
-    let n7: str<4> = "hell";
+    let h7: str<10> = input("hello\0\0\0\0\0");
+    let n7: str<4> = input("hell");
     assert(contains::<10, 4>(h7, n7) == true);
     // CONTAINS("na\u{ef}ve", "\u{ef}") -> true
-    let h8: str<6> = "naïve";
-    let n8: str<2> = "ï";
+    let h8: str<6> = input("naïve");
+    let n8: str<2> = input("ï");
     assert(contains::<6, 2>(h8, n8) == true);
     // CONTAINS("na\u{ef}ve", "na") -> true
-    let h9: str<6> = "naïve";
-    let n9: str<2> = "na";
+    let h9: str<6> = input("naïve");
+    let n9: str<2> = input("na");
     assert(contains::<6, 2>(h9, n9) == true);
     // CONTAINS("na\u{ef}ve", "ve") -> true
-    let h10: str<6> = "naïve";
-    let n10: str<2> = "ve";
+    let h10: str<6> = input("naïve");
+    let n10: str<2> = input("ve");
     assert(contains::<6, 2>(h10, n10) == true);
     // CONTAINS("\u{65e5}\u{672c}\u{8a9e}", "\u{672c}") -> true
-    let h11: str<9> = "日本語";
-    let n11: str<3> = "本";
+    let h11: str<9> = input("日本語");
+    let n11: str<3> = input("本");
     assert(contains::<9, 3>(h11, n11) == true);
     // CONTAINS("\u{65e5}\u{672c}\u{8a9e}", "\u{65e5}") -> true
-    let h12: str<9> = "日本語";
-    let n12: str<3> = "日";
+    let h12: str<9> = input("日本語");
+    let n12: str<3> = input("日");
     assert(contains::<9, 3>(h12, n12) == true);
     // CONTAINS("\u{65e5}\u{672c}\u{8a9e}", "\u{8a9e}") -> true
-    let h13: str<9> = "日本語";
-    let n13: str<3> = "語";
+    let h13: str<9> = input("日本語");
+    let n13: str<3> = input("語");
     assert(contains::<9, 3>(h13, n13) == true);
     // CONTAINS("\u{1d11e}", "\u{1d11e}") -> true
-    let h14: str<4> = "𝄞";
-    let n14: str<4> = "𝄞";
+    let h14: str<4> = input("𝄞");
+    let n14: str<4> = input("𝄞");
     assert(contains::<4, 4>(h14, n14) == true);
     // CONTAINS("lo", "hello") -> false
-    let h15: str<10> = "lo\0\0\0\0\0\0\0\0";
-    let n15: str<5> = "hello";
+    let h15: str<10> = input("lo\0\0\0\0\0\0\0\0");
+    let n15: str<5> = input("hello");
     assert(contains::<10, 5>(h15, n15) == false);
 }
 
@@ -296,15 +349,15 @@ fn differential_oracle_contains() {
 #[test]
 fn differential_oracle_substring() {
     // SUBSTR("hello", 2, 3) -> "ell"
-    let ss0: str<5> = "hello";
-    let (out0, len0) = substring::<5, 5>(ss0, 2, 3);
+    let ss0: str<5> = input("hello");
+    let (out0, len0) = substring::<5, 5>(ss0, input(2), input(3));
     assert(len0 == 3);
     assert(out0[0] == 101);
     assert(out0[1] == 108);
     assert(out0[2] == 108);
     // SUBSTR("hello", 1, 5) -> "hello"
-    let ss1: str<5> = "hello";
-    let (out1, len1) = substring::<5, 5>(ss1, 1, 5);
+    let ss1: str<5> = input("hello");
+    let (out1, len1) = substring::<5, 5>(ss1, input(1), input(5));
     assert(len1 == 5);
     assert(out1[0] == 104);
     assert(out1[1] == 101);
@@ -312,8 +365,8 @@ fn differential_oracle_substring() {
     assert(out1[3] == 108);
     assert(out1[4] == 111);
     // SUBSTR("hello", 1, 100) -> "hello"
-    let ss2: str<5> = "hello";
-    let (out2, len2) = substring::<5, 5>(ss2, 1, 100);
+    let ss2: str<5> = input("hello");
+    let (out2, len2) = substring::<5, 5>(ss2, input(1), input(100));
     assert(len2 == 5);
     assert(out2[0] == 104);
     assert(out2[1] == 101);
@@ -321,44 +374,44 @@ fn differential_oracle_substring() {
     assert(out2[3] == 108);
     assert(out2[4] == 111);
     // SUBSTR("hello", 3, 0) -> ""
-    let ss3: str<5> = "hello";
-    let (_out3, len3) = substring::<5, 5>(ss3, 3, 0);
+    let ss3: str<5> = input("hello");
+    let (_out3, len3) = substring::<5, 5>(ss3, input(3), input(0));
     assert(len3 == 0);
     // SUBSTR("hello", 7, 3) -> ""
-    let ss4: str<5> = "hello";
-    let (_out4, len4) = substring::<5, 5>(ss4, 7, 3);
+    let ss4: str<5> = input("hello");
+    let (_out4, len4) = substring::<5, 5>(ss4, input(7), input(3));
     assert(len4 == 0);
     // SUBSTR("hello", 5, 1) -> "o"
-    let ss5: str<5> = "hello";
-    let (out5, len5) = substring::<5, 5>(ss5, 5, 1);
+    let ss5: str<5> = input("hello");
+    let (out5, len5) = substring::<5, 5>(ss5, input(5), input(1));
     assert(len5 == 1);
     assert(out5[0] == 111);
     // SUBSTR("hello", 2, 3) -> "ell"
-    let ss6: str<10> = "hello\0\0\0\0\0";
-    let (out6, len6) = substring::<10, 10>(ss6, 2, 3);
+    let ss6: str<10> = input("hello\0\0\0\0\0");
+    let (out6, len6) = substring::<10, 10>(ss6, input(2), input(3));
     assert(len6 == 3);
     assert(out6[0] == 101);
     assert(out6[1] == 108);
     assert(out6[2] == 108);
     // SUBSTR("12345", 0, 3) -> "12"
-    let ss7: str<5> = "12345";
-    let (out7, len7) = substring::<5, 5>(ss7, 0, 3);
+    let ss7: str<5> = input("12345");
+    let (out7, len7) = substring::<5, 5>(ss7, input(0), input(3));
     assert(len7 == 2);
     assert(out7[0] == 49);
     assert(out7[1] == 50);
     // SUBSTR("hello", -2, 4) -> "h"
-    let ss8: str<5> = "hello";
-    let (out8, len8) = substring::<5, 5>(ss8, -2, 4);
+    let ss8: str<5> = input("hello");
+    let (out8, len8) = substring::<5, 5>(ss8, input(-2), input(4));
     assert(len8 == 1);
     assert(out8[0] == 104);
     // SUBSTR("12345", -3, 5) -> "1"
-    let ss9: str<5> = "12345";
-    let (out9, len9) = substring::<5, 5>(ss9, -3, 5);
+    let ss9: str<5> = input("12345");
+    let (out9, len9) = substring::<5, 5>(ss9, input(-3), input(5));
     assert(len9 == 1);
     assert(out9[0] == 49);
     // SUBSTR("hello", -100, 3) -> ""
-    let ss10: str<5> = "hello";
-    let (_out10, len10) = substring::<5, 5>(ss10, -100, 3);
+    let ss10: str<5> = input("hello");
+    let (_out10, len10) = substring::<5, 5>(ss10, input(-100), input(3));
     assert(len10 == 0);
 }
 
@@ -380,15 +433,15 @@ fn differential_oracle_substring() {
 fn differential_oracle_substring_multibyte() {
     // SUBSTR("na\u{ef}ve", 3, 1) -> "\u{ef}"
     // codepoint window (3, 1) -> byte window (3, 2)
-    let mss0: str<6> = "naïve";
-    let (mout0, mlen0) = substring::<6, 6>(mss0, 3, 2);
+    let mss0: str<6> = input("naïve");
+    let (mout0, mlen0) = substring::<6, 6>(mss0, input(3), input(2));
     assert(mlen0 == 2);
     assert(mout0[0] == 195);
     assert(mout0[1] == 175);
     // SUBSTR("na\u{ef}ve", 1, 3) -> "na\u{ef}"
     // codepoint window (1, 3) -> byte window (1, 4)
-    let mss1: str<6> = "naïve";
-    let (mout1, mlen1) = substring::<6, 6>(mss1, 1, 4);
+    let mss1: str<6> = input("naïve");
+    let (mout1, mlen1) = substring::<6, 6>(mss1, input(1), input(4));
     assert(mlen1 == 4);
     assert(mout1[0] == 110);
     assert(mout1[1] == 97);
@@ -396,8 +449,8 @@ fn differential_oracle_substring_multibyte() {
     assert(mout1[3] == 175);
     // SUBSTR("na\u{ef}ve", 3, 100) -> "\u{ef}ve"
     // codepoint window (3, 100) -> byte window (3, 4)
-    let mss2: str<6> = "naïve";
-    let (mout2, mlen2) = substring::<6, 6>(mss2, 3, 4);
+    let mss2: str<6> = input("naïve");
+    let (mout2, mlen2) = substring::<6, 6>(mss2, input(3), input(4));
     assert(mlen2 == 4);
     assert(mout2[0] == 195);
     assert(mout2[1] == 175);
@@ -405,8 +458,8 @@ fn differential_oracle_substring_multibyte() {
     assert(mout2[3] == 101);
     // SUBSTR("na\u{ef}ve", 1, 5) -> "na\u{ef}ve"
     // codepoint window (1, 5) -> byte window (1, 6)
-    let mss3: str<6> = "naïve";
-    let (mout3, mlen3) = substring::<6, 6>(mss3, 1, 6);
+    let mss3: str<6> = input("naïve");
+    let (mout3, mlen3) = substring::<6, 6>(mss3, input(1), input(6));
     assert(mlen3 == 6);
     assert(mout3[0] == 110);
     assert(mout3[1] == 97);
@@ -416,23 +469,23 @@ fn differential_oracle_substring_multibyte() {
     assert(mout3[5] == 101);
     // SUBSTR("na\u{ef}ve", 4, 2) -> "ve"
     // codepoint window (4, 2) -> byte window (5, 2)
-    let mss4: str<6> = "naïve";
-    let (mout4, mlen4) = substring::<6, 6>(mss4, 5, 2);
+    let mss4: str<6> = input("naïve");
+    let (mout4, mlen4) = substring::<6, 6>(mss4, input(5), input(2));
     assert(mlen4 == 2);
     assert(mout4[0] == 118);
     assert(mout4[1] == 101);
     // SUBSTR("\u{65e5}\u{672c}\u{8a9e}", 2, 1) -> "\u{672c}"
     // codepoint window (2, 1) -> byte window (4, 3)
-    let mss5: str<9> = "日本語";
-    let (mout5, mlen5) = substring::<9, 9>(mss5, 4, 3);
+    let mss5: str<9> = input("日本語");
+    let (mout5, mlen5) = substring::<9, 9>(mss5, input(4), input(3));
     assert(mlen5 == 3);
     assert(mout5[0] == 230);
     assert(mout5[1] == 156);
     assert(mout5[2] == 172);
     // SUBSTR("\u{65e5}\u{672c}\u{8a9e}", 2, 2) -> "\u{672c}\u{8a9e}"
     // codepoint window (2, 2) -> byte window (4, 6)
-    let mss6: str<9> = "日本語";
-    let (mout6, mlen6) = substring::<9, 9>(mss6, 4, 6);
+    let mss6: str<9> = input("日本語");
+    let (mout6, mlen6) = substring::<9, 9>(mss6, input(4), input(6));
     assert(mlen6 == 6);
     assert(mout6[0] == 230);
     assert(mout6[1] == 156);
@@ -442,8 +495,8 @@ fn differential_oracle_substring_multibyte() {
     assert(mout6[5] == 158);
     // SUBSTR("\u{65e5}\u{672c}\u{8a9e}", 2, 2) -> "\u{672c}\u{8a9e}"
     // codepoint window (2, 2) -> byte window (4, 6)
-    let mss7: str<15> = "日本語\0\0\0\0\0\0";
-    let (mout7, mlen7) = substring::<15, 15>(mss7, 4, 6);
+    let mss7: str<15> = input("日本語\0\0\0\0\0\0");
+    let (mout7, mlen7) = substring::<15, 15>(mss7, input(4), input(6));
     assert(mlen7 == 6);
     assert(mout7[0] == 230);
     assert(mout7[1] == 156);
@@ -453,8 +506,8 @@ fn differential_oracle_substring_multibyte() {
     assert(mout7[5] == 158);
     // SUBSTR("\u{1d11e}", 1, 1) -> "\u{1d11e}"
     // codepoint window (1, 1) -> byte window (1, 4)
-    let mss8: str<4> = "𝄞";
-    let (mout8, mlen8) = substring::<4, 4>(mss8, 1, 4);
+    let mss8: str<4> = input("𝄞");
+    let (mout8, mlen8) = substring::<4, 4>(mss8, input(1), input(4));
     assert(mlen8 == 4);
     assert(mout8[0] == 240);
     assert(mout8[1] == 157);
@@ -462,44 +515,55 @@ fn differential_oracle_substring_multibyte() {
     assert(mout8[3] == 158);
     // SUBSTR("a\u{e9}", 2, 1) -> "\u{e9}"
     // codepoint window (2, 1) -> byte window (2, 2)
-    let mss9: str<3> = "aé";
-    let (mout9, mlen9) = substring::<3, 3>(mss9, 2, 2);
+    let mss9: str<3> = input("aé");
+    let (mout9, mlen9) = substring::<3, 3>(mss9, input(2), input(2));
     assert(mlen9 == 2);
     assert(mout9[0] == 195);
     assert(mout9[1] == 169);
     // SUBSTR("e\u{301}", 2, 1) -> "\u{301}"
     // codepoint window (2, 1) -> byte window (2, 2)
-    let mss10: str<3> = "é";
-    let (mout10, mlen10) = substring::<3, 3>(mss10, 2, 2);
+    let mss10: str<3> = input("é");
+    let (mout10, mlen10) = substring::<3, 3>(mss10, input(2), input(2));
     assert(mlen10 == 2);
     assert(mout10[0] == 204);
     assert(mout10[1] == 129);
     // SUBSTR("\u{fb00}", 1, 1) -> "\u{fb00}"
     // codepoint window (1, 1) -> byte window (1, 3)
-    let mss11: str<3> = "ﬀ";
-    let (mout11, mlen11) = substring::<3, 3>(mss11, 1, 3);
+    let mss11: str<3> = input("ﬀ");
+    let (mout11, mlen11) = substring::<3, 3>(mss11, input(1), input(3));
     assert(mlen11 == 3);
     assert(mout11[0] == 239);
     assert(mout11[1] == 172);
     assert(mout11[2] == 128);
     // SUBSTR("\u{65e5}\u{672c}\u{8a9e}", 3, 0) -> ""
     // codepoint window (3, 0) -> byte window (1, 0)
-    let mss12: str<9> = "日本語";
-    let (_mout12, mlen12) = substring::<9, 9>(mss12, 1, 0);
+    let mss12: str<9> = input("日本語");
+    let (_mout12, mlen12) = substring::<9, 9>(mss12, input(1), input(0));
     assert(mlen12 == 0);
     // SUBSTR("\u{65e5}\u{672c}\u{8a9e}", 4, 2) -> ""
     // codepoint window (4, 2) -> byte window (1, 0)
-    let mss13: str<9> = "日本語";
-    let (_mout13, mlen13) = substring::<9, 9>(mss13, 1, 0);
+    let mss13: str<9> = input("日本語");
+    let (_mout13, mlen13) = substring::<9, 9>(mss13, input(1), input(0));
     assert(mlen13 == 0);
     // SUBSTR("\u{65e5}\u{672c}\u{8a9e}", 0, 2) -> "\u{65e5}"
     // codepoint window (0, 2) -> byte window (1, 3)
-    let mss14: str<9> = "日本語";
-    let (mout14, mlen14) = substring::<9, 9>(mss14, 1, 3);
+    let mss14: str<9> = input("日本語");
+    let (mout14, mlen14) = substring::<9, 9>(mss14, input(1), input(3));
     assert(mlen14 == 3);
     assert(mout14[0] == 230);
     assert(mout14[1] == 151);
     assert(mout14[2] == 165);
+}
+
+/// NOT an oracle row. The fourth byte of this string is not its fourth codepoint, and
+/// noir_XPath answers with the byte. If this test fails, `substring` counts codepoints:
+/// then pass the positions of differential_oracle_substring_multibyte VERBATIM and drop
+/// the conversion in the generator (codepoint_window_to_byte_window).
+#[test]
+fn substring_still_counts_bytes() {
+    let (unit, unit_len) = substring::<6, 6>(input("naïve"), input(4), input(1));
+    assert(unit_len == 1);
+    assert(unit[0] == 175);
 }
 
 /// op:numeric-divide on two xs:integer operands -- the DECIMAL quotient
@@ -515,35 +579,35 @@ fn differential_oracle_substring_multibyte() {
 #[test]
 fn differential_oracle_numeric_divide() {
     // xsd:double("7") / xsd:double("2") -> bits 0x400c000000000000 as u64
-    assert(numeric_divide_int_as_double(7, 2).to_bits() == 0x400c000000000000 as u64);
-    assert(numeric_divide_int(7, 2) == 3);
+    assert(numeric_divide_int_as_double(input(7), input(2)).to_bits() == 0x400c000000000000 as u64);
+    assert(numeric_divide_int(input(7), input(2)) == 3);
     // xsd:double("1") / xsd:double("3") -> bits 0x3fd5555555555555 as u64
-    assert(numeric_divide_int_as_double(1, 3).to_bits() == 0x3fd5555555555555 as u64);
-    assert(numeric_divide_int(1, 3) == 0);
+    assert(numeric_divide_int_as_double(input(1), input(3)).to_bits() == 0x3fd5555555555555 as u64);
+    assert(numeric_divide_int(input(1), input(3)) == 0);
     // xsd:double("10") / xsd:double("5") -> bits 0x4000000000000000 as u64
-    assert(numeric_divide_int_as_double(10, 5).to_bits() == 0x4000000000000000 as u64);
-    assert(numeric_divide_int(10, 5) == 2);
+    assert(numeric_divide_int_as_double(input(10), input(5)).to_bits() == 0x4000000000000000 as u64);
+    assert(numeric_divide_int(input(10), input(5)) == 2);
     // xsd:double("-7") / xsd:double("2") -> bits 0xc00c000000000000 as u64
-    assert(numeric_divide_int_as_double(-7, 2).to_bits() == 0xc00c000000000000 as u64);
-    assert(numeric_divide_int(-7, 2) == -3);
+    assert(numeric_divide_int_as_double(input(-7), input(2)).to_bits() == 0xc00c000000000000 as u64);
+    assert(numeric_divide_int(input(-7), input(2)) == -3);
     // xsd:double("7") / xsd:double("-2") -> bits 0xc00c000000000000 as u64
-    assert(numeric_divide_int_as_double(7, -2).to_bits() == 0xc00c000000000000 as u64);
-    assert(numeric_divide_int(7, -2) == -3);
+    assert(numeric_divide_int_as_double(input(7), input(-2)).to_bits() == 0xc00c000000000000 as u64);
+    assert(numeric_divide_int(input(7), input(-2)) == -3);
     // xsd:double("-7") / xsd:double("-2") -> bits 0x400c000000000000 as u64
-    assert(numeric_divide_int_as_double(-7, -2).to_bits() == 0x400c000000000000 as u64);
-    assert(numeric_divide_int(-7, -2) == 3);
+    assert(numeric_divide_int_as_double(input(-7), input(-2)).to_bits() == 0x400c000000000000 as u64);
+    assert(numeric_divide_int(input(-7), input(-2)) == 3);
     // xsd:double("1") / xsd:double("7") -> bits 0x3fc2492492492492 as u64
-    assert(numeric_divide_int_as_double(1, 7).to_bits() == 0x3fc2492492492492 as u64);
-    assert(numeric_divide_int(1, 7) == 0);
+    assert(numeric_divide_int_as_double(input(1), input(7)).to_bits() == 0x3fc2492492492492 as u64);
+    assert(numeric_divide_int(input(1), input(7)) == 0);
     // xsd:double("2") / xsd:double("3") -> bits 0x3fe5555555555555 as u64
-    assert(numeric_divide_int_as_double(2, 3).to_bits() == 0x3fe5555555555555 as u64);
-    assert(numeric_divide_int(2, 3) == 0);
+    assert(numeric_divide_int_as_double(input(2), input(3)).to_bits() == 0x3fe5555555555555 as u64);
+    assert(numeric_divide_int(input(2), input(3)) == 0);
     // xsd:double("100") / xsd:double("7") -> bits 0x402c924924924925 as u64
-    assert(numeric_divide_int_as_double(100, 7).to_bits() == 0x402c924924924925 as u64);
-    assert(numeric_divide_int(100, 7) == 14);
+    assert(numeric_divide_int_as_double(input(100), input(7)).to_bits() == 0x402c924924924925 as u64);
+    assert(numeric_divide_int(input(100), input(7)) == 14);
     // xsd:double("0") / xsd:double("5") -> bits 0x0000000000000000 as u64
-    assert(numeric_divide_int_as_double(0, 5).to_bits() == 0x0000000000000000 as u64);
-    assert(numeric_divide_int(0, 5) == 0);
+    assert(numeric_divide_int_as_double(input(0), input(5)).to_bits() == 0x0000000000000000 as u64);
+    assert(numeric_divide_int(input(0), input(5)) == 0);
 }
 
 /// fn:round for xs:double -- ties toward +INFINITY (F&O 3.1 sec. 4.4.4 fn:round), sign
@@ -552,199 +616,1518 @@ fn differential_oracle_numeric_divide() {
 #[test]
 fn differential_oracle_round_double() {
     // ROUND(xsd:double("2.5")) -> 3.0
-    assert(round_double(XsdDouble::from_bits(0x4004000000000000 as u64)).to_bits() == 0x4008000000000000 as u64);
+    assert(round_double(XsdDouble::from_bits(input(0x4004000000000000 as u64))).to_bits() == 0x4008000000000000 as u64);
     // ROUND(xsd:double("-2.5")) -> -2.0
-    assert(round_double(XsdDouble::from_bits(0xc004000000000000 as u64)).to_bits() == 0xc000000000000000 as u64);
+    assert(round_double(XsdDouble::from_bits(input(0xc004000000000000 as u64))).to_bits() == 0xc000000000000000 as u64);
     // ROUND(xsd:double("0.5")) -> 1.0
-    assert(round_double(XsdDouble::from_bits(0x3fe0000000000000 as u64)).to_bits() == 0x3ff0000000000000 as u64);
+    assert(round_double(XsdDouble::from_bits(input(0x3fe0000000000000 as u64))).to_bits() == 0x3ff0000000000000 as u64);
     // ROUND(xsd:double("1.5")) -> 2.0
-    assert(round_double(XsdDouble::from_bits(0x3ff8000000000000 as u64)).to_bits() == 0x4000000000000000 as u64);
+    assert(round_double(XsdDouble::from_bits(input(0x3ff8000000000000 as u64))).to_bits() == 0x4000000000000000 as u64);
     // ROUND(xsd:double("-1.5")) -> -1.0
-    assert(round_double(XsdDouble::from_bits(0xbff8000000000000 as u64)).to_bits() == 0xbff0000000000000 as u64);
+    assert(round_double(XsdDouble::from_bits(input(0xbff8000000000000 as u64))).to_bits() == 0xbff0000000000000 as u64);
     // ROUND(xsd:double("2.4999")) -> 2.0
-    assert(round_double(XsdDouble::from_bits(0x4003ffcb923a29c7 as u64)).to_bits() == 0x4000000000000000 as u64);
+    assert(round_double(XsdDouble::from_bits(input(0x4003ffcb923a29c7 as u64))).to_bits() == 0x4000000000000000 as u64);
     // ROUND(xsd:double("-0.5")) -> -0.0
-    assert(round_double(XsdDouble::from_bits(0xbfe0000000000000 as u64)).to_bits() == 0x8000000000000000 as u64);
+    assert(round_double(XsdDouble::from_bits(input(0xbfe0000000000000 as u64))).to_bits() == 0x8000000000000000 as u64);
     // ROUND(xsd:double("0")) -> 0.0
-    assert(round_double(XsdDouble::from_bits(0x0000000000000000 as u64)).to_bits() == 0x0000000000000000 as u64);
+    assert(round_double(XsdDouble::from_bits(input(0x0000000000000000 as u64))).to_bits() == 0x0000000000000000 as u64);
     // ROUND(xsd:double("-3")) -> -3.0
-    assert(round_double(XsdDouble::from_bits(0xc008000000000000 as u64)).to_bits() == 0xc008000000000000 as u64);
+    assert(round_double(XsdDouble::from_bits(input(0xc008000000000000 as u64))).to_bits() == 0xc008000000000000 as u64);
 }
 
-/// Mixed xs:integer <-> xs:double comparison. Every integer here is OUTSIDE the i8
-/// range the pre-sq-3x7dl.5 circuit truncated to (which made `256 = 0.0` TRUE -- a
-/// wrong FILTER verdict an adversarial prover could satisfy). Oracle: SPARQL
-/// relational operators, which promote the integer to double per XPath B.1.
+/// Mixed comparison of int and double: NaN is unordered, both zeros are equal,
+/// and an operand is rounded only when it is promoted to the wider type.
+/// Oracle: the SPARQL relational operators, checked against native Rust arithmetic.
 #[test]
-fn differential_oracle_mixed_compare() {
-    let d0 = XsdDouble::from_bits(0x0000000000000000 as u64);
+fn differential_oracle_compare_int_double() {
+    let i0: i64 = input(256);
+    let d0 = XsdDouble::from_bits(input(0x0000000000000000 as u64));
     // 256 = 0 -> false
-    assert(compare_int_double_eq(256, d0) == false);
+    assert(compare_int_double_eq(i0, d0) == false);
     // 0 = 256 -> false
-    assert(compare_double_int_eq(d0, 256) == false);
+    assert(compare_double_int_eq(d0, i0) == false);
     // 256 < 0 -> false
-    assert(compare_int_double_lt(256, d0) == false);
+    assert(compare_int_double_lt(i0, d0) == false);
     // 0 < 256 -> true
-    assert(compare_double_int_lt(d0, 256) == true);
+    assert(compare_double_int_lt(d0, i0) == true);
     // 256 > 0 -> true
-    assert(compare_int_double_gt(256, d0) == true);
+    assert(compare_int_double_gt(i0, d0) == true);
     // 0 > 256 -> false
-    assert(compare_double_int_gt(d0, 256) == false);
+    assert(compare_double_int_gt(d0, i0) == false);
     // 256 <= 0 -> false
-    assert(compare_int_double_le(256, d0) == false);
+    assert(compare_int_double_le(i0, d0) == false);
     // 0 <= 256 -> true
-    assert(compare_double_int_le(d0, 256) == true);
+    assert(compare_double_int_le(d0, i0) == true);
     // 256 >= 0 -> true
-    assert(compare_int_double_ge(256, d0) == true);
+    assert(compare_int_double_ge(i0, d0) == true);
     // 0 >= 256 -> false
-    assert(compare_double_int_ge(d0, 256) == false);
-    let d1 = XsdDouble::from_bits(0x4070000000000000 as u64);
+    assert(compare_double_int_ge(d0, i0) == false);
+    let i1: i64 = input(256);
+    let d1 = XsdDouble::from_bits(input(0x4070000000000000 as u64));
     // 256 = 256 -> true
-    assert(compare_int_double_eq(256, d1) == true);
+    assert(compare_int_double_eq(i1, d1) == true);
     // 256 = 256 -> true
-    assert(compare_double_int_eq(d1, 256) == true);
+    assert(compare_double_int_eq(d1, i1) == true);
     // 256 < 256 -> false
-    assert(compare_int_double_lt(256, d1) == false);
+    assert(compare_int_double_lt(i1, d1) == false);
     // 256 < 256 -> false
-    assert(compare_double_int_lt(d1, 256) == false);
+    assert(compare_double_int_lt(d1, i1) == false);
     // 256 > 256 -> false
-    assert(compare_int_double_gt(256, d1) == false);
+    assert(compare_int_double_gt(i1, d1) == false);
     // 256 > 256 -> false
-    assert(compare_double_int_gt(d1, 256) == false);
+    assert(compare_double_int_gt(d1, i1) == false);
     // 256 <= 256 -> true
-    assert(compare_int_double_le(256, d1) == true);
+    assert(compare_int_double_le(i1, d1) == true);
     // 256 <= 256 -> true
-    assert(compare_double_int_le(d1, 256) == true);
+    assert(compare_double_int_le(d1, i1) == true);
     // 256 >= 256 -> true
-    assert(compare_int_double_ge(256, d1) == true);
+    assert(compare_int_double_ge(i1, d1) == true);
     // 256 >= 256 -> true
-    assert(compare_double_int_ge(d1, 256) == true);
-    let d2 = XsdDouble::from_bits(0xc060200000000000 as u64);
+    assert(compare_double_int_ge(d1, i1) == true);
+    let i2: i64 = input(-129);
+    let d2 = XsdDouble::from_bits(input(0xc060200000000000 as u64));
     // -129 = -129 -> true
-    assert(compare_int_double_eq(-129, d2) == true);
+    assert(compare_int_double_eq(i2, d2) == true);
     // -129 = -129 -> true
-    assert(compare_double_int_eq(d2, -129) == true);
+    assert(compare_double_int_eq(d2, i2) == true);
     // -129 < -129 -> false
-    assert(compare_int_double_lt(-129, d2) == false);
+    assert(compare_int_double_lt(i2, d2) == false);
     // -129 < -129 -> false
-    assert(compare_double_int_lt(d2, -129) == false);
+    assert(compare_double_int_lt(d2, i2) == false);
     // -129 > -129 -> false
-    assert(compare_int_double_gt(-129, d2) == false);
+    assert(compare_int_double_gt(i2, d2) == false);
     // -129 > -129 -> false
-    assert(compare_double_int_gt(d2, -129) == false);
+    assert(compare_double_int_gt(d2, i2) == false);
     // -129 <= -129 -> true
-    assert(compare_int_double_le(-129, d2) == true);
+    assert(compare_int_double_le(i2, d2) == true);
     // -129 <= -129 -> true
-    assert(compare_double_int_le(d2, -129) == true);
+    assert(compare_double_int_le(d2, i2) == true);
     // -129 >= -129 -> true
-    assert(compare_int_double_ge(-129, d2) == true);
+    assert(compare_int_double_ge(i2, d2) == true);
     // -129 >= -129 -> true
-    assert(compare_double_int_ge(d2, -129) == true);
-    let d3 = XsdDouble::from_bits(0x4060000000000000 as u64);
+    assert(compare_double_int_ge(d2, i2) == true);
+    let i3: i64 = input(128);
+    let d3 = XsdDouble::from_bits(input(0x4060000000000000 as u64));
     // 128 = 128 -> true
-    assert(compare_int_double_eq(128, d3) == true);
+    assert(compare_int_double_eq(i3, d3) == true);
     // 128 = 128 -> true
-    assert(compare_double_int_eq(d3, 128) == true);
+    assert(compare_double_int_eq(d3, i3) == true);
     // 128 < 128 -> false
-    assert(compare_int_double_lt(128, d3) == false);
+    assert(compare_int_double_lt(i3, d3) == false);
     // 128 < 128 -> false
-    assert(compare_double_int_lt(d3, 128) == false);
+    assert(compare_double_int_lt(d3, i3) == false);
     // 128 > 128 -> false
-    assert(compare_int_double_gt(128, d3) == false);
+    assert(compare_int_double_gt(i3, d3) == false);
     // 128 > 128 -> false
-    assert(compare_double_int_gt(d3, 128) == false);
+    assert(compare_double_int_gt(d3, i3) == false);
     // 128 <= 128 -> true
-    assert(compare_int_double_le(128, d3) == true);
+    assert(compare_int_double_le(i3, d3) == true);
     // 128 <= 128 -> true
-    assert(compare_double_int_le(d3, 128) == true);
+    assert(compare_double_int_le(d3, i3) == true);
     // 128 >= 128 -> true
-    assert(compare_int_double_ge(128, d3) == true);
+    assert(compare_int_double_ge(i3, d3) == true);
     // 128 >= 128 -> true
-    assert(compare_double_int_ge(d3, 128) == true);
-    let d4 = XsdDouble::from_bits(0x4060000000000000 as u64);
+    assert(compare_double_int_ge(d3, i3) == true);
+    let i4: i64 = input(384);
+    let d4 = XsdDouble::from_bits(input(0x4060000000000000 as u64));
     // 384 = 128 -> false
-    assert(compare_int_double_eq(384, d4) == false);
+    assert(compare_int_double_eq(i4, d4) == false);
     // 128 = 384 -> false
-    assert(compare_double_int_eq(d4, 384) == false);
+    assert(compare_double_int_eq(d4, i4) == false);
     // 384 < 128 -> false
-    assert(compare_int_double_lt(384, d4) == false);
+    assert(compare_int_double_lt(i4, d4) == false);
     // 128 < 384 -> true
-    assert(compare_double_int_lt(d4, 384) == true);
+    assert(compare_double_int_lt(d4, i4) == true);
     // 384 > 128 -> true
-    assert(compare_int_double_gt(384, d4) == true);
+    assert(compare_int_double_gt(i4, d4) == true);
     // 128 > 384 -> false
-    assert(compare_double_int_gt(d4, 384) == false);
+    assert(compare_double_int_gt(d4, i4) == false);
     // 384 <= 128 -> false
-    assert(compare_int_double_le(384, d4) == false);
+    assert(compare_int_double_le(i4, d4) == false);
     // 128 <= 384 -> true
-    assert(compare_double_int_le(d4, 384) == true);
+    assert(compare_double_int_le(d4, i4) == true);
     // 384 >= 128 -> true
-    assert(compare_int_double_ge(384, d4) == true);
+    assert(compare_int_double_ge(i4, d4) == true);
     // 128 >= 384 -> false
-    assert(compare_double_int_ge(d4, 384) == false);
-    let d5 = XsdDouble::from_bits(0x4340000000000000 as u64);
+    assert(compare_double_int_ge(d4, i4) == false);
+    let i5: i64 = input(9007199254740993);
+    let d5 = XsdDouble::from_bits(input(0x4340000000000000 as u64));
     // 9007199254740993 = 9007199254740992 -> true
-    assert(compare_int_double_eq(9007199254740993, d5) == true);
+    assert(compare_int_double_eq(i5, d5) == true);
     // 9007199254740992 = 9007199254740993 -> true
-    assert(compare_double_int_eq(d5, 9007199254740993) == true);
+    assert(compare_double_int_eq(d5, i5) == true);
     // 9007199254740993 < 9007199254740992 -> false
-    assert(compare_int_double_lt(9007199254740993, d5) == false);
+    assert(compare_int_double_lt(i5, d5) == false);
     // 9007199254740992 < 9007199254740993 -> false
-    assert(compare_double_int_lt(d5, 9007199254740993) == false);
+    assert(compare_double_int_lt(d5, i5) == false);
     // 9007199254740993 > 9007199254740992 -> false
-    assert(compare_int_double_gt(9007199254740993, d5) == false);
+    assert(compare_int_double_gt(i5, d5) == false);
     // 9007199254740992 > 9007199254740993 -> false
-    assert(compare_double_int_gt(d5, 9007199254740993) == false);
+    assert(compare_double_int_gt(d5, i5) == false);
     // 9007199254740993 <= 9007199254740992 -> true
-    assert(compare_int_double_le(9007199254740993, d5) == true);
+    assert(compare_int_double_le(i5, d5) == true);
     // 9007199254740992 <= 9007199254740993 -> true
-    assert(compare_double_int_le(d5, 9007199254740993) == true);
+    assert(compare_double_int_le(d5, i5) == true);
     // 9007199254740993 >= 9007199254740992 -> true
-    assert(compare_int_double_ge(9007199254740993, d5) == true);
+    assert(compare_int_double_ge(i5, d5) == true);
     // 9007199254740992 >= 9007199254740993 -> true
-    assert(compare_double_int_ge(d5, 9007199254740993) == true);
-    let d6 = XsdDouble::from_bits(0x412e847f00000000 as u64);
+    assert(compare_double_int_ge(d5, i5) == true);
+    let i6: i64 = input(1000000);
+    let d6 = XsdDouble::from_bits(input(0x412e847f00000000 as u64));
     // 1000000 = 999999.5 -> false
-    assert(compare_int_double_eq(1000000, d6) == false);
+    assert(compare_int_double_eq(i6, d6) == false);
     // 999999.5 = 1000000 -> false
-    assert(compare_double_int_eq(d6, 1000000) == false);
+    assert(compare_double_int_eq(d6, i6) == false);
     // 1000000 < 999999.5 -> false
-    assert(compare_int_double_lt(1000000, d6) == false);
+    assert(compare_int_double_lt(i6, d6) == false);
     // 999999.5 < 1000000 -> true
-    assert(compare_double_int_lt(d6, 1000000) == true);
+    assert(compare_double_int_lt(d6, i6) == true);
     // 1000000 > 999999.5 -> true
-    assert(compare_int_double_gt(1000000, d6) == true);
+    assert(compare_int_double_gt(i6, d6) == true);
     // 999999.5 > 1000000 -> false
-    assert(compare_double_int_gt(d6, 1000000) == false);
+    assert(compare_double_int_gt(d6, i6) == false);
     // 1000000 <= 999999.5 -> false
-    assert(compare_int_double_le(1000000, d6) == false);
+    assert(compare_int_double_le(i6, d6) == false);
     // 999999.5 <= 1000000 -> true
-    assert(compare_double_int_le(d6, 1000000) == true);
+    assert(compare_double_int_le(d6, i6) == true);
     // 1000000 >= 999999.5 -> true
-    assert(compare_int_double_ge(1000000, d6) == true);
+    assert(compare_int_double_ge(i6, d6) == true);
     // 999999.5 >= 1000000 -> false
-    assert(compare_double_int_ge(d6, 1000000) == false);
-    let d7 = XsdDouble::from_bits(0x0000000000000000 as u64);
+    assert(compare_double_int_ge(d6, i6) == false);
+    let i7: i64 = input(-1000000);
+    let d7 = XsdDouble::from_bits(input(0x0000000000000000 as u64));
     // -1000000 = 0 -> false
-    assert(compare_int_double_eq(-1000000, d7) == false);
+    assert(compare_int_double_eq(i7, d7) == false);
     // 0 = -1000000 -> false
-    assert(compare_double_int_eq(d7, -1000000) == false);
+    assert(compare_double_int_eq(d7, i7) == false);
     // -1000000 < 0 -> true
-    assert(compare_int_double_lt(-1000000, d7) == true);
+    assert(compare_int_double_lt(i7, d7) == true);
     // 0 < -1000000 -> false
-    assert(compare_double_int_lt(d7, -1000000) == false);
+    assert(compare_double_int_lt(d7, i7) == false);
     // -1000000 > 0 -> false
-    assert(compare_int_double_gt(-1000000, d7) == false);
+    assert(compare_int_double_gt(i7, d7) == false);
     // 0 > -1000000 -> true
-    assert(compare_double_int_gt(d7, -1000000) == true);
+    assert(compare_double_int_gt(d7, i7) == true);
     // -1000000 <= 0 -> true
-    assert(compare_int_double_le(-1000000, d7) == true);
+    assert(compare_int_double_le(i7, d7) == true);
     // 0 <= -1000000 -> false
-    assert(compare_double_int_le(d7, -1000000) == false);
+    assert(compare_double_int_le(d7, i7) == false);
     // -1000000 >= 0 -> false
-    assert(compare_int_double_ge(-1000000, d7) == false);
+    assert(compare_int_double_ge(i7, d7) == false);
     // 0 >= -1000000 -> true
-    assert(compare_double_int_ge(d7, -1000000) == true);
+    assert(compare_double_int_ge(d7, i7) == true);
+    let i8: i64 = input(9223372036854775807);
+    let d8 = XsdDouble::from_bits(input(0x43e0000000000000 as u64));
+    // 9223372036854775807 = 9223372036854775808 -> true
+    assert(compare_int_double_eq(i8, d8) == true);
+    // 9223372036854775808 = 9223372036854775807 -> true
+    assert(compare_double_int_eq(d8, i8) == true);
+    // 9223372036854775807 < 9223372036854775808 -> false
+    assert(compare_int_double_lt(i8, d8) == false);
+    // 9223372036854775808 < 9223372036854775807 -> false
+    assert(compare_double_int_lt(d8, i8) == false);
+    // 9223372036854775807 > 9223372036854775808 -> false
+    assert(compare_int_double_gt(i8, d8) == false);
+    // 9223372036854775808 > 9223372036854775807 -> false
+    assert(compare_double_int_gt(d8, i8) == false);
+    // 9223372036854775807 <= 9223372036854775808 -> true
+    assert(compare_int_double_le(i8, d8) == true);
+    // 9223372036854775808 <= 9223372036854775807 -> true
+    assert(compare_double_int_le(d8, i8) == true);
+    // 9223372036854775807 >= 9223372036854775808 -> true
+    assert(compare_int_double_ge(i8, d8) == true);
+    // 9223372036854775808 >= 9223372036854775807 -> true
+    assert(compare_double_int_ge(d8, i8) == true);
+    let i9: i64 = input(-9223372036854775808);
+    let d9 = XsdDouble::from_bits(input(0xc3e0000000000000 as u64));
+    // -9223372036854775808 = -9223372036854775808 -> true
+    assert(compare_int_double_eq(i9, d9) == true);
+    // -9223372036854775808 = -9223372036854775808 -> true
+    assert(compare_double_int_eq(d9, i9) == true);
+    // -9223372036854775808 < -9223372036854775808 -> false
+    assert(compare_int_double_lt(i9, d9) == false);
+    // -9223372036854775808 < -9223372036854775808 -> false
+    assert(compare_double_int_lt(d9, i9) == false);
+    // -9223372036854775808 > -9223372036854775808 -> false
+    assert(compare_int_double_gt(i9, d9) == false);
+    // -9223372036854775808 > -9223372036854775808 -> false
+    assert(compare_double_int_gt(d9, i9) == false);
+    // -9223372036854775808 <= -9223372036854775808 -> true
+    assert(compare_int_double_le(i9, d9) == true);
+    // -9223372036854775808 <= -9223372036854775808 -> true
+    assert(compare_double_int_le(d9, i9) == true);
+    // -9223372036854775808 >= -9223372036854775808 -> true
+    assert(compare_int_double_ge(i9, d9) == true);
+    // -9223372036854775808 >= -9223372036854775808 -> true
+    assert(compare_double_int_ge(d9, i9) == true);
+    let i10: i64 = input(0);
+    let d10 = XsdDouble::from_bits(input(0x0000000000000000 as u64));
+    // 0 = 0 -> true
+    assert(compare_int_double_eq(i10, d10) == true);
+    // 0 = 0 -> true
+    assert(compare_double_int_eq(d10, i10) == true);
+    // 0 < 0 -> false
+    assert(compare_int_double_lt(i10, d10) == false);
+    // 0 < 0 -> false
+    assert(compare_double_int_lt(d10, i10) == false);
+    // 0 > 0 -> false
+    assert(compare_int_double_gt(i10, d10) == false);
+    // 0 > 0 -> false
+    assert(compare_double_int_gt(d10, i10) == false);
+    // 0 <= 0 -> true
+    assert(compare_int_double_le(i10, d10) == true);
+    // 0 <= 0 -> true
+    assert(compare_double_int_le(d10, i10) == true);
+    // 0 >= 0 -> true
+    assert(compare_int_double_ge(i10, d10) == true);
+    // 0 >= 0 -> true
+    assert(compare_double_int_ge(d10, i10) == true);
+    let i11: i64 = input(0);
+    let d11 = XsdDouble::from_bits(input(0x8000000000000000 as u64));
+    // 0 = -0 -> true
+    assert(compare_int_double_eq(i11, d11) == true);
+    // -0 = 0 -> true
+    assert(compare_double_int_eq(d11, i11) == true);
+    // 0 < -0 -> false
+    assert(compare_int_double_lt(i11, d11) == false);
+    // -0 < 0 -> false
+    assert(compare_double_int_lt(d11, i11) == false);
+    // 0 > -0 -> false
+    assert(compare_int_double_gt(i11, d11) == false);
+    // -0 > 0 -> false
+    assert(compare_double_int_gt(d11, i11) == false);
+    // 0 <= -0 -> true
+    assert(compare_int_double_le(i11, d11) == true);
+    // -0 <= 0 -> true
+    assert(compare_double_int_le(d11, i11) == true);
+    // 0 >= -0 -> true
+    assert(compare_int_double_ge(i11, d11) == true);
+    // -0 >= 0 -> true
+    assert(compare_double_int_ge(d11, i11) == true);
+    let i12: i64 = input(1);
+    let d12 = XsdDouble::from_bits(input(0x8000000000000000 as u64));
+    // 1 = -0 -> false
+    assert(compare_int_double_eq(i12, d12) == false);
+    // -0 = 1 -> false
+    assert(compare_double_int_eq(d12, i12) == false);
+    // 1 < -0 -> false
+    assert(compare_int_double_lt(i12, d12) == false);
+    // -0 < 1 -> true
+    assert(compare_double_int_lt(d12, i12) == true);
+    // 1 > -0 -> true
+    assert(compare_int_double_gt(i12, d12) == true);
+    // -0 > 1 -> false
+    assert(compare_double_int_gt(d12, i12) == false);
+    // 1 <= -0 -> false
+    assert(compare_int_double_le(i12, d12) == false);
+    // -0 <= 1 -> true
+    assert(compare_double_int_le(d12, i12) == true);
+    // 1 >= -0 -> true
+    assert(compare_int_double_ge(i12, d12) == true);
+    // -0 >= 1 -> false
+    assert(compare_double_int_ge(d12, i12) == false);
+    let i13: i64 = input(-1);
+    let d13 = XsdDouble::from_bits(input(0x8000000000000000 as u64));
+    // -1 = -0 -> false
+    assert(compare_int_double_eq(i13, d13) == false);
+    // -0 = -1 -> false
+    assert(compare_double_int_eq(d13, i13) == false);
+    // -1 < -0 -> true
+    assert(compare_int_double_lt(i13, d13) == true);
+    // -0 < -1 -> false
+    assert(compare_double_int_lt(d13, i13) == false);
+    // -1 > -0 -> false
+    assert(compare_int_double_gt(i13, d13) == false);
+    // -0 > -1 -> true
+    assert(compare_double_int_gt(d13, i13) == true);
+    // -1 <= -0 -> true
+    assert(compare_int_double_le(i13, d13) == true);
+    // -0 <= -1 -> false
+    assert(compare_double_int_le(d13, i13) == false);
+    // -1 >= -0 -> false
+    assert(compare_int_double_ge(i13, d13) == false);
+    // -0 >= -1 -> true
+    assert(compare_double_int_ge(d13, i13) == true);
+    let i14: i64 = input(0);
+    let d14 = XsdDouble::from_bits(input(0x0000000000000001 as u64));
+    // 0 = 5e-324 -> false
+    assert(compare_int_double_eq(i14, d14) == false);
+    // 5e-324 = 0 -> false
+    assert(compare_double_int_eq(d14, i14) == false);
+    // 0 < 5e-324 -> true
+    assert(compare_int_double_lt(i14, d14) == true);
+    // 5e-324 < 0 -> false
+    assert(compare_double_int_lt(d14, i14) == false);
+    // 0 > 5e-324 -> false
+    assert(compare_int_double_gt(i14, d14) == false);
+    // 5e-324 > 0 -> true
+    assert(compare_double_int_gt(d14, i14) == true);
+    // 0 <= 5e-324 -> true
+    assert(compare_int_double_le(i14, d14) == true);
+    // 5e-324 <= 0 -> false
+    assert(compare_double_int_le(d14, i14) == false);
+    // 0 >= 5e-324 -> false
+    assert(compare_int_double_ge(i14, d14) == false);
+    // 5e-324 >= 0 -> true
+    assert(compare_double_int_ge(d14, i14) == true);
+    let i15: i64 = input(0);
+    let d15 = XsdDouble::from_bits(input(0x8000000000000001 as u64));
+    // 0 = -5e-324 -> false
+    assert(compare_int_double_eq(i15, d15) == false);
+    // -5e-324 = 0 -> false
+    assert(compare_double_int_eq(d15, i15) == false);
+    // 0 < -5e-324 -> false
+    assert(compare_int_double_lt(i15, d15) == false);
+    // -5e-324 < 0 -> true
+    assert(compare_double_int_lt(d15, i15) == true);
+    // 0 > -5e-324 -> true
+    assert(compare_int_double_gt(i15, d15) == true);
+    // -5e-324 > 0 -> false
+    assert(compare_double_int_gt(d15, i15) == false);
+    // 0 <= -5e-324 -> false
+    assert(compare_int_double_le(i15, d15) == false);
+    // -5e-324 <= 0 -> true
+    assert(compare_double_int_le(d15, i15) == true);
+    // 0 >= -5e-324 -> true
+    assert(compare_int_double_ge(i15, d15) == true);
+    // -5e-324 >= 0 -> false
+    assert(compare_double_int_ge(d15, i15) == false);
+    let i16: i64 = input(0);
+    let d16 = XsdDouble::from_bits(input(0x7ff8000000000000 as u64));
+    // 0 = NaN -> false
+    assert(compare_int_double_eq(i16, d16) == false);
+    // NaN = 0 -> false
+    assert(compare_double_int_eq(d16, i16) == false);
+    // 0 < NaN -> false
+    assert(compare_int_double_lt(i16, d16) == false);
+    // NaN < 0 -> false
+    assert(compare_double_int_lt(d16, i16) == false);
+    // 0 > NaN -> false
+    assert(compare_int_double_gt(i16, d16) == false);
+    // NaN > 0 -> false
+    assert(compare_double_int_gt(d16, i16) == false);
+    // 0 <= NaN -> false
+    assert(compare_int_double_le(i16, d16) == false);
+    // NaN <= 0 -> false
+    assert(compare_double_int_le(d16, i16) == false);
+    // 0 >= NaN -> false
+    assert(compare_int_double_ge(i16, d16) == false);
+    // NaN >= 0 -> false
+    assert(compare_double_int_ge(d16, i16) == false);
+    let i17: i64 = input(256);
+    let d17 = XsdDouble::from_bits(input(0x7ff8000000000000 as u64));
+    // 256 = NaN -> false
+    assert(compare_int_double_eq(i17, d17) == false);
+    // NaN = 256 -> false
+    assert(compare_double_int_eq(d17, i17) == false);
+    // 256 < NaN -> false
+    assert(compare_int_double_lt(i17, d17) == false);
+    // NaN < 256 -> false
+    assert(compare_double_int_lt(d17, i17) == false);
+    // 256 > NaN -> false
+    assert(compare_int_double_gt(i17, d17) == false);
+    // NaN > 256 -> false
+    assert(compare_double_int_gt(d17, i17) == false);
+    // 256 <= NaN -> false
+    assert(compare_int_double_le(i17, d17) == false);
+    // NaN <= 256 -> false
+    assert(compare_double_int_le(d17, i17) == false);
+    // 256 >= NaN -> false
+    assert(compare_int_double_ge(i17, d17) == false);
+    // NaN >= 256 -> false
+    assert(compare_double_int_ge(d17, i17) == false);
+    let i18: i64 = input(-1);
+    let d18 = XsdDouble::from_bits(input(0xfff8000000000000 as u64));
+    // -1 = NaN -> false
+    assert(compare_int_double_eq(i18, d18) == false);
+    // NaN = -1 -> false
+    assert(compare_double_int_eq(d18, i18) == false);
+    // -1 < NaN -> false
+    assert(compare_int_double_lt(i18, d18) == false);
+    // NaN < -1 -> false
+    assert(compare_double_int_lt(d18, i18) == false);
+    // -1 > NaN -> false
+    assert(compare_int_double_gt(i18, d18) == false);
+    // NaN > -1 -> false
+    assert(compare_double_int_gt(d18, i18) == false);
+    // -1 <= NaN -> false
+    assert(compare_int_double_le(i18, d18) == false);
+    // NaN <= -1 -> false
+    assert(compare_double_int_le(d18, i18) == false);
+    // -1 >= NaN -> false
+    assert(compare_int_double_ge(i18, d18) == false);
+    // NaN >= -1 -> false
+    assert(compare_double_int_ge(d18, i18) == false);
+    let i19: i64 = input(0);
+    let d19 = XsdDouble::from_bits(input(0x7ff0000000000001 as u64));
+    // 0 = NaN -> false
+    assert(compare_int_double_eq(i19, d19) == false);
+    // NaN = 0 -> false
+    assert(compare_double_int_eq(d19, i19) == false);
+    // 0 < NaN -> false
+    assert(compare_int_double_lt(i19, d19) == false);
+    // NaN < 0 -> false
+    assert(compare_double_int_lt(d19, i19) == false);
+    // 0 > NaN -> false
+    assert(compare_int_double_gt(i19, d19) == false);
+    // NaN > 0 -> false
+    assert(compare_double_int_gt(d19, i19) == false);
+    // 0 <= NaN -> false
+    assert(compare_int_double_le(i19, d19) == false);
+    // NaN <= 0 -> false
+    assert(compare_double_int_le(d19, i19) == false);
+    // 0 >= NaN -> false
+    assert(compare_int_double_ge(i19, d19) == false);
+    // NaN >= 0 -> false
+    assert(compare_double_int_ge(d19, i19) == false);
+    let i20: i64 = input(9223372036854775807);
+    let d20 = XsdDouble::from_bits(input(0x7ff0000000000000 as u64));
+    // 9223372036854775807 = INF -> false
+    assert(compare_int_double_eq(i20, d20) == false);
+    // INF = 9223372036854775807 -> false
+    assert(compare_double_int_eq(d20, i20) == false);
+    // 9223372036854775807 < INF -> true
+    assert(compare_int_double_lt(i20, d20) == true);
+    // INF < 9223372036854775807 -> false
+    assert(compare_double_int_lt(d20, i20) == false);
+    // 9223372036854775807 > INF -> false
+    assert(compare_int_double_gt(i20, d20) == false);
+    // INF > 9223372036854775807 -> true
+    assert(compare_double_int_gt(d20, i20) == true);
+    // 9223372036854775807 <= INF -> true
+    assert(compare_int_double_le(i20, d20) == true);
+    // INF <= 9223372036854775807 -> false
+    assert(compare_double_int_le(d20, i20) == false);
+    // 9223372036854775807 >= INF -> false
+    assert(compare_int_double_ge(i20, d20) == false);
+    // INF >= 9223372036854775807 -> true
+    assert(compare_double_int_ge(d20, i20) == true);
+    let i21: i64 = input(-9223372036854775808);
+    let d21 = XsdDouble::from_bits(input(0xfff0000000000000 as u64));
+    // -9223372036854775808 = -INF -> false
+    assert(compare_int_double_eq(i21, d21) == false);
+    // -INF = -9223372036854775808 -> false
+    assert(compare_double_int_eq(d21, i21) == false);
+    // -9223372036854775808 < -INF -> false
+    assert(compare_int_double_lt(i21, d21) == false);
+    // -INF < -9223372036854775808 -> true
+    assert(compare_double_int_lt(d21, i21) == true);
+    // -9223372036854775808 > -INF -> true
+    assert(compare_int_double_gt(i21, d21) == true);
+    // -INF > -9223372036854775808 -> false
+    assert(compare_double_int_gt(d21, i21) == false);
+    // -9223372036854775808 <= -INF -> false
+    assert(compare_int_double_le(i21, d21) == false);
+    // -INF <= -9223372036854775808 -> true
+    assert(compare_double_int_le(d21, i21) == true);
+    // -9223372036854775808 >= -INF -> true
+    assert(compare_int_double_ge(i21, d21) == true);
+    // -INF >= -9223372036854775808 -> false
+    assert(compare_double_int_ge(d21, i21) == false);
+    let i22: i64 = input(0);
+    let d22 = XsdDouble::from_bits(input(0x7ff0000000000000 as u64));
+    // 0 = INF -> false
+    assert(compare_int_double_eq(i22, d22) == false);
+    // INF = 0 -> false
+    assert(compare_double_int_eq(d22, i22) == false);
+    // 0 < INF -> true
+    assert(compare_int_double_lt(i22, d22) == true);
+    // INF < 0 -> false
+    assert(compare_double_int_lt(d22, i22) == false);
+    // 0 > INF -> false
+    assert(compare_int_double_gt(i22, d22) == false);
+    // INF > 0 -> true
+    assert(compare_double_int_gt(d22, i22) == true);
+    // 0 <= INF -> true
+    assert(compare_int_double_le(i22, d22) == true);
+    // INF <= 0 -> false
+    assert(compare_double_int_le(d22, i22) == false);
+    // 0 >= INF -> false
+    assert(compare_int_double_ge(i22, d22) == false);
+    // INF >= 0 -> true
+    assert(compare_double_int_ge(d22, i22) == true);
+    let i23: i64 = input(0);
+    let d23 = XsdDouble::from_bits(input(0xfff0000000000000 as u64));
+    // 0 = -INF -> false
+    assert(compare_int_double_eq(i23, d23) == false);
+    // -INF = 0 -> false
+    assert(compare_double_int_eq(d23, i23) == false);
+    // 0 < -INF -> false
+    assert(compare_int_double_lt(i23, d23) == false);
+    // -INF < 0 -> true
+    assert(compare_double_int_lt(d23, i23) == true);
+    // 0 > -INF -> true
+    assert(compare_int_double_gt(i23, d23) == true);
+    // -INF > 0 -> false
+    assert(compare_double_int_gt(d23, i23) == false);
+    // 0 <= -INF -> false
+    assert(compare_int_double_le(i23, d23) == false);
+    // -INF <= 0 -> true
+    assert(compare_double_int_le(d23, i23) == true);
+    // 0 >= -INF -> true
+    assert(compare_int_double_ge(i23, d23) == true);
+    // -INF >= 0 -> false
+    assert(compare_double_int_ge(d23, i23) == false);
+}
+
+/// Mixed comparison of int and float: NaN is unordered, both zeros are equal,
+/// and an operand is rounded only when it is promoted to the wider type.
+/// Oracle: the SPARQL relational operators, checked against native Rust arithmetic.
+#[test]
+fn differential_oracle_compare_int_float() {
+    let i0: i64 = input(256);
+    let f0 = XsdFloat::from_bits(input(0x00000000 as u32));
+    // 256 = 0 -> false
+    assert(compare_int_float_eq(i0, f0) == false);
+    // 0 = 256 -> false
+    assert(compare_float_int_eq(f0, i0) == false);
+    // 256 < 0 -> false
+    assert(compare_int_float_lt(i0, f0) == false);
+    // 0 < 256 -> true
+    assert(compare_float_int_lt(f0, i0) == true);
+    // 256 > 0 -> true
+    assert(compare_int_float_gt(i0, f0) == true);
+    // 0 > 256 -> false
+    assert(compare_float_int_gt(f0, i0) == false);
+    // 256 <= 0 -> false
+    assert(compare_int_float_le(i0, f0) == false);
+    // 0 <= 256 -> true
+    assert(compare_float_int_le(f0, i0) == true);
+    // 256 >= 0 -> true
+    assert(compare_int_float_ge(i0, f0) == true);
+    // 0 >= 256 -> false
+    assert(compare_float_int_ge(f0, i0) == false);
+    let i1: i64 = input(-129);
+    let f1 = XsdFloat::from_bits(input(0xc3010000 as u32));
+    // -129 = -129 -> true
+    assert(compare_int_float_eq(i1, f1) == true);
+    // -129 = -129 -> true
+    assert(compare_float_int_eq(f1, i1) == true);
+    // -129 < -129 -> false
+    assert(compare_int_float_lt(i1, f1) == false);
+    // -129 < -129 -> false
+    assert(compare_float_int_lt(f1, i1) == false);
+    // -129 > -129 -> false
+    assert(compare_int_float_gt(i1, f1) == false);
+    // -129 > -129 -> false
+    assert(compare_float_int_gt(f1, i1) == false);
+    // -129 <= -129 -> true
+    assert(compare_int_float_le(i1, f1) == true);
+    // -129 <= -129 -> true
+    assert(compare_float_int_le(f1, i1) == true);
+    // -129 >= -129 -> true
+    assert(compare_int_float_ge(i1, f1) == true);
+    // -129 >= -129 -> true
+    assert(compare_float_int_ge(f1, i1) == true);
+    let i2: i64 = input(384);
+    let f2 = XsdFloat::from_bits(input(0x43000000 as u32));
+    // 384 = 128 -> false
+    assert(compare_int_float_eq(i2, f2) == false);
+    // 128 = 384 -> false
+    assert(compare_float_int_eq(f2, i2) == false);
+    // 384 < 128 -> false
+    assert(compare_int_float_lt(i2, f2) == false);
+    // 128 < 384 -> true
+    assert(compare_float_int_lt(f2, i2) == true);
+    // 384 > 128 -> true
+    assert(compare_int_float_gt(i2, f2) == true);
+    // 128 > 384 -> false
+    assert(compare_float_int_gt(f2, i2) == false);
+    // 384 <= 128 -> false
+    assert(compare_int_float_le(i2, f2) == false);
+    // 128 <= 384 -> true
+    assert(compare_float_int_le(f2, i2) == true);
+    // 384 >= 128 -> true
+    assert(compare_int_float_ge(i2, f2) == true);
+    // 128 >= 384 -> false
+    assert(compare_float_int_ge(f2, i2) == false);
+    let i3: i64 = input(1000000);
+    let f3 = XsdFloat::from_bits(input(0x497423f8 as u32));
+    // 1000000 = 999999.5 -> false
+    assert(compare_int_float_eq(i3, f3) == false);
+    // 999999.5 = 1000000 -> false
+    assert(compare_float_int_eq(f3, i3) == false);
+    // 1000000 < 999999.5 -> false
+    assert(compare_int_float_lt(i3, f3) == false);
+    // 999999.5 < 1000000 -> true
+    assert(compare_float_int_lt(f3, i3) == true);
+    // 1000000 > 999999.5 -> true
+    assert(compare_int_float_gt(i3, f3) == true);
+    // 999999.5 > 1000000 -> false
+    assert(compare_float_int_gt(f3, i3) == false);
+    // 1000000 <= 999999.5 -> false
+    assert(compare_int_float_le(i3, f3) == false);
+    // 999999.5 <= 1000000 -> true
+    assert(compare_float_int_le(f3, i3) == true);
+    // 1000000 >= 999999.5 -> true
+    assert(compare_int_float_ge(i3, f3) == true);
+    // 999999.5 >= 1000000 -> false
+    assert(compare_float_int_ge(f3, i3) == false);
+    let i4: i64 = input(16777216);
+    let f4 = XsdFloat::from_bits(input(0x4b800000 as u32));
+    // 16777216 = 16777216 -> true
+    assert(compare_int_float_eq(i4, f4) == true);
+    // 16777216 = 16777216 -> true
+    assert(compare_float_int_eq(f4, i4) == true);
+    // 16777216 < 16777216 -> false
+    assert(compare_int_float_lt(i4, f4) == false);
+    // 16777216 < 16777216 -> false
+    assert(compare_float_int_lt(f4, i4) == false);
+    // 16777216 > 16777216 -> false
+    assert(compare_int_float_gt(i4, f4) == false);
+    // 16777216 > 16777216 -> false
+    assert(compare_float_int_gt(f4, i4) == false);
+    // 16777216 <= 16777216 -> true
+    assert(compare_int_float_le(i4, f4) == true);
+    // 16777216 <= 16777216 -> true
+    assert(compare_float_int_le(f4, i4) == true);
+    // 16777216 >= 16777216 -> true
+    assert(compare_int_float_ge(i4, f4) == true);
+    // 16777216 >= 16777216 -> true
+    assert(compare_float_int_ge(f4, i4) == true);
+    let i5: i64 = input(16777217);
+    let f5 = XsdFloat::from_bits(input(0x4b800000 as u32));
+    // 16777217 = 16777216 -> true
+    assert(compare_int_float_eq(i5, f5) == true);
+    // 16777216 = 16777217 -> true
+    assert(compare_float_int_eq(f5, i5) == true);
+    // 16777217 < 16777216 -> false
+    assert(compare_int_float_lt(i5, f5) == false);
+    // 16777216 < 16777217 -> false
+    assert(compare_float_int_lt(f5, i5) == false);
+    // 16777217 > 16777216 -> false
+    assert(compare_int_float_gt(i5, f5) == false);
+    // 16777216 > 16777217 -> false
+    assert(compare_float_int_gt(f5, i5) == false);
+    // 16777217 <= 16777216 -> true
+    assert(compare_int_float_le(i5, f5) == true);
+    // 16777216 <= 16777217 -> true
+    assert(compare_float_int_le(f5, i5) == true);
+    // 16777217 >= 16777216 -> true
+    assert(compare_int_float_ge(i5, f5) == true);
+    // 16777216 >= 16777217 -> true
+    assert(compare_float_int_ge(f5, i5) == true);
+    let i6: i64 = input(16777219);
+    let f6 = XsdFloat::from_bits(input(0x4b800002 as u32));
+    // 16777219 = 16777220 -> true
+    assert(compare_int_float_eq(i6, f6) == true);
+    // 16777220 = 16777219 -> true
+    assert(compare_float_int_eq(f6, i6) == true);
+    // 16777219 < 16777220 -> false
+    assert(compare_int_float_lt(i6, f6) == false);
+    // 16777220 < 16777219 -> false
+    assert(compare_float_int_lt(f6, i6) == false);
+    // 16777219 > 16777220 -> false
+    assert(compare_int_float_gt(i6, f6) == false);
+    // 16777220 > 16777219 -> false
+    assert(compare_float_int_gt(f6, i6) == false);
+    // 16777219 <= 16777220 -> true
+    assert(compare_int_float_le(i6, f6) == true);
+    // 16777220 <= 16777219 -> true
+    assert(compare_float_int_le(f6, i6) == true);
+    // 16777219 >= 16777220 -> true
+    assert(compare_int_float_ge(i6, f6) == true);
+    // 16777220 >= 16777219 -> true
+    assert(compare_float_int_ge(f6, i6) == true);
+    let i7: i64 = input(-16777217);
+    let f7 = XsdFloat::from_bits(input(0xcb800000 as u32));
+    // -16777217 = -16777216 -> true
+    assert(compare_int_float_eq(i7, f7) == true);
+    // -16777216 = -16777217 -> true
+    assert(compare_float_int_eq(f7, i7) == true);
+    // -16777217 < -16777216 -> false
+    assert(compare_int_float_lt(i7, f7) == false);
+    // -16777216 < -16777217 -> false
+    assert(compare_float_int_lt(f7, i7) == false);
+    // -16777217 > -16777216 -> false
+    assert(compare_int_float_gt(i7, f7) == false);
+    // -16777216 > -16777217 -> false
+    assert(compare_float_int_gt(f7, i7) == false);
+    // -16777217 <= -16777216 -> true
+    assert(compare_int_float_le(i7, f7) == true);
+    // -16777216 <= -16777217 -> true
+    assert(compare_float_int_le(f7, i7) == true);
+    // -16777217 >= -16777216 -> true
+    assert(compare_int_float_ge(i7, f7) == true);
+    // -16777216 >= -16777217 -> true
+    assert(compare_float_int_ge(f7, i7) == true);
+    let i8: i64 = input(1152921573326323713);
+    let f8 = XsdFloat::from_bits(input(0x5d800001 as u32));
+    // 1152921573326323713 = 1152921642045800448 -> true
+    assert(compare_int_float_eq(i8, f8) == true);
+    // 1152921642045800448 = 1152921573326323713 -> true
+    assert(compare_float_int_eq(f8, i8) == true);
+    // 1152921573326323713 < 1152921642045800448 -> false
+    assert(compare_int_float_lt(i8, f8) == false);
+    // 1152921642045800448 < 1152921573326323713 -> false
+    assert(compare_float_int_lt(f8, i8) == false);
+    // 1152921573326323713 > 1152921642045800448 -> false
+    assert(compare_int_float_gt(i8, f8) == false);
+    // 1152921642045800448 > 1152921573326323713 -> false
+    assert(compare_float_int_gt(f8, i8) == false);
+    // 1152921573326323713 <= 1152921642045800448 -> true
+    assert(compare_int_float_le(i8, f8) == true);
+    // 1152921642045800448 <= 1152921573326323713 -> true
+    assert(compare_float_int_le(f8, i8) == true);
+    // 1152921573326323713 >= 1152921642045800448 -> true
+    assert(compare_int_float_ge(i8, f8) == true);
+    // 1152921642045800448 >= 1152921573326323713 -> true
+    assert(compare_float_int_ge(f8, i8) == true);
+    let i9: i64 = input(1152921573326323713);
+    let f9 = XsdFloat::from_bits(input(0x5d800000 as u32));
+    // 1152921573326323713 = 1152921504606846976 -> false
+    assert(compare_int_float_eq(i9, f9) == false);
+    // 1152921504606846976 = 1152921573326323713 -> false
+    assert(compare_float_int_eq(f9, i9) == false);
+    // 1152921573326323713 < 1152921504606846976 -> false
+    assert(compare_int_float_lt(i9, f9) == false);
+    // 1152921504606846976 < 1152921573326323713 -> true
+    assert(compare_float_int_lt(f9, i9) == true);
+    // 1152921573326323713 > 1152921504606846976 -> true
+    assert(compare_int_float_gt(i9, f9) == true);
+    // 1152921504606846976 > 1152921573326323713 -> false
+    assert(compare_float_int_gt(f9, i9) == false);
+    // 1152921573326323713 <= 1152921504606846976 -> false
+    assert(compare_int_float_le(i9, f9) == false);
+    // 1152921504606846976 <= 1152921573326323713 -> true
+    assert(compare_float_int_le(f9, i9) == true);
+    // 1152921573326323713 >= 1152921504606846976 -> true
+    assert(compare_int_float_ge(i9, f9) == true);
+    // 1152921504606846976 >= 1152921573326323713 -> false
+    assert(compare_float_int_ge(f9, i9) == false);
+    let i10: i64 = input(9223372036854775807);
+    let f10 = XsdFloat::from_bits(input(0x5f000000 as u32));
+    // 9223372036854775807 = 9223372036854775808 -> true
+    assert(compare_int_float_eq(i10, f10) == true);
+    // 9223372036854775808 = 9223372036854775807 -> true
+    assert(compare_float_int_eq(f10, i10) == true);
+    // 9223372036854775807 < 9223372036854775808 -> false
+    assert(compare_int_float_lt(i10, f10) == false);
+    // 9223372036854775808 < 9223372036854775807 -> false
+    assert(compare_float_int_lt(f10, i10) == false);
+    // 9223372036854775807 > 9223372036854775808 -> false
+    assert(compare_int_float_gt(i10, f10) == false);
+    // 9223372036854775808 > 9223372036854775807 -> false
+    assert(compare_float_int_gt(f10, i10) == false);
+    // 9223372036854775807 <= 9223372036854775808 -> true
+    assert(compare_int_float_le(i10, f10) == true);
+    // 9223372036854775808 <= 9223372036854775807 -> true
+    assert(compare_float_int_le(f10, i10) == true);
+    // 9223372036854775807 >= 9223372036854775808 -> true
+    assert(compare_int_float_ge(i10, f10) == true);
+    // 9223372036854775808 >= 9223372036854775807 -> true
+    assert(compare_float_int_ge(f10, i10) == true);
+    let i11: i64 = input(-9223372036854775808);
+    let f11 = XsdFloat::from_bits(input(0xdf000000 as u32));
+    // -9223372036854775808 = -9223372036854775808 -> true
+    assert(compare_int_float_eq(i11, f11) == true);
+    // -9223372036854775808 = -9223372036854775808 -> true
+    assert(compare_float_int_eq(f11, i11) == true);
+    // -9223372036854775808 < -9223372036854775808 -> false
+    assert(compare_int_float_lt(i11, f11) == false);
+    // -9223372036854775808 < -9223372036854775808 -> false
+    assert(compare_float_int_lt(f11, i11) == false);
+    // -9223372036854775808 > -9223372036854775808 -> false
+    assert(compare_int_float_gt(i11, f11) == false);
+    // -9223372036854775808 > -9223372036854775808 -> false
+    assert(compare_float_int_gt(f11, i11) == false);
+    // -9223372036854775808 <= -9223372036854775808 -> true
+    assert(compare_int_float_le(i11, f11) == true);
+    // -9223372036854775808 <= -9223372036854775808 -> true
+    assert(compare_float_int_le(f11, i11) == true);
+    // -9223372036854775808 >= -9223372036854775808 -> true
+    assert(compare_int_float_ge(i11, f11) == true);
+    // -9223372036854775808 >= -9223372036854775808 -> true
+    assert(compare_float_int_ge(f11, i11) == true);
+    let i12: i64 = input(0);
+    let f12 = XsdFloat::from_bits(input(0x00000000 as u32));
+    // 0 = 0 -> true
+    assert(compare_int_float_eq(i12, f12) == true);
+    // 0 = 0 -> true
+    assert(compare_float_int_eq(f12, i12) == true);
+    // 0 < 0 -> false
+    assert(compare_int_float_lt(i12, f12) == false);
+    // 0 < 0 -> false
+    assert(compare_float_int_lt(f12, i12) == false);
+    // 0 > 0 -> false
+    assert(compare_int_float_gt(i12, f12) == false);
+    // 0 > 0 -> false
+    assert(compare_float_int_gt(f12, i12) == false);
+    // 0 <= 0 -> true
+    assert(compare_int_float_le(i12, f12) == true);
+    // 0 <= 0 -> true
+    assert(compare_float_int_le(f12, i12) == true);
+    // 0 >= 0 -> true
+    assert(compare_int_float_ge(i12, f12) == true);
+    // 0 >= 0 -> true
+    assert(compare_float_int_ge(f12, i12) == true);
+    let i13: i64 = input(0);
+    let f13 = XsdFloat::from_bits(input(0x80000000 as u32));
+    // 0 = -0 -> true
+    assert(compare_int_float_eq(i13, f13) == true);
+    // -0 = 0 -> true
+    assert(compare_float_int_eq(f13, i13) == true);
+    // 0 < -0 -> false
+    assert(compare_int_float_lt(i13, f13) == false);
+    // -0 < 0 -> false
+    assert(compare_float_int_lt(f13, i13) == false);
+    // 0 > -0 -> false
+    assert(compare_int_float_gt(i13, f13) == false);
+    // -0 > 0 -> false
+    assert(compare_float_int_gt(f13, i13) == false);
+    // 0 <= -0 -> true
+    assert(compare_int_float_le(i13, f13) == true);
+    // -0 <= 0 -> true
+    assert(compare_float_int_le(f13, i13) == true);
+    // 0 >= -0 -> true
+    assert(compare_int_float_ge(i13, f13) == true);
+    // -0 >= 0 -> true
+    assert(compare_float_int_ge(f13, i13) == true);
+    let i14: i64 = input(1);
+    let f14 = XsdFloat::from_bits(input(0x80000000 as u32));
+    // 1 = -0 -> false
+    assert(compare_int_float_eq(i14, f14) == false);
+    // -0 = 1 -> false
+    assert(compare_float_int_eq(f14, i14) == false);
+    // 1 < -0 -> false
+    assert(compare_int_float_lt(i14, f14) == false);
+    // -0 < 1 -> true
+    assert(compare_float_int_lt(f14, i14) == true);
+    // 1 > -0 -> true
+    assert(compare_int_float_gt(i14, f14) == true);
+    // -0 > 1 -> false
+    assert(compare_float_int_gt(f14, i14) == false);
+    // 1 <= -0 -> false
+    assert(compare_int_float_le(i14, f14) == false);
+    // -0 <= 1 -> true
+    assert(compare_float_int_le(f14, i14) == true);
+    // 1 >= -0 -> true
+    assert(compare_int_float_ge(i14, f14) == true);
+    // -0 >= 1 -> false
+    assert(compare_float_int_ge(f14, i14) == false);
+    let i15: i64 = input(0);
+    let f15 = XsdFloat::from_bits(input(0x00000001 as u32));
+    // 0 = 1e-45 -> false
+    assert(compare_int_float_eq(i15, f15) == false);
+    // 1e-45 = 0 -> false
+    assert(compare_float_int_eq(f15, i15) == false);
+    // 0 < 1e-45 -> true
+    assert(compare_int_float_lt(i15, f15) == true);
+    // 1e-45 < 0 -> false
+    assert(compare_float_int_lt(f15, i15) == false);
+    // 0 > 1e-45 -> false
+    assert(compare_int_float_gt(i15, f15) == false);
+    // 1e-45 > 0 -> true
+    assert(compare_float_int_gt(f15, i15) == true);
+    // 0 <= 1e-45 -> true
+    assert(compare_int_float_le(i15, f15) == true);
+    // 1e-45 <= 0 -> false
+    assert(compare_float_int_le(f15, i15) == false);
+    // 0 >= 1e-45 -> false
+    assert(compare_int_float_ge(i15, f15) == false);
+    // 1e-45 >= 0 -> true
+    assert(compare_float_int_ge(f15, i15) == true);
+    let i16: i64 = input(0);
+    let f16 = XsdFloat::from_bits(input(0x80000001 as u32));
+    // 0 = -1e-45 -> false
+    assert(compare_int_float_eq(i16, f16) == false);
+    // -1e-45 = 0 -> false
+    assert(compare_float_int_eq(f16, i16) == false);
+    // 0 < -1e-45 -> false
+    assert(compare_int_float_lt(i16, f16) == false);
+    // -1e-45 < 0 -> true
+    assert(compare_float_int_lt(f16, i16) == true);
+    // 0 > -1e-45 -> true
+    assert(compare_int_float_gt(i16, f16) == true);
+    // -1e-45 > 0 -> false
+    assert(compare_float_int_gt(f16, i16) == false);
+    // 0 <= -1e-45 -> false
+    assert(compare_int_float_le(i16, f16) == false);
+    // -1e-45 <= 0 -> true
+    assert(compare_float_int_le(f16, i16) == true);
+    // 0 >= -1e-45 -> true
+    assert(compare_int_float_ge(i16, f16) == true);
+    // -1e-45 >= 0 -> false
+    assert(compare_float_int_ge(f16, i16) == false);
+    let i17: i64 = input(0);
+    let f17 = XsdFloat::from_bits(input(0x7fc00000 as u32));
+    // 0 = NaN -> false
+    assert(compare_int_float_eq(i17, f17) == false);
+    // NaN = 0 -> false
+    assert(compare_float_int_eq(f17, i17) == false);
+    // 0 < NaN -> false
+    assert(compare_int_float_lt(i17, f17) == false);
+    // NaN < 0 -> false
+    assert(compare_float_int_lt(f17, i17) == false);
+    // 0 > NaN -> false
+    assert(compare_int_float_gt(i17, f17) == false);
+    // NaN > 0 -> false
+    assert(compare_float_int_gt(f17, i17) == false);
+    // 0 <= NaN -> false
+    assert(compare_int_float_le(i17, f17) == false);
+    // NaN <= 0 -> false
+    assert(compare_float_int_le(f17, i17) == false);
+    // 0 >= NaN -> false
+    assert(compare_int_float_ge(i17, f17) == false);
+    // NaN >= 0 -> false
+    assert(compare_float_int_ge(f17, i17) == false);
+    let i18: i64 = input(16777217);
+    let f18 = XsdFloat::from_bits(input(0x7fc00000 as u32));
+    // 16777217 = NaN -> false
+    assert(compare_int_float_eq(i18, f18) == false);
+    // NaN = 16777217 -> false
+    assert(compare_float_int_eq(f18, i18) == false);
+    // 16777217 < NaN -> false
+    assert(compare_int_float_lt(i18, f18) == false);
+    // NaN < 16777217 -> false
+    assert(compare_float_int_lt(f18, i18) == false);
+    // 16777217 > NaN -> false
+    assert(compare_int_float_gt(i18, f18) == false);
+    // NaN > 16777217 -> false
+    assert(compare_float_int_gt(f18, i18) == false);
+    // 16777217 <= NaN -> false
+    assert(compare_int_float_le(i18, f18) == false);
+    // NaN <= 16777217 -> false
+    assert(compare_float_int_le(f18, i18) == false);
+    // 16777217 >= NaN -> false
+    assert(compare_int_float_ge(i18, f18) == false);
+    // NaN >= 16777217 -> false
+    assert(compare_float_int_ge(f18, i18) == false);
+    let i19: i64 = input(-1);
+    let f19 = XsdFloat::from_bits(input(0xffc00000 as u32));
+    // -1 = NaN -> false
+    assert(compare_int_float_eq(i19, f19) == false);
+    // NaN = -1 -> false
+    assert(compare_float_int_eq(f19, i19) == false);
+    // -1 < NaN -> false
+    assert(compare_int_float_lt(i19, f19) == false);
+    // NaN < -1 -> false
+    assert(compare_float_int_lt(f19, i19) == false);
+    // -1 > NaN -> false
+    assert(compare_int_float_gt(i19, f19) == false);
+    // NaN > -1 -> false
+    assert(compare_float_int_gt(f19, i19) == false);
+    // -1 <= NaN -> false
+    assert(compare_int_float_le(i19, f19) == false);
+    // NaN <= -1 -> false
+    assert(compare_float_int_le(f19, i19) == false);
+    // -1 >= NaN -> false
+    assert(compare_int_float_ge(i19, f19) == false);
+    // NaN >= -1 -> false
+    assert(compare_float_int_ge(f19, i19) == false);
+    let i20: i64 = input(0);
+    let f20 = XsdFloat::from_bits(input(0x7f800001 as u32));
+    // 0 = NaN -> false
+    assert(compare_int_float_eq(i20, f20) == false);
+    // NaN = 0 -> false
+    assert(compare_float_int_eq(f20, i20) == false);
+    // 0 < NaN -> false
+    assert(compare_int_float_lt(i20, f20) == false);
+    // NaN < 0 -> false
+    assert(compare_float_int_lt(f20, i20) == false);
+    // 0 > NaN -> false
+    assert(compare_int_float_gt(i20, f20) == false);
+    // NaN > 0 -> false
+    assert(compare_float_int_gt(f20, i20) == false);
+    // 0 <= NaN -> false
+    assert(compare_int_float_le(i20, f20) == false);
+    // NaN <= 0 -> false
+    assert(compare_float_int_le(f20, i20) == false);
+    // 0 >= NaN -> false
+    assert(compare_int_float_ge(i20, f20) == false);
+    // NaN >= 0 -> false
+    assert(compare_float_int_ge(f20, i20) == false);
+    let i21: i64 = input(9223372036854775807);
+    let f21 = XsdFloat::from_bits(input(0x7f800000 as u32));
+    // 9223372036854775807 = INF -> false
+    assert(compare_int_float_eq(i21, f21) == false);
+    // INF = 9223372036854775807 -> false
+    assert(compare_float_int_eq(f21, i21) == false);
+    // 9223372036854775807 < INF -> true
+    assert(compare_int_float_lt(i21, f21) == true);
+    // INF < 9223372036854775807 -> false
+    assert(compare_float_int_lt(f21, i21) == false);
+    // 9223372036854775807 > INF -> false
+    assert(compare_int_float_gt(i21, f21) == false);
+    // INF > 9223372036854775807 -> true
+    assert(compare_float_int_gt(f21, i21) == true);
+    // 9223372036854775807 <= INF -> true
+    assert(compare_int_float_le(i21, f21) == true);
+    // INF <= 9223372036854775807 -> false
+    assert(compare_float_int_le(f21, i21) == false);
+    // 9223372036854775807 >= INF -> false
+    assert(compare_int_float_ge(i21, f21) == false);
+    // INF >= 9223372036854775807 -> true
+    assert(compare_float_int_ge(f21, i21) == true);
+    let i22: i64 = input(-9223372036854775808);
+    let f22 = XsdFloat::from_bits(input(0xff800000 as u32));
+    // -9223372036854775808 = -INF -> false
+    assert(compare_int_float_eq(i22, f22) == false);
+    // -INF = -9223372036854775808 -> false
+    assert(compare_float_int_eq(f22, i22) == false);
+    // -9223372036854775808 < -INF -> false
+    assert(compare_int_float_lt(i22, f22) == false);
+    // -INF < -9223372036854775808 -> true
+    assert(compare_float_int_lt(f22, i22) == true);
+    // -9223372036854775808 > -INF -> true
+    assert(compare_int_float_gt(i22, f22) == true);
+    // -INF > -9223372036854775808 -> false
+    assert(compare_float_int_gt(f22, i22) == false);
+    // -9223372036854775808 <= -INF -> false
+    assert(compare_int_float_le(i22, f22) == false);
+    // -INF <= -9223372036854775808 -> true
+    assert(compare_float_int_le(f22, i22) == true);
+    // -9223372036854775808 >= -INF -> true
+    assert(compare_int_float_ge(i22, f22) == true);
+    // -INF >= -9223372036854775808 -> false
+    assert(compare_float_int_ge(f22, i22) == false);
+}
+
+/// Mixed comparison of float and double: NaN is unordered, both zeros are equal,
+/// and an operand is rounded only when it is promoted to the wider type.
+/// Oracle: the SPARQL relational operators, checked against native Rust arithmetic.
+#[test]
+fn differential_oracle_compare_float_double() {
+    let f0 = XsdFloat::from_bits(input(0x3f000000 as u32));
+    let d0 = XsdDouble::from_bits(input(0x3fe0000000000000 as u64));
+    // 0.5 = 0.5 -> true
+    assert(compare_float_double_eq(f0, d0) == true);
+    // 0.5 = 0.5 -> true
+    assert(compare_double_float_eq(d0, f0) == true);
+    // 0.5 < 0.5 -> false
+    assert(compare_float_double_lt(f0, d0) == false);
+    // 0.5 < 0.5 -> false
+    assert(compare_double_float_lt(d0, f0) == false);
+    // 0.5 > 0.5 -> false
+    assert(compare_float_double_gt(f0, d0) == false);
+    // 0.5 > 0.5 -> false
+    assert(compare_double_float_gt(d0, f0) == false);
+    // 0.5 <= 0.5 -> true
+    assert(compare_float_double_le(f0, d0) == true);
+    // 0.5 <= 0.5 -> true
+    assert(compare_double_float_le(d0, f0) == true);
+    // 0.5 >= 0.5 -> true
+    assert(compare_float_double_ge(f0, d0) == true);
+    // 0.5 >= 0.5 -> true
+    assert(compare_double_float_ge(d0, f0) == true);
+    let f1 = XsdFloat::from_bits(input(0x3dcccccd as u32));
+    let d1 = XsdDouble::from_bits(input(0x3fb999999999999a as u64));
+    // 0.1 = 0.1 -> false
+    assert(compare_float_double_eq(f1, d1) == false);
+    // 0.1 = 0.1 -> false
+    assert(compare_double_float_eq(d1, f1) == false);
+    // 0.1 < 0.1 -> false
+    assert(compare_float_double_lt(f1, d1) == false);
+    // 0.1 < 0.1 -> true
+    assert(compare_double_float_lt(d1, f1) == true);
+    // 0.1 > 0.1 -> true
+    assert(compare_float_double_gt(f1, d1) == true);
+    // 0.1 > 0.1 -> false
+    assert(compare_double_float_gt(d1, f1) == false);
+    // 0.1 <= 0.1 -> false
+    assert(compare_float_double_le(f1, d1) == false);
+    // 0.1 <= 0.1 -> true
+    assert(compare_double_float_le(d1, f1) == true);
+    // 0.1 >= 0.1 -> true
+    assert(compare_float_double_ge(f1, d1) == true);
+    // 0.1 >= 0.1 -> false
+    assert(compare_double_float_ge(d1, f1) == false);
+    let f2 = XsdFloat::from_bits(input(0x3dcccccd as u32));
+    let d2 = XsdDouble::from_bits(input(0x3fb99999a0000000 as u64));
+    // 0.1 = 0.10000000149011612 -> true
+    assert(compare_float_double_eq(f2, d2) == true);
+    // 0.10000000149011612 = 0.1 -> true
+    assert(compare_double_float_eq(d2, f2) == true);
+    // 0.1 < 0.10000000149011612 -> false
+    assert(compare_float_double_lt(f2, d2) == false);
+    // 0.10000000149011612 < 0.1 -> false
+    assert(compare_double_float_lt(d2, f2) == false);
+    // 0.1 > 0.10000000149011612 -> false
+    assert(compare_float_double_gt(f2, d2) == false);
+    // 0.10000000149011612 > 0.1 -> false
+    assert(compare_double_float_gt(d2, f2) == false);
+    // 0.1 <= 0.10000000149011612 -> true
+    assert(compare_float_double_le(f2, d2) == true);
+    // 0.10000000149011612 <= 0.1 -> true
+    assert(compare_double_float_le(d2, f2) == true);
+    // 0.1 >= 0.10000000149011612 -> true
+    assert(compare_float_double_ge(f2, d2) == true);
+    // 0.10000000149011612 >= 0.1 -> true
+    assert(compare_double_float_ge(d2, f2) == true);
+    let f3 = XsdFloat::from_bits(input(0x4b800000 as u32));
+    let d3 = XsdDouble::from_bits(input(0x4170000010000000 as u64));
+    // 16777216 = 16777217 -> false
+    assert(compare_float_double_eq(f3, d3) == false);
+    // 16777217 = 16777216 -> false
+    assert(compare_double_float_eq(d3, f3) == false);
+    // 16777216 < 16777217 -> true
+    assert(compare_float_double_lt(f3, d3) == true);
+    // 16777217 < 16777216 -> false
+    assert(compare_double_float_lt(d3, f3) == false);
+    // 16777216 > 16777217 -> false
+    assert(compare_float_double_gt(f3, d3) == false);
+    // 16777217 > 16777216 -> true
+    assert(compare_double_float_gt(d3, f3) == true);
+    // 16777216 <= 16777217 -> true
+    assert(compare_float_double_le(f3, d3) == true);
+    // 16777217 <= 16777216 -> false
+    assert(compare_double_float_le(d3, f3) == false);
+    // 16777216 >= 16777217 -> false
+    assert(compare_float_double_ge(f3, d3) == false);
+    // 16777217 >= 16777216 -> true
+    assert(compare_double_float_ge(d3, f3) == true);
+    let f4 = XsdFloat::from_bits(input(0x00000001 as u32));
+    let d4 = XsdDouble::from_bits(input(0x36a0000000000000 as u64));
+    // 1e-45 = 1.401298464324817e-45 -> true
+    assert(compare_float_double_eq(f4, d4) == true);
+    // 1.401298464324817e-45 = 1e-45 -> true
+    assert(compare_double_float_eq(d4, f4) == true);
+    // 1e-45 < 1.401298464324817e-45 -> false
+    assert(compare_float_double_lt(f4, d4) == false);
+    // 1.401298464324817e-45 < 1e-45 -> false
+    assert(compare_double_float_lt(d4, f4) == false);
+    // 1e-45 > 1.401298464324817e-45 -> false
+    assert(compare_float_double_gt(f4, d4) == false);
+    // 1.401298464324817e-45 > 1e-45 -> false
+    assert(compare_double_float_gt(d4, f4) == false);
+    // 1e-45 <= 1.401298464324817e-45 -> true
+    assert(compare_float_double_le(f4, d4) == true);
+    // 1.401298464324817e-45 <= 1e-45 -> true
+    assert(compare_double_float_le(d4, f4) == true);
+    // 1e-45 >= 1.401298464324817e-45 -> true
+    assert(compare_float_double_ge(f4, d4) == true);
+    // 1.401298464324817e-45 >= 1e-45 -> true
+    assert(compare_double_float_ge(d4, f4) == true);
+    let f5 = XsdFloat::from_bits(input(0x007fffff as u32));
+    let d5 = XsdDouble::from_bits(input(0x380fffffc0000000 as u64));
+    // 1.1754942e-38 = 1.1754942106924411e-38 -> true
+    assert(compare_float_double_eq(f5, d5) == true);
+    // 1.1754942106924411e-38 = 1.1754942e-38 -> true
+    assert(compare_double_float_eq(d5, f5) == true);
+    // 1.1754942e-38 < 1.1754942106924411e-38 -> false
+    assert(compare_float_double_lt(f5, d5) == false);
+    // 1.1754942106924411e-38 < 1.1754942e-38 -> false
+    assert(compare_double_float_lt(d5, f5) == false);
+    // 1.1754942e-38 > 1.1754942106924411e-38 -> false
+    assert(compare_float_double_gt(f5, d5) == false);
+    // 1.1754942106924411e-38 > 1.1754942e-38 -> false
+    assert(compare_double_float_gt(d5, f5) == false);
+    // 1.1754942e-38 <= 1.1754942106924411e-38 -> true
+    assert(compare_float_double_le(f5, d5) == true);
+    // 1.1754942106924411e-38 <= 1.1754942e-38 -> true
+    assert(compare_double_float_le(d5, f5) == true);
+    // 1.1754942e-38 >= 1.1754942106924411e-38 -> true
+    assert(compare_float_double_ge(f5, d5) == true);
+    // 1.1754942106924411e-38 >= 1.1754942e-38 -> true
+    assert(compare_double_float_ge(d5, f5) == true);
+    let f6 = XsdFloat::from_bits(input(0x00000001 as u32));
+    let d6 = XsdDouble::from_bits(input(0x0000000000000000 as u64));
+    // 1e-45 = 0 -> false
+    assert(compare_float_double_eq(f6, d6) == false);
+    // 0 = 1e-45 -> false
+    assert(compare_double_float_eq(d6, f6) == false);
+    // 1e-45 < 0 -> false
+    assert(compare_float_double_lt(f6, d6) == false);
+    // 0 < 1e-45 -> true
+    assert(compare_double_float_lt(d6, f6) == true);
+    // 1e-45 > 0 -> true
+    assert(compare_float_double_gt(f6, d6) == true);
+    // 0 > 1e-45 -> false
+    assert(compare_double_float_gt(d6, f6) == false);
+    // 1e-45 <= 0 -> false
+    assert(compare_float_double_le(f6, d6) == false);
+    // 0 <= 1e-45 -> true
+    assert(compare_double_float_le(d6, f6) == true);
+    // 1e-45 >= 0 -> true
+    assert(compare_float_double_ge(f6, d6) == true);
+    // 0 >= 1e-45 -> false
+    assert(compare_double_float_ge(d6, f6) == false);
+    let f7 = XsdFloat::from_bits(input(0x7f7fffff as u32));
+    let d7 = XsdDouble::from_bits(input(0x47efffffe0000000 as u64));
+    // 3.4028235e38 = 3.4028234663852886e38 -> true
+    assert(compare_float_double_eq(f7, d7) == true);
+    // 3.4028234663852886e38 = 3.4028235e38 -> true
+    assert(compare_double_float_eq(d7, f7) == true);
+    // 3.4028235e38 < 3.4028234663852886e38 -> false
+    assert(compare_float_double_lt(f7, d7) == false);
+    // 3.4028234663852886e38 < 3.4028235e38 -> false
+    assert(compare_double_float_lt(d7, f7) == false);
+    // 3.4028235e38 > 3.4028234663852886e38 -> false
+    assert(compare_float_double_gt(f7, d7) == false);
+    // 3.4028234663852886e38 > 3.4028235e38 -> false
+    assert(compare_double_float_gt(d7, f7) == false);
+    // 3.4028235e38 <= 3.4028234663852886e38 -> true
+    assert(compare_float_double_le(f7, d7) == true);
+    // 3.4028234663852886e38 <= 3.4028235e38 -> true
+    assert(compare_double_float_le(d7, f7) == true);
+    // 3.4028235e38 >= 3.4028234663852886e38 -> true
+    assert(compare_float_double_ge(f7, d7) == true);
+    // 3.4028234663852886e38 >= 3.4028235e38 -> true
+    assert(compare_double_float_ge(d7, f7) == true);
+    let f8 = XsdFloat::from_bits(input(0x7f800000 as u32));
+    let d8 = XsdDouble::from_bits(input(0x7e37e43c8800759c as u64));
+    // INF = 1e300 -> false
+    assert(compare_float_double_eq(f8, d8) == false);
+    // 1e300 = INF -> false
+    assert(compare_double_float_eq(d8, f8) == false);
+    // INF < 1e300 -> false
+    assert(compare_float_double_lt(f8, d8) == false);
+    // 1e300 < INF -> true
+    assert(compare_double_float_lt(d8, f8) == true);
+    // INF > 1e300 -> true
+    assert(compare_float_double_gt(f8, d8) == true);
+    // 1e300 > INF -> false
+    assert(compare_double_float_gt(d8, f8) == false);
+    // INF <= 1e300 -> false
+    assert(compare_float_double_le(f8, d8) == false);
+    // 1e300 <= INF -> true
+    assert(compare_double_float_le(d8, f8) == true);
+    // INF >= 1e300 -> true
+    assert(compare_float_double_ge(f8, d8) == true);
+    // 1e300 >= INF -> false
+    assert(compare_double_float_ge(d8, f8) == false);
+    let f9 = XsdFloat::from_bits(input(0x00000000 as u32));
+    let d9 = XsdDouble::from_bits(input(0x8000000000000000 as u64));
+    // 0 = -0 -> true
+    assert(compare_float_double_eq(f9, d9) == true);
+    // -0 = 0 -> true
+    assert(compare_double_float_eq(d9, f9) == true);
+    // 0 < -0 -> false
+    assert(compare_float_double_lt(f9, d9) == false);
+    // -0 < 0 -> false
+    assert(compare_double_float_lt(d9, f9) == false);
+    // 0 > -0 -> false
+    assert(compare_float_double_gt(f9, d9) == false);
+    // -0 > 0 -> false
+    assert(compare_double_float_gt(d9, f9) == false);
+    // 0 <= -0 -> true
+    assert(compare_float_double_le(f9, d9) == true);
+    // -0 <= 0 -> true
+    assert(compare_double_float_le(d9, f9) == true);
+    // 0 >= -0 -> true
+    assert(compare_float_double_ge(f9, d9) == true);
+    // -0 >= 0 -> true
+    assert(compare_double_float_ge(d9, f9) == true);
+    let f10 = XsdFloat::from_bits(input(0x80000000 as u32));
+    let d10 = XsdDouble::from_bits(input(0x0000000000000000 as u64));
+    // -0 = 0 -> true
+    assert(compare_float_double_eq(f10, d10) == true);
+    // 0 = -0 -> true
+    assert(compare_double_float_eq(d10, f10) == true);
+    // -0 < 0 -> false
+    assert(compare_float_double_lt(f10, d10) == false);
+    // 0 < -0 -> false
+    assert(compare_double_float_lt(d10, f10) == false);
+    // -0 > 0 -> false
+    assert(compare_float_double_gt(f10, d10) == false);
+    // 0 > -0 -> false
+    assert(compare_double_float_gt(d10, f10) == false);
+    // -0 <= 0 -> true
+    assert(compare_float_double_le(f10, d10) == true);
+    // 0 <= -0 -> true
+    assert(compare_double_float_le(d10, f10) == true);
+    // -0 >= 0 -> true
+    assert(compare_float_double_ge(f10, d10) == true);
+    // 0 >= -0 -> true
+    assert(compare_double_float_ge(d10, f10) == true);
+    let f11 = XsdFloat::from_bits(input(0x80000000 as u32));
+    let d11 = XsdDouble::from_bits(input(0x8000000000000001 as u64));
+    // -0 = -5e-324 -> false
+    assert(compare_float_double_eq(f11, d11) == false);
+    // -5e-324 = -0 -> false
+    assert(compare_double_float_eq(d11, f11) == false);
+    // -0 < -5e-324 -> false
+    assert(compare_float_double_lt(f11, d11) == false);
+    // -5e-324 < -0 -> true
+    assert(compare_double_float_lt(d11, f11) == true);
+    // -0 > -5e-324 -> true
+    assert(compare_float_double_gt(f11, d11) == true);
+    // -5e-324 > -0 -> false
+    assert(compare_double_float_gt(d11, f11) == false);
+    // -0 <= -5e-324 -> false
+    assert(compare_float_double_le(f11, d11) == false);
+    // -5e-324 <= -0 -> true
+    assert(compare_double_float_le(d11, f11) == true);
+    // -0 >= -5e-324 -> true
+    assert(compare_float_double_ge(f11, d11) == true);
+    // -5e-324 >= -0 -> false
+    assert(compare_double_float_ge(d11, f11) == false);
+    let f12 = XsdFloat::from_bits(input(0x7f800000 as u32));
+    let d12 = XsdDouble::from_bits(input(0x7ff0000000000000 as u64));
+    // INF = INF -> true
+    assert(compare_float_double_eq(f12, d12) == true);
+    // INF = INF -> true
+    assert(compare_double_float_eq(d12, f12) == true);
+    // INF < INF -> false
+    assert(compare_float_double_lt(f12, d12) == false);
+    // INF < INF -> false
+    assert(compare_double_float_lt(d12, f12) == false);
+    // INF > INF -> false
+    assert(compare_float_double_gt(f12, d12) == false);
+    // INF > INF -> false
+    assert(compare_double_float_gt(d12, f12) == false);
+    // INF <= INF -> true
+    assert(compare_float_double_le(f12, d12) == true);
+    // INF <= INF -> true
+    assert(compare_double_float_le(d12, f12) == true);
+    // INF >= INF -> true
+    assert(compare_float_double_ge(f12, d12) == true);
+    // INF >= INF -> true
+    assert(compare_double_float_ge(d12, f12) == true);
+    let f13 = XsdFloat::from_bits(input(0xff800000 as u32));
+    let d13 = XsdDouble::from_bits(input(0xfff0000000000000 as u64));
+    // -INF = -INF -> true
+    assert(compare_float_double_eq(f13, d13) == true);
+    // -INF = -INF -> true
+    assert(compare_double_float_eq(d13, f13) == true);
+    // -INF < -INF -> false
+    assert(compare_float_double_lt(f13, d13) == false);
+    // -INF < -INF -> false
+    assert(compare_double_float_lt(d13, f13) == false);
+    // -INF > -INF -> false
+    assert(compare_float_double_gt(f13, d13) == false);
+    // -INF > -INF -> false
+    assert(compare_double_float_gt(d13, f13) == false);
+    // -INF <= -INF -> true
+    assert(compare_float_double_le(f13, d13) == true);
+    // -INF <= -INF -> true
+    assert(compare_double_float_le(d13, f13) == true);
+    // -INF >= -INF -> true
+    assert(compare_float_double_ge(f13, d13) == true);
+    // -INF >= -INF -> true
+    assert(compare_double_float_ge(d13, f13) == true);
+    let f14 = XsdFloat::from_bits(input(0xff800000 as u32));
+    let d14 = XsdDouble::from_bits(input(0x7ff0000000000000 as u64));
+    // -INF = INF -> false
+    assert(compare_float_double_eq(f14, d14) == false);
+    // INF = -INF -> false
+    assert(compare_double_float_eq(d14, f14) == false);
+    // -INF < INF -> true
+    assert(compare_float_double_lt(f14, d14) == true);
+    // INF < -INF -> false
+    assert(compare_double_float_lt(d14, f14) == false);
+    // -INF > INF -> false
+    assert(compare_float_double_gt(f14, d14) == false);
+    // INF > -INF -> true
+    assert(compare_double_float_gt(d14, f14) == true);
+    // -INF <= INF -> true
+    assert(compare_float_double_le(f14, d14) == true);
+    // INF <= -INF -> false
+    assert(compare_double_float_le(d14, f14) == false);
+    // -INF >= INF -> false
+    assert(compare_float_double_ge(f14, d14) == false);
+    // INF >= -INF -> true
+    assert(compare_double_float_ge(d14, f14) == true);
+    let f15 = XsdFloat::from_bits(input(0x7fc00000 as u32));
+    let d15 = XsdDouble::from_bits(input(0x7ff8000000000000 as u64));
+    // NaN = NaN -> false
+    assert(compare_float_double_eq(f15, d15) == false);
+    // NaN = NaN -> false
+    assert(compare_double_float_eq(d15, f15) == false);
+    // NaN < NaN -> false
+    assert(compare_float_double_lt(f15, d15) == false);
+    // NaN < NaN -> false
+    assert(compare_double_float_lt(d15, f15) == false);
+    // NaN > NaN -> false
+    assert(compare_float_double_gt(f15, d15) == false);
+    // NaN > NaN -> false
+    assert(compare_double_float_gt(d15, f15) == false);
+    // NaN <= NaN -> false
+    assert(compare_float_double_le(f15, d15) == false);
+    // NaN <= NaN -> false
+    assert(compare_double_float_le(d15, f15) == false);
+    // NaN >= NaN -> false
+    assert(compare_float_double_ge(f15, d15) == false);
+    // NaN >= NaN -> false
+    assert(compare_double_float_ge(d15, f15) == false);
+    let f16 = XsdFloat::from_bits(input(0x7fc00000 as u32));
+    let d16 = XsdDouble::from_bits(input(0x0000000000000000 as u64));
+    // NaN = 0 -> false
+    assert(compare_float_double_eq(f16, d16) == false);
+    // 0 = NaN -> false
+    assert(compare_double_float_eq(d16, f16) == false);
+    // NaN < 0 -> false
+    assert(compare_float_double_lt(f16, d16) == false);
+    // 0 < NaN -> false
+    assert(compare_double_float_lt(d16, f16) == false);
+    // NaN > 0 -> false
+    assert(compare_float_double_gt(f16, d16) == false);
+    // 0 > NaN -> false
+    assert(compare_double_float_gt(d16, f16) == false);
+    // NaN <= 0 -> false
+    assert(compare_float_double_le(f16, d16) == false);
+    // 0 <= NaN -> false
+    assert(compare_double_float_le(d16, f16) == false);
+    // NaN >= 0 -> false
+    assert(compare_float_double_ge(f16, d16) == false);
+    // 0 >= NaN -> false
+    assert(compare_double_float_ge(d16, f16) == false);
+    let f17 = XsdFloat::from_bits(input(0x00000000 as u32));
+    let d17 = XsdDouble::from_bits(input(0x7ff8000000000000 as u64));
+    // 0 = NaN -> false
+    assert(compare_float_double_eq(f17, d17) == false);
+    // NaN = 0 -> false
+    assert(compare_double_float_eq(d17, f17) == false);
+    // 0 < NaN -> false
+    assert(compare_float_double_lt(f17, d17) == false);
+    // NaN < 0 -> false
+    assert(compare_double_float_lt(d17, f17) == false);
+    // 0 > NaN -> false
+    assert(compare_float_double_gt(f17, d17) == false);
+    // NaN > 0 -> false
+    assert(compare_double_float_gt(d17, f17) == false);
+    // 0 <= NaN -> false
+    assert(compare_float_double_le(f17, d17) == false);
+    // NaN <= 0 -> false
+    assert(compare_double_float_le(d17, f17) == false);
+    // 0 >= NaN -> false
+    assert(compare_float_double_ge(f17, d17) == false);
+    // NaN >= 0 -> false
+    assert(compare_double_float_ge(d17, f17) == false);
+    let f18 = XsdFloat::from_bits(input(0x7f800001 as u32));
+    let d18 = XsdDouble::from_bits(input(0x7ff0000000000000 as u64));
+    // NaN = INF -> false
+    assert(compare_float_double_eq(f18, d18) == false);
+    // INF = NaN -> false
+    assert(compare_double_float_eq(d18, f18) == false);
+    // NaN < INF -> false
+    assert(compare_float_double_lt(f18, d18) == false);
+    // INF < NaN -> false
+    assert(compare_double_float_lt(d18, f18) == false);
+    // NaN > INF -> false
+    assert(compare_float_double_gt(f18, d18) == false);
+    // INF > NaN -> false
+    assert(compare_double_float_gt(d18, f18) == false);
+    // NaN <= INF -> false
+    assert(compare_float_double_le(f18, d18) == false);
+    // INF <= NaN -> false
+    assert(compare_double_float_le(d18, f18) == false);
+    // NaN >= INF -> false
+    assert(compare_float_double_ge(f18, d18) == false);
+    // INF >= NaN -> false
+    assert(compare_double_float_ge(d18, f18) == false);
+    let f19 = XsdFloat::from_bits(input(0x7f800000 as u32));
+    let d19 = XsdDouble::from_bits(input(0x7ff0000000000001 as u64));
+    // INF = NaN -> false
+    assert(compare_float_double_eq(f19, d19) == false);
+    // NaN = INF -> false
+    assert(compare_double_float_eq(d19, f19) == false);
+    // INF < NaN -> false
+    assert(compare_float_double_lt(f19, d19) == false);
+    // NaN < INF -> false
+    assert(compare_double_float_lt(d19, f19) == false);
+    // INF > NaN -> false
+    assert(compare_float_double_gt(f19, d19) == false);
+    // NaN > INF -> false
+    assert(compare_double_float_gt(d19, f19) == false);
+    // INF <= NaN -> false
+    assert(compare_float_double_le(f19, d19) == false);
+    // NaN <= INF -> false
+    assert(compare_double_float_le(d19, f19) == false);
+    // INF >= NaN -> false
+    assert(compare_float_double_ge(f19, d19) == false);
+    // NaN >= INF -> false
+    assert(compare_double_float_ge(d19, f19) == false);
 }
 
 /// xs:integer(xs:double) -- TRUNCATES toward zero (F&O 3.1 sec. 19.1.2.4 "Casting to
@@ -753,19 +2136,19 @@ fn differential_oracle_mixed_compare() {
 #[test]
 fn differential_oracle_double_to_integer_cast() {
     // xsd:integer(xsd:double("3.9")) -> 3
-    assert(cast_double_to_integer(XsdDouble::from_bits(0x400f333333333333 as u64)).unwrap() == 3);
+    assert(cast_double_to_integer(XsdDouble::from_bits(input(0x400f333333333333 as u64))).unwrap() == 3);
     // xsd:integer(xsd:double("-3.9")) -> -3
-    assert(cast_double_to_integer(XsdDouble::from_bits(0xc00f333333333333 as u64)).unwrap() == -3);
+    assert(cast_double_to_integer(XsdDouble::from_bits(input(0xc00f333333333333 as u64))).unwrap() == -3);
     // xsd:integer(xsd:double("0")) -> 0
-    assert(cast_double_to_integer(XsdDouble::from_bits(0x0000000000000000 as u64)).unwrap() == 0);
+    assert(cast_double_to_integer(XsdDouble::from_bits(input(0x0000000000000000 as u64))).unwrap() == 0);
     // xsd:integer(xsd:double("-0.5")) -> 0
-    assert(cast_double_to_integer(XsdDouble::from_bits(0xbfe0000000000000 as u64)).unwrap() == 0);
+    assert(cast_double_to_integer(XsdDouble::from_bits(input(0xbfe0000000000000 as u64))).unwrap() == 0);
     // xsd:integer(xsd:double("2.5")) -> 2
-    assert(cast_double_to_integer(XsdDouble::from_bits(0x4004000000000000 as u64)).unwrap() == 2);
+    assert(cast_double_to_integer(XsdDouble::from_bits(input(0x4004000000000000 as u64))).unwrap() == 2);
     // xsd:integer(xsd:double("9007199254740992")) -> 9007199254740992
-    assert(cast_double_to_integer(XsdDouble::from_bits(0x4340000000000000 as u64)).unwrap() == 9007199254740992);
+    assert(cast_double_to_integer(XsdDouble::from_bits(input(0x4340000000000000 as u64))).unwrap() == 9007199254740992);
     // xsd:integer(xsd:double("-2.5")) -> -2
-    assert(cast_double_to_integer(XsdDouble::from_bits(0xc004000000000000 as u64)).unwrap() == -2);
+    assert(cast_double_to_integer(XsdDouble::from_bits(input(0xc004000000000000 as u64))).unwrap() == -2);
 }
 
 /// Pre-1970 xs:dateTime. The epoch is a SIGNED microsecond count; the pre-sq-3x7dl.7
@@ -774,7 +2157,7 @@ fn differential_oracle_double_to_integer_cast() {
 #[test]
 fn differential_oracle_datetime_pre_1970() {
     // xsd:dateTime("1969-07-20T20:17:40Z")
-    let dt0 = datetime_from_components(1969, 7, 20, 20, 17, 40, 0);
+    let dt0 = datetime_from_components(input(1969), input(7), input(20), input(20), input(17), input(40), input(0));
     assert(year_from_datetime(dt0) == 1969);
     assert(month_from_datetime(dt0) == 7);
     assert(day_from_datetime(dt0) == 20);
@@ -782,7 +2165,7 @@ fn differential_oracle_datetime_pre_1970() {
     assert(minutes_from_datetime(dt0) == 17);
     assert(seconds_from_datetime(dt0) == 40);
     // xsd:dateTime("1901-12-13T20:45:52Z")
-    let dt1 = datetime_from_components(1901, 12, 13, 20, 45, 52, 0);
+    let dt1 = datetime_from_components(input(1901), input(12), input(13), input(20), input(45), input(52), input(0));
     assert(year_from_datetime(dt1) == 1901);
     assert(month_from_datetime(dt1) == 12);
     assert(day_from_datetime(dt1) == 13);
@@ -790,7 +2173,7 @@ fn differential_oracle_datetime_pre_1970() {
     assert(minutes_from_datetime(dt1) == 45);
     assert(seconds_from_datetime(dt1) == 52);
     // xsd:dateTime("1969-12-31T23:59:59Z")
-    let dt2 = datetime_from_components(1969, 12, 31, 23, 59, 59, 0);
+    let dt2 = datetime_from_components(input(1969), input(12), input(31), input(23), input(59), input(59), input(0));
     assert(year_from_datetime(dt2) == 1969);
     assert(month_from_datetime(dt2) == 12);
     assert(day_from_datetime(dt2) == 31);
@@ -798,7 +2181,7 @@ fn differential_oracle_datetime_pre_1970() {
     assert(minutes_from_datetime(dt2) == 59);
     assert(seconds_from_datetime(dt2) == 59);
     // xsd:dateTime("1970-01-01T00:00:00Z")
-    let dt3 = datetime_from_components(1970, 1, 1, 0, 0, 0, 0);
+    let dt3 = datetime_from_components(input(1970), input(1), input(1), input(0), input(0), input(0), input(0));
     assert(year_from_datetime(dt3) == 1970);
     assert(month_from_datetime(dt3) == 1);
     assert(day_from_datetime(dt3) == 1);
@@ -806,7 +2189,7 @@ fn differential_oracle_datetime_pre_1970() {
     assert(minutes_from_datetime(dt3) == 0);
     assert(seconds_from_datetime(dt3) == 0);
     // xsd:dateTime("1970-01-01T00:00:01Z")
-    let dt4 = datetime_from_components(1970, 1, 1, 0, 0, 1, 0);
+    let dt4 = datetime_from_components(input(1970), input(1), input(1), input(0), input(0), input(1), input(0));
     assert(year_from_datetime(dt4) == 1970);
     assert(month_from_datetime(dt4) == 1);
     assert(day_from_datetime(dt4) == 1);
@@ -814,7 +2197,7 @@ fn differential_oracle_datetime_pre_1970() {
     assert(minutes_from_datetime(dt4) == 0);
     assert(seconds_from_datetime(dt4) == 1);
     // xsd:dateTime("1968-02-29T12:00:00Z")
-    let dt5 = datetime_from_components(1968, 2, 29, 12, 0, 0, 0);
+    let dt5 = datetime_from_components(input(1968), input(2), input(29), input(12), input(0), input(0), input(0));
     assert(year_from_datetime(dt5) == 1968);
     assert(month_from_datetime(dt5) == 2);
     assert(day_from_datetime(dt5) == 29);
@@ -822,7 +2205,7 @@ fn differential_oracle_datetime_pre_1970() {
     assert(minutes_from_datetime(dt5) == 0);
     assert(seconds_from_datetime(dt5) == 0);
     // xsd:dateTime("2024-06-15T08:09:10Z")
-    let dt6 = datetime_from_components(2024, 6, 15, 8, 9, 10, 0);
+    let dt6 = datetime_from_components(input(2024), input(6), input(15), input(8), input(9), input(10), input(0));
     assert(year_from_datetime(dt6) == 2024);
     assert(month_from_datetime(dt6) == 6);
     assert(day_from_datetime(dt6) == 15);
@@ -833,4 +2216,5960 @@ fn differential_oracle_datetime_pre_1970() {
     assert(datetime_less_than(dt0, dt3) == true);
 }
 
-// Coverage: 312 live assertions (0 commented out).
+/// fn:min over integers. noir_XPath returns (value, present), and `present` is false
+/// for an empty sequence (sq-3x7dl.8). Oracle: SPARQL `MIN`, which leaves the
+/// answer unbound for an empty group.
+#[test]
+fn differential_oracle_min() {
+    // MIN over [] -> unbound
+    let (_min0, min_present0) = min_int_seq::<0>(input([]));
+    assert(min_present0 == false);
+    let (_min_partial0, min_partial_present0) = min_int_partial::<2>(input([-9223372036854775808, -9223372036854775808]), input(0));
+    assert(min_partial_present0 == false);
+    // MIN over [5] -> 5
+    let (min1, min_present1) = min_int_seq::<1>(input([5]));
+    assert(min_present1 == true);
+    assert(min1 == 5);
+    let (min_partial1, min_partial_present1) = min_int_partial::<3>(input([5, -9223372036854775808, -9223372036854775808]), input(1));
+    assert(min_partial_present1 == true);
+    assert(min_partial1 == 5);
+    // MIN over [3, -7, 5] -> -7
+    let (min2, min_present2) = min_int_seq::<3>(input([3, -7, 5]));
+    assert(min_present2 == true);
+    assert(min2 == -7);
+    let (min_partial2, min_partial_present2) = min_int_partial::<5>(input([3, -7, 5, -9223372036854775808, -9223372036854775808]), input(3));
+    assert(min_partial_present2 == true);
+    assert(min_partial2 == -7);
+    // MIN over [7, 8] -> 7
+    let (min3, min_present3) = min_int_seq::<2>(input([7, 8]));
+    assert(min_present3 == true);
+    assert(min3 == 7);
+    let (min_partial3, min_partial_present3) = min_int_partial::<4>(input([7, 8, -9223372036854775808, -9223372036854775808]), input(2));
+    assert(min_partial_present3 == true);
+    assert(min_partial3 == 7);
+    // MIN over [-2, -1] -> -2
+    let (min4, min_present4) = min_int_seq::<2>(input([-2, -1]));
+    assert(min_present4 == true);
+    assert(min4 == -2);
+    let (min_partial4, min_partial_present4) = min_int_partial::<4>(input([-2, -1, -9223372036854775808, -9223372036854775808]), input(2));
+    assert(min_partial_present4 == true);
+    assert(min_partial4 == -2);
+    // MIN over [0, -9223372036854775808, 9223372036854775807] -> -9223372036854775808
+    let (min5, min_present5) = min_int_seq::<3>(input([0, -9223372036854775808, 9223372036854775807]));
+    assert(min_present5 == true);
+    assert(min5 == -9223372036854775808);
+    let (min_partial5, min_partial_present5) = min_int_partial::<5>(input([0, -9223372036854775808, 9223372036854775807, -9223372036854775808, -9223372036854775808]), input(3));
+    assert(min_partial_present5 == true);
+    assert(min_partial5 == -9223372036854775808);
+}
+
+/// fn:max over integers. noir_XPath returns (value, present), and `present` is false
+/// for an empty sequence (sq-3x7dl.8). Oracle: SPARQL `MAX`, which leaves the
+/// answer unbound for an empty group.
+#[test]
+fn differential_oracle_max() {
+    // MAX over [] -> unbound
+    let (_max0, max_present0) = max_int_seq::<0>(input([]));
+    assert(max_present0 == false);
+    let (_max_partial0, max_partial_present0) = max_int_partial::<2>(input([9223372036854775807, 9223372036854775807]), input(0));
+    assert(max_partial_present0 == false);
+    // MAX over [5] -> 5
+    let (max1, max_present1) = max_int_seq::<1>(input([5]));
+    assert(max_present1 == true);
+    assert(max1 == 5);
+    let (max_partial1, max_partial_present1) = max_int_partial::<3>(input([5, 9223372036854775807, 9223372036854775807]), input(1));
+    assert(max_partial_present1 == true);
+    assert(max_partial1 == 5);
+    // MAX over [3, -7, 5] -> 5
+    let (max2, max_present2) = max_int_seq::<3>(input([3, -7, 5]));
+    assert(max_present2 == true);
+    assert(max2 == 5);
+    let (max_partial2, max_partial_present2) = max_int_partial::<5>(input([3, -7, 5, 9223372036854775807, 9223372036854775807]), input(3));
+    assert(max_partial_present2 == true);
+    assert(max_partial2 == 5);
+    // MAX over [7, 8] -> 8
+    let (max3, max_present3) = max_int_seq::<2>(input([7, 8]));
+    assert(max_present3 == true);
+    assert(max3 == 8);
+    let (max_partial3, max_partial_present3) = max_int_partial::<4>(input([7, 8, 9223372036854775807, 9223372036854775807]), input(2));
+    assert(max_partial_present3 == true);
+    assert(max_partial3 == 8);
+    // MAX over [-2, -1] -> -1
+    let (max4, max_present4) = max_int_seq::<2>(input([-2, -1]));
+    assert(max_present4 == true);
+    assert(max4 == -1);
+    let (max_partial4, max_partial_present4) = max_int_partial::<4>(input([-2, -1, 9223372036854775807, 9223372036854775807]), input(2));
+    assert(max_partial_present4 == true);
+    assert(max_partial4 == -1);
+    // MAX over [0, -9223372036854775808, 9223372036854775807] -> 9223372036854775807
+    let (max5, max_present5) = max_int_seq::<3>(input([0, -9223372036854775808, 9223372036854775807]));
+    assert(max_present5 == true);
+    assert(max5 == 9223372036854775807);
+    let (max_partial5, max_partial_present5) = max_int_partial::<5>(input([0, -9223372036854775808, 9223372036854775807, 9223372036854775807, 9223372036854775807]), input(3));
+    assert(max_partial_present5 == true);
+    assert(max_partial5 == 9223372036854775807);
+}
+
+/// fn:sum, fn:avg and the number of fn:distinct-values over integers. Oracle: SPARQL `SUM`,
+/// `AVG` and `COUNT(DISTINCT ...)`. The averages are whole numbers. noir_XPath has none for
+/// an empty sequence, where SPARQL answers 0.
+#[test]
+fn differential_oracle_sum() {
+    let whole0: [i64; 0] = input([]);
+    let padded0: [i64; 2] = input([999, 999]);
+    // SUM(?x) over [] -> 0
+    assert(sum_int(whole0) == 0);
+    assert(sum_int_partial(padded0, input(0)) == 0);
+    // COUNT(DISTINCT ?x) over [] -> 0
+    assert(distinct_values(whole0).1 == 0);
+    let whole1: [i64; 1] = input([-5]);
+    let padded1: [i64; 3] = input([-5, 999, 999]);
+    // SUM(?x) over [-5] -> -5
+    assert(sum_int(whole1) == -5);
+    assert(sum_int_partial(padded1, input(1)) == -5);
+    // AVG(?x) over [-5] -> -5
+    assert(avg_int(whole1) == -5);
+    assert(avg_int_partial(padded1, input(1)) == -5);
+    // COUNT(DISTINCT ?x) over [-5] -> 1
+    assert(distinct_values(whole1).1 == 1);
+    let whole2: [i64; 3] = input([3, -7, 10]);
+    let padded2: [i64; 5] = input([3, -7, 10, 999, 999]);
+    // SUM(?x) over [3, -7, 10] -> 6
+    assert(sum_int(whole2) == 6);
+    assert(sum_int_partial(padded2, input(3)) == 6);
+    // AVG(?x) over [3, -7, 10] -> 2
+    assert(avg_int(whole2) == 2);
+    assert(avg_int_partial(padded2, input(3)) == 2);
+    // COUNT(DISTINCT ?x) over [3, -7, 10] -> 3
+    assert(distinct_values(whole2).1 == 3);
+    let whole3: [i64; 3] = input([4, 4, 4]);
+    let padded3: [i64; 5] = input([4, 4, 4, 999, 999]);
+    // SUM(?x) over [4, 4, 4] -> 12
+    assert(sum_int(whole3) == 12);
+    assert(sum_int_partial(padded3, input(3)) == 12);
+    // AVG(?x) over [4, 4, 4] -> 4
+    assert(avg_int(whole3) == 4);
+    assert(avg_int_partial(padded3, input(3)) == 4);
+    // COUNT(DISTINCT ?x) over [4, 4, 4] -> 1
+    assert(distinct_values(whole3).1 == 1);
+    let whole4: [i64; 5] = input([2, 1, 2, 1, 4]);
+    let padded4: [i64; 7] = input([2, 1, 2, 1, 4, 999, 999]);
+    // SUM(?x) over [2, 1, 2, 1, 4] -> 10
+    assert(sum_int(whole4) == 10);
+    assert(sum_int_partial(padded4, input(5)) == 10);
+    // AVG(?x) over [2, 1, 2, 1, 4] -> 2
+    assert(avg_int(whole4) == 2);
+    assert(avg_int_partial(padded4, input(5)) == 2);
+    // COUNT(DISTINCT ?x) over [2, 1, 2, 1, 4] -> 3
+    assert(distinct_values(whole4).1 == 3);
+    let whole5: [i64; 2] = input([9223372036854775807, -9223372036854775807]);
+    let padded5: [i64; 4] = input([9223372036854775807, -9223372036854775807, 999, 999]);
+    // SUM(?x) over [9223372036854775807, -9223372036854775807] -> 0
+    assert(sum_int(whole5) == 0);
+    assert(sum_int_partial(padded5, input(2)) == 0);
+    // AVG(?x) over [9223372036854775807, -9223372036854775807] -> 0
+    assert(avg_int(whole5) == 0);
+    assert(avg_int_partial(padded5, input(2)) == 0);
+    // COUNT(DISTINCT ?x) over [9223372036854775807, -9223372036854775807] -> 2
+    assert(distinct_values(whole5).1 == 2);
+}
+
+/// The ratio of two durations, which is not cut to an integer (sq-3x7dl.9). SPARQL returns
+/// a decimal, noir_XPath a double. Oracle: SPARQL double division of the two lengths in
+/// microseconds, bit-cross-checked against native f64 and compared with that decimal.
+#[test]
+fn differential_oracle_day_time_duration_ratio() {
+    // PT1H / PT40M -> 1.5
+    assert(duration_divide_by_duration(duration_from_microseconds(input(3600000000)), duration_from_microseconds(input(2400000000))).to_bits() == 0x3ff8000000000000 as u64);
+    // PT1S / PT3S -> 0.3333333333333333
+    assert(duration_divide_by_duration(duration_from_microseconds(input(1000000)), duration_from_microseconds(input(3000000))).to_bits() == 0x3fd5555555555555 as u64);
+    // -P1D / PT7H -> -3.4285714285714284
+    assert(duration_divide_by_duration(duration_from_microseconds(input(-86400000000)), duration_from_microseconds(input(25200000000))).to_bits() == 0xc00b6db6db6db6db as u64);
+    // PT0.000001S / -P1D -> -1.1574074074074074e-11
+    assert(duration_divide_by_duration(duration_from_microseconds(input(1)), duration_from_microseconds(input(-86400000000))).to_bits() == 0xbda9739fdcab50dc as u64);
+    // PT1H / PT60M -> 1.0
+    assert(duration_divide_by_duration(duration_from_microseconds(input(3600000000)), duration_from_microseconds(input(3600000000))).to_bits() == 0x3ff0000000000000 as u64);
+    // PT0S / PT1H -> 0.0
+    assert(duration_divide_by_duration(duration_from_microseconds(input(0)), duration_from_microseconds(input(3600000000))).to_bits() == 0x0000000000000000 as u64);
+}
+
+/// The ratio of two durations, which is not cut to an integer (sq-3x7dl.9). SPARQL returns
+/// a decimal, noir_XPath a double. Oracle: SPARQL double division of the two lengths in
+/// months, bit-cross-checked against native f64 and compared with that decimal.
+#[test]
+fn differential_oracle_year_month_duration_ratio() {
+    // P3Y / P2Y -> 1.5
+    assert(ym_duration_divide_by_duration(XsdYearMonthDuration::new(input(36)), XsdYearMonthDuration::new(input(24))).to_bits() == 0x3ff8000000000000 as u64);
+    // P1Y / -P5M -> -2.4
+    assert(ym_duration_divide_by_duration(XsdYearMonthDuration::new(input(12)), XsdYearMonthDuration::new(input(-5))).to_bits() == 0xc003333333333333 as u64);
+    // P1M / P3M -> 0.3333333333333333
+    assert(ym_duration_divide_by_duration(XsdYearMonthDuration::new(input(1)), XsdYearMonthDuration::new(input(3))).to_bits() == 0x3fd5555555555555 as u64);
+    // P12M / P1Y -> 1.0
+    assert(ym_duration_divide_by_duration(XsdYearMonthDuration::new(input(12)), XsdYearMonthDuration::new(input(12))).to_bits() == 0x3ff0000000000000 as u64);
+    // P0M / P1Y -> 0.0
+    assert(ym_duration_divide_by_duration(XsdYearMonthDuration::new(input(0)), XsdYearMonthDuration::new(input(12))).to_bits() == 0x0000000000000000 as u64);
+}
+
+/// xs:dateTime with a time zone: its parts, order and difference.
+#[test]
+fn differential_oracle_datetime() {
+    let a0 = datetime_from_components_with_tz(input(2024), input(1), input(1), input(1), input(30), input(0), input(0), input(330));
+    let b0 = datetime_from_components_with_tz(input(2023), input(12), input(31), input(15), input(0), input(0), input(0), input(-300));
+    // YEAR("2024-01-01T01:30:00+05:30"^^xsd:dateTime) -> "2024"^^xsd:integer
+    let datetime_0 = year_from_datetime(a0);
+    assert(datetime_0 == 2024);
+    // MONTH("2024-01-01T01:30:00+05:30"^^xsd:dateTime) -> "1"^^xsd:integer
+    let datetime_1 = month_from_datetime(a0);
+    assert(datetime_1 == 1);
+    // DAY("2024-01-01T01:30:00+05:30"^^xsd:dateTime) -> "1"^^xsd:integer
+    let datetime_2 = day_from_datetime(a0);
+    assert(datetime_2 == 1);
+    // HOURS("2024-01-01T01:30:00+05:30"^^xsd:dateTime) -> "1"^^xsd:integer
+    let datetime_3 = hours_from_datetime(a0);
+    assert(datetime_3 == 1);
+    // MINUTES("2024-01-01T01:30:00+05:30"^^xsd:dateTime) -> "30"^^xsd:integer
+    let datetime_4 = minutes_from_datetime(a0);
+    assert(datetime_4 == 30);
+    // SECONDS("2024-01-01T01:30:00+05:30"^^xsd:dateTime) * 1000000 -> "0"^^xsd:decimal
+    let datetime_5 = seconds_from_datetime(a0) as u32 * 1000000 + microseconds_from_datetime(a0);
+    assert(datetime_5 == 0);
+    // TIMEZONE("2024-01-01T01:30:00+05:30"^^xsd:dateTime) -> "PT5H30M"^^xsd:dayTimeDuration
+    let datetime_6 = timezone_from_datetime(a0);
+    assert(duration_to_microseconds(datetime_6) == 19800000000);
+    // "2024-01-01T01:30:00+05:30"^^xsd:dateTime = "2023-12-31T15:00:00-05:00"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_7 = datetime_equal(a0, b0);
+    assert(datetime_7 == true);
+    // "2024-01-01T01:30:00+05:30"^^xsd:dateTime < "2023-12-31T15:00:00-05:00"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_8 = datetime_less_than(a0, b0);
+    assert(datetime_8 == false);
+    // "2024-01-01T01:30:00+05:30"^^xsd:dateTime > "2023-12-31T15:00:00-05:00"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_9 = datetime_greater_than(a0, b0);
+    assert(datetime_9 == false);
+    // "2024-01-01T01:30:00+05:30"^^xsd:dateTime <= "2023-12-31T15:00:00-05:00"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_10 = datetime_le(a0, b0);
+    assert(datetime_10 == true);
+    // "2024-01-01T01:30:00+05:30"^^xsd:dateTime >= "2023-12-31T15:00:00-05:00"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_11 = datetime_ge(a0, b0);
+    assert(datetime_11 == true);
+    // "2024-01-01T01:30:00+05:30"^^xsd:dateTime - "2023-12-31T15:00:00-05:00"^^xsd:dateTime -> "PT0S"^^xsd:dayTimeDuration
+    let datetime_12 = datetime_difference(a0, b0);
+    assert(duration_to_microseconds(datetime_12) == 0);
+    // YEAR("2023-12-31T15:00:00-05:00"^^xsd:dateTime) -> "2023"^^xsd:integer
+    let datetime_13 = year_from_datetime(b0);
+    assert(datetime_13 == 2023);
+    // MONTH("2023-12-31T15:00:00-05:00"^^xsd:dateTime) -> "12"^^xsd:integer
+    let datetime_14 = month_from_datetime(b0);
+    assert(datetime_14 == 12);
+    // DAY("2023-12-31T15:00:00-05:00"^^xsd:dateTime) -> "31"^^xsd:integer
+    let datetime_15 = day_from_datetime(b0);
+    assert(datetime_15 == 31);
+    // HOURS("2023-12-31T15:00:00-05:00"^^xsd:dateTime) -> "15"^^xsd:integer
+    let datetime_16 = hours_from_datetime(b0);
+    assert(datetime_16 == 15);
+    // MINUTES("2023-12-31T15:00:00-05:00"^^xsd:dateTime) -> "0"^^xsd:integer
+    let datetime_17 = minutes_from_datetime(b0);
+    assert(datetime_17 == 0);
+    // SECONDS("2023-12-31T15:00:00-05:00"^^xsd:dateTime) * 1000000 -> "0"^^xsd:decimal
+    let datetime_18 = seconds_from_datetime(b0) as u32 * 1000000 + microseconds_from_datetime(b0);
+    assert(datetime_18 == 0);
+    // TIMEZONE("2023-12-31T15:00:00-05:00"^^xsd:dateTime) -> "-PT5H"^^xsd:dayTimeDuration
+    let datetime_19 = timezone_from_datetime(b0);
+    assert(duration_to_microseconds(datetime_19) == -18000000000);
+    // "2023-12-31T15:00:00-05:00"^^xsd:dateTime = "2024-01-01T01:30:00+05:30"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_20 = datetime_equal(b0, a0);
+    assert(datetime_20 == true);
+    // "2023-12-31T15:00:00-05:00"^^xsd:dateTime < "2024-01-01T01:30:00+05:30"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_21 = datetime_less_than(b0, a0);
+    assert(datetime_21 == false);
+    // "2023-12-31T15:00:00-05:00"^^xsd:dateTime > "2024-01-01T01:30:00+05:30"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_22 = datetime_greater_than(b0, a0);
+    assert(datetime_22 == false);
+    // "2023-12-31T15:00:00-05:00"^^xsd:dateTime <= "2024-01-01T01:30:00+05:30"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_23 = datetime_le(b0, a0);
+    assert(datetime_23 == true);
+    // "2023-12-31T15:00:00-05:00"^^xsd:dateTime >= "2024-01-01T01:30:00+05:30"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_24 = datetime_ge(b0, a0);
+    assert(datetime_24 == true);
+    // "2023-12-31T15:00:00-05:00"^^xsd:dateTime - "2024-01-01T01:30:00+05:30"^^xsd:dateTime -> "PT0S"^^xsd:dayTimeDuration
+    let datetime_25 = datetime_difference(b0, a0);
+    assert(duration_to_microseconds(datetime_25) == 0);
+    let a1 = datetime_from_components_with_tz(input(2024), input(6), input(15), input(9), input(0), input(0), input(0), input(600));
+    let b1 = datetime_from_components_with_tz(input(2024), input(6), input(15), input(0), input(0), input(0), input(1), input(0));
+    // YEAR("2024-06-15T09:00:00+10:00"^^xsd:dateTime) -> "2024"^^xsd:integer
+    let datetime_26 = year_from_datetime(a1);
+    assert(datetime_26 == 2024);
+    // MONTH("2024-06-15T09:00:00+10:00"^^xsd:dateTime) -> "6"^^xsd:integer
+    let datetime_27 = month_from_datetime(a1);
+    assert(datetime_27 == 6);
+    // DAY("2024-06-15T09:00:00+10:00"^^xsd:dateTime) -> "15"^^xsd:integer
+    let datetime_28 = day_from_datetime(a1);
+    assert(datetime_28 == 15);
+    // HOURS("2024-06-15T09:00:00+10:00"^^xsd:dateTime) -> "9"^^xsd:integer
+    let datetime_29 = hours_from_datetime(a1);
+    assert(datetime_29 == 9);
+    // MINUTES("2024-06-15T09:00:00+10:00"^^xsd:dateTime) -> "0"^^xsd:integer
+    let datetime_30 = minutes_from_datetime(a1);
+    assert(datetime_30 == 0);
+    // SECONDS("2024-06-15T09:00:00+10:00"^^xsd:dateTime) * 1000000 -> "0"^^xsd:decimal
+    let datetime_31 = seconds_from_datetime(a1) as u32 * 1000000 + microseconds_from_datetime(a1);
+    assert(datetime_31 == 0);
+    // TIMEZONE("2024-06-15T09:00:00+10:00"^^xsd:dateTime) -> "PT10H"^^xsd:dayTimeDuration
+    let datetime_32 = timezone_from_datetime(a1);
+    assert(duration_to_microseconds(datetime_32) == 36000000000);
+    // "2024-06-15T09:00:00+10:00"^^xsd:dateTime = "2024-06-15T00:00:00.000001Z"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_33 = datetime_equal(a1, b1);
+    assert(datetime_33 == false);
+    // "2024-06-15T09:00:00+10:00"^^xsd:dateTime < "2024-06-15T00:00:00.000001Z"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_34 = datetime_less_than(a1, b1);
+    assert(datetime_34 == true);
+    // "2024-06-15T09:00:00+10:00"^^xsd:dateTime > "2024-06-15T00:00:00.000001Z"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_35 = datetime_greater_than(a1, b1);
+    assert(datetime_35 == false);
+    // "2024-06-15T09:00:00+10:00"^^xsd:dateTime <= "2024-06-15T00:00:00.000001Z"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_36 = datetime_le(a1, b1);
+    assert(datetime_36 == true);
+    // "2024-06-15T09:00:00+10:00"^^xsd:dateTime >= "2024-06-15T00:00:00.000001Z"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_37 = datetime_ge(a1, b1);
+    assert(datetime_37 == false);
+    // "2024-06-15T09:00:00+10:00"^^xsd:dateTime - "2024-06-15T00:00:00.000001Z"^^xsd:dateTime -> "-PT1H0.000001S"^^xsd:dayTimeDuration
+    let datetime_38 = datetime_difference(a1, b1);
+    assert(duration_to_microseconds(datetime_38) == -3600000001);
+    // YEAR("2024-06-15T00:00:00.000001Z"^^xsd:dateTime) -> "2024"^^xsd:integer
+    let datetime_39 = year_from_datetime(b1);
+    assert(datetime_39 == 2024);
+    // MONTH("2024-06-15T00:00:00.000001Z"^^xsd:dateTime) -> "6"^^xsd:integer
+    let datetime_40 = month_from_datetime(b1);
+    assert(datetime_40 == 6);
+    // DAY("2024-06-15T00:00:00.000001Z"^^xsd:dateTime) -> "15"^^xsd:integer
+    let datetime_41 = day_from_datetime(b1);
+    assert(datetime_41 == 15);
+    // HOURS("2024-06-15T00:00:00.000001Z"^^xsd:dateTime) -> "0"^^xsd:integer
+    let datetime_42 = hours_from_datetime(b1);
+    assert(datetime_42 == 0);
+    // MINUTES("2024-06-15T00:00:00.000001Z"^^xsd:dateTime) -> "0"^^xsd:integer
+    let datetime_43 = minutes_from_datetime(b1);
+    assert(datetime_43 == 0);
+    // SECONDS("2024-06-15T00:00:00.000001Z"^^xsd:dateTime) * 1000000 -> "1.0"^^xsd:decimal
+    let datetime_44 = seconds_from_datetime(b1) as u32 * 1000000 + microseconds_from_datetime(b1);
+    assert(datetime_44 == 1);
+    // TIMEZONE("2024-06-15T00:00:00.000001Z"^^xsd:dateTime) -> "PT0S"^^xsd:dayTimeDuration
+    let datetime_45 = timezone_from_datetime(b1);
+    assert(duration_to_microseconds(datetime_45) == 0);
+    // "2024-06-15T00:00:00.000001Z"^^xsd:dateTime = "2024-06-15T09:00:00+10:00"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_46 = datetime_equal(b1, a1);
+    assert(datetime_46 == false);
+    // "2024-06-15T00:00:00.000001Z"^^xsd:dateTime < "2024-06-15T09:00:00+10:00"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_47 = datetime_less_than(b1, a1);
+    assert(datetime_47 == false);
+    // "2024-06-15T00:00:00.000001Z"^^xsd:dateTime > "2024-06-15T09:00:00+10:00"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_48 = datetime_greater_than(b1, a1);
+    assert(datetime_48 == true);
+    // "2024-06-15T00:00:00.000001Z"^^xsd:dateTime <= "2024-06-15T09:00:00+10:00"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_49 = datetime_le(b1, a1);
+    assert(datetime_49 == false);
+    // "2024-06-15T00:00:00.000001Z"^^xsd:dateTime >= "2024-06-15T09:00:00+10:00"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_50 = datetime_ge(b1, a1);
+    assert(datetime_50 == true);
+    // "2024-06-15T00:00:00.000001Z"^^xsd:dateTime - "2024-06-15T09:00:00+10:00"^^xsd:dateTime -> "PT1H0.000001S"^^xsd:dayTimeDuration
+    let datetime_51 = datetime_difference(b1, a1);
+    assert(duration_to_microseconds(datetime_51) == 3600000001);
+    let a2 = datetime_from_components_with_tz(input(1970), input(1), input(1), input(0), input(0), input(0), input(0), input(60));
+    let b2 = datetime_from_components_with_tz(input(1969), input(12), input(31), input(23), input(0), input(0), input(1), input(0));
+    // YEAR("1970-01-01T00:00:00+01:00"^^xsd:dateTime) -> "1970"^^xsd:integer
+    let datetime_52 = year_from_datetime(a2);
+    assert(datetime_52 == 1970);
+    // MONTH("1970-01-01T00:00:00+01:00"^^xsd:dateTime) -> "1"^^xsd:integer
+    let datetime_53 = month_from_datetime(a2);
+    assert(datetime_53 == 1);
+    // DAY("1970-01-01T00:00:00+01:00"^^xsd:dateTime) -> "1"^^xsd:integer
+    let datetime_54 = day_from_datetime(a2);
+    assert(datetime_54 == 1);
+    // HOURS("1970-01-01T00:00:00+01:00"^^xsd:dateTime) -> "0"^^xsd:integer
+    let datetime_55 = hours_from_datetime(a2);
+    assert(datetime_55 == 0);
+    // MINUTES("1970-01-01T00:00:00+01:00"^^xsd:dateTime) -> "0"^^xsd:integer
+    let datetime_56 = minutes_from_datetime(a2);
+    assert(datetime_56 == 0);
+    // SECONDS("1970-01-01T00:00:00+01:00"^^xsd:dateTime) * 1000000 -> "0"^^xsd:decimal
+    let datetime_57 = seconds_from_datetime(a2) as u32 * 1000000 + microseconds_from_datetime(a2);
+    assert(datetime_57 == 0);
+    // TIMEZONE("1970-01-01T00:00:00+01:00"^^xsd:dateTime) -> "PT1H"^^xsd:dayTimeDuration
+    let datetime_58 = timezone_from_datetime(a2);
+    assert(duration_to_microseconds(datetime_58) == 3600000000);
+    // "1970-01-01T00:00:00+01:00"^^xsd:dateTime = "1969-12-31T23:00:00.000001Z"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_59 = datetime_equal(a2, b2);
+    assert(datetime_59 == false);
+    // "1970-01-01T00:00:00+01:00"^^xsd:dateTime < "1969-12-31T23:00:00.000001Z"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_60 = datetime_less_than(a2, b2);
+    assert(datetime_60 == true);
+    // "1970-01-01T00:00:00+01:00"^^xsd:dateTime > "1969-12-31T23:00:00.000001Z"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_61 = datetime_greater_than(a2, b2);
+    assert(datetime_61 == false);
+    // "1970-01-01T00:00:00+01:00"^^xsd:dateTime <= "1969-12-31T23:00:00.000001Z"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_62 = datetime_le(a2, b2);
+    assert(datetime_62 == true);
+    // "1970-01-01T00:00:00+01:00"^^xsd:dateTime >= "1969-12-31T23:00:00.000001Z"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_63 = datetime_ge(a2, b2);
+    assert(datetime_63 == false);
+    // "1970-01-01T00:00:00+01:00"^^xsd:dateTime - "1969-12-31T23:00:00.000001Z"^^xsd:dateTime -> "-PT0.000001S"^^xsd:dayTimeDuration
+    let datetime_64 = datetime_difference(a2, b2);
+    assert(duration_to_microseconds(datetime_64) == -1);
+    // YEAR("1969-12-31T23:00:00.000001Z"^^xsd:dateTime) -> "1969"^^xsd:integer
+    let datetime_65 = year_from_datetime(b2);
+    assert(datetime_65 == 1969);
+    // MONTH("1969-12-31T23:00:00.000001Z"^^xsd:dateTime) -> "12"^^xsd:integer
+    let datetime_66 = month_from_datetime(b2);
+    assert(datetime_66 == 12);
+    // DAY("1969-12-31T23:00:00.000001Z"^^xsd:dateTime) -> "31"^^xsd:integer
+    let datetime_67 = day_from_datetime(b2);
+    assert(datetime_67 == 31);
+    // HOURS("1969-12-31T23:00:00.000001Z"^^xsd:dateTime) -> "23"^^xsd:integer
+    let datetime_68 = hours_from_datetime(b2);
+    assert(datetime_68 == 23);
+    // MINUTES("1969-12-31T23:00:00.000001Z"^^xsd:dateTime) -> "0"^^xsd:integer
+    let datetime_69 = minutes_from_datetime(b2);
+    assert(datetime_69 == 0);
+    // SECONDS("1969-12-31T23:00:00.000001Z"^^xsd:dateTime) * 1000000 -> "1.0"^^xsd:decimal
+    let datetime_70 = seconds_from_datetime(b2) as u32 * 1000000 + microseconds_from_datetime(b2);
+    assert(datetime_70 == 1);
+    // TIMEZONE("1969-12-31T23:00:00.000001Z"^^xsd:dateTime) -> "PT0S"^^xsd:dayTimeDuration
+    let datetime_71 = timezone_from_datetime(b2);
+    assert(duration_to_microseconds(datetime_71) == 0);
+    // "1969-12-31T23:00:00.000001Z"^^xsd:dateTime = "1970-01-01T00:00:00+01:00"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_72 = datetime_equal(b2, a2);
+    assert(datetime_72 == false);
+    // "1969-12-31T23:00:00.000001Z"^^xsd:dateTime < "1970-01-01T00:00:00+01:00"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_73 = datetime_less_than(b2, a2);
+    assert(datetime_73 == false);
+    // "1969-12-31T23:00:00.000001Z"^^xsd:dateTime > "1970-01-01T00:00:00+01:00"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_74 = datetime_greater_than(b2, a2);
+    assert(datetime_74 == true);
+    // "1969-12-31T23:00:00.000001Z"^^xsd:dateTime <= "1970-01-01T00:00:00+01:00"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_75 = datetime_le(b2, a2);
+    assert(datetime_75 == false);
+    // "1969-12-31T23:00:00.000001Z"^^xsd:dateTime >= "1970-01-01T00:00:00+01:00"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_76 = datetime_ge(b2, a2);
+    assert(datetime_76 == true);
+    // "1969-12-31T23:00:00.000001Z"^^xsd:dateTime - "1970-01-01T00:00:00+01:00"^^xsd:dateTime -> "PT0.000001S"^^xsd:dayTimeDuration
+    let datetime_77 = datetime_difference(b2, a2);
+    assert(duration_to_microseconds(datetime_77) == 1);
+    let a3 = datetime_from_components_with_tz(input(2000), input(2), input(29), input(23), input(59), input(59), input(999999), input(840));
+    let b3 = datetime_from_components_with_tz(input(1900), input(3), input(1), input(0), input(0), input(0), input(0), input(-840));
+    // YEAR("2000-02-29T23:59:59.999999+14:00"^^xsd:dateTime) -> "2000"^^xsd:integer
+    let datetime_78 = year_from_datetime(a3);
+    assert(datetime_78 == 2000);
+    // MONTH("2000-02-29T23:59:59.999999+14:00"^^xsd:dateTime) -> "2"^^xsd:integer
+    let datetime_79 = month_from_datetime(a3);
+    assert(datetime_79 == 2);
+    // DAY("2000-02-29T23:59:59.999999+14:00"^^xsd:dateTime) -> "29"^^xsd:integer
+    let datetime_80 = day_from_datetime(a3);
+    assert(datetime_80 == 29);
+    // HOURS("2000-02-29T23:59:59.999999+14:00"^^xsd:dateTime) -> "23"^^xsd:integer
+    let datetime_81 = hours_from_datetime(a3);
+    assert(datetime_81 == 23);
+    // MINUTES("2000-02-29T23:59:59.999999+14:00"^^xsd:dateTime) -> "59"^^xsd:integer
+    let datetime_82 = minutes_from_datetime(a3);
+    assert(datetime_82 == 59);
+    // SECONDS("2000-02-29T23:59:59.999999+14:00"^^xsd:dateTime) * 1000000 -> "59999999.0"^^xsd:decimal
+    let datetime_83 = seconds_from_datetime(a3) as u32 * 1000000 + microseconds_from_datetime(a3);
+    assert(datetime_83 == 59999999);
+    // TIMEZONE("2000-02-29T23:59:59.999999+14:00"^^xsd:dateTime) -> "PT14H"^^xsd:dayTimeDuration
+    let datetime_84 = timezone_from_datetime(a3);
+    assert(duration_to_microseconds(datetime_84) == 50400000000);
+    // "2000-02-29T23:59:59.999999+14:00"^^xsd:dateTime = "1900-03-01T00:00:00-14:00"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_85 = datetime_equal(a3, b3);
+    assert(datetime_85 == false);
+    // "2000-02-29T23:59:59.999999+14:00"^^xsd:dateTime < "1900-03-01T00:00:00-14:00"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_86 = datetime_less_than(a3, b3);
+    assert(datetime_86 == false);
+    // "2000-02-29T23:59:59.999999+14:00"^^xsd:dateTime > "1900-03-01T00:00:00-14:00"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_87 = datetime_greater_than(a3, b3);
+    assert(datetime_87 == true);
+    // "2000-02-29T23:59:59.999999+14:00"^^xsd:dateTime <= "1900-03-01T00:00:00-14:00"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_88 = datetime_le(a3, b3);
+    assert(datetime_88 == false);
+    // "2000-02-29T23:59:59.999999+14:00"^^xsd:dateTime >= "1900-03-01T00:00:00-14:00"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_89 = datetime_ge(a3, b3);
+    assert(datetime_89 == true);
+    // "2000-02-29T23:59:59.999999+14:00"^^xsd:dateTime - "1900-03-01T00:00:00-14:00"^^xsd:dateTime -> "P36523DT19H59M59.999999S"^^xsd:dayTimeDuration
+    let datetime_90 = datetime_difference(a3, b3);
+    assert(duration_to_microseconds(datetime_90) == 3155659199999999);
+    // YEAR("1900-03-01T00:00:00-14:00"^^xsd:dateTime) -> "1900"^^xsd:integer
+    let datetime_91 = year_from_datetime(b3);
+    assert(datetime_91 == 1900);
+    // MONTH("1900-03-01T00:00:00-14:00"^^xsd:dateTime) -> "3"^^xsd:integer
+    let datetime_92 = month_from_datetime(b3);
+    assert(datetime_92 == 3);
+    // DAY("1900-03-01T00:00:00-14:00"^^xsd:dateTime) -> "1"^^xsd:integer
+    let datetime_93 = day_from_datetime(b3);
+    assert(datetime_93 == 1);
+    // HOURS("1900-03-01T00:00:00-14:00"^^xsd:dateTime) -> "0"^^xsd:integer
+    let datetime_94 = hours_from_datetime(b3);
+    assert(datetime_94 == 0);
+    // MINUTES("1900-03-01T00:00:00-14:00"^^xsd:dateTime) -> "0"^^xsd:integer
+    let datetime_95 = minutes_from_datetime(b3);
+    assert(datetime_95 == 0);
+    // SECONDS("1900-03-01T00:00:00-14:00"^^xsd:dateTime) * 1000000 -> "0"^^xsd:decimal
+    let datetime_96 = seconds_from_datetime(b3) as u32 * 1000000 + microseconds_from_datetime(b3);
+    assert(datetime_96 == 0);
+    // TIMEZONE("1900-03-01T00:00:00-14:00"^^xsd:dateTime) -> "-PT14H"^^xsd:dayTimeDuration
+    let datetime_97 = timezone_from_datetime(b3);
+    assert(duration_to_microseconds(datetime_97) == -50400000000);
+    // "1900-03-01T00:00:00-14:00"^^xsd:dateTime = "2000-02-29T23:59:59.999999+14:00"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_98 = datetime_equal(b3, a3);
+    assert(datetime_98 == false);
+    // "1900-03-01T00:00:00-14:00"^^xsd:dateTime < "2000-02-29T23:59:59.999999+14:00"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_99 = datetime_less_than(b3, a3);
+    assert(datetime_99 == true);
+    // "1900-03-01T00:00:00-14:00"^^xsd:dateTime > "2000-02-29T23:59:59.999999+14:00"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_100 = datetime_greater_than(b3, a3);
+    assert(datetime_100 == false);
+    // "1900-03-01T00:00:00-14:00"^^xsd:dateTime <= "2000-02-29T23:59:59.999999+14:00"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_101 = datetime_le(b3, a3);
+    assert(datetime_101 == true);
+    // "1900-03-01T00:00:00-14:00"^^xsd:dateTime >= "2000-02-29T23:59:59.999999+14:00"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_102 = datetime_ge(b3, a3);
+    assert(datetime_102 == false);
+    // "1900-03-01T00:00:00-14:00"^^xsd:dateTime - "2000-02-29T23:59:59.999999+14:00"^^xsd:dateTime -> "-P36523DT19H59M59.999999S"^^xsd:dayTimeDuration
+    let datetime_103 = datetime_difference(b3, a3);
+    assert(duration_to_microseconds(datetime_103) == -3155659199999999);
+    let a4 = datetime_from_components_with_tz(input(1), input(1), input(1), input(0), input(0), input(0), input(0), input(0));
+    let b4 = datetime_from_components_with_tz(input(9999), input(12), input(31), input(23), input(59), input(59), input(0), input(0));
+    // YEAR("0001-01-01T00:00:00Z"^^xsd:dateTime) -> "1"^^xsd:integer
+    let datetime_104 = year_from_datetime(a4);
+    assert(datetime_104 == 1);
+    // MONTH("0001-01-01T00:00:00Z"^^xsd:dateTime) -> "1"^^xsd:integer
+    let datetime_105 = month_from_datetime(a4);
+    assert(datetime_105 == 1);
+    // DAY("0001-01-01T00:00:00Z"^^xsd:dateTime) -> "1"^^xsd:integer
+    let datetime_106 = day_from_datetime(a4);
+    assert(datetime_106 == 1);
+    // HOURS("0001-01-01T00:00:00Z"^^xsd:dateTime) -> "0"^^xsd:integer
+    let datetime_107 = hours_from_datetime(a4);
+    assert(datetime_107 == 0);
+    // MINUTES("0001-01-01T00:00:00Z"^^xsd:dateTime) -> "0"^^xsd:integer
+    let datetime_108 = minutes_from_datetime(a4);
+    assert(datetime_108 == 0);
+    // SECONDS("0001-01-01T00:00:00Z"^^xsd:dateTime) * 1000000 -> "0"^^xsd:decimal
+    let datetime_109 = seconds_from_datetime(a4) as u32 * 1000000 + microseconds_from_datetime(a4);
+    assert(datetime_109 == 0);
+    // TIMEZONE("0001-01-01T00:00:00Z"^^xsd:dateTime) -> "PT0S"^^xsd:dayTimeDuration
+    let datetime_110 = timezone_from_datetime(a4);
+    assert(duration_to_microseconds(datetime_110) == 0);
+    // "0001-01-01T00:00:00Z"^^xsd:dateTime = "9999-12-31T23:59:59Z"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_111 = datetime_equal(a4, b4);
+    assert(datetime_111 == false);
+    // "0001-01-01T00:00:00Z"^^xsd:dateTime < "9999-12-31T23:59:59Z"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_112 = datetime_less_than(a4, b4);
+    assert(datetime_112 == true);
+    // "0001-01-01T00:00:00Z"^^xsd:dateTime > "9999-12-31T23:59:59Z"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_113 = datetime_greater_than(a4, b4);
+    assert(datetime_113 == false);
+    // "0001-01-01T00:00:00Z"^^xsd:dateTime <= "9999-12-31T23:59:59Z"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_114 = datetime_le(a4, b4);
+    assert(datetime_114 == true);
+    // "0001-01-01T00:00:00Z"^^xsd:dateTime >= "9999-12-31T23:59:59Z"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_115 = datetime_ge(a4, b4);
+    assert(datetime_115 == false);
+    // "0001-01-01T00:00:00Z"^^xsd:dateTime - "9999-12-31T23:59:59Z"^^xsd:dateTime -> "-P3652058DT23H59M59S"^^xsd:dayTimeDuration
+    let datetime_116 = datetime_difference(a4, b4);
+    assert(duration_to_microseconds(datetime_116) == -315537897599000000);
+    // YEAR("9999-12-31T23:59:59Z"^^xsd:dateTime) -> "9999"^^xsd:integer
+    let datetime_117 = year_from_datetime(b4);
+    assert(datetime_117 == 9999);
+    // MONTH("9999-12-31T23:59:59Z"^^xsd:dateTime) -> "12"^^xsd:integer
+    let datetime_118 = month_from_datetime(b4);
+    assert(datetime_118 == 12);
+    // DAY("9999-12-31T23:59:59Z"^^xsd:dateTime) -> "31"^^xsd:integer
+    let datetime_119 = day_from_datetime(b4);
+    assert(datetime_119 == 31);
+    // HOURS("9999-12-31T23:59:59Z"^^xsd:dateTime) -> "23"^^xsd:integer
+    let datetime_120 = hours_from_datetime(b4);
+    assert(datetime_120 == 23);
+    // MINUTES("9999-12-31T23:59:59Z"^^xsd:dateTime) -> "59"^^xsd:integer
+    let datetime_121 = minutes_from_datetime(b4);
+    assert(datetime_121 == 59);
+    // SECONDS("9999-12-31T23:59:59Z"^^xsd:dateTime) * 1000000 -> "59000000"^^xsd:decimal
+    let datetime_122 = seconds_from_datetime(b4) as u32 * 1000000 + microseconds_from_datetime(b4);
+    assert(datetime_122 == 59000000);
+    // TIMEZONE("9999-12-31T23:59:59Z"^^xsd:dateTime) -> "PT0S"^^xsd:dayTimeDuration
+    let datetime_123 = timezone_from_datetime(b4);
+    assert(duration_to_microseconds(datetime_123) == 0);
+    // "9999-12-31T23:59:59Z"^^xsd:dateTime = "0001-01-01T00:00:00Z"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_124 = datetime_equal(b4, a4);
+    assert(datetime_124 == false);
+    // "9999-12-31T23:59:59Z"^^xsd:dateTime < "0001-01-01T00:00:00Z"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_125 = datetime_less_than(b4, a4);
+    assert(datetime_125 == false);
+    // "9999-12-31T23:59:59Z"^^xsd:dateTime > "0001-01-01T00:00:00Z"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_126 = datetime_greater_than(b4, a4);
+    assert(datetime_126 == true);
+    // "9999-12-31T23:59:59Z"^^xsd:dateTime <= "0001-01-01T00:00:00Z"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_127 = datetime_le(b4, a4);
+    assert(datetime_127 == false);
+    // "9999-12-31T23:59:59Z"^^xsd:dateTime >= "0001-01-01T00:00:00Z"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_128 = datetime_ge(b4, a4);
+    assert(datetime_128 == true);
+    // "9999-12-31T23:59:59Z"^^xsd:dateTime - "0001-01-01T00:00:00Z"^^xsd:dateTime -> "P3652058DT23H59M59S"^^xsd:dayTimeDuration
+    let datetime_129 = datetime_difference(b4, a4);
+    assert(duration_to_microseconds(datetime_129) == 315537897599000000);
+}
+
+/// xs:date with a time zone: its parts, order and difference.
+#[test]
+fn differential_oracle_date() {
+    let a0 = date_from_components_with_tz(input(2008), input(1), input(20), input(0));
+    let b0 = date_from_components_with_tz(input(2008), input(1), input(20), input(540));
+    // YEAR("2008-01-20Z"^^xsd:date) -> "2008"^^xsd:integer
+    let date_0 = year_from_date(a0);
+    assert(date_0 == 2008);
+    // MONTH("2008-01-20Z"^^xsd:date) -> "1"^^xsd:integer
+    let date_1 = month_from_date(a0);
+    assert(date_1 == 1);
+    // DAY("2008-01-20Z"^^xsd:date) -> "20"^^xsd:integer
+    let date_2 = day_from_date(a0);
+    assert(date_2 == 20);
+    // TIMEZONE("2008-01-20Z"^^xsd:date) -> "PT0S"^^xsd:dayTimeDuration
+    let date_3 = timezone_from_date(a0);
+    assert(duration_to_microseconds(date_3) == 0);
+    // "2008-01-20Z"^^xsd:date = "2008-01-20+09:00"^^xsd:date -> "false"^^xsd:boolean
+    let date_4 = date_equal(a0, b0);
+    assert(date_4 == false);
+    // "2008-01-20Z"^^xsd:date < "2008-01-20+09:00"^^xsd:date -> "false"^^xsd:boolean
+    let date_5 = date_less_than(a0, b0);
+    assert(date_5 == false);
+    // "2008-01-20Z"^^xsd:date > "2008-01-20+09:00"^^xsd:date -> "true"^^xsd:boolean
+    let date_6 = date_greater_than(a0, b0);
+    assert(date_6 == true);
+    // "2008-01-20Z"^^xsd:date <= "2008-01-20+09:00"^^xsd:date -> "false"^^xsd:boolean
+    let date_7 = date_le(a0, b0);
+    assert(date_7 == false);
+    // "2008-01-20Z"^^xsd:date >= "2008-01-20+09:00"^^xsd:date -> "true"^^xsd:boolean
+    let date_8 = date_ge(a0, b0);
+    assert(date_8 == true);
+    // "2008-01-20Z"^^xsd:date - "2008-01-20+09:00"^^xsd:date -> "PT9H"^^xsd:dayTimeDuration
+    let date_9 = subtract_dates(a0, b0);
+    assert(duration_to_microseconds(date_9) == 32400000000);
+    // YEAR("2008-01-20+09:00"^^xsd:date) -> "2008"^^xsd:integer
+    let date_10 = year_from_date(b0);
+    assert(date_10 == 2008);
+    // MONTH("2008-01-20+09:00"^^xsd:date) -> "1"^^xsd:integer
+    let date_11 = month_from_date(b0);
+    assert(date_11 == 1);
+    // DAY("2008-01-20+09:00"^^xsd:date) -> "20"^^xsd:integer
+    let date_12 = day_from_date(b0);
+    assert(date_12 == 20);
+    // TIMEZONE("2008-01-20+09:00"^^xsd:date) -> "PT9H"^^xsd:dayTimeDuration
+    let date_13 = timezone_from_date(b0);
+    assert(duration_to_microseconds(date_13) == 32400000000);
+    // "2008-01-20+09:00"^^xsd:date = "2008-01-20Z"^^xsd:date -> "false"^^xsd:boolean
+    let date_14 = date_equal(b0, a0);
+    assert(date_14 == false);
+    // "2008-01-20+09:00"^^xsd:date < "2008-01-20Z"^^xsd:date -> "true"^^xsd:boolean
+    let date_15 = date_less_than(b0, a0);
+    assert(date_15 == true);
+    // "2008-01-20+09:00"^^xsd:date > "2008-01-20Z"^^xsd:date -> "false"^^xsd:boolean
+    let date_16 = date_greater_than(b0, a0);
+    assert(date_16 == false);
+    // "2008-01-20+09:00"^^xsd:date <= "2008-01-20Z"^^xsd:date -> "true"^^xsd:boolean
+    let date_17 = date_le(b0, a0);
+    assert(date_17 == true);
+    // "2008-01-20+09:00"^^xsd:date >= "2008-01-20Z"^^xsd:date -> "false"^^xsd:boolean
+    let date_18 = date_ge(b0, a0);
+    assert(date_18 == false);
+    // "2008-01-20+09:00"^^xsd:date - "2008-01-20Z"^^xsd:date -> "-PT9H"^^xsd:dayTimeDuration
+    let date_19 = subtract_dates(b0, a0);
+    assert(duration_to_microseconds(date_19) == -32400000000);
+    let a1 = date_from_components_with_tz(input(2024), input(3), input(1), input(720));
+    let b1 = date_from_components_with_tz(input(2024), input(2), input(29), input(-720));
+    // YEAR("2024-03-01+12:00"^^xsd:date) -> "2024"^^xsd:integer
+    let date_20 = year_from_date(a1);
+    assert(date_20 == 2024);
+    // MONTH("2024-03-01+12:00"^^xsd:date) -> "3"^^xsd:integer
+    let date_21 = month_from_date(a1);
+    assert(date_21 == 3);
+    // DAY("2024-03-01+12:00"^^xsd:date) -> "1"^^xsd:integer
+    let date_22 = day_from_date(a1);
+    assert(date_22 == 1);
+    // TIMEZONE("2024-03-01+12:00"^^xsd:date) -> "PT12H"^^xsd:dayTimeDuration
+    let date_23 = timezone_from_date(a1);
+    assert(duration_to_microseconds(date_23) == 43200000000);
+    // "2024-03-01+12:00"^^xsd:date = "2024-02-29-12:00"^^xsd:date -> "true"^^xsd:boolean
+    let date_24 = date_equal(a1, b1);
+    assert(date_24 == true);
+    // "2024-03-01+12:00"^^xsd:date < "2024-02-29-12:00"^^xsd:date -> "false"^^xsd:boolean
+    let date_25 = date_less_than(a1, b1);
+    assert(date_25 == false);
+    // "2024-03-01+12:00"^^xsd:date > "2024-02-29-12:00"^^xsd:date -> "false"^^xsd:boolean
+    let date_26 = date_greater_than(a1, b1);
+    assert(date_26 == false);
+    // "2024-03-01+12:00"^^xsd:date <= "2024-02-29-12:00"^^xsd:date -> "true"^^xsd:boolean
+    let date_27 = date_le(a1, b1);
+    assert(date_27 == true);
+    // "2024-03-01+12:00"^^xsd:date >= "2024-02-29-12:00"^^xsd:date -> "true"^^xsd:boolean
+    let date_28 = date_ge(a1, b1);
+    assert(date_28 == true);
+    // "2024-03-01+12:00"^^xsd:date - "2024-02-29-12:00"^^xsd:date -> "PT0S"^^xsd:dayTimeDuration
+    let date_29 = subtract_dates(a1, b1);
+    assert(duration_to_microseconds(date_29) == 0);
+    // YEAR("2024-02-29-12:00"^^xsd:date) -> "2024"^^xsd:integer
+    let date_30 = year_from_date(b1);
+    assert(date_30 == 2024);
+    // MONTH("2024-02-29-12:00"^^xsd:date) -> "2"^^xsd:integer
+    let date_31 = month_from_date(b1);
+    assert(date_31 == 2);
+    // DAY("2024-02-29-12:00"^^xsd:date) -> "29"^^xsd:integer
+    let date_32 = day_from_date(b1);
+    assert(date_32 == 29);
+    // TIMEZONE("2024-02-29-12:00"^^xsd:date) -> "-PT12H"^^xsd:dayTimeDuration
+    let date_33 = timezone_from_date(b1);
+    assert(duration_to_microseconds(date_33) == -43200000000);
+    // "2024-02-29-12:00"^^xsd:date = "2024-03-01+12:00"^^xsd:date -> "true"^^xsd:boolean
+    let date_34 = date_equal(b1, a1);
+    assert(date_34 == true);
+    // "2024-02-29-12:00"^^xsd:date < "2024-03-01+12:00"^^xsd:date -> "false"^^xsd:boolean
+    let date_35 = date_less_than(b1, a1);
+    assert(date_35 == false);
+    // "2024-02-29-12:00"^^xsd:date > "2024-03-01+12:00"^^xsd:date -> "false"^^xsd:boolean
+    let date_36 = date_greater_than(b1, a1);
+    assert(date_36 == false);
+    // "2024-02-29-12:00"^^xsd:date <= "2024-03-01+12:00"^^xsd:date -> "true"^^xsd:boolean
+    let date_37 = date_le(b1, a1);
+    assert(date_37 == true);
+    // "2024-02-29-12:00"^^xsd:date >= "2024-03-01+12:00"^^xsd:date -> "true"^^xsd:boolean
+    let date_38 = date_ge(b1, a1);
+    assert(date_38 == true);
+    // "2024-02-29-12:00"^^xsd:date - "2024-03-01+12:00"^^xsd:date -> "PT0S"^^xsd:dayTimeDuration
+    let date_39 = subtract_dates(b1, a1);
+    assert(duration_to_microseconds(date_39) == 0);
+    let a2 = date_from_components_with_tz(input(1969), input(12), input(31), input(-330));
+    let b2 = date_from_components_with_tz(input(1970), input(1), input(1), input(0));
+    // YEAR("1969-12-31-05:30"^^xsd:date) -> "1969"^^xsd:integer
+    let date_40 = year_from_date(a2);
+    assert(date_40 == 1969);
+    // MONTH("1969-12-31-05:30"^^xsd:date) -> "12"^^xsd:integer
+    let date_41 = month_from_date(a2);
+    assert(date_41 == 12);
+    // DAY("1969-12-31-05:30"^^xsd:date) -> "31"^^xsd:integer
+    let date_42 = day_from_date(a2);
+    assert(date_42 == 31);
+    // TIMEZONE("1969-12-31-05:30"^^xsd:date) -> "-PT5H30M"^^xsd:dayTimeDuration
+    let date_43 = timezone_from_date(a2);
+    assert(duration_to_microseconds(date_43) == -19800000000);
+    // "1969-12-31-05:30"^^xsd:date = "1970-01-01Z"^^xsd:date -> "false"^^xsd:boolean
+    let date_44 = date_equal(a2, b2);
+    assert(date_44 == false);
+    // "1969-12-31-05:30"^^xsd:date < "1970-01-01Z"^^xsd:date -> "true"^^xsd:boolean
+    let date_45 = date_less_than(a2, b2);
+    assert(date_45 == true);
+    // "1969-12-31-05:30"^^xsd:date > "1970-01-01Z"^^xsd:date -> "false"^^xsd:boolean
+    let date_46 = date_greater_than(a2, b2);
+    assert(date_46 == false);
+    // "1969-12-31-05:30"^^xsd:date <= "1970-01-01Z"^^xsd:date -> "true"^^xsd:boolean
+    let date_47 = date_le(a2, b2);
+    assert(date_47 == true);
+    // "1969-12-31-05:30"^^xsd:date >= "1970-01-01Z"^^xsd:date -> "false"^^xsd:boolean
+    let date_48 = date_ge(a2, b2);
+    assert(date_48 == false);
+    // "1969-12-31-05:30"^^xsd:date - "1970-01-01Z"^^xsd:date -> "-PT18H30M"^^xsd:dayTimeDuration
+    let date_49 = subtract_dates(a2, b2);
+    assert(duration_to_microseconds(date_49) == -66600000000);
+    // YEAR("1970-01-01Z"^^xsd:date) -> "1970"^^xsd:integer
+    let date_50 = year_from_date(b2);
+    assert(date_50 == 1970);
+    // MONTH("1970-01-01Z"^^xsd:date) -> "1"^^xsd:integer
+    let date_51 = month_from_date(b2);
+    assert(date_51 == 1);
+    // DAY("1970-01-01Z"^^xsd:date) -> "1"^^xsd:integer
+    let date_52 = day_from_date(b2);
+    assert(date_52 == 1);
+    // TIMEZONE("1970-01-01Z"^^xsd:date) -> "PT0S"^^xsd:dayTimeDuration
+    let date_53 = timezone_from_date(b2);
+    assert(duration_to_microseconds(date_53) == 0);
+    // "1970-01-01Z"^^xsd:date = "1969-12-31-05:30"^^xsd:date -> "false"^^xsd:boolean
+    let date_54 = date_equal(b2, a2);
+    assert(date_54 == false);
+    // "1970-01-01Z"^^xsd:date < "1969-12-31-05:30"^^xsd:date -> "false"^^xsd:boolean
+    let date_55 = date_less_than(b2, a2);
+    assert(date_55 == false);
+    // "1970-01-01Z"^^xsd:date > "1969-12-31-05:30"^^xsd:date -> "true"^^xsd:boolean
+    let date_56 = date_greater_than(b2, a2);
+    assert(date_56 == true);
+    // "1970-01-01Z"^^xsd:date <= "1969-12-31-05:30"^^xsd:date -> "false"^^xsd:boolean
+    let date_57 = date_le(b2, a2);
+    assert(date_57 == false);
+    // "1970-01-01Z"^^xsd:date >= "1969-12-31-05:30"^^xsd:date -> "true"^^xsd:boolean
+    let date_58 = date_ge(b2, a2);
+    assert(date_58 == true);
+    // "1970-01-01Z"^^xsd:date - "1969-12-31-05:30"^^xsd:date -> "PT18H30M"^^xsd:dayTimeDuration
+    let date_59 = subtract_dates(b2, a2);
+    assert(duration_to_microseconds(date_59) == 66600000000);
+    let a3 = date_from_components_with_tz(input(1600), input(2), input(29), input(840));
+    let b3 = date_from_components_with_tz(input(2100), input(2), input(28), input(-840));
+    // YEAR("1600-02-29+14:00"^^xsd:date) -> "1600"^^xsd:integer
+    let date_60 = year_from_date(a3);
+    assert(date_60 == 1600);
+    // MONTH("1600-02-29+14:00"^^xsd:date) -> "2"^^xsd:integer
+    let date_61 = month_from_date(a3);
+    assert(date_61 == 2);
+    // DAY("1600-02-29+14:00"^^xsd:date) -> "29"^^xsd:integer
+    let date_62 = day_from_date(a3);
+    assert(date_62 == 29);
+    // TIMEZONE("1600-02-29+14:00"^^xsd:date) -> "PT14H"^^xsd:dayTimeDuration
+    let date_63 = timezone_from_date(a3);
+    assert(duration_to_microseconds(date_63) == 50400000000);
+    // "1600-02-29+14:00"^^xsd:date = "2100-02-28-14:00"^^xsd:date -> "false"^^xsd:boolean
+    let date_64 = date_equal(a3, b3);
+    assert(date_64 == false);
+    // "1600-02-29+14:00"^^xsd:date < "2100-02-28-14:00"^^xsd:date -> "true"^^xsd:boolean
+    let date_65 = date_less_than(a3, b3);
+    assert(date_65 == true);
+    // "1600-02-29+14:00"^^xsd:date > "2100-02-28-14:00"^^xsd:date -> "false"^^xsd:boolean
+    let date_66 = date_greater_than(a3, b3);
+    assert(date_66 == false);
+    // "1600-02-29+14:00"^^xsd:date <= "2100-02-28-14:00"^^xsd:date -> "true"^^xsd:boolean
+    let date_67 = date_le(a3, b3);
+    assert(date_67 == true);
+    // "1600-02-29+14:00"^^xsd:date >= "2100-02-28-14:00"^^xsd:date -> "false"^^xsd:boolean
+    let date_68 = date_ge(a3, b3);
+    assert(date_68 == false);
+    // "1600-02-29+14:00"^^xsd:date - "2100-02-28-14:00"^^xsd:date -> "-P182622DT4H"^^xsd:dayTimeDuration
+    let date_69 = subtract_dates(a3, b3);
+    assert(duration_to_microseconds(date_69) == -15778555200000000);
+    // YEAR("2100-02-28-14:00"^^xsd:date) -> "2100"^^xsd:integer
+    let date_70 = year_from_date(b3);
+    assert(date_70 == 2100);
+    // MONTH("2100-02-28-14:00"^^xsd:date) -> "2"^^xsd:integer
+    let date_71 = month_from_date(b3);
+    assert(date_71 == 2);
+    // DAY("2100-02-28-14:00"^^xsd:date) -> "28"^^xsd:integer
+    let date_72 = day_from_date(b3);
+    assert(date_72 == 28);
+    // TIMEZONE("2100-02-28-14:00"^^xsd:date) -> "-PT14H"^^xsd:dayTimeDuration
+    let date_73 = timezone_from_date(b3);
+    assert(duration_to_microseconds(date_73) == -50400000000);
+    // "2100-02-28-14:00"^^xsd:date = "1600-02-29+14:00"^^xsd:date -> "false"^^xsd:boolean
+    let date_74 = date_equal(b3, a3);
+    assert(date_74 == false);
+    // "2100-02-28-14:00"^^xsd:date < "1600-02-29+14:00"^^xsd:date -> "false"^^xsd:boolean
+    let date_75 = date_less_than(b3, a3);
+    assert(date_75 == false);
+    // "2100-02-28-14:00"^^xsd:date > "1600-02-29+14:00"^^xsd:date -> "true"^^xsd:boolean
+    let date_76 = date_greater_than(b3, a3);
+    assert(date_76 == true);
+    // "2100-02-28-14:00"^^xsd:date <= "1600-02-29+14:00"^^xsd:date -> "false"^^xsd:boolean
+    let date_77 = date_le(b3, a3);
+    assert(date_77 == false);
+    // "2100-02-28-14:00"^^xsd:date >= "1600-02-29+14:00"^^xsd:date -> "true"^^xsd:boolean
+    let date_78 = date_ge(b3, a3);
+    assert(date_78 == true);
+    // "2100-02-28-14:00"^^xsd:date - "1600-02-29+14:00"^^xsd:date -> "P182622DT4H"^^xsd:dayTimeDuration
+    let date_79 = subtract_dates(b3, a3);
+    assert(duration_to_microseconds(date_79) == 15778555200000000);
+}
+
+/// xs:time with a time zone: its parts, order and difference.
+#[test]
+fn differential_oracle_time() {
+    let a0 = time_from_microseconds_with_tz(input(28800000000), input(540));
+    let b0 = time_from_microseconds_with_tz(input(61200000000), input(-360));
+    // HOURS("08:00:00+09:00"^^xsd:time) -> "8"^^xsd:integer
+    let time_0 = hours_from_time(a0);
+    assert(time_0 == 8);
+    // MINUTES("08:00:00+09:00"^^xsd:time) -> "0"^^xsd:integer
+    let time_1 = minutes_from_time(a0);
+    assert(time_1 == 0);
+    // SECONDS("08:00:00+09:00"^^xsd:time) * 1000000 -> "0"^^xsd:decimal
+    let time_2 = seconds_from_time(a0) as u32 * 1000000 + microseconds_from_time(a0);
+    assert(time_2 == 0);
+    // TIMEZONE("08:00:00+09:00"^^xsd:time) -> "PT9H"^^xsd:dayTimeDuration
+    let time_3 = timezone_from_time(a0);
+    assert(duration_to_microseconds(time_3) == 32400000000);
+    // "08:00:00+09:00"^^xsd:time = "17:00:00-06:00"^^xsd:time -> "false"^^xsd:boolean
+    let time_4 = time_equal(a0, b0);
+    assert(time_4 == false);
+    // "08:00:00+09:00"^^xsd:time < "17:00:00-06:00"^^xsd:time -> "true"^^xsd:boolean
+    let time_5 = time_less_than(a0, b0);
+    assert(time_5 == true);
+    // "08:00:00+09:00"^^xsd:time > "17:00:00-06:00"^^xsd:time -> "false"^^xsd:boolean
+    let time_6 = time_greater_than(a0, b0);
+    assert(time_6 == false);
+    // "08:00:00+09:00"^^xsd:time <= "17:00:00-06:00"^^xsd:time -> "true"^^xsd:boolean
+    let time_7 = time_le(a0, b0);
+    assert(time_7 == true);
+    // "08:00:00+09:00"^^xsd:time >= "17:00:00-06:00"^^xsd:time -> "false"^^xsd:boolean
+    let time_8 = time_ge(a0, b0);
+    assert(time_8 == false);
+    // "08:00:00+09:00"^^xsd:time - "17:00:00-06:00"^^xsd:time -> "-P1D"^^xsd:dayTimeDuration
+    let time_9 = subtract_times(a0, b0);
+    assert(duration_to_microseconds(time_9) == -86400000000);
+    // HOURS("17:00:00-06:00"^^xsd:time) -> "17"^^xsd:integer
+    let time_10 = hours_from_time(b0);
+    assert(time_10 == 17);
+    // MINUTES("17:00:00-06:00"^^xsd:time) -> "0"^^xsd:integer
+    let time_11 = minutes_from_time(b0);
+    assert(time_11 == 0);
+    // SECONDS("17:00:00-06:00"^^xsd:time) * 1000000 -> "0"^^xsd:decimal
+    let time_12 = seconds_from_time(b0) as u32 * 1000000 + microseconds_from_time(b0);
+    assert(time_12 == 0);
+    // TIMEZONE("17:00:00-06:00"^^xsd:time) -> "-PT6H"^^xsd:dayTimeDuration
+    let time_13 = timezone_from_time(b0);
+    assert(duration_to_microseconds(time_13) == -21600000000);
+    // "17:00:00-06:00"^^xsd:time = "08:00:00+09:00"^^xsd:time -> "false"^^xsd:boolean
+    let time_14 = time_equal(b0, a0);
+    assert(time_14 == false);
+    // "17:00:00-06:00"^^xsd:time < "08:00:00+09:00"^^xsd:time -> "false"^^xsd:boolean
+    let time_15 = time_less_than(b0, a0);
+    assert(time_15 == false);
+    // "17:00:00-06:00"^^xsd:time > "08:00:00+09:00"^^xsd:time -> "true"^^xsd:boolean
+    let time_16 = time_greater_than(b0, a0);
+    assert(time_16 == true);
+    // "17:00:00-06:00"^^xsd:time <= "08:00:00+09:00"^^xsd:time -> "false"^^xsd:boolean
+    let time_17 = time_le(b0, a0);
+    assert(time_17 == false);
+    // "17:00:00-06:00"^^xsd:time >= "08:00:00+09:00"^^xsd:time -> "true"^^xsd:boolean
+    let time_18 = time_ge(b0, a0);
+    assert(time_18 == true);
+    // "17:00:00-06:00"^^xsd:time - "08:00:00+09:00"^^xsd:time -> "P1D"^^xsd:dayTimeDuration
+    let time_19 = subtract_times(b0, a0);
+    assert(duration_to_microseconds(time_19) == 86400000000);
+    let a1 = time_from_microseconds_with_tz(input(45000500000), input(330));
+    let b1 = time_from_microseconds_with_tz(input(25200500000), input(0));
+    // HOURS("12:30:00.5+05:30"^^xsd:time) -> "12"^^xsd:integer
+    let time_20 = hours_from_time(a1);
+    assert(time_20 == 12);
+    // MINUTES("12:30:00.5+05:30"^^xsd:time) -> "30"^^xsd:integer
+    let time_21 = minutes_from_time(a1);
+    assert(time_21 == 30);
+    // SECONDS("12:30:00.5+05:30"^^xsd:time) * 1000000 -> "500000.0"^^xsd:decimal
+    let time_22 = seconds_from_time(a1) as u32 * 1000000 + microseconds_from_time(a1);
+    assert(time_22 == 500000);
+    // TIMEZONE("12:30:00.5+05:30"^^xsd:time) -> "PT5H30M"^^xsd:dayTimeDuration
+    let time_23 = timezone_from_time(a1);
+    assert(duration_to_microseconds(time_23) == 19800000000);
+    // "12:30:00.5+05:30"^^xsd:time = "07:00:00.5Z"^^xsd:time -> "true"^^xsd:boolean
+    let time_24 = time_equal(a1, b1);
+    assert(time_24 == true);
+    // "12:30:00.5+05:30"^^xsd:time < "07:00:00.5Z"^^xsd:time -> "false"^^xsd:boolean
+    let time_25 = time_less_than(a1, b1);
+    assert(time_25 == false);
+    // "12:30:00.5+05:30"^^xsd:time > "07:00:00.5Z"^^xsd:time -> "false"^^xsd:boolean
+    let time_26 = time_greater_than(a1, b1);
+    assert(time_26 == false);
+    // "12:30:00.5+05:30"^^xsd:time <= "07:00:00.5Z"^^xsd:time -> "true"^^xsd:boolean
+    let time_27 = time_le(a1, b1);
+    assert(time_27 == true);
+    // "12:30:00.5+05:30"^^xsd:time >= "07:00:00.5Z"^^xsd:time -> "true"^^xsd:boolean
+    let time_28 = time_ge(a1, b1);
+    assert(time_28 == true);
+    // "12:30:00.5+05:30"^^xsd:time - "07:00:00.5Z"^^xsd:time -> "PT0S"^^xsd:dayTimeDuration
+    let time_29 = subtract_times(a1, b1);
+    assert(duration_to_microseconds(time_29) == 0);
+    // HOURS("07:00:00.5Z"^^xsd:time) -> "7"^^xsd:integer
+    let time_30 = hours_from_time(b1);
+    assert(time_30 == 7);
+    // MINUTES("07:00:00.5Z"^^xsd:time) -> "0"^^xsd:integer
+    let time_31 = minutes_from_time(b1);
+    assert(time_31 == 0);
+    // SECONDS("07:00:00.5Z"^^xsd:time) * 1000000 -> "500000.0"^^xsd:decimal
+    let time_32 = seconds_from_time(b1) as u32 * 1000000 + microseconds_from_time(b1);
+    assert(time_32 == 500000);
+    // TIMEZONE("07:00:00.5Z"^^xsd:time) -> "PT0S"^^xsd:dayTimeDuration
+    let time_33 = timezone_from_time(b1);
+    assert(duration_to_microseconds(time_33) == 0);
+    // "07:00:00.5Z"^^xsd:time = "12:30:00.5+05:30"^^xsd:time -> "true"^^xsd:boolean
+    let time_34 = time_equal(b1, a1);
+    assert(time_34 == true);
+    // "07:00:00.5Z"^^xsd:time < "12:30:00.5+05:30"^^xsd:time -> "false"^^xsd:boolean
+    let time_35 = time_less_than(b1, a1);
+    assert(time_35 == false);
+    // "07:00:00.5Z"^^xsd:time > "12:30:00.5+05:30"^^xsd:time -> "false"^^xsd:boolean
+    let time_36 = time_greater_than(b1, a1);
+    assert(time_36 == false);
+    // "07:00:00.5Z"^^xsd:time <= "12:30:00.5+05:30"^^xsd:time -> "true"^^xsd:boolean
+    let time_37 = time_le(b1, a1);
+    assert(time_37 == true);
+    // "07:00:00.5Z"^^xsd:time >= "12:30:00.5+05:30"^^xsd:time -> "true"^^xsd:boolean
+    let time_38 = time_ge(b1, a1);
+    assert(time_38 == true);
+    // "07:00:00.5Z"^^xsd:time - "12:30:00.5+05:30"^^xsd:time -> "PT0S"^^xsd:dayTimeDuration
+    let time_39 = subtract_times(b1, a1);
+    assert(duration_to_microseconds(time_39) == 0);
+    let a2 = time_from_microseconds_with_tz(input(0), input(840));
+    let b2 = time_from_microseconds_with_tz(input(86399999999), input(-840));
+    // HOURS("00:00:00+14:00"^^xsd:time) -> "0"^^xsd:integer
+    let time_40 = hours_from_time(a2);
+    assert(time_40 == 0);
+    // MINUTES("00:00:00+14:00"^^xsd:time) -> "0"^^xsd:integer
+    let time_41 = minutes_from_time(a2);
+    assert(time_41 == 0);
+    // SECONDS("00:00:00+14:00"^^xsd:time) * 1000000 -> "0"^^xsd:decimal
+    let time_42 = seconds_from_time(a2) as u32 * 1000000 + microseconds_from_time(a2);
+    assert(time_42 == 0);
+    // TIMEZONE("00:00:00+14:00"^^xsd:time) -> "PT14H"^^xsd:dayTimeDuration
+    let time_43 = timezone_from_time(a2);
+    assert(duration_to_microseconds(time_43) == 50400000000);
+    // "00:00:00+14:00"^^xsd:time = "23:59:59.999999-14:00"^^xsd:time -> "false"^^xsd:boolean
+    let time_44 = time_equal(a2, b2);
+    assert(time_44 == false);
+    // "00:00:00+14:00"^^xsd:time < "23:59:59.999999-14:00"^^xsd:time -> "true"^^xsd:boolean
+    let time_45 = time_less_than(a2, b2);
+    assert(time_45 == true);
+    // "00:00:00+14:00"^^xsd:time > "23:59:59.999999-14:00"^^xsd:time -> "false"^^xsd:boolean
+    let time_46 = time_greater_than(a2, b2);
+    assert(time_46 == false);
+    // "00:00:00+14:00"^^xsd:time <= "23:59:59.999999-14:00"^^xsd:time -> "true"^^xsd:boolean
+    let time_47 = time_le(a2, b2);
+    assert(time_47 == true);
+    // "00:00:00+14:00"^^xsd:time >= "23:59:59.999999-14:00"^^xsd:time -> "false"^^xsd:boolean
+    let time_48 = time_ge(a2, b2);
+    assert(time_48 == false);
+    // "00:00:00+14:00"^^xsd:time - "23:59:59.999999-14:00"^^xsd:time -> "-P2DT3H59M59.999999S"^^xsd:dayTimeDuration
+    let time_49 = subtract_times(a2, b2);
+    assert(duration_to_microseconds(time_49) == -187199999999);
+    // HOURS("23:59:59.999999-14:00"^^xsd:time) -> "23"^^xsd:integer
+    let time_50 = hours_from_time(b2);
+    assert(time_50 == 23);
+    // MINUTES("23:59:59.999999-14:00"^^xsd:time) -> "59"^^xsd:integer
+    let time_51 = minutes_from_time(b2);
+    assert(time_51 == 59);
+    // SECONDS("23:59:59.999999-14:00"^^xsd:time) * 1000000 -> "59999999.0"^^xsd:decimal
+    let time_52 = seconds_from_time(b2) as u32 * 1000000 + microseconds_from_time(b2);
+    assert(time_52 == 59999999);
+    // TIMEZONE("23:59:59.999999-14:00"^^xsd:time) -> "-PT14H"^^xsd:dayTimeDuration
+    let time_53 = timezone_from_time(b2);
+    assert(duration_to_microseconds(time_53) == -50400000000);
+    // "23:59:59.999999-14:00"^^xsd:time = "00:00:00+14:00"^^xsd:time -> "false"^^xsd:boolean
+    let time_54 = time_equal(b2, a2);
+    assert(time_54 == false);
+    // "23:59:59.999999-14:00"^^xsd:time < "00:00:00+14:00"^^xsd:time -> "false"^^xsd:boolean
+    let time_55 = time_less_than(b2, a2);
+    assert(time_55 == false);
+    // "23:59:59.999999-14:00"^^xsd:time > "00:00:00+14:00"^^xsd:time -> "true"^^xsd:boolean
+    let time_56 = time_greater_than(b2, a2);
+    assert(time_56 == true);
+    // "23:59:59.999999-14:00"^^xsd:time <= "00:00:00+14:00"^^xsd:time -> "false"^^xsd:boolean
+    let time_57 = time_le(b2, a2);
+    assert(time_57 == false);
+    // "23:59:59.999999-14:00"^^xsd:time >= "00:00:00+14:00"^^xsd:time -> "true"^^xsd:boolean
+    let time_58 = time_ge(b2, a2);
+    assert(time_58 == true);
+    // "23:59:59.999999-14:00"^^xsd:time - "00:00:00+14:00"^^xsd:time -> "P2DT3H59M59.999999S"^^xsd:dayTimeDuration
+    let time_59 = subtract_times(b2, a2);
+    assert(duration_to_microseconds(time_59) == 187199999999);
+    let a3 = time_from_microseconds_with_tz(input(0), input(0));
+    let b3 = time_from_microseconds_with_tz(input(1), input(0));
+    // HOURS("00:00:00Z"^^xsd:time) -> "0"^^xsd:integer
+    let time_60 = hours_from_time(a3);
+    assert(time_60 == 0);
+    // MINUTES("00:00:00Z"^^xsd:time) -> "0"^^xsd:integer
+    let time_61 = minutes_from_time(a3);
+    assert(time_61 == 0);
+    // SECONDS("00:00:00Z"^^xsd:time) * 1000000 -> "0"^^xsd:decimal
+    let time_62 = seconds_from_time(a3) as u32 * 1000000 + microseconds_from_time(a3);
+    assert(time_62 == 0);
+    // TIMEZONE("00:00:00Z"^^xsd:time) -> "PT0S"^^xsd:dayTimeDuration
+    let time_63 = timezone_from_time(a3);
+    assert(duration_to_microseconds(time_63) == 0);
+    // "00:00:00Z"^^xsd:time = "00:00:00.000001Z"^^xsd:time -> "false"^^xsd:boolean
+    let time_64 = time_equal(a3, b3);
+    assert(time_64 == false);
+    // "00:00:00Z"^^xsd:time < "00:00:00.000001Z"^^xsd:time -> "true"^^xsd:boolean
+    let time_65 = time_less_than(a3, b3);
+    assert(time_65 == true);
+    // "00:00:00Z"^^xsd:time > "00:00:00.000001Z"^^xsd:time -> "false"^^xsd:boolean
+    let time_66 = time_greater_than(a3, b3);
+    assert(time_66 == false);
+    // "00:00:00Z"^^xsd:time <= "00:00:00.000001Z"^^xsd:time -> "true"^^xsd:boolean
+    let time_67 = time_le(a3, b3);
+    assert(time_67 == true);
+    // "00:00:00Z"^^xsd:time >= "00:00:00.000001Z"^^xsd:time -> "false"^^xsd:boolean
+    let time_68 = time_ge(a3, b3);
+    assert(time_68 == false);
+    // "00:00:00Z"^^xsd:time - "00:00:00.000001Z"^^xsd:time -> "-PT0.000001S"^^xsd:dayTimeDuration
+    let time_69 = subtract_times(a3, b3);
+    assert(duration_to_microseconds(time_69) == -1);
+    // HOURS("00:00:00.000001Z"^^xsd:time) -> "0"^^xsd:integer
+    let time_70 = hours_from_time(b3);
+    assert(time_70 == 0);
+    // MINUTES("00:00:00.000001Z"^^xsd:time) -> "0"^^xsd:integer
+    let time_71 = minutes_from_time(b3);
+    assert(time_71 == 0);
+    // SECONDS("00:00:00.000001Z"^^xsd:time) * 1000000 -> "1.0"^^xsd:decimal
+    let time_72 = seconds_from_time(b3) as u32 * 1000000 + microseconds_from_time(b3);
+    assert(time_72 == 1);
+    // TIMEZONE("00:00:00.000001Z"^^xsd:time) -> "PT0S"^^xsd:dayTimeDuration
+    let time_73 = timezone_from_time(b3);
+    assert(duration_to_microseconds(time_73) == 0);
+    // "00:00:00.000001Z"^^xsd:time = "00:00:00Z"^^xsd:time -> "false"^^xsd:boolean
+    let time_74 = time_equal(b3, a3);
+    assert(time_74 == false);
+    // "00:00:00.000001Z"^^xsd:time < "00:00:00Z"^^xsd:time -> "false"^^xsd:boolean
+    let time_75 = time_less_than(b3, a3);
+    assert(time_75 == false);
+    // "00:00:00.000001Z"^^xsd:time > "00:00:00Z"^^xsd:time -> "true"^^xsd:boolean
+    let time_76 = time_greater_than(b3, a3);
+    assert(time_76 == true);
+    // "00:00:00.000001Z"^^xsd:time <= "00:00:00Z"^^xsd:time -> "false"^^xsd:boolean
+    let time_77 = time_le(b3, a3);
+    assert(time_77 == false);
+    // "00:00:00.000001Z"^^xsd:time >= "00:00:00Z"^^xsd:time -> "true"^^xsd:boolean
+    let time_78 = time_ge(b3, a3);
+    assert(time_78 == true);
+    // "00:00:00.000001Z"^^xsd:time - "00:00:00Z"^^xsd:time -> "PT0.000001S"^^xsd:dayTimeDuration
+    let time_79 = subtract_times(b3, a3);
+    assert(duration_to_microseconds(time_79) == 1);
+}
+
+/// xs:gYear, both in one time zone.
+#[test]
+fn differential_oracle_gyear() {
+    let a0 = XsdGYear::new_with_tz(input(2024), input(0));
+    let b0 = XsdGYear::new_with_tz(input(2024), input(0));
+    // "2024Z"^^xsd:gYear = "2024Z"^^xsd:gYear -> "true"^^xsd:boolean
+    let gyear_0 = gyear_equal(a0, b0);
+    assert(gyear_0 == true);
+    let a1 = XsdGYear::new_with_tz(input(2024), input(330));
+    let b1 = XsdGYear::new_with_tz(input(2023), input(330));
+    // "2024+05:30"^^xsd:gYear = "2023+05:30"^^xsd:gYear -> "false"^^xsd:boolean
+    let gyear_1 = gyear_equal(a1, b1);
+    assert(gyear_1 == false);
+}
+
+/// xs:dayTimeDuration: order, sum and difference.
+#[test]
+fn differential_oracle_day_time_duration() {
+    let a0 = duration_from_microseconds(input(3600000000));
+    let b0 = duration_from_microseconds(input(-86400000000));
+    // "P0DT1H0M00S"^^xsd:dayTimeDuration = "-P1DT0H0M00S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_0 = duration_equal(a0, b0);
+    assert(day_time_duration_0 == false);
+    // "P0DT1H0M00S"^^xsd:dayTimeDuration < "-P1DT0H0M00S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_1 = duration_less_than(a0, b0);
+    assert(day_time_duration_1 == false);
+    // "P0DT1H0M00S"^^xsd:dayTimeDuration > "-P1DT0H0M00S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_2 = duration_greater_than(a0, b0);
+    assert(day_time_duration_2 == true);
+    // "P0DT1H0M00S"^^xsd:dayTimeDuration <= "-P1DT0H0M00S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_3 = duration_le(a0, b0);
+    assert(day_time_duration_3 == false);
+    // "P0DT1H0M00S"^^xsd:dayTimeDuration >= "-P1DT0H0M00S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_4 = duration_ge(a0, b0);
+    assert(day_time_duration_4 == true);
+    // "P0DT1H0M00S"^^xsd:dayTimeDuration + "-P1DT0H0M00S"^^xsd:dayTimeDuration -> "-PT23H"^^xsd:dayTimeDuration
+    let day_time_duration_5 = duration_add(a0, b0);
+    assert(duration_to_microseconds(day_time_duration_5) == -82800000000);
+    // "P0DT1H0M00S"^^xsd:dayTimeDuration - "-P1DT0H0M00S"^^xsd:dayTimeDuration -> "P1DT1H"^^xsd:dayTimeDuration
+    let day_time_duration_6 = duration_subtract(a0, b0);
+    assert(duration_to_microseconds(day_time_duration_6) == 90000000000);
+    // "P0DT1H0M00S"^^xsd:dayTimeDuration * -1 -> "-PT1H"^^xsd:dayTimeDuration
+    let day_time_duration_7 = duration_negate(a0);
+    assert(duration_to_microseconds(day_time_duration_7) == -3600000000);
+    // "-P1DT0H0M00S"^^xsd:dayTimeDuration = "P0DT1H0M00S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_8 = duration_equal(b0, a0);
+    assert(day_time_duration_8 == false);
+    // "-P1DT0H0M00S"^^xsd:dayTimeDuration < "P0DT1H0M00S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_9 = duration_less_than(b0, a0);
+    assert(day_time_duration_9 == true);
+    // "-P1DT0H0M00S"^^xsd:dayTimeDuration > "P0DT1H0M00S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_10 = duration_greater_than(b0, a0);
+    assert(day_time_duration_10 == false);
+    // "-P1DT0H0M00S"^^xsd:dayTimeDuration <= "P0DT1H0M00S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_11 = duration_le(b0, a0);
+    assert(day_time_duration_11 == true);
+    // "-P1DT0H0M00S"^^xsd:dayTimeDuration >= "P0DT1H0M00S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_12 = duration_ge(b0, a0);
+    assert(day_time_duration_12 == false);
+    // "-P1DT0H0M00S"^^xsd:dayTimeDuration + "P0DT1H0M00S"^^xsd:dayTimeDuration -> "-PT23H"^^xsd:dayTimeDuration
+    let day_time_duration_13 = duration_add(b0, a0);
+    assert(duration_to_microseconds(day_time_duration_13) == -82800000000);
+    // "-P1DT0H0M00S"^^xsd:dayTimeDuration - "P0DT1H0M00S"^^xsd:dayTimeDuration -> "-P1DT1H"^^xsd:dayTimeDuration
+    let day_time_duration_14 = duration_subtract(b0, a0);
+    assert(duration_to_microseconds(day_time_duration_14) == -90000000000);
+    // "-P1DT0H0M00S"^^xsd:dayTimeDuration * -1 -> "P1D"^^xsd:dayTimeDuration
+    let day_time_duration_15 = duration_negate(b0);
+    assert(duration_to_microseconds(day_time_duration_15) == 86400000000);
+    let a1 = duration_from_microseconds(input(-1));
+    let b1 = duration_from_microseconds(input(1));
+    // "-P0DT0H0M00.000001S"^^xsd:dayTimeDuration = "P0DT0H0M00.000001S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_16 = duration_equal(a1, b1);
+    assert(day_time_duration_16 == false);
+    // "-P0DT0H0M00.000001S"^^xsd:dayTimeDuration < "P0DT0H0M00.000001S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_17 = duration_less_than(a1, b1);
+    assert(day_time_duration_17 == true);
+    // "-P0DT0H0M00.000001S"^^xsd:dayTimeDuration > "P0DT0H0M00.000001S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_18 = duration_greater_than(a1, b1);
+    assert(day_time_duration_18 == false);
+    // "-P0DT0H0M00.000001S"^^xsd:dayTimeDuration <= "P0DT0H0M00.000001S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_19 = duration_le(a1, b1);
+    assert(day_time_duration_19 == true);
+    // "-P0DT0H0M00.000001S"^^xsd:dayTimeDuration >= "P0DT0H0M00.000001S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_20 = duration_ge(a1, b1);
+    assert(day_time_duration_20 == false);
+    // "-P0DT0H0M00.000001S"^^xsd:dayTimeDuration + "P0DT0H0M00.000001S"^^xsd:dayTimeDuration -> "PT0S"^^xsd:dayTimeDuration
+    let day_time_duration_21 = duration_add(a1, b1);
+    assert(duration_to_microseconds(day_time_duration_21) == 0);
+    // "-P0DT0H0M00.000001S"^^xsd:dayTimeDuration - "P0DT0H0M00.000001S"^^xsd:dayTimeDuration -> "-PT0.000002S"^^xsd:dayTimeDuration
+    let day_time_duration_22 = duration_subtract(a1, b1);
+    assert(duration_to_microseconds(day_time_duration_22) == -2);
+    // "-P0DT0H0M00.000001S"^^xsd:dayTimeDuration * -1 -> "PT0.000001S"^^xsd:dayTimeDuration
+    let day_time_duration_23 = duration_negate(a1);
+    assert(duration_to_microseconds(day_time_duration_23) == 1);
+    // "P0DT0H0M00.000001S"^^xsd:dayTimeDuration = "-P0DT0H0M00.000001S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_24 = duration_equal(b1, a1);
+    assert(day_time_duration_24 == false);
+    // "P0DT0H0M00.000001S"^^xsd:dayTimeDuration < "-P0DT0H0M00.000001S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_25 = duration_less_than(b1, a1);
+    assert(day_time_duration_25 == false);
+    // "P0DT0H0M00.000001S"^^xsd:dayTimeDuration > "-P0DT0H0M00.000001S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_26 = duration_greater_than(b1, a1);
+    assert(day_time_duration_26 == true);
+    // "P0DT0H0M00.000001S"^^xsd:dayTimeDuration <= "-P0DT0H0M00.000001S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_27 = duration_le(b1, a1);
+    assert(day_time_duration_27 == false);
+    // "P0DT0H0M00.000001S"^^xsd:dayTimeDuration >= "-P0DT0H0M00.000001S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_28 = duration_ge(b1, a1);
+    assert(day_time_duration_28 == true);
+    // "P0DT0H0M00.000001S"^^xsd:dayTimeDuration + "-P0DT0H0M00.000001S"^^xsd:dayTimeDuration -> "PT0S"^^xsd:dayTimeDuration
+    let day_time_duration_29 = duration_add(b1, a1);
+    assert(duration_to_microseconds(day_time_duration_29) == 0);
+    // "P0DT0H0M00.000001S"^^xsd:dayTimeDuration - "-P0DT0H0M00.000001S"^^xsd:dayTimeDuration -> "PT0.000002S"^^xsd:dayTimeDuration
+    let day_time_duration_30 = duration_subtract(b1, a1);
+    assert(duration_to_microseconds(day_time_duration_30) == 2);
+    // "P0DT0H0M00.000001S"^^xsd:dayTimeDuration * -1 -> "-PT0.000001S"^^xsd:dayTimeDuration
+    let day_time_duration_31 = duration_negate(b1);
+    assert(duration_to_microseconds(day_time_duration_31) == -1);
+    let a2 = duration_from_microseconds(input(0));
+    let b2 = duration_from_microseconds(input(0));
+    // "P0DT0H0M00S"^^xsd:dayTimeDuration = "P0DT0H0M00S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_32 = duration_equal(a2, b2);
+    assert(day_time_duration_32 == true);
+    // "P0DT0H0M00S"^^xsd:dayTimeDuration < "P0DT0H0M00S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_33 = duration_less_than(a2, b2);
+    assert(day_time_duration_33 == false);
+    // "P0DT0H0M00S"^^xsd:dayTimeDuration > "P0DT0H0M00S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_34 = duration_greater_than(a2, b2);
+    assert(day_time_duration_34 == false);
+    // "P0DT0H0M00S"^^xsd:dayTimeDuration <= "P0DT0H0M00S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_35 = duration_le(a2, b2);
+    assert(day_time_duration_35 == true);
+    // "P0DT0H0M00S"^^xsd:dayTimeDuration >= "P0DT0H0M00S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_36 = duration_ge(a2, b2);
+    assert(day_time_duration_36 == true);
+    // "P0DT0H0M00S"^^xsd:dayTimeDuration + "P0DT0H0M00S"^^xsd:dayTimeDuration -> "PT0S"^^xsd:dayTimeDuration
+    let day_time_duration_37 = duration_add(a2, b2);
+    assert(duration_to_microseconds(day_time_duration_37) == 0);
+    // "P0DT0H0M00S"^^xsd:dayTimeDuration - "P0DT0H0M00S"^^xsd:dayTimeDuration -> "PT0S"^^xsd:dayTimeDuration
+    let day_time_duration_38 = duration_subtract(a2, b2);
+    assert(duration_to_microseconds(day_time_duration_38) == 0);
+    // "P0DT0H0M00S"^^xsd:dayTimeDuration * -1 -> "PT0S"^^xsd:dayTimeDuration
+    let day_time_duration_39 = duration_negate(a2);
+    assert(duration_to_microseconds(day_time_duration_39) == 0);
+    // "P0DT0H0M00S"^^xsd:dayTimeDuration = "P0DT0H0M00S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_40 = duration_equal(b2, a2);
+    assert(day_time_duration_40 == true);
+    // "P0DT0H0M00S"^^xsd:dayTimeDuration < "P0DT0H0M00S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_41 = duration_less_than(b2, a2);
+    assert(day_time_duration_41 == false);
+    // "P0DT0H0M00S"^^xsd:dayTimeDuration > "P0DT0H0M00S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_42 = duration_greater_than(b2, a2);
+    assert(day_time_duration_42 == false);
+    // "P0DT0H0M00S"^^xsd:dayTimeDuration <= "P0DT0H0M00S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_43 = duration_le(b2, a2);
+    assert(day_time_duration_43 == true);
+    // "P0DT0H0M00S"^^xsd:dayTimeDuration >= "P0DT0H0M00S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_44 = duration_ge(b2, a2);
+    assert(day_time_duration_44 == true);
+    // "P0DT0H0M00S"^^xsd:dayTimeDuration + "P0DT0H0M00S"^^xsd:dayTimeDuration -> "PT0S"^^xsd:dayTimeDuration
+    let day_time_duration_45 = duration_add(b2, a2);
+    assert(duration_to_microseconds(day_time_duration_45) == 0);
+    // "P0DT0H0M00S"^^xsd:dayTimeDuration - "P0DT0H0M00S"^^xsd:dayTimeDuration -> "PT0S"^^xsd:dayTimeDuration
+    let day_time_duration_46 = duration_subtract(b2, a2);
+    assert(duration_to_microseconds(day_time_duration_46) == 0);
+    // "P0DT0H0M00S"^^xsd:dayTimeDuration * -1 -> "PT0S"^^xsd:dayTimeDuration
+    let day_time_duration_47 = duration_negate(b2);
+    assert(duration_to_microseconds(day_time_duration_47) == 0);
+    let a3 = duration_from_microseconds(input(-262800000000));
+    let b3 = duration_from_microseconds(input(-266400000000));
+    // "-P3DT1H0M00S"^^xsd:dayTimeDuration = "-P3DT2H0M00S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_48 = duration_equal(a3, b3);
+    assert(day_time_duration_48 == false);
+    // "-P3DT1H0M00S"^^xsd:dayTimeDuration < "-P3DT2H0M00S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_49 = duration_less_than(a3, b3);
+    assert(day_time_duration_49 == false);
+    // "-P3DT1H0M00S"^^xsd:dayTimeDuration > "-P3DT2H0M00S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_50 = duration_greater_than(a3, b3);
+    assert(day_time_duration_50 == true);
+    // "-P3DT1H0M00S"^^xsd:dayTimeDuration <= "-P3DT2H0M00S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_51 = duration_le(a3, b3);
+    assert(day_time_duration_51 == false);
+    // "-P3DT1H0M00S"^^xsd:dayTimeDuration >= "-P3DT2H0M00S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_52 = duration_ge(a3, b3);
+    assert(day_time_duration_52 == true);
+    // "-P3DT1H0M00S"^^xsd:dayTimeDuration + "-P3DT2H0M00S"^^xsd:dayTimeDuration -> "-P6DT3H"^^xsd:dayTimeDuration
+    let day_time_duration_53 = duration_add(a3, b3);
+    assert(duration_to_microseconds(day_time_duration_53) == -529200000000);
+    // "-P3DT1H0M00S"^^xsd:dayTimeDuration - "-P3DT2H0M00S"^^xsd:dayTimeDuration -> "PT1H"^^xsd:dayTimeDuration
+    let day_time_duration_54 = duration_subtract(a3, b3);
+    assert(duration_to_microseconds(day_time_duration_54) == 3600000000);
+    // "-P3DT1H0M00S"^^xsd:dayTimeDuration * -1 -> "P3DT1H"^^xsd:dayTimeDuration
+    let day_time_duration_55 = duration_negate(a3);
+    assert(duration_to_microseconds(day_time_duration_55) == 262800000000);
+    // "-P3DT2H0M00S"^^xsd:dayTimeDuration = "-P3DT1H0M00S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_56 = duration_equal(b3, a3);
+    assert(day_time_duration_56 == false);
+    // "-P3DT2H0M00S"^^xsd:dayTimeDuration < "-P3DT1H0M00S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_57 = duration_less_than(b3, a3);
+    assert(day_time_duration_57 == true);
+    // "-P3DT2H0M00S"^^xsd:dayTimeDuration > "-P3DT1H0M00S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_58 = duration_greater_than(b3, a3);
+    assert(day_time_duration_58 == false);
+    // "-P3DT2H0M00S"^^xsd:dayTimeDuration <= "-P3DT1H0M00S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_59 = duration_le(b3, a3);
+    assert(day_time_duration_59 == true);
+    // "-P3DT2H0M00S"^^xsd:dayTimeDuration >= "-P3DT1H0M00S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_60 = duration_ge(b3, a3);
+    assert(day_time_duration_60 == false);
+    // "-P3DT2H0M00S"^^xsd:dayTimeDuration + "-P3DT1H0M00S"^^xsd:dayTimeDuration -> "-P6DT3H"^^xsd:dayTimeDuration
+    let day_time_duration_61 = duration_add(b3, a3);
+    assert(duration_to_microseconds(day_time_duration_61) == -529200000000);
+    // "-P3DT2H0M00S"^^xsd:dayTimeDuration - "-P3DT1H0M00S"^^xsd:dayTimeDuration -> "-PT1H"^^xsd:dayTimeDuration
+    let day_time_duration_62 = duration_subtract(b3, a3);
+    assert(duration_to_microseconds(day_time_duration_62) == -3600000000);
+    // "-P3DT2H0M00S"^^xsd:dayTimeDuration * -1 -> "P3DT2H"^^xsd:dayTimeDuration
+    let day_time_duration_63 = duration_negate(b3);
+    assert(duration_to_microseconds(day_time_duration_63) == 266400000000);
+    let a4 = duration_from_microseconds(input(8640000000000001));
+    let b4 = duration_from_microseconds(input(8640000000000000));
+    // "P100000DT0H0M00.000001S"^^xsd:dayTimeDuration = "P100000DT0H0M00S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_64 = duration_equal(a4, b4);
+    assert(day_time_duration_64 == false);
+    // "P100000DT0H0M00.000001S"^^xsd:dayTimeDuration < "P100000DT0H0M00S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_65 = duration_less_than(a4, b4);
+    assert(day_time_duration_65 == false);
+    // "P100000DT0H0M00.000001S"^^xsd:dayTimeDuration > "P100000DT0H0M00S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_66 = duration_greater_than(a4, b4);
+    assert(day_time_duration_66 == true);
+    // "P100000DT0H0M00.000001S"^^xsd:dayTimeDuration <= "P100000DT0H0M00S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_67 = duration_le(a4, b4);
+    assert(day_time_duration_67 == false);
+    // "P100000DT0H0M00.000001S"^^xsd:dayTimeDuration >= "P100000DT0H0M00S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_68 = duration_ge(a4, b4);
+    assert(day_time_duration_68 == true);
+    // "P100000DT0H0M00.000001S"^^xsd:dayTimeDuration + "P100000DT0H0M00S"^^xsd:dayTimeDuration -> "P200000DT0.000001S"^^xsd:dayTimeDuration
+    let day_time_duration_69 = duration_add(a4, b4);
+    assert(duration_to_microseconds(day_time_duration_69) == 17280000000000001);
+    // "P100000DT0H0M00.000001S"^^xsd:dayTimeDuration - "P100000DT0H0M00S"^^xsd:dayTimeDuration -> "PT0.000001S"^^xsd:dayTimeDuration
+    let day_time_duration_70 = duration_subtract(a4, b4);
+    assert(duration_to_microseconds(day_time_duration_70) == 1);
+    // "P100000DT0H0M00.000001S"^^xsd:dayTimeDuration * -1 -> "-P100000DT0.000001S"^^xsd:dayTimeDuration
+    let day_time_duration_71 = duration_negate(a4);
+    assert(duration_to_microseconds(day_time_duration_71) == -8640000000000001);
+    // "P100000DT0H0M00S"^^xsd:dayTimeDuration = "P100000DT0H0M00.000001S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_72 = duration_equal(b4, a4);
+    assert(day_time_duration_72 == false);
+    // "P100000DT0H0M00S"^^xsd:dayTimeDuration < "P100000DT0H0M00.000001S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_73 = duration_less_than(b4, a4);
+    assert(day_time_duration_73 == true);
+    // "P100000DT0H0M00S"^^xsd:dayTimeDuration > "P100000DT0H0M00.000001S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_74 = duration_greater_than(b4, a4);
+    assert(day_time_duration_74 == false);
+    // "P100000DT0H0M00S"^^xsd:dayTimeDuration <= "P100000DT0H0M00.000001S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_75 = duration_le(b4, a4);
+    assert(day_time_duration_75 == true);
+    // "P100000DT0H0M00S"^^xsd:dayTimeDuration >= "P100000DT0H0M00.000001S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_76 = duration_ge(b4, a4);
+    assert(day_time_duration_76 == false);
+    // "P100000DT0H0M00S"^^xsd:dayTimeDuration + "P100000DT0H0M00.000001S"^^xsd:dayTimeDuration -> "P200000DT0.000001S"^^xsd:dayTimeDuration
+    let day_time_duration_77 = duration_add(b4, a4);
+    assert(duration_to_microseconds(day_time_duration_77) == 17280000000000001);
+    // "P100000DT0H0M00S"^^xsd:dayTimeDuration - "P100000DT0H0M00.000001S"^^xsd:dayTimeDuration -> "-PT0.000001S"^^xsd:dayTimeDuration
+    let day_time_duration_78 = duration_subtract(b4, a4);
+    assert(duration_to_microseconds(day_time_duration_78) == -1);
+    // "P100000DT0H0M00S"^^xsd:dayTimeDuration * -1 -> "-P100000D"^^xsd:dayTimeDuration
+    let day_time_duration_79 = duration_negate(b4);
+    assert(duration_to_microseconds(day_time_duration_79) == -8640000000000000);
+}
+
+/// xs:yearMonthDuration: order, sum and difference.
+#[test]
+fn differential_oracle_year_month_duration() {
+    let a0 = XsdYearMonthDuration::new(input(12));
+    let b0 = XsdYearMonthDuration::new(input(11));
+    // "P1Y0M"^^xsd:yearMonthDuration = "P0Y11M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_0 = ym_duration_equal(a0, b0);
+    assert(year_month_duration_0 == false);
+    // "P1Y0M"^^xsd:yearMonthDuration < "P0Y11M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_1 = ym_duration_less_than(a0, b0);
+    assert(year_month_duration_1 == false);
+    // "P1Y0M"^^xsd:yearMonthDuration > "P0Y11M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_2 = ym_duration_greater_than(a0, b0);
+    assert(year_month_duration_2 == true);
+    // "P1Y0M"^^xsd:yearMonthDuration <= "P0Y11M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_3 = ym_duration_le(a0, b0);
+    assert(year_month_duration_3 == false);
+    // "P1Y0M"^^xsd:yearMonthDuration >= "P0Y11M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_4 = ym_duration_ge(a0, b0);
+    assert(year_month_duration_4 == true);
+    // "P1Y0M"^^xsd:yearMonthDuration + "P0Y11M"^^xsd:yearMonthDuration -> "P1Y11M"^^xsd:yearMonthDuration
+    let year_month_duration_5 = ym_duration_add(a0, b0);
+    assert(year_month_duration_5.total_months == 23);
+    // "P1Y0M"^^xsd:yearMonthDuration - "P0Y11M"^^xsd:yearMonthDuration -> "P1M"^^xsd:yearMonthDuration
+    let year_month_duration_6 = ym_duration_subtract(a0, b0);
+    assert(year_month_duration_6.total_months == 1);
+    // "P1Y0M"^^xsd:yearMonthDuration * -1 -> "-P1Y"^^xsd:yearMonthDuration
+    let year_month_duration_7 = ym_duration_negate(a0);
+    assert(year_month_duration_7.total_months == -12);
+    // "P0Y11M"^^xsd:yearMonthDuration = "P1Y0M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_8 = ym_duration_equal(b0, a0);
+    assert(year_month_duration_8 == false);
+    // "P0Y11M"^^xsd:yearMonthDuration < "P1Y0M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_9 = ym_duration_less_than(b0, a0);
+    assert(year_month_duration_9 == true);
+    // "P0Y11M"^^xsd:yearMonthDuration > "P1Y0M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_10 = ym_duration_greater_than(b0, a0);
+    assert(year_month_duration_10 == false);
+    // "P0Y11M"^^xsd:yearMonthDuration <= "P1Y0M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_11 = ym_duration_le(b0, a0);
+    assert(year_month_duration_11 == true);
+    // "P0Y11M"^^xsd:yearMonthDuration >= "P1Y0M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_12 = ym_duration_ge(b0, a0);
+    assert(year_month_duration_12 == false);
+    // "P0Y11M"^^xsd:yearMonthDuration + "P1Y0M"^^xsd:yearMonthDuration -> "P1Y11M"^^xsd:yearMonthDuration
+    let year_month_duration_13 = ym_duration_add(b0, a0);
+    assert(year_month_duration_13.total_months == 23);
+    // "P0Y11M"^^xsd:yearMonthDuration - "P1Y0M"^^xsd:yearMonthDuration -> "-P1M"^^xsd:yearMonthDuration
+    let year_month_duration_14 = ym_duration_subtract(b0, a0);
+    assert(year_month_duration_14.total_months == -1);
+    // "P0Y11M"^^xsd:yearMonthDuration * -1 -> "-P11M"^^xsd:yearMonthDuration
+    let year_month_duration_15 = ym_duration_negate(b0);
+    assert(year_month_duration_15.total_months == -11);
+    let a1 = XsdYearMonthDuration::new(input(-1));
+    let b1 = XsdYearMonthDuration::new(input(1));
+    // "-P0Y1M"^^xsd:yearMonthDuration = "P0Y1M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_16 = ym_duration_equal(a1, b1);
+    assert(year_month_duration_16 == false);
+    // "-P0Y1M"^^xsd:yearMonthDuration < "P0Y1M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_17 = ym_duration_less_than(a1, b1);
+    assert(year_month_duration_17 == true);
+    // "-P0Y1M"^^xsd:yearMonthDuration > "P0Y1M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_18 = ym_duration_greater_than(a1, b1);
+    assert(year_month_duration_18 == false);
+    // "-P0Y1M"^^xsd:yearMonthDuration <= "P0Y1M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_19 = ym_duration_le(a1, b1);
+    assert(year_month_duration_19 == true);
+    // "-P0Y1M"^^xsd:yearMonthDuration >= "P0Y1M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_20 = ym_duration_ge(a1, b1);
+    assert(year_month_duration_20 == false);
+    // "-P0Y1M"^^xsd:yearMonthDuration + "P0Y1M"^^xsd:yearMonthDuration -> "P0M"^^xsd:yearMonthDuration
+    let year_month_duration_21 = ym_duration_add(a1, b1);
+    assert(year_month_duration_21.total_months == 0);
+    // "-P0Y1M"^^xsd:yearMonthDuration - "P0Y1M"^^xsd:yearMonthDuration -> "-P2M"^^xsd:yearMonthDuration
+    let year_month_duration_22 = ym_duration_subtract(a1, b1);
+    assert(year_month_duration_22.total_months == -2);
+    // "-P0Y1M"^^xsd:yearMonthDuration * -1 -> "P1M"^^xsd:yearMonthDuration
+    let year_month_duration_23 = ym_duration_negate(a1);
+    assert(year_month_duration_23.total_months == 1);
+    // "P0Y1M"^^xsd:yearMonthDuration = "-P0Y1M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_24 = ym_duration_equal(b1, a1);
+    assert(year_month_duration_24 == false);
+    // "P0Y1M"^^xsd:yearMonthDuration < "-P0Y1M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_25 = ym_duration_less_than(b1, a1);
+    assert(year_month_duration_25 == false);
+    // "P0Y1M"^^xsd:yearMonthDuration > "-P0Y1M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_26 = ym_duration_greater_than(b1, a1);
+    assert(year_month_duration_26 == true);
+    // "P0Y1M"^^xsd:yearMonthDuration <= "-P0Y1M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_27 = ym_duration_le(b1, a1);
+    assert(year_month_duration_27 == false);
+    // "P0Y1M"^^xsd:yearMonthDuration >= "-P0Y1M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_28 = ym_duration_ge(b1, a1);
+    assert(year_month_duration_28 == true);
+    // "P0Y1M"^^xsd:yearMonthDuration + "-P0Y1M"^^xsd:yearMonthDuration -> "P0M"^^xsd:yearMonthDuration
+    let year_month_duration_29 = ym_duration_add(b1, a1);
+    assert(year_month_duration_29.total_months == 0);
+    // "P0Y1M"^^xsd:yearMonthDuration - "-P0Y1M"^^xsd:yearMonthDuration -> "P2M"^^xsd:yearMonthDuration
+    let year_month_duration_30 = ym_duration_subtract(b1, a1);
+    assert(year_month_duration_30.total_months == 2);
+    // "P0Y1M"^^xsd:yearMonthDuration * -1 -> "-P1M"^^xsd:yearMonthDuration
+    let year_month_duration_31 = ym_duration_negate(b1);
+    assert(year_month_duration_31.total_months == -1);
+    let a2 = XsdYearMonthDuration::new(input(0));
+    let b2 = XsdYearMonthDuration::new(input(0));
+    // "P0Y0M"^^xsd:yearMonthDuration = "P0Y0M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_32 = ym_duration_equal(a2, b2);
+    assert(year_month_duration_32 == true);
+    // "P0Y0M"^^xsd:yearMonthDuration < "P0Y0M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_33 = ym_duration_less_than(a2, b2);
+    assert(year_month_duration_33 == false);
+    // "P0Y0M"^^xsd:yearMonthDuration > "P0Y0M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_34 = ym_duration_greater_than(a2, b2);
+    assert(year_month_duration_34 == false);
+    // "P0Y0M"^^xsd:yearMonthDuration <= "P0Y0M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_35 = ym_duration_le(a2, b2);
+    assert(year_month_duration_35 == true);
+    // "P0Y0M"^^xsd:yearMonthDuration >= "P0Y0M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_36 = ym_duration_ge(a2, b2);
+    assert(year_month_duration_36 == true);
+    // "P0Y0M"^^xsd:yearMonthDuration + "P0Y0M"^^xsd:yearMonthDuration -> "P0M"^^xsd:yearMonthDuration
+    let year_month_duration_37 = ym_duration_add(a2, b2);
+    assert(year_month_duration_37.total_months == 0);
+    // "P0Y0M"^^xsd:yearMonthDuration - "P0Y0M"^^xsd:yearMonthDuration -> "P0M"^^xsd:yearMonthDuration
+    let year_month_duration_38 = ym_duration_subtract(a2, b2);
+    assert(year_month_duration_38.total_months == 0);
+    // "P0Y0M"^^xsd:yearMonthDuration * -1 -> "P0M"^^xsd:yearMonthDuration
+    let year_month_duration_39 = ym_duration_negate(a2);
+    assert(year_month_duration_39.total_months == 0);
+    // "P0Y0M"^^xsd:yearMonthDuration = "P0Y0M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_40 = ym_duration_equal(b2, a2);
+    assert(year_month_duration_40 == true);
+    // "P0Y0M"^^xsd:yearMonthDuration < "P0Y0M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_41 = ym_duration_less_than(b2, a2);
+    assert(year_month_duration_41 == false);
+    // "P0Y0M"^^xsd:yearMonthDuration > "P0Y0M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_42 = ym_duration_greater_than(b2, a2);
+    assert(year_month_duration_42 == false);
+    // "P0Y0M"^^xsd:yearMonthDuration <= "P0Y0M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_43 = ym_duration_le(b2, a2);
+    assert(year_month_duration_43 == true);
+    // "P0Y0M"^^xsd:yearMonthDuration >= "P0Y0M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_44 = ym_duration_ge(b2, a2);
+    assert(year_month_duration_44 == true);
+    // "P0Y0M"^^xsd:yearMonthDuration + "P0Y0M"^^xsd:yearMonthDuration -> "P0M"^^xsd:yearMonthDuration
+    let year_month_duration_45 = ym_duration_add(b2, a2);
+    assert(year_month_duration_45.total_months == 0);
+    // "P0Y0M"^^xsd:yearMonthDuration - "P0Y0M"^^xsd:yearMonthDuration -> "P0M"^^xsd:yearMonthDuration
+    let year_month_duration_46 = ym_duration_subtract(b2, a2);
+    assert(year_month_duration_46.total_months == 0);
+    // "P0Y0M"^^xsd:yearMonthDuration * -1 -> "P0M"^^xsd:yearMonthDuration
+    let year_month_duration_47 = ym_duration_negate(b2);
+    assert(year_month_duration_47.total_months == 0);
+    let a3 = XsdYearMonthDuration::new(input(-25));
+    let b3 = XsdYearMonthDuration::new(input(-24));
+    // "-P2Y1M"^^xsd:yearMonthDuration = "-P2Y0M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_48 = ym_duration_equal(a3, b3);
+    assert(year_month_duration_48 == false);
+    // "-P2Y1M"^^xsd:yearMonthDuration < "-P2Y0M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_49 = ym_duration_less_than(a3, b3);
+    assert(year_month_duration_49 == true);
+    // "-P2Y1M"^^xsd:yearMonthDuration > "-P2Y0M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_50 = ym_duration_greater_than(a3, b3);
+    assert(year_month_duration_50 == false);
+    // "-P2Y1M"^^xsd:yearMonthDuration <= "-P2Y0M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_51 = ym_duration_le(a3, b3);
+    assert(year_month_duration_51 == true);
+    // "-P2Y1M"^^xsd:yearMonthDuration >= "-P2Y0M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_52 = ym_duration_ge(a3, b3);
+    assert(year_month_duration_52 == false);
+    // "-P2Y1M"^^xsd:yearMonthDuration + "-P2Y0M"^^xsd:yearMonthDuration -> "-P4Y1M"^^xsd:yearMonthDuration
+    let year_month_duration_53 = ym_duration_add(a3, b3);
+    assert(year_month_duration_53.total_months == -49);
+    // "-P2Y1M"^^xsd:yearMonthDuration - "-P2Y0M"^^xsd:yearMonthDuration -> "-P1M"^^xsd:yearMonthDuration
+    let year_month_duration_54 = ym_duration_subtract(a3, b3);
+    assert(year_month_duration_54.total_months == -1);
+    // "-P2Y1M"^^xsd:yearMonthDuration * -1 -> "P2Y1M"^^xsd:yearMonthDuration
+    let year_month_duration_55 = ym_duration_negate(a3);
+    assert(year_month_duration_55.total_months == 25);
+    // "-P2Y0M"^^xsd:yearMonthDuration = "-P2Y1M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_56 = ym_duration_equal(b3, a3);
+    assert(year_month_duration_56 == false);
+    // "-P2Y0M"^^xsd:yearMonthDuration < "-P2Y1M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_57 = ym_duration_less_than(b3, a3);
+    assert(year_month_duration_57 == false);
+    // "-P2Y0M"^^xsd:yearMonthDuration > "-P2Y1M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_58 = ym_duration_greater_than(b3, a3);
+    assert(year_month_duration_58 == true);
+    // "-P2Y0M"^^xsd:yearMonthDuration <= "-P2Y1M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_59 = ym_duration_le(b3, a3);
+    assert(year_month_duration_59 == false);
+    // "-P2Y0M"^^xsd:yearMonthDuration >= "-P2Y1M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_60 = ym_duration_ge(b3, a3);
+    assert(year_month_duration_60 == true);
+    // "-P2Y0M"^^xsd:yearMonthDuration + "-P2Y1M"^^xsd:yearMonthDuration -> "-P4Y1M"^^xsd:yearMonthDuration
+    let year_month_duration_61 = ym_duration_add(b3, a3);
+    assert(year_month_duration_61.total_months == -49);
+    // "-P2Y0M"^^xsd:yearMonthDuration - "-P2Y1M"^^xsd:yearMonthDuration -> "P1M"^^xsd:yearMonthDuration
+    let year_month_duration_62 = ym_duration_subtract(b3, a3);
+    assert(year_month_duration_62.total_months == 1);
+    // "-P2Y0M"^^xsd:yearMonthDuration * -1 -> "P2Y"^^xsd:yearMonthDuration
+    let year_month_duration_63 = ym_duration_negate(b3);
+    assert(year_month_duration_63.total_months == 24);
+    let a4 = XsdYearMonthDuration::new(input(120000));
+    let b4 = XsdYearMonthDuration::new(input(-120001));
+    // "P10000Y0M"^^xsd:yearMonthDuration = "-P10000Y1M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_64 = ym_duration_equal(a4, b4);
+    assert(year_month_duration_64 == false);
+    // "P10000Y0M"^^xsd:yearMonthDuration < "-P10000Y1M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_65 = ym_duration_less_than(a4, b4);
+    assert(year_month_duration_65 == false);
+    // "P10000Y0M"^^xsd:yearMonthDuration > "-P10000Y1M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_66 = ym_duration_greater_than(a4, b4);
+    assert(year_month_duration_66 == true);
+    // "P10000Y0M"^^xsd:yearMonthDuration <= "-P10000Y1M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_67 = ym_duration_le(a4, b4);
+    assert(year_month_duration_67 == false);
+    // "P10000Y0M"^^xsd:yearMonthDuration >= "-P10000Y1M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_68 = ym_duration_ge(a4, b4);
+    assert(year_month_duration_68 == true);
+    // "P10000Y0M"^^xsd:yearMonthDuration + "-P10000Y1M"^^xsd:yearMonthDuration -> "-P1M"^^xsd:yearMonthDuration
+    let year_month_duration_69 = ym_duration_add(a4, b4);
+    assert(year_month_duration_69.total_months == -1);
+    // "P10000Y0M"^^xsd:yearMonthDuration - "-P10000Y1M"^^xsd:yearMonthDuration -> "P20000Y1M"^^xsd:yearMonthDuration
+    let year_month_duration_70 = ym_duration_subtract(a4, b4);
+    assert(year_month_duration_70.total_months == 240001);
+    // "P10000Y0M"^^xsd:yearMonthDuration * -1 -> "-P10000Y"^^xsd:yearMonthDuration
+    let year_month_duration_71 = ym_duration_negate(a4);
+    assert(year_month_duration_71.total_months == -120000);
+    // "-P10000Y1M"^^xsd:yearMonthDuration = "P10000Y0M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_72 = ym_duration_equal(b4, a4);
+    assert(year_month_duration_72 == false);
+    // "-P10000Y1M"^^xsd:yearMonthDuration < "P10000Y0M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_73 = ym_duration_less_than(b4, a4);
+    assert(year_month_duration_73 == true);
+    // "-P10000Y1M"^^xsd:yearMonthDuration > "P10000Y0M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_74 = ym_duration_greater_than(b4, a4);
+    assert(year_month_duration_74 == false);
+    // "-P10000Y1M"^^xsd:yearMonthDuration <= "P10000Y0M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_75 = ym_duration_le(b4, a4);
+    assert(year_month_duration_75 == true);
+    // "-P10000Y1M"^^xsd:yearMonthDuration >= "P10000Y0M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_76 = ym_duration_ge(b4, a4);
+    assert(year_month_duration_76 == false);
+    // "-P10000Y1M"^^xsd:yearMonthDuration + "P10000Y0M"^^xsd:yearMonthDuration -> "-P1M"^^xsd:yearMonthDuration
+    let year_month_duration_77 = ym_duration_add(b4, a4);
+    assert(year_month_duration_77.total_months == -1);
+    // "-P10000Y1M"^^xsd:yearMonthDuration - "P10000Y0M"^^xsd:yearMonthDuration -> "-P20000Y1M"^^xsd:yearMonthDuration
+    let year_month_duration_78 = ym_duration_subtract(b4, a4);
+    assert(year_month_duration_78.total_months == -240001);
+    // "-P10000Y1M"^^xsd:yearMonthDuration * -1 -> "P10000Y1M"^^xsd:yearMonthDuration
+    let year_month_duration_79 = ym_duration_negate(b4);
+    assert(year_month_duration_79.total_months == 120001);
+}
+
+/// xs:dayTimeDuration times and divided by an integer. The quotients are exact.
+#[test]
+fn differential_oracle_day_time_scaled() {
+    let a0 = duration_from_microseconds(input(3600000000));
+    let b0 = input(-4);
+    // "P0DT1H0M00S"^^xsd:dayTimeDuration * -4 -> "-PT4H"^^xsd:dayTimeDuration
+    let day_time_scaled_0 = duration_multiply(a0, b0);
+    assert(duration_to_microseconds(day_time_scaled_0) == -14400000000);
+    // "P0DT1H0M00S"^^xsd:dayTimeDuration / -4 -> "-PT15M"^^xsd:dayTimeDuration
+    let day_time_scaled_1 = duration_divide(a0, b0);
+    assert(duration_to_microseconds(day_time_scaled_1) == -900000000);
+    let a1 = duration_from_microseconds(input(-86400000000));
+    let b1 = input(-3);
+    // "-P1DT0H0M00S"^^xsd:dayTimeDuration * -3 -> "P3D"^^xsd:dayTimeDuration
+    let day_time_scaled_2 = duration_multiply(a1, b1);
+    assert(duration_to_microseconds(day_time_scaled_2) == 259200000000);
+    // "-P1DT0H0M00S"^^xsd:dayTimeDuration / -3 -> "PT8H"^^xsd:dayTimeDuration
+    let day_time_scaled_3 = duration_divide(a1, b1);
+    assert(duration_to_microseconds(day_time_scaled_3) == 28800000000);
+    let a2 = duration_from_microseconds(input(7));
+    let b2 = input(7);
+    // "P0DT0H0M00.000007S"^^xsd:dayTimeDuration * 7 -> "PT0.000049S"^^xsd:dayTimeDuration
+    let day_time_scaled_4 = duration_multiply(a2, b2);
+    assert(duration_to_microseconds(day_time_scaled_4) == 49);
+    // "P0DT0H0M00.000007S"^^xsd:dayTimeDuration / 7 -> "PT0.000001S"^^xsd:dayTimeDuration
+    let day_time_scaled_5 = duration_divide(a2, b2);
+    assert(duration_to_microseconds(day_time_scaled_5) == 1);
+    let a3 = duration_from_microseconds(input(0));
+    let b3 = input(5);
+    // "P0DT0H0M00S"^^xsd:dayTimeDuration * 5 -> "PT0S"^^xsd:dayTimeDuration
+    let day_time_scaled_6 = duration_multiply(a3, b3);
+    assert(duration_to_microseconds(day_time_scaled_6) == 0);
+    // "P0DT0H0M00S"^^xsd:dayTimeDuration / 5 -> "PT0S"^^xsd:dayTimeDuration
+    let day_time_scaled_7 = duration_divide(a3, b3);
+    assert(duration_to_microseconds(day_time_scaled_7) == 0);
+}
+
+/// xs:yearMonthDuration times and divided by an integer. The quotients are whole months.
+#[test]
+fn differential_oracle_year_month_scaled() {
+    let a0 = XsdYearMonthDuration::new(input(18));
+    let b0 = input(-3);
+    // "P1Y6M"^^xsd:yearMonthDuration * -3 -> "-P4Y6M"^^xsd:yearMonthDuration
+    let year_month_scaled_0 = ym_duration_multiply(a0, b0);
+    assert(year_month_scaled_0.total_months == -54);
+    // "P1Y6M"^^xsd:yearMonthDuration / -3 -> "-P6M"^^xsd:yearMonthDuration
+    let year_month_scaled_1 = ym_duration_divide(a0, b0);
+    assert(year_month_scaled_1.total_months == -6);
+    let a1 = XsdYearMonthDuration::new(input(-14));
+    let b1 = input(7);
+    // "-P1Y2M"^^xsd:yearMonthDuration * 7 -> "-P8Y2M"^^xsd:yearMonthDuration
+    let year_month_scaled_2 = ym_duration_multiply(a1, b1);
+    assert(year_month_scaled_2.total_months == -98);
+    // "-P1Y2M"^^xsd:yearMonthDuration / 7 -> "-P2M"^^xsd:yearMonthDuration
+    let year_month_scaled_3 = ym_duration_divide(a1, b1);
+    assert(year_month_scaled_3.total_months == -2);
+    let a2 = XsdYearMonthDuration::new(input(-1));
+    let b2 = input(-1);
+    // "-P0Y1M"^^xsd:yearMonthDuration * -1 -> "P1M"^^xsd:yearMonthDuration
+    let year_month_scaled_4 = ym_duration_multiply(a2, b2);
+    assert(year_month_scaled_4.total_months == 1);
+    // "-P0Y1M"^^xsd:yearMonthDuration / -1 -> "P1M"^^xsd:yearMonthDuration
+    let year_month_scaled_5 = ym_duration_divide(a2, b2);
+    assert(year_month_scaled_5.total_months == 1);
+    let a3 = XsdYearMonthDuration::new(input(0));
+    let b3 = input(5);
+    // "P0Y0M"^^xsd:yearMonthDuration * 5 -> "P0M"^^xsd:yearMonthDuration
+    let year_month_scaled_6 = ym_duration_multiply(a3, b3);
+    assert(year_month_scaled_6.total_months == 0);
+    // "P0Y0M"^^xsd:yearMonthDuration / 5 -> "P0M"^^xsd:yearMonthDuration
+    let year_month_scaled_7 = ym_duration_divide(a3, b3);
+    assert(year_month_scaled_7.total_months == 0);
+}
+
+/// xs:dateTime in UTC plus and minus an xs:dayTimeDuration.
+#[test]
+fn differential_oracle_datetime_plus_day_time() {
+    let a0 = datetime_from_components_with_tz(input(1970), input(1), input(1), input(0), input(0), input(0), input(0), input(0));
+    let b0 = duration_from_microseconds(input(1));
+    // "1970-01-01T00:00:00Z"^^xsd:dateTime + "P0DT0H0M00.000001S"^^xsd:dayTimeDuration -> "1970-01-01T00:00:00.000001Z"^^xsd:dateTime
+    let datetime_plus_day_time_0 = datetime_add_duration(a0, b0);
+    assert(datetime_to_epoch_microseconds(datetime_plus_day_time_0) as i64 == 1);
+    assert(datetime_timezone_offset(datetime_plus_day_time_0) == 0);
+    // "1970-01-01T00:00:00Z"^^xsd:dateTime - "P0DT0H0M00.000001S"^^xsd:dayTimeDuration -> "1969-12-31T23:59:59.999999Z"^^xsd:dateTime
+    let datetime_plus_day_time_1 = datetime_subtract_duration(a0, b0);
+    assert(datetime_to_epoch_microseconds(datetime_plus_day_time_1) as i64 == -1);
+    assert(datetime_timezone_offset(datetime_plus_day_time_1) == 0);
+    let a1 = datetime_from_components_with_tz(input(2024), input(2), input(28), input(23), input(59), input(59), input(999999), input(0));
+    let b1 = duration_from_microseconds(input(86400000001));
+    // "2024-02-28T23:59:59.999999Z"^^xsd:dateTime + "P1DT0H0M00.000001S"^^xsd:dayTimeDuration -> "2024-03-01T00:00:00Z"^^xsd:dateTime
+    let datetime_plus_day_time_2 = datetime_add_duration(a1, b1);
+    assert(datetime_to_epoch_microseconds(datetime_plus_day_time_2) as i64 == 1709251200000000);
+    assert(datetime_timezone_offset(datetime_plus_day_time_2) == 0);
+    // "2024-02-28T23:59:59.999999Z"^^xsd:dateTime - "P1DT0H0M00.000001S"^^xsd:dayTimeDuration -> "2024-02-27T23:59:59.999998Z"^^xsd:dateTime
+    let datetime_plus_day_time_3 = datetime_subtract_duration(a1, b1);
+    assert(datetime_to_epoch_microseconds(datetime_plus_day_time_3) as i64 == 1709078399999998);
+    assert(datetime_timezone_offset(datetime_plus_day_time_3) == 0);
+    let a2 = datetime_from_components_with_tz(input(1969), input(12), input(31), input(12), input(0), input(0), input(0), input(0));
+    let b2 = duration_from_microseconds(input(-129600000000));
+    // "1969-12-31T12:00:00Z"^^xsd:dateTime + "-P1DT12H0M00S"^^xsd:dayTimeDuration -> "1969-12-30T00:00:00Z"^^xsd:dateTime
+    let datetime_plus_day_time_4 = datetime_add_duration(a2, b2);
+    assert(datetime_to_epoch_microseconds(datetime_plus_day_time_4) as i64 == -172800000000);
+    assert(datetime_timezone_offset(datetime_plus_day_time_4) == 0);
+    // "1969-12-31T12:00:00Z"^^xsd:dateTime - "-P1DT12H0M00S"^^xsd:dayTimeDuration -> "1970-01-02T00:00:00Z"^^xsd:dateTime
+    let datetime_plus_day_time_5 = datetime_subtract_duration(a2, b2);
+    assert(datetime_to_epoch_microseconds(datetime_plus_day_time_5) as i64 == 86400000000);
+    assert(datetime_timezone_offset(datetime_plus_day_time_5) == 0);
+    let a3 = datetime_from_components_with_tz(input(2000), input(1), input(1), input(0), input(0), input(0), input(0), input(0));
+    let b3 = duration_from_microseconds(input(34560000000000000));
+    // "2000-01-01T00:00:00Z"^^xsd:dateTime + "P400000DT0H0M00S"^^xsd:dayTimeDuration -> "3095-03-01T00:00:00Z"^^xsd:dateTime
+    let datetime_plus_day_time_6 = datetime_add_duration(a3, b3);
+    assert(datetime_to_epoch_microseconds(datetime_plus_day_time_6) as i64 == 35506684800000000);
+    assert(datetime_timezone_offset(datetime_plus_day_time_6) == 0);
+    // "2000-01-01T00:00:00Z"^^xsd:dateTime - "P400000DT0H0M00S"^^xsd:dayTimeDuration -> "0904-11-02T00:00:00Z"^^xsd:dateTime
+    let datetime_plus_day_time_7 = datetime_subtract_duration(a3, b3);
+    assert(datetime_to_epoch_microseconds(datetime_plus_day_time_7) as i64 == -33613315200000000);
+    assert(datetime_timezone_offset(datetime_plus_day_time_7) == 0);
+}
+
+/// xs:dateTime plus and minus an xs:yearMonthDuration, on the clock of its time zone.
+#[test]
+fn differential_oracle_datetime_plus_year_month() {
+    let a0 = datetime_from_components_with_tz(input(2024), input(1), input(31), input(1), input(0), input(0), input(0), input(120));
+    let b0 = XsdYearMonthDuration::new(input(1));
+    // "2024-01-31T01:00:00+02:00"^^xsd:dateTime + "P0Y1M"^^xsd:yearMonthDuration -> "2024-02-29T01:00:00+02:00"^^xsd:dateTime
+    let datetime_plus_year_month_0 = datetime_add_ym_duration(a0, b0);
+    assert(datetime_to_epoch_microseconds(datetime_plus_year_month_0) as i64 == 1709161200000000);
+    assert(datetime_timezone_offset(datetime_plus_year_month_0) == 120);
+    // "2024-01-31T01:00:00+02:00"^^xsd:dateTime - "P0Y1M"^^xsd:yearMonthDuration -> "2023-12-31T01:00:00+02:00"^^xsd:dateTime
+    let datetime_plus_year_month_1 = datetime_subtract_ym_duration(a0, b0);
+    assert(datetime_to_epoch_microseconds(datetime_plus_year_month_1) as i64 == 1703977200000000);
+    assert(datetime_timezone_offset(datetime_plus_year_month_1) == 120);
+    let a1 = datetime_from_components_with_tz(input(2023), input(12), input(31), input(23), input(30), input(0), input(250000), input(-60));
+    let b1 = XsdYearMonthDuration::new(input(-22));
+    // "2023-12-31T23:30:00.25-01:00"^^xsd:dateTime + "-P1Y10M"^^xsd:yearMonthDuration -> "2022-02-28T23:30:00.25-01:00"^^xsd:dateTime
+    let datetime_plus_year_month_2 = datetime_add_ym_duration(a1, b1);
+    assert(datetime_to_epoch_microseconds(datetime_plus_year_month_2) as i64 == 1646094600250000);
+    assert(datetime_timezone_offset(datetime_plus_year_month_2) == -60);
+    // "2023-12-31T23:30:00.25-01:00"^^xsd:dateTime - "-P1Y10M"^^xsd:yearMonthDuration -> "2025-10-31T23:30:00.25-01:00"^^xsd:dateTime
+    let datetime_plus_year_month_3 = datetime_subtract_ym_duration(a1, b1);
+    assert(datetime_to_epoch_microseconds(datetime_plus_year_month_3) as i64 == 1761957000250000);
+    assert(datetime_timezone_offset(datetime_plus_year_month_3) == -60);
+    let a2 = datetime_from_components_with_tz(input(2024), input(2), input(29), input(0), input(0), input(0), input(0), input(0));
+    let b2 = XsdYearMonthDuration::new(input(1200));
+    // "2024-02-29T00:00:00Z"^^xsd:dateTime + "P100Y0M"^^xsd:yearMonthDuration -> "2124-02-29T00:00:00Z"^^xsd:dateTime
+    let datetime_plus_year_month_4 = datetime_add_ym_duration(a2, b2);
+    assert(datetime_to_epoch_microseconds(datetime_plus_year_month_4) as i64 == 4864838400000000);
+    assert(datetime_timezone_offset(datetime_plus_year_month_4) == 0);
+    // "2024-02-29T00:00:00Z"^^xsd:dateTime - "P100Y0M"^^xsd:yearMonthDuration -> "1924-02-29T00:00:00Z"^^xsd:dateTime
+    let datetime_plus_year_month_5 = datetime_subtract_ym_duration(a2, b2);
+    assert(datetime_to_epoch_microseconds(datetime_plus_year_month_5) as i64 == -1446595200000000);
+    assert(datetime_timezone_offset(datetime_plus_year_month_5) == 0);
+    let a3 = datetime_from_components_with_tz(input(1970), input(1), input(1), input(0), input(0), input(0), input(0), input(840));
+    let b3 = XsdYearMonthDuration::new(input(1));
+    // "1970-01-01T00:00:00+14:00"^^xsd:dateTime + "P0Y1M"^^xsd:yearMonthDuration -> "1970-02-01T00:00:00+14:00"^^xsd:dateTime
+    let datetime_plus_year_month_6 = datetime_add_ym_duration(a3, b3);
+    assert(datetime_to_epoch_microseconds(datetime_plus_year_month_6) as i64 == 2628000000000);
+    assert(datetime_timezone_offset(datetime_plus_year_month_6) == 840);
+    // "1970-01-01T00:00:00+14:00"^^xsd:dateTime - "P0Y1M"^^xsd:yearMonthDuration -> "1969-12-01T00:00:00+14:00"^^xsd:dateTime
+    let datetime_plus_year_month_7 = datetime_subtract_ym_duration(a3, b3);
+    assert(datetime_to_epoch_microseconds(datetime_plus_year_month_7) as i64 == -2728800000000);
+    assert(datetime_timezone_offset(datetime_plus_year_month_7) == 840);
+    let a4 = datetime_from_components_with_tz(input(1), input(12), input(31), input(0), input(0), input(0), input(0), input(0));
+    let b4 = XsdYearMonthDuration::new(input(11));
+    // "0001-12-31T00:00:00Z"^^xsd:dateTime + "P0Y11M"^^xsd:yearMonthDuration -> "0002-11-30T00:00:00Z"^^xsd:dateTime
+    let datetime_plus_year_month_8 = datetime_add_ym_duration(a4, b4);
+    assert(datetime_to_epoch_microseconds(datetime_plus_year_month_8) as i64 == -62075289600000000);
+    assert(datetime_timezone_offset(datetime_plus_year_month_8) == 0);
+    // "0001-12-31T00:00:00Z"^^xsd:dateTime - "P0Y11M"^^xsd:yearMonthDuration -> "0001-01-31T00:00:00Z"^^xsd:dateTime
+    let datetime_plus_year_month_9 = datetime_subtract_ym_duration(a4, b4);
+    assert(datetime_to_epoch_microseconds(datetime_plus_year_month_9) as i64 == -62133004800000000);
+    assert(datetime_timezone_offset(datetime_plus_year_month_9) == 0);
+}
+
+/// xs:date plus and minus an xs:dayTimeDuration: the day of the sum with its midnight.
+#[test]
+fn differential_oracle_date_plus_day_time() {
+    let a0 = date_from_components_with_tz(input(1970), input(1), input(1), input(0));
+    let b0 = duration_from_microseconds(input(3600000000));
+    // "1970-01-01Z"^^xsd:date + "P0DT1H0M00S"^^xsd:dayTimeDuration -> "1970-01-01Z"^^xsd:date
+    let date_plus_day_time_0 = date_add_duration(a0, b0);
+    assert(year_from_date(date_plus_day_time_0) == 1970);
+    assert(month_from_date(date_plus_day_time_0) == 1);
+    assert(day_from_date(date_plus_day_time_0) == 1);
+    assert(date_plus_day_time_0.tz_offset_minutes == 0);
+    // "1970-01-01Z"^^xsd:date - "P0DT1H0M00S"^^xsd:dayTimeDuration -> "1969-12-31Z"^^xsd:date
+    let date_plus_day_time_1 = date_subtract_duration(a0, b0);
+    assert(year_from_date(date_plus_day_time_1) == 1969);
+    assert(month_from_date(date_plus_day_time_1) == 12);
+    assert(day_from_date(date_plus_day_time_1) == 31);
+    assert(date_plus_day_time_1.tz_offset_minutes == 0);
+    let a1 = date_from_components_with_tz(input(2024), input(3), input(1), input(330));
+    let b1 = duration_from_microseconds(input(86400000000));
+    // "2024-03-01+05:30"^^xsd:date + "P1DT0H0M00S"^^xsd:dayTimeDuration -> "2024-03-02+05:30"^^xsd:date
+    let date_plus_day_time_2 = date_add_duration(a1, b1);
+    assert(year_from_date(date_plus_day_time_2) == 2024);
+    assert(month_from_date(date_plus_day_time_2) == 3);
+    assert(day_from_date(date_plus_day_time_2) == 2);
+    assert(date_plus_day_time_2.tz_offset_minutes == 330);
+    // "2024-03-01+05:30"^^xsd:date - "P1DT0H0M00S"^^xsd:dayTimeDuration -> "2024-02-29+05:30"^^xsd:date
+    let date_plus_day_time_3 = date_subtract_duration(a1, b1);
+    assert(year_from_date(date_plus_day_time_3) == 2024);
+    assert(month_from_date(date_plus_day_time_3) == 2);
+    assert(day_from_date(date_plus_day_time_3) == 29);
+    assert(date_plus_day_time_3.tz_offset_minutes == 330);
+    let a2 = date_from_components_with_tz(input(2024), input(12), input(31), input(-840));
+    let b2 = duration_from_microseconds(input(-86400000001));
+    // "2024-12-31-14:00"^^xsd:date + "-P1DT0H0M00.000001S"^^xsd:dayTimeDuration -> "2024-12-29-14:00"^^xsd:date
+    let date_plus_day_time_4 = date_add_duration(a2, b2);
+    assert(year_from_date(date_plus_day_time_4) == 2024);
+    assert(month_from_date(date_plus_day_time_4) == 12);
+    assert(day_from_date(date_plus_day_time_4) == 29);
+    assert(date_plus_day_time_4.tz_offset_minutes == -840);
+    // "2024-12-31-14:00"^^xsd:date - "-P1DT0H0M00.000001S"^^xsd:dayTimeDuration -> "2025-01-01-14:00"^^xsd:date
+    let date_plus_day_time_5 = date_subtract_duration(a2, b2);
+    assert(year_from_date(date_plus_day_time_5) == 2025);
+    assert(month_from_date(date_plus_day_time_5) == 1);
+    assert(day_from_date(date_plus_day_time_5) == 1);
+    assert(date_plus_day_time_5.tz_offset_minutes == -840);
+    let a3 = date_from_components_with_tz(input(1900), input(2), input(28), input(0));
+    let b3 = duration_from_microseconds(input(169200000000));
+    // "1900-02-28Z"^^xsd:date + "P1DT23H0M00S"^^xsd:dayTimeDuration -> "1900-03-01Z"^^xsd:date
+    let date_plus_day_time_6 = date_add_duration(a3, b3);
+    assert(year_from_date(date_plus_day_time_6) == 1900);
+    assert(month_from_date(date_plus_day_time_6) == 3);
+    assert(day_from_date(date_plus_day_time_6) == 1);
+    assert(date_plus_day_time_6.tz_offset_minutes == 0);
+    // "1900-02-28Z"^^xsd:date - "P1DT23H0M00S"^^xsd:dayTimeDuration -> "1900-02-26Z"^^xsd:date
+    let date_plus_day_time_7 = date_subtract_duration(a3, b3);
+    assert(year_from_date(date_plus_day_time_7) == 1900);
+    assert(month_from_date(date_plus_day_time_7) == 2);
+    assert(day_from_date(date_plus_day_time_7) == 26);
+    assert(date_plus_day_time_7.tz_offset_minutes == 0);
+    let a4 = date_from_components_with_tz(input(2024), input(6), input(15), input(60));
+    let b4 = duration_from_microseconds(input(0));
+    // "2024-06-15+01:00"^^xsd:date + "P0DT0H0M00S"^^xsd:dayTimeDuration -> "2024-06-15+01:00"^^xsd:date
+    let date_plus_day_time_8 = date_add_duration(a4, b4);
+    assert(year_from_date(date_plus_day_time_8) == 2024);
+    assert(month_from_date(date_plus_day_time_8) == 6);
+    assert(day_from_date(date_plus_day_time_8) == 15);
+    assert(date_plus_day_time_8.tz_offset_minutes == 60);
+    // "2024-06-15+01:00"^^xsd:date - "P0DT0H0M00S"^^xsd:dayTimeDuration -> "2024-06-15+01:00"^^xsd:date
+    let date_plus_day_time_9 = date_subtract_duration(a4, b4);
+    assert(year_from_date(date_plus_day_time_9) == 2024);
+    assert(month_from_date(date_plus_day_time_9) == 6);
+    assert(day_from_date(date_plus_day_time_9) == 15);
+    assert(date_plus_day_time_9.tz_offset_minutes == 60);
+}
+
+/// xs:date plus and minus an xs:yearMonthDuration.
+#[test]
+fn differential_oracle_date_plus_year_month() {
+    let a0 = date_from_components_with_tz(input(2024), input(1), input(31), input(120));
+    let b0 = XsdYearMonthDuration::new(input(1));
+    // "2024-01-31+02:00"^^xsd:date + "P0Y1M"^^xsd:yearMonthDuration -> "2024-02-29+02:00"^^xsd:date
+    let date_plus_year_month_0 = date_add_ym_duration(a0, b0);
+    assert(year_from_date(date_plus_year_month_0) == 2024);
+    assert(month_from_date(date_plus_year_month_0) == 2);
+    assert(day_from_date(date_plus_year_month_0) == 29);
+    assert(date_plus_year_month_0.tz_offset_minutes == 120);
+    // "2024-01-31+02:00"^^xsd:date - "P0Y1M"^^xsd:yearMonthDuration -> "2023-12-31+02:00"^^xsd:date
+    let date_plus_year_month_1 = date_subtract_ym_duration(a0, b0);
+    assert(year_from_date(date_plus_year_month_1) == 2023);
+    assert(month_from_date(date_plus_year_month_1) == 12);
+    assert(day_from_date(date_plus_year_month_1) == 31);
+    assert(date_plus_year_month_1.tz_offset_minutes == 120);
+    let a1 = date_from_components_with_tz(input(2023), input(3), input(31), input(0));
+    let b1 = XsdYearMonthDuration::new(input(-1));
+    // "2023-03-31Z"^^xsd:date + "-P0Y1M"^^xsd:yearMonthDuration -> "2023-02-28Z"^^xsd:date
+    let date_plus_year_month_2 = date_add_ym_duration(a1, b1);
+    assert(year_from_date(date_plus_year_month_2) == 2023);
+    assert(month_from_date(date_plus_year_month_2) == 2);
+    assert(day_from_date(date_plus_year_month_2) == 28);
+    assert(date_plus_year_month_2.tz_offset_minutes == 0);
+    // "2023-03-31Z"^^xsd:date - "-P0Y1M"^^xsd:yearMonthDuration -> "2023-04-30Z"^^xsd:date
+    let date_plus_year_month_3 = date_subtract_ym_duration(a1, b1);
+    assert(year_from_date(date_plus_year_month_3) == 2023);
+    assert(month_from_date(date_plus_year_month_3) == 4);
+    assert(day_from_date(date_plus_year_month_3) == 30);
+    assert(date_plus_year_month_3.tz_offset_minutes == 0);
+    let a2 = date_from_components_with_tz(input(2024), input(2), input(29), input(-300));
+    let b2 = XsdYearMonthDuration::new(input(12));
+    // "2024-02-29-05:00"^^xsd:date + "P1Y0M"^^xsd:yearMonthDuration -> "2025-02-28-05:00"^^xsd:date
+    let date_plus_year_month_4 = date_add_ym_duration(a2, b2);
+    assert(year_from_date(date_plus_year_month_4) == 2025);
+    assert(month_from_date(date_plus_year_month_4) == 2);
+    assert(day_from_date(date_plus_year_month_4) == 28);
+    assert(date_plus_year_month_4.tz_offset_minutes == -300);
+    // "2024-02-29-05:00"^^xsd:date - "P1Y0M"^^xsd:yearMonthDuration -> "2023-02-28-05:00"^^xsd:date
+    let date_plus_year_month_5 = date_subtract_ym_duration(a2, b2);
+    assert(year_from_date(date_plus_year_month_5) == 2023);
+    assert(month_from_date(date_plus_year_month_5) == 2);
+    assert(day_from_date(date_plus_year_month_5) == 28);
+    assert(date_plus_year_month_5.tz_offset_minutes == -300);
+    let a3 = date_from_components_with_tz(input(1969), input(12), input(31), input(0));
+    let b3 = XsdYearMonthDuration::new(input(-1));
+    // "1969-12-31Z"^^xsd:date + "-P0Y1M"^^xsd:yearMonthDuration -> "1969-11-30Z"^^xsd:date
+    let date_plus_year_month_6 = date_add_ym_duration(a3, b3);
+    assert(year_from_date(date_plus_year_month_6) == 1969);
+    assert(month_from_date(date_plus_year_month_6) == 11);
+    assert(day_from_date(date_plus_year_month_6) == 30);
+    assert(date_plus_year_month_6.tz_offset_minutes == 0);
+    // "1969-12-31Z"^^xsd:date - "-P0Y1M"^^xsd:yearMonthDuration -> "1970-01-31Z"^^xsd:date
+    let date_plus_year_month_7 = date_subtract_ym_duration(a3, b3);
+    assert(year_from_date(date_plus_year_month_7) == 1970);
+    assert(month_from_date(date_plus_year_month_7) == 1);
+    assert(day_from_date(date_plus_year_month_7) == 31);
+    assert(date_plus_year_month_7.tz_offset_minutes == 0);
+}
+
+/// xs:time plus and minus an xs:dayTimeDuration, which starts again at midnight.
+#[test]
+fn differential_oracle_time_plus_day_time() {
+    let a0 = time_from_microseconds_with_tz(input(86399999999), input(0));
+    let b0 = duration_from_microseconds(input(1));
+    // "23:59:59.999999Z"^^xsd:time + "P0DT0H0M00.000001S"^^xsd:dayTimeDuration -> "00:00:00Z"^^xsd:time
+    let time_plus_day_time_0 = time_add_duration(a0, b0);
+    assert(hours_from_time(time_plus_day_time_0) == 0);
+    assert(minutes_from_time(time_plus_day_time_0) == 0);
+    assert(seconds_from_time(time_plus_day_time_0) as u32 * 1000000 + microseconds_from_time(time_plus_day_time_0) == 0);
+    assert(time_plus_day_time_0.tz_offset_minutes == 0);
+    // "23:59:59.999999Z"^^xsd:time - "P0DT0H0M00.000001S"^^xsd:dayTimeDuration -> "23:59:59.999998Z"^^xsd:time
+    let time_plus_day_time_1 = time_subtract_duration(a0, b0);
+    assert(hours_from_time(time_plus_day_time_1) == 23);
+    assert(minutes_from_time(time_plus_day_time_1) == 59);
+    assert(seconds_from_time(time_plus_day_time_1) as u32 * 1000000 + microseconds_from_time(time_plus_day_time_1) == 59999998);
+    assert(time_plus_day_time_1.tz_offset_minutes == 0);
+    let a1 = time_from_microseconds_with_tz(input(0), input(330));
+    let b1 = duration_from_microseconds(input(-1));
+    // "00:00:00+05:30"^^xsd:time + "-P0DT0H0M00.000001S"^^xsd:dayTimeDuration -> "23:59:59.999999+05:30"^^xsd:time
+    let time_plus_day_time_2 = time_add_duration(a1, b1);
+    assert(hours_from_time(time_plus_day_time_2) == 23);
+    assert(minutes_from_time(time_plus_day_time_2) == 59);
+    assert(seconds_from_time(time_plus_day_time_2) as u32 * 1000000 + microseconds_from_time(time_plus_day_time_2) == 59999999);
+    assert(time_plus_day_time_2.tz_offset_minutes == 330);
+    // "00:00:00+05:30"^^xsd:time - "-P0DT0H0M00.000001S"^^xsd:dayTimeDuration -> "00:00:00.000001+05:30"^^xsd:time
+    let time_plus_day_time_3 = time_subtract_duration(a1, b1);
+    assert(hours_from_time(time_plus_day_time_3) == 0);
+    assert(minutes_from_time(time_plus_day_time_3) == 0);
+    assert(seconds_from_time(time_plus_day_time_3) as u32 * 1000000 + microseconds_from_time(time_plus_day_time_3) == 1);
+    assert(time_plus_day_time_3.tz_offset_minutes == 330);
+    let a2 = time_from_microseconds_with_tz(input(43200000000), input(-300));
+    let b2 = duration_from_microseconds(input(306000000000));
+    // "12:00:00-05:00"^^xsd:time + "P3DT13H0M00S"^^xsd:dayTimeDuration -> "01:00:00-05:00"^^xsd:time
+    let time_plus_day_time_4 = time_add_duration(a2, b2);
+    assert(hours_from_time(time_plus_day_time_4) == 1);
+    assert(minutes_from_time(time_plus_day_time_4) == 0);
+    assert(seconds_from_time(time_plus_day_time_4) as u32 * 1000000 + microseconds_from_time(time_plus_day_time_4) == 0);
+    assert(time_plus_day_time_4.tz_offset_minutes == -300);
+    // "12:00:00-05:00"^^xsd:time - "P3DT13H0M00S"^^xsd:dayTimeDuration -> "23:00:00-05:00"^^xsd:time
+    let time_plus_day_time_5 = time_subtract_duration(a2, b2);
+    assert(hours_from_time(time_plus_day_time_5) == 23);
+    assert(minutes_from_time(time_plus_day_time_5) == 0);
+    assert(seconds_from_time(time_plus_day_time_5) as u32 * 1000000 + microseconds_from_time(time_plus_day_time_5) == 0);
+    assert(time_plus_day_time_5.tz_offset_minutes == -300);
+    let a3 = time_from_microseconds_with_tz(input(23400000000), input(0));
+    let b3 = duration_from_microseconds(input(86400000000));
+    // "06:30:00Z"^^xsd:time + "P1DT0H0M00S"^^xsd:dayTimeDuration -> "06:30:00Z"^^xsd:time
+    let time_plus_day_time_6 = time_add_duration(a3, b3);
+    assert(hours_from_time(time_plus_day_time_6) == 6);
+    assert(minutes_from_time(time_plus_day_time_6) == 30);
+    assert(seconds_from_time(time_plus_day_time_6) as u32 * 1000000 + microseconds_from_time(time_plus_day_time_6) == 0);
+    assert(time_plus_day_time_6.tz_offset_minutes == 0);
+    // "06:30:00Z"^^xsd:time - "P1DT0H0M00S"^^xsd:dayTimeDuration -> "06:30:00Z"^^xsd:time
+    let time_plus_day_time_7 = time_subtract_duration(a3, b3);
+    assert(hours_from_time(time_plus_day_time_7) == 6);
+    assert(minutes_from_time(time_plus_day_time_7) == 30);
+    assert(seconds_from_time(time_plus_day_time_7) as u32 * 1000000 + microseconds_from_time(time_plus_day_time_7) == 0);
+    assert(time_plus_day_time_7.tz_offset_minutes == 0);
+}
+
+/// fn:adjust-dateTime-to-timezone. Oracle: `ADJUST`.
+#[test]
+fn differential_oracle_adjust_datetime() {
+    let a0 = datetime_from_components_with_tz(input(2002), input(3), input(7), input(10), input(0), input(0), input(0), input(-420));
+    let b0 = input(-600);
+    // ADJUST("2002-03-07T10:00:00-07:00"^^xsd:dateTime, "-P0DT10H0M00S"^^xsd:dayTimeDuration) -> "2002-03-07T07:00:00-10:00"^^xsd:dateTime
+    let adjust_datetime_0 = adjust_datetime_to_timezone(a0, b0);
+    assert(datetime_to_epoch_microseconds(adjust_datetime_0) as i64 == 1015520400000000);
+    assert(datetime_timezone_offset(adjust_datetime_0) == -600);
+    let a1 = datetime_from_components_with_tz(input(2024), input(1), input(1), input(0), input(0), input(0), input(0), input(0));
+    let b1 = input(-1);
+    // ADJUST("2024-01-01T00:00:00Z"^^xsd:dateTime, "-P0DT0H1M00S"^^xsd:dayTimeDuration) -> "2023-12-31T23:59:00-00:01"^^xsd:dateTime
+    let adjust_datetime_1 = adjust_datetime_to_timezone(a1, b1);
+    assert(datetime_to_epoch_microseconds(adjust_datetime_1) as i64 == 1704067200000000);
+    assert(datetime_timezone_offset(adjust_datetime_1) == -1);
+    let a2 = datetime_from_components_with_tz(input(1969), input(12), input(31), input(23), input(0), input(0), input(1), input(-840));
+    let b2 = input(840);
+    // ADJUST("1969-12-31T23:00:00.000001-14:00"^^xsd:dateTime, "P0DT14H0M00S"^^xsd:dayTimeDuration) -> "1970-01-02T03:00:00.000001+14:00"^^xsd:dateTime
+    let adjust_datetime_2 = adjust_datetime_to_timezone(a2, b2);
+    assert(datetime_to_epoch_microseconds(adjust_datetime_2) as i64 == 46800000001);
+    assert(datetime_timezone_offset(adjust_datetime_2) == 840);
+    let a3 = datetime_from_components_with_tz(input(2024), input(6), input(15), input(12), input(0), input(0), input(0), input(330));
+    let b3 = input(0);
+    // ADJUST("2024-06-15T12:00:00+05:30"^^xsd:dateTime, "P0DT0H0M00S"^^xsd:dayTimeDuration) -> "2024-06-15T06:30:00Z"^^xsd:dateTime
+    let adjust_datetime_3 = adjust_datetime_to_timezone(a3, b3);
+    assert(datetime_to_epoch_microseconds(adjust_datetime_3) as i64 == 1718433000000000);
+    assert(datetime_timezone_offset(adjust_datetime_3) == 0);
+}
+
+/// fn:adjust-date-to-timezone. Oracle: `ADJUST`.
+#[test]
+fn differential_oracle_adjust_date() {
+    let a0 = date_from_components_with_tz(input(2002), input(3), input(7), input(-420));
+    let b0 = input(-600);
+    // ADJUST("2002-03-07-07:00"^^xsd:date, "-P0DT10H0M00S"^^xsd:dayTimeDuration) -> "2002-03-06-10:00"^^xsd:date
+    let adjust_date_0 = adjust_date_to_timezone(a0, b0);
+    assert(year_from_date(adjust_date_0) == 2002);
+    assert(month_from_date(adjust_date_0) == 3);
+    assert(day_from_date(adjust_date_0) == 6);
+    assert(adjust_date_0.tz_offset_minutes == -600);
+    let a1 = date_from_components_with_tz(input(2024), input(3), input(1), input(0));
+    let b1 = input(-1);
+    // ADJUST("2024-03-01Z"^^xsd:date, "-P0DT0H1M00S"^^xsd:dayTimeDuration) -> "2024-02-29-00:01"^^xsd:date
+    let adjust_date_1 = adjust_date_to_timezone(a1, b1);
+    assert(year_from_date(adjust_date_1) == 2024);
+    assert(month_from_date(adjust_date_1) == 2);
+    assert(day_from_date(adjust_date_1) == 29);
+    assert(adjust_date_1.tz_offset_minutes == -1);
+    let a2 = date_from_components_with_tz(input(2023), input(12), input(31), input(-840));
+    let b2 = input(840);
+    // ADJUST("2023-12-31-14:00"^^xsd:date, "P0DT14H0M00S"^^xsd:dayTimeDuration) -> "2024-01-01+14:00"^^xsd:date
+    let adjust_date_2 = adjust_date_to_timezone(a2, b2);
+    assert(year_from_date(adjust_date_2) == 2024);
+    assert(month_from_date(adjust_date_2) == 1);
+    assert(day_from_date(adjust_date_2) == 1);
+    assert(adjust_date_2.tz_offset_minutes == 840);
+    let a3 = date_from_components_with_tz(input(1970), input(1), input(1), input(840));
+    let b3 = input(-840);
+    // ADJUST("1970-01-01+14:00"^^xsd:date, "-P0DT14H0M00S"^^xsd:dayTimeDuration) -> "1969-12-30-14:00"^^xsd:date
+    let adjust_date_3 = adjust_date_to_timezone(a3, b3);
+    assert(year_from_date(adjust_date_3) == 1969);
+    assert(month_from_date(adjust_date_3) == 12);
+    assert(day_from_date(adjust_date_3) == 30);
+    assert(adjust_date_3.tz_offset_minutes == -840);
+    let a4 = date_from_components_with_tz(input(2024), input(6), input(15), input(330));
+    let b4 = input(330);
+    // ADJUST("2024-06-15+05:30"^^xsd:date, "P0DT5H30M00S"^^xsd:dayTimeDuration) -> "2024-06-15+05:30"^^xsd:date
+    let adjust_date_4 = adjust_date_to_timezone(a4, b4);
+    assert(year_from_date(adjust_date_4) == 2024);
+    assert(month_from_date(adjust_date_4) == 6);
+    assert(day_from_date(adjust_date_4) == 15);
+    assert(adjust_date_4.tz_offset_minutes == 330);
+}
+
+/// fn:adjust-time-to-timezone. Oracle: `ADJUST`.
+#[test]
+fn differential_oracle_adjust_time() {
+    let a0 = time_from_microseconds_with_tz(input(36000000000), input(-300));
+    let b0 = input(-600);
+    // ADJUST("10:00:00-05:00"^^xsd:time, "-P0DT10H0M00S"^^xsd:dayTimeDuration) -> "05:00:00-10:00"^^xsd:time
+    let adjust_time_0 = adjust_time_to_timezone(a0, b0);
+    assert(hours_from_time(adjust_time_0) == 5);
+    assert(minutes_from_time(adjust_time_0) == 0);
+    assert(seconds_from_time(adjust_time_0) as u32 * 1000000 + microseconds_from_time(adjust_time_0) == 0);
+    assert(adjust_time_0.tz_offset_minutes == -600);
+    let a1 = time_from_microseconds_with_tz(input(0), input(0));
+    let b1 = input(-1);
+    // ADJUST("00:00:00Z"^^xsd:time, "-P0DT0H1M00S"^^xsd:dayTimeDuration) -> "23:59:00-00:01"^^xsd:time
+    let adjust_time_1 = adjust_time_to_timezone(a1, b1);
+    assert(hours_from_time(adjust_time_1) == 23);
+    assert(minutes_from_time(adjust_time_1) == 59);
+    assert(seconds_from_time(adjust_time_1) as u32 * 1000000 + microseconds_from_time(adjust_time_1) == 0);
+    assert(adjust_time_1.tz_offset_minutes == -1);
+    let a2 = time_from_microseconds_with_tz(input(45296789000), input(-840));
+    let b2 = input(840);
+    // ADJUST("12:34:56.789-14:00"^^xsd:time, "P0DT14H0M00S"^^xsd:dayTimeDuration) -> "16:34:56.789+14:00"^^xsd:time
+    let adjust_time_2 = adjust_time_to_timezone(a2, b2);
+    assert(hours_from_time(adjust_time_2) == 16);
+    assert(minutes_from_time(adjust_time_2) == 34);
+    assert(seconds_from_time(adjust_time_2) as u32 * 1000000 + microseconds_from_time(adjust_time_2) == 56789000);
+    assert(adjust_time_2.tz_offset_minutes == 840);
+    let a3 = time_from_microseconds_with_tz(input(86399999999), input(840));
+    let b3 = input(-840);
+    // ADJUST("23:59:59.999999+14:00"^^xsd:time, "-P0DT14H0M00S"^^xsd:dayTimeDuration) -> "19:59:59.999999-14:00"^^xsd:time
+    let adjust_time_3 = adjust_time_to_timezone(a3, b3);
+    assert(hours_from_time(adjust_time_3) == 19);
+    assert(minutes_from_time(adjust_time_3) == 59);
+    assert(seconds_from_time(adjust_time_3) as u32 * 1000000 + microseconds_from_time(adjust_time_3) == 59999999);
+    assert(adjust_time_3.tz_offset_minutes == -840);
+}
+
+/// xs:integer: arithmetic, order and rounding.
+#[test]
+fn differential_oracle_integer() {
+    let a0 = input(7);
+    let b0 = input(-3);
+    // 7 = -3 -> "false"^^xsd:boolean
+    let integer_0 = numeric_equal_int(a0, b0);
+    assert(integer_0 == false);
+    // 7 < -3 -> "false"^^xsd:boolean
+    let integer_1 = numeric_less_than_int(a0, b0);
+    assert(integer_1 == false);
+    // 7 > -3 -> "true"^^xsd:boolean
+    let integer_2 = numeric_greater_than_int(a0, b0);
+    assert(integer_2 == true);
+    // 7 <= -3 -> "false"^^xsd:boolean
+    let integer_3 = numeric_le_int(a0, b0);
+    assert(integer_3 == false);
+    // 7 >= -3 -> "true"^^xsd:boolean
+    let integer_4 = numeric_ge_int(a0, b0);
+    assert(integer_4 == true);
+    // IF(7 < -3, 7, -3) -> "-3"^^xsd:integer
+    let integer_5 = min_int(a0, b0);
+    assert(integer_5 == -3);
+    // IF(7 > -3, 7, -3) -> "7"^^xsd:integer
+    let integer_6 = max_int(a0, b0);
+    assert(integer_6 == 7);
+    // 7 + -3 -> "4"^^xsd:integer
+    let integer_7 = numeric_add_int(a0, b0);
+    assert(integer_7 == 4);
+    // 7 - -3 -> "10"^^xsd:integer
+    let integer_8 = numeric_subtract_int(a0, b0);
+    assert(integer_8 == 10);
+    // 7 * -3 -> "-21"^^xsd:integer
+    let integer_9 = numeric_multiply_int(a0, b0);
+    assert(integer_9 == -21);
+    // + 7 -> "7"^^xsd:integer
+    let integer_10 = numeric_unary_plus_int(a0);
+    assert(integer_10 == 7);
+    // - (7) -> "-7"^^xsd:integer
+    let integer_11 = numeric_unary_minus_int(a0);
+    assert(integer_11 == -7);
+    // ABS(7) -> "7"^^xsd:integer
+    let integer_12 = abs_int(a0);
+    assert(integer_12 == 7);
+    // ROUND(7) -> "7"^^xsd:integer
+    let integer_13 = round_int(a0);
+    assert(integer_13 == 7);
+    // CEIL(7) -> "7"^^xsd:integer
+    let integer_14 = ceil_int(a0);
+    assert(integer_14 == 7);
+    // FLOOR(7) -> "7"^^xsd:integer
+    let integer_15 = floor_int(a0);
+    assert(integer_15 == 7);
+    // 7 && true -> "true"^^xsd:boolean
+    let integer_16 = fn_boolean_from_integer(a0);
+    assert(integer_16 == true);
+    // STR(7) -> "7"
+    let integer_17 = integer_to_string::<20>(a0);
+    assert(integer_17.0 == "7\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(integer_17.1 == 1);
+    // STR(7) -> "7"
+    let integer_18 = fn_string_from_integer::<20>(a0);
+    assert(integer_18.0 == "7\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(integer_18.1 == 1);
+    // -3 = 7 -> "false"^^xsd:boolean
+    let integer_19 = numeric_equal_int(b0, a0);
+    assert(integer_19 == false);
+    // -3 < 7 -> "true"^^xsd:boolean
+    let integer_20 = numeric_less_than_int(b0, a0);
+    assert(integer_20 == true);
+    // -3 > 7 -> "false"^^xsd:boolean
+    let integer_21 = numeric_greater_than_int(b0, a0);
+    assert(integer_21 == false);
+    // -3 <= 7 -> "true"^^xsd:boolean
+    let integer_22 = numeric_le_int(b0, a0);
+    assert(integer_22 == true);
+    // -3 >= 7 -> "false"^^xsd:boolean
+    let integer_23 = numeric_ge_int(b0, a0);
+    assert(integer_23 == false);
+    // IF(-3 < 7, -3, 7) -> "-3"^^xsd:integer
+    let integer_24 = min_int(b0, a0);
+    assert(integer_24 == -3);
+    // IF(-3 > 7, -3, 7) -> "7"^^xsd:integer
+    let integer_25 = max_int(b0, a0);
+    assert(integer_25 == 7);
+    // -3 + 7 -> "4"^^xsd:integer
+    let integer_26 = numeric_add_int(b0, a0);
+    assert(integer_26 == 4);
+    // -3 - 7 -> "-10"^^xsd:integer
+    let integer_27 = numeric_subtract_int(b0, a0);
+    assert(integer_27 == -10);
+    // -3 * 7 -> "-21"^^xsd:integer
+    let integer_28 = numeric_multiply_int(b0, a0);
+    assert(integer_28 == -21);
+    // + -3 -> "-3"^^xsd:integer
+    let integer_29 = numeric_unary_plus_int(b0);
+    assert(integer_29 == -3);
+    // - (-3) -> "3"^^xsd:integer
+    let integer_30 = numeric_unary_minus_int(b0);
+    assert(integer_30 == 3);
+    // ABS(-3) -> "3"^^xsd:integer
+    let integer_31 = abs_int(b0);
+    assert(integer_31 == 3);
+    // ROUND(-3) -> "-3"^^xsd:integer
+    let integer_32 = round_int(b0);
+    assert(integer_32 == -3);
+    // CEIL(-3) -> "-3"^^xsd:integer
+    let integer_33 = ceil_int(b0);
+    assert(integer_33 == -3);
+    // FLOOR(-3) -> "-3"^^xsd:integer
+    let integer_34 = floor_int(b0);
+    assert(integer_34 == -3);
+    // -3 && true -> "true"^^xsd:boolean
+    let integer_35 = fn_boolean_from_integer(b0);
+    assert(integer_35 == true);
+    // STR(-3) -> "-3"
+    let integer_36 = integer_to_string::<20>(b0);
+    assert(integer_36.0 == "-3\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(integer_36.1 == 2);
+    // STR(-3) -> "-3"
+    let integer_37 = fn_string_from_integer::<20>(b0);
+    assert(integer_37.0 == "-3\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(integer_37.1 == 2);
+    let a1 = input(0);
+    let b1 = input(-1);
+    // 0 = -1 -> "false"^^xsd:boolean
+    let integer_38 = numeric_equal_int(a1, b1);
+    assert(integer_38 == false);
+    // 0 < -1 -> "false"^^xsd:boolean
+    let integer_39 = numeric_less_than_int(a1, b1);
+    assert(integer_39 == false);
+    // 0 > -1 -> "true"^^xsd:boolean
+    let integer_40 = numeric_greater_than_int(a1, b1);
+    assert(integer_40 == true);
+    // 0 <= -1 -> "false"^^xsd:boolean
+    let integer_41 = numeric_le_int(a1, b1);
+    assert(integer_41 == false);
+    // 0 >= -1 -> "true"^^xsd:boolean
+    let integer_42 = numeric_ge_int(a1, b1);
+    assert(integer_42 == true);
+    // IF(0 < -1, 0, -1) -> "-1"^^xsd:integer
+    let integer_43 = min_int(a1, b1);
+    assert(integer_43 == -1);
+    // IF(0 > -1, 0, -1) -> "0"^^xsd:integer
+    let integer_44 = max_int(a1, b1);
+    assert(integer_44 == 0);
+    // 0 + -1 -> "-1"^^xsd:integer
+    let integer_45 = numeric_add_int(a1, b1);
+    assert(integer_45 == -1);
+    // 0 - -1 -> "1"^^xsd:integer
+    let integer_46 = numeric_subtract_int(a1, b1);
+    assert(integer_46 == 1);
+    // 0 * -1 -> "0"^^xsd:integer
+    let integer_47 = numeric_multiply_int(a1, b1);
+    assert(integer_47 == 0);
+    // + 0 -> "0"^^xsd:integer
+    let integer_48 = numeric_unary_plus_int(a1);
+    assert(integer_48 == 0);
+    // - (0) -> "0"^^xsd:integer
+    let integer_49 = numeric_unary_minus_int(a1);
+    assert(integer_49 == 0);
+    // ABS(0) -> "0"^^xsd:integer
+    let integer_50 = abs_int(a1);
+    assert(integer_50 == 0);
+    // ROUND(0) -> "0"^^xsd:integer
+    let integer_51 = round_int(a1);
+    assert(integer_51 == 0);
+    // CEIL(0) -> "0"^^xsd:integer
+    let integer_52 = ceil_int(a1);
+    assert(integer_52 == 0);
+    // FLOOR(0) -> "0"^^xsd:integer
+    let integer_53 = floor_int(a1);
+    assert(integer_53 == 0);
+    // 0 && true -> "false"^^xsd:boolean
+    let integer_54 = fn_boolean_from_integer(a1);
+    assert(integer_54 == false);
+    // STR(0) -> "0"
+    let integer_55 = integer_to_string::<20>(a1);
+    assert(integer_55.0 == "0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(integer_55.1 == 1);
+    // STR(0) -> "0"
+    let integer_56 = fn_string_from_integer::<20>(a1);
+    assert(integer_56.0 == "0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(integer_56.1 == 1);
+    // -1 = 0 -> "false"^^xsd:boolean
+    let integer_57 = numeric_equal_int(b1, a1);
+    assert(integer_57 == false);
+    // -1 < 0 -> "true"^^xsd:boolean
+    let integer_58 = numeric_less_than_int(b1, a1);
+    assert(integer_58 == true);
+    // -1 > 0 -> "false"^^xsd:boolean
+    let integer_59 = numeric_greater_than_int(b1, a1);
+    assert(integer_59 == false);
+    // -1 <= 0 -> "true"^^xsd:boolean
+    let integer_60 = numeric_le_int(b1, a1);
+    assert(integer_60 == true);
+    // -1 >= 0 -> "false"^^xsd:boolean
+    let integer_61 = numeric_ge_int(b1, a1);
+    assert(integer_61 == false);
+    // IF(-1 < 0, -1, 0) -> "-1"^^xsd:integer
+    let integer_62 = min_int(b1, a1);
+    assert(integer_62 == -1);
+    // IF(-1 > 0, -1, 0) -> "0"^^xsd:integer
+    let integer_63 = max_int(b1, a1);
+    assert(integer_63 == 0);
+    // -1 + 0 -> "-1"^^xsd:integer
+    let integer_64 = numeric_add_int(b1, a1);
+    assert(integer_64 == -1);
+    // -1 - 0 -> "-1"^^xsd:integer
+    let integer_65 = numeric_subtract_int(b1, a1);
+    assert(integer_65 == -1);
+    // -1 * 0 -> "0"^^xsd:integer
+    let integer_66 = numeric_multiply_int(b1, a1);
+    assert(integer_66 == 0);
+    // + -1 -> "-1"^^xsd:integer
+    let integer_67 = numeric_unary_plus_int(b1);
+    assert(integer_67 == -1);
+    // - (-1) -> "1"^^xsd:integer
+    let integer_68 = numeric_unary_minus_int(b1);
+    assert(integer_68 == 1);
+    // ABS(-1) -> "1"^^xsd:integer
+    let integer_69 = abs_int(b1);
+    assert(integer_69 == 1);
+    // ROUND(-1) -> "-1"^^xsd:integer
+    let integer_70 = round_int(b1);
+    assert(integer_70 == -1);
+    // CEIL(-1) -> "-1"^^xsd:integer
+    let integer_71 = ceil_int(b1);
+    assert(integer_71 == -1);
+    // FLOOR(-1) -> "-1"^^xsd:integer
+    let integer_72 = floor_int(b1);
+    assert(integer_72 == -1);
+    // -1 && true -> "true"^^xsd:boolean
+    let integer_73 = fn_boolean_from_integer(b1);
+    assert(integer_73 == true);
+    // STR(-1) -> "-1"
+    let integer_74 = integer_to_string::<20>(b1);
+    assert(integer_74.0 == "-1\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(integer_74.1 == 2);
+    // STR(-1) -> "-1"
+    let integer_75 = fn_string_from_integer::<20>(b1);
+    assert(integer_75.0 == "-1\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(integer_75.1 == 2);
+    let a2 = input(9223372036854775807);
+    let b2 = input(0);
+    // 9223372036854775807 = 0 -> "false"^^xsd:boolean
+    let integer_76 = numeric_equal_int(a2, b2);
+    assert(integer_76 == false);
+    // 9223372036854775807 < 0 -> "false"^^xsd:boolean
+    let integer_77 = numeric_less_than_int(a2, b2);
+    assert(integer_77 == false);
+    // 9223372036854775807 > 0 -> "true"^^xsd:boolean
+    let integer_78 = numeric_greater_than_int(a2, b2);
+    assert(integer_78 == true);
+    // 9223372036854775807 <= 0 -> "false"^^xsd:boolean
+    let integer_79 = numeric_le_int(a2, b2);
+    assert(integer_79 == false);
+    // 9223372036854775807 >= 0 -> "true"^^xsd:boolean
+    let integer_80 = numeric_ge_int(a2, b2);
+    assert(integer_80 == true);
+    // IF(9223372036854775807 < 0, 9223372036854775807, 0) -> "0"^^xsd:integer
+    let integer_81 = min_int(a2, b2);
+    assert(integer_81 == 0);
+    // IF(9223372036854775807 > 0, 9223372036854775807, 0) -> "9223372036854775807"^^xsd:integer
+    let integer_82 = max_int(a2, b2);
+    assert(integer_82 == 9223372036854775807);
+    // 9223372036854775807 + 0 -> "9223372036854775807"^^xsd:integer
+    let integer_83 = numeric_add_int(a2, b2);
+    assert(integer_83 == 9223372036854775807);
+    // 9223372036854775807 - 0 -> "9223372036854775807"^^xsd:integer
+    let integer_84 = numeric_subtract_int(a2, b2);
+    assert(integer_84 == 9223372036854775807);
+    // 9223372036854775807 * 0 -> "0"^^xsd:integer
+    let integer_85 = numeric_multiply_int(a2, b2);
+    assert(integer_85 == 0);
+    // + 9223372036854775807 -> "9223372036854775807"^^xsd:integer
+    let integer_86 = numeric_unary_plus_int(a2);
+    assert(integer_86 == 9223372036854775807);
+    // - (9223372036854775807) -> "-9223372036854775807"^^xsd:integer
+    let integer_87 = numeric_unary_minus_int(a2);
+    assert(integer_87 == -9223372036854775807);
+    // ABS(9223372036854775807) -> "9223372036854775807"^^xsd:integer
+    let integer_88 = abs_int(a2);
+    assert(integer_88 == 9223372036854775807);
+    // ROUND(9223372036854775807) -> "9223372036854775807"^^xsd:integer
+    let integer_89 = round_int(a2);
+    assert(integer_89 == 9223372036854775807);
+    // CEIL(9223372036854775807) -> "9223372036854775807"^^xsd:integer
+    let integer_90 = ceil_int(a2);
+    assert(integer_90 == 9223372036854775807);
+    // FLOOR(9223372036854775807) -> "9223372036854775807"^^xsd:integer
+    let integer_91 = floor_int(a2);
+    assert(integer_91 == 9223372036854775807);
+    // 9223372036854775807 && true -> "true"^^xsd:boolean
+    let integer_92 = fn_boolean_from_integer(a2);
+    assert(integer_92 == true);
+    // STR(9223372036854775807) -> "9223372036854775807"
+    let integer_93 = integer_to_string::<20>(a2);
+    assert(integer_93.0 == "9223372036854775807\0".as_bytes());
+    assert(integer_93.1 == 19);
+    // STR(9223372036854775807) -> "9223372036854775807"
+    let integer_94 = fn_string_from_integer::<20>(a2);
+    assert(integer_94.0 == "9223372036854775807\0".as_bytes());
+    assert(integer_94.1 == 19);
+    // 0 = 9223372036854775807 -> "false"^^xsd:boolean
+    let integer_95 = numeric_equal_int(b2, a2);
+    assert(integer_95 == false);
+    // 0 < 9223372036854775807 -> "true"^^xsd:boolean
+    let integer_96 = numeric_less_than_int(b2, a2);
+    assert(integer_96 == true);
+    // 0 > 9223372036854775807 -> "false"^^xsd:boolean
+    let integer_97 = numeric_greater_than_int(b2, a2);
+    assert(integer_97 == false);
+    // 0 <= 9223372036854775807 -> "true"^^xsd:boolean
+    let integer_98 = numeric_le_int(b2, a2);
+    assert(integer_98 == true);
+    // 0 >= 9223372036854775807 -> "false"^^xsd:boolean
+    let integer_99 = numeric_ge_int(b2, a2);
+    assert(integer_99 == false);
+    // IF(0 < 9223372036854775807, 0, 9223372036854775807) -> "0"^^xsd:integer
+    let integer_100 = min_int(b2, a2);
+    assert(integer_100 == 0);
+    // IF(0 > 9223372036854775807, 0, 9223372036854775807) -> "9223372036854775807"^^xsd:integer
+    let integer_101 = max_int(b2, a2);
+    assert(integer_101 == 9223372036854775807);
+    // 0 + 9223372036854775807 -> "9223372036854775807"^^xsd:integer
+    let integer_102 = numeric_add_int(b2, a2);
+    assert(integer_102 == 9223372036854775807);
+    // 0 - 9223372036854775807 -> "-9223372036854775807"^^xsd:integer
+    let integer_103 = numeric_subtract_int(b2, a2);
+    assert(integer_103 == -9223372036854775807);
+    // 0 * 9223372036854775807 -> "0"^^xsd:integer
+    let integer_104 = numeric_multiply_int(b2, a2);
+    assert(integer_104 == 0);
+    // + 0 -> "0"^^xsd:integer
+    let integer_105 = numeric_unary_plus_int(b2);
+    assert(integer_105 == 0);
+    // - (0) -> "0"^^xsd:integer
+    let integer_106 = numeric_unary_minus_int(b2);
+    assert(integer_106 == 0);
+    // ABS(0) -> "0"^^xsd:integer
+    let integer_107 = abs_int(b2);
+    assert(integer_107 == 0);
+    // ROUND(0) -> "0"^^xsd:integer
+    let integer_108 = round_int(b2);
+    assert(integer_108 == 0);
+    // CEIL(0) -> "0"^^xsd:integer
+    let integer_109 = ceil_int(b2);
+    assert(integer_109 == 0);
+    // FLOOR(0) -> "0"^^xsd:integer
+    let integer_110 = floor_int(b2);
+    assert(integer_110 == 0);
+    // 0 && true -> "false"^^xsd:boolean
+    let integer_111 = fn_boolean_from_integer(b2);
+    assert(integer_111 == false);
+    // STR(0) -> "0"
+    let integer_112 = integer_to_string::<20>(b2);
+    assert(integer_112.0 == "0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(integer_112.1 == 1);
+    // STR(0) -> "0"
+    let integer_113 = fn_string_from_integer::<20>(b2);
+    assert(integer_113.0 == "0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(integer_113.1 == 1);
+    let a3 = input(-9223372036854775807);
+    let b3 = input(0);
+    // -9223372036854775807 = 0 -> "false"^^xsd:boolean
+    let integer_114 = numeric_equal_int(a3, b3);
+    assert(integer_114 == false);
+    // -9223372036854775807 < 0 -> "true"^^xsd:boolean
+    let integer_115 = numeric_less_than_int(a3, b3);
+    assert(integer_115 == true);
+    // -9223372036854775807 > 0 -> "false"^^xsd:boolean
+    let integer_116 = numeric_greater_than_int(a3, b3);
+    assert(integer_116 == false);
+    // -9223372036854775807 <= 0 -> "true"^^xsd:boolean
+    let integer_117 = numeric_le_int(a3, b3);
+    assert(integer_117 == true);
+    // -9223372036854775807 >= 0 -> "false"^^xsd:boolean
+    let integer_118 = numeric_ge_int(a3, b3);
+    assert(integer_118 == false);
+    // IF(-9223372036854775807 < 0, -9223372036854775807, 0) -> "-9223372036854775807"^^xsd:integer
+    let integer_119 = min_int(a3, b3);
+    assert(integer_119 == -9223372036854775807);
+    // IF(-9223372036854775807 > 0, -9223372036854775807, 0) -> "0"^^xsd:integer
+    let integer_120 = max_int(a3, b3);
+    assert(integer_120 == 0);
+    // -9223372036854775807 + 0 -> "-9223372036854775807"^^xsd:integer
+    let integer_121 = numeric_add_int(a3, b3);
+    assert(integer_121 == -9223372036854775807);
+    // -9223372036854775807 - 0 -> "-9223372036854775807"^^xsd:integer
+    let integer_122 = numeric_subtract_int(a3, b3);
+    assert(integer_122 == -9223372036854775807);
+    // -9223372036854775807 * 0 -> "0"^^xsd:integer
+    let integer_123 = numeric_multiply_int(a3, b3);
+    assert(integer_123 == 0);
+    // + -9223372036854775807 -> "-9223372036854775807"^^xsd:integer
+    let integer_124 = numeric_unary_plus_int(a3);
+    assert(integer_124 == -9223372036854775807);
+    // - (-9223372036854775807) -> "9223372036854775807"^^xsd:integer
+    let integer_125 = numeric_unary_minus_int(a3);
+    assert(integer_125 == 9223372036854775807);
+    // ABS(-9223372036854775807) -> "9223372036854775807"^^xsd:integer
+    let integer_126 = abs_int(a3);
+    assert(integer_126 == 9223372036854775807);
+    // ROUND(-9223372036854775807) -> "-9223372036854775807"^^xsd:integer
+    let integer_127 = round_int(a3);
+    assert(integer_127 == -9223372036854775807);
+    // CEIL(-9223372036854775807) -> "-9223372036854775807"^^xsd:integer
+    let integer_128 = ceil_int(a3);
+    assert(integer_128 == -9223372036854775807);
+    // FLOOR(-9223372036854775807) -> "-9223372036854775807"^^xsd:integer
+    let integer_129 = floor_int(a3);
+    assert(integer_129 == -9223372036854775807);
+    // -9223372036854775807 && true -> "true"^^xsd:boolean
+    let integer_130 = fn_boolean_from_integer(a3);
+    assert(integer_130 == true);
+    // STR(-9223372036854775807) -> "-9223372036854775807"
+    let integer_131 = integer_to_string::<20>(a3);
+    assert(integer_131.0 == "-9223372036854775807".as_bytes());
+    assert(integer_131.1 == 20);
+    // STR(-9223372036854775807) -> "-9223372036854775807"
+    let integer_132 = fn_string_from_integer::<20>(a3);
+    assert(integer_132.0 == "-9223372036854775807".as_bytes());
+    assert(integer_132.1 == 20);
+    // 0 = -9223372036854775807 -> "false"^^xsd:boolean
+    let integer_133 = numeric_equal_int(b3, a3);
+    assert(integer_133 == false);
+    // 0 < -9223372036854775807 -> "false"^^xsd:boolean
+    let integer_134 = numeric_less_than_int(b3, a3);
+    assert(integer_134 == false);
+    // 0 > -9223372036854775807 -> "true"^^xsd:boolean
+    let integer_135 = numeric_greater_than_int(b3, a3);
+    assert(integer_135 == true);
+    // 0 <= -9223372036854775807 -> "false"^^xsd:boolean
+    let integer_136 = numeric_le_int(b3, a3);
+    assert(integer_136 == false);
+    // 0 >= -9223372036854775807 -> "true"^^xsd:boolean
+    let integer_137 = numeric_ge_int(b3, a3);
+    assert(integer_137 == true);
+    // IF(0 < -9223372036854775807, 0, -9223372036854775807) -> "-9223372036854775807"^^xsd:integer
+    let integer_138 = min_int(b3, a3);
+    assert(integer_138 == -9223372036854775807);
+    // IF(0 > -9223372036854775807, 0, -9223372036854775807) -> "0"^^xsd:integer
+    let integer_139 = max_int(b3, a3);
+    assert(integer_139 == 0);
+    // 0 + -9223372036854775807 -> "-9223372036854775807"^^xsd:integer
+    let integer_140 = numeric_add_int(b3, a3);
+    assert(integer_140 == -9223372036854775807);
+    // 0 - -9223372036854775807 -> "9223372036854775807"^^xsd:integer
+    let integer_141 = numeric_subtract_int(b3, a3);
+    assert(integer_141 == 9223372036854775807);
+    // 0 * -9223372036854775807 -> "0"^^xsd:integer
+    let integer_142 = numeric_multiply_int(b3, a3);
+    assert(integer_142 == 0);
+    // + 0 -> "0"^^xsd:integer
+    let integer_143 = numeric_unary_plus_int(b3);
+    assert(integer_143 == 0);
+    // - (0) -> "0"^^xsd:integer
+    let integer_144 = numeric_unary_minus_int(b3);
+    assert(integer_144 == 0);
+    // ABS(0) -> "0"^^xsd:integer
+    let integer_145 = abs_int(b3);
+    assert(integer_145 == 0);
+    // ROUND(0) -> "0"^^xsd:integer
+    let integer_146 = round_int(b3);
+    assert(integer_146 == 0);
+    // CEIL(0) -> "0"^^xsd:integer
+    let integer_147 = ceil_int(b3);
+    assert(integer_147 == 0);
+    // FLOOR(0) -> "0"^^xsd:integer
+    let integer_148 = floor_int(b3);
+    assert(integer_148 == 0);
+    // 0 && true -> "false"^^xsd:boolean
+    let integer_149 = fn_boolean_from_integer(b3);
+    assert(integer_149 == false);
+    // STR(0) -> "0"
+    let integer_150 = integer_to_string::<20>(b3);
+    assert(integer_150.0 == "0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(integer_150.1 == 1);
+    // STR(0) -> "0"
+    let integer_151 = fn_string_from_integer::<20>(b3);
+    assert(integer_151.0 == "0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(integer_151.1 == 1);
+    let a4 = input(-3037000499);
+    let b4 = input(3037000499);
+    // -3037000499 = 3037000499 -> "false"^^xsd:boolean
+    let integer_152 = numeric_equal_int(a4, b4);
+    assert(integer_152 == false);
+    // -3037000499 < 3037000499 -> "true"^^xsd:boolean
+    let integer_153 = numeric_less_than_int(a4, b4);
+    assert(integer_153 == true);
+    // -3037000499 > 3037000499 -> "false"^^xsd:boolean
+    let integer_154 = numeric_greater_than_int(a4, b4);
+    assert(integer_154 == false);
+    // -3037000499 <= 3037000499 -> "true"^^xsd:boolean
+    let integer_155 = numeric_le_int(a4, b4);
+    assert(integer_155 == true);
+    // -3037000499 >= 3037000499 -> "false"^^xsd:boolean
+    let integer_156 = numeric_ge_int(a4, b4);
+    assert(integer_156 == false);
+    // IF(-3037000499 < 3037000499, -3037000499, 3037000499) -> "-3037000499"^^xsd:integer
+    let integer_157 = min_int(a4, b4);
+    assert(integer_157 == -3037000499);
+    // IF(-3037000499 > 3037000499, -3037000499, 3037000499) -> "3037000499"^^xsd:integer
+    let integer_158 = max_int(a4, b4);
+    assert(integer_158 == 3037000499);
+    // -3037000499 + 3037000499 -> "0"^^xsd:integer
+    let integer_159 = numeric_add_int(a4, b4);
+    assert(integer_159 == 0);
+    // -3037000499 - 3037000499 -> "-6074000998"^^xsd:integer
+    let integer_160 = numeric_subtract_int(a4, b4);
+    assert(integer_160 == -6074000998);
+    // -3037000499 * 3037000499 -> "-9223372030926249001"^^xsd:integer
+    let integer_161 = numeric_multiply_int(a4, b4);
+    assert(integer_161 == -9223372030926249001);
+    // + -3037000499 -> "-3037000499"^^xsd:integer
+    let integer_162 = numeric_unary_plus_int(a4);
+    assert(integer_162 == -3037000499);
+    // - (-3037000499) -> "3037000499"^^xsd:integer
+    let integer_163 = numeric_unary_minus_int(a4);
+    assert(integer_163 == 3037000499);
+    // ABS(-3037000499) -> "3037000499"^^xsd:integer
+    let integer_164 = abs_int(a4);
+    assert(integer_164 == 3037000499);
+    // ROUND(-3037000499) -> "-3037000499"^^xsd:integer
+    let integer_165 = round_int(a4);
+    assert(integer_165 == -3037000499);
+    // CEIL(-3037000499) -> "-3037000499"^^xsd:integer
+    let integer_166 = ceil_int(a4);
+    assert(integer_166 == -3037000499);
+    // FLOOR(-3037000499) -> "-3037000499"^^xsd:integer
+    let integer_167 = floor_int(a4);
+    assert(integer_167 == -3037000499);
+    // -3037000499 && true -> "true"^^xsd:boolean
+    let integer_168 = fn_boolean_from_integer(a4);
+    assert(integer_168 == true);
+    // STR(-3037000499) -> "-3037000499"
+    let integer_169 = integer_to_string::<20>(a4);
+    assert(integer_169.0 == "-3037000499\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(integer_169.1 == 11);
+    // STR(-3037000499) -> "-3037000499"
+    let integer_170 = fn_string_from_integer::<20>(a4);
+    assert(integer_170.0 == "-3037000499\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(integer_170.1 == 11);
+    // 3037000499 = -3037000499 -> "false"^^xsd:boolean
+    let integer_171 = numeric_equal_int(b4, a4);
+    assert(integer_171 == false);
+    // 3037000499 < -3037000499 -> "false"^^xsd:boolean
+    let integer_172 = numeric_less_than_int(b4, a4);
+    assert(integer_172 == false);
+    // 3037000499 > -3037000499 -> "true"^^xsd:boolean
+    let integer_173 = numeric_greater_than_int(b4, a4);
+    assert(integer_173 == true);
+    // 3037000499 <= -3037000499 -> "false"^^xsd:boolean
+    let integer_174 = numeric_le_int(b4, a4);
+    assert(integer_174 == false);
+    // 3037000499 >= -3037000499 -> "true"^^xsd:boolean
+    let integer_175 = numeric_ge_int(b4, a4);
+    assert(integer_175 == true);
+    // IF(3037000499 < -3037000499, 3037000499, -3037000499) -> "-3037000499"^^xsd:integer
+    let integer_176 = min_int(b4, a4);
+    assert(integer_176 == -3037000499);
+    // IF(3037000499 > -3037000499, 3037000499, -3037000499) -> "3037000499"^^xsd:integer
+    let integer_177 = max_int(b4, a4);
+    assert(integer_177 == 3037000499);
+    // 3037000499 + -3037000499 -> "0"^^xsd:integer
+    let integer_178 = numeric_add_int(b4, a4);
+    assert(integer_178 == 0);
+    // 3037000499 - -3037000499 -> "6074000998"^^xsd:integer
+    let integer_179 = numeric_subtract_int(b4, a4);
+    assert(integer_179 == 6074000998);
+    // 3037000499 * -3037000499 -> "-9223372030926249001"^^xsd:integer
+    let integer_180 = numeric_multiply_int(b4, a4);
+    assert(integer_180 == -9223372030926249001);
+    // + 3037000499 -> "3037000499"^^xsd:integer
+    let integer_181 = numeric_unary_plus_int(b4);
+    assert(integer_181 == 3037000499);
+    // - (3037000499) -> "-3037000499"^^xsd:integer
+    let integer_182 = numeric_unary_minus_int(b4);
+    assert(integer_182 == -3037000499);
+    // ABS(3037000499) -> "3037000499"^^xsd:integer
+    let integer_183 = abs_int(b4);
+    assert(integer_183 == 3037000499);
+    // ROUND(3037000499) -> "3037000499"^^xsd:integer
+    let integer_184 = round_int(b4);
+    assert(integer_184 == 3037000499);
+    // CEIL(3037000499) -> "3037000499"^^xsd:integer
+    let integer_185 = ceil_int(b4);
+    assert(integer_185 == 3037000499);
+    // FLOOR(3037000499) -> "3037000499"^^xsd:integer
+    let integer_186 = floor_int(b4);
+    assert(integer_186 == 3037000499);
+    // 3037000499 && true -> "true"^^xsd:boolean
+    let integer_187 = fn_boolean_from_integer(b4);
+    assert(integer_187 == true);
+    // STR(3037000499) -> "3037000499"
+    let integer_188 = integer_to_string::<20>(b4);
+    assert(integer_188.0 == "3037000499\0\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(integer_188.1 == 10);
+    // STR(3037000499) -> "3037000499"
+    let integer_189 = fn_string_from_integer::<20>(b4);
+    assert(integer_189.0 == "3037000499\0\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(integer_189.1 == 10);
+}
+
+/// xs:boolean.
+#[test]
+fn differential_oracle_boolean() {
+    let a0 = input(true);
+    let b0 = input(false);
+    // true = false -> "false"^^xsd:boolean
+    let boolean_0 = boolean_equal(a0, b0);
+    assert(boolean_0 == false);
+    // true < false -> "false"^^xsd:boolean
+    let boolean_1 = boolean_less_than(a0, b0);
+    assert(boolean_1 == false);
+    // true > false -> "true"^^xsd:boolean
+    let boolean_2 = boolean_greater_than(a0, b0);
+    assert(boolean_2 == true);
+    // true && false -> "false"^^xsd:boolean
+    let boolean_3 = logical_and(a0, b0);
+    assert(boolean_3 == false);
+    // true || false -> "true"^^xsd:boolean
+    let boolean_4 = logical_or(a0, b0);
+    assert(boolean_4 == true);
+    // xsd:integer(true) -> "1"^^xsd:integer
+    let boolean_5 = fn_number_from_bool(a0);
+    assert(boolean_5 == 1);
+    let a1 = input(false);
+    let b1 = input(true);
+    // false = true -> "false"^^xsd:boolean
+    let boolean_6 = boolean_equal(a1, b1);
+    assert(boolean_6 == false);
+    // false < true -> "true"^^xsd:boolean
+    let boolean_7 = boolean_less_than(a1, b1);
+    assert(boolean_7 == true);
+    // false > true -> "false"^^xsd:boolean
+    let boolean_8 = boolean_greater_than(a1, b1);
+    assert(boolean_8 == false);
+    // false && true -> "false"^^xsd:boolean
+    let boolean_9 = logical_and(a1, b1);
+    assert(boolean_9 == false);
+    // false || true -> "true"^^xsd:boolean
+    let boolean_10 = logical_or(a1, b1);
+    assert(boolean_10 == true);
+    // xsd:integer(false) -> "0"^^xsd:integer
+    let boolean_11 = fn_number_from_bool(a1);
+    assert(boolean_11 == 0);
+    let a2 = input(true);
+    let b2 = input(true);
+    // true = true -> "true"^^xsd:boolean
+    let boolean_12 = boolean_equal(a2, b2);
+    assert(boolean_12 == true);
+    // true < true -> "false"^^xsd:boolean
+    let boolean_13 = boolean_less_than(a2, b2);
+    assert(boolean_13 == false);
+    // true > true -> "false"^^xsd:boolean
+    let boolean_14 = boolean_greater_than(a2, b2);
+    assert(boolean_14 == false);
+    // true && true -> "true"^^xsd:boolean
+    let boolean_15 = logical_and(a2, b2);
+    assert(boolean_15 == true);
+    // true || true -> "true"^^xsd:boolean
+    let boolean_16 = logical_or(a2, b2);
+    assert(boolean_16 == true);
+    // xsd:integer(true) -> "1"^^xsd:integer
+    let boolean_17 = fn_number_from_bool(a2);
+    assert(boolean_17 == 1);
+    let a3 = input(false);
+    let b3 = input(false);
+    // false = false -> "true"^^xsd:boolean
+    let boolean_18 = boolean_equal(a3, b3);
+    assert(boolean_18 == true);
+    // false < false -> "false"^^xsd:boolean
+    let boolean_19 = boolean_less_than(a3, b3);
+    assert(boolean_19 == false);
+    // false > false -> "false"^^xsd:boolean
+    let boolean_20 = boolean_greater_than(a3, b3);
+    assert(boolean_20 == false);
+    // false && false -> "false"^^xsd:boolean
+    let boolean_21 = logical_and(a3, b3);
+    assert(boolean_21 == false);
+    // false || false -> "false"^^xsd:boolean
+    let boolean_22 = logical_or(a3, b3);
+    assert(boolean_22 == false);
+    // xsd:integer(false) -> "0"^^xsd:integer
+    let boolean_23 = fn_number_from_bool(a3);
+    assert(boolean_23 == 0);
+}
+
+/// xs:boolean, the operations that say the opposite, and xs:string(xs:boolean).
+#[test]
+fn differential_oracle_boolean_opposites() {
+    let a0 = input(true);
+    let b0 = input(false);
+    // true <= false -> "false"^^xsd:boolean
+    let boolean_opposites_0 = boolean_le(a0, b0);
+    assert(boolean_opposites_0 == false);
+    // true >= false -> "true"^^xsd:boolean
+    let boolean_opposites_1 = boolean_ge(a0, b0);
+    assert(boolean_opposites_1 == true);
+    // ! true -> "false"^^xsd:boolean
+    let boolean_opposites_2 = fn_not(a0);
+    assert(boolean_opposites_2 == false);
+    // STR(true) -> "true"
+    let boolean_opposites_3 = boolean_to_string(a0);
+    assert(boolean_opposites_3.0 == "true\0".as_bytes());
+    assert(boolean_opposites_3.1 == 4);
+    let a1 = input(false);
+    let b1 = input(true);
+    // false <= true -> "true"^^xsd:boolean
+    let boolean_opposites_4 = boolean_le(a1, b1);
+    assert(boolean_opposites_4 == true);
+    // false >= true -> "false"^^xsd:boolean
+    let boolean_opposites_5 = boolean_ge(a1, b1);
+    assert(boolean_opposites_5 == false);
+    // ! false -> "true"^^xsd:boolean
+    let boolean_opposites_6 = fn_not(a1);
+    assert(boolean_opposites_6 == true);
+    // STR(false) -> "false"
+    let boolean_opposites_7 = boolean_to_string(a1);
+    assert(boolean_opposites_7.0 == "false".as_bytes());
+    assert(boolean_opposites_7.1 == 5);
+    let a2 = input(true);
+    let b2 = input(true);
+    // true <= true -> "true"^^xsd:boolean
+    let boolean_opposites_8 = boolean_le(a2, b2);
+    assert(boolean_opposites_8 == true);
+    // true >= true -> "true"^^xsd:boolean
+    let boolean_opposites_9 = boolean_ge(a2, b2);
+    assert(boolean_opposites_9 == true);
+    // ! true -> "false"^^xsd:boolean
+    let boolean_opposites_10 = fn_not(a2);
+    assert(boolean_opposites_10 == false);
+    // STR(true) -> "true"
+    let boolean_opposites_11 = boolean_to_string(a2);
+    assert(boolean_opposites_11.0 == "true\0".as_bytes());
+    assert(boolean_opposites_11.1 == 4);
+    let a3 = input(false);
+    let b3 = input(false);
+    // false <= false -> "true"^^xsd:boolean
+    let boolean_opposites_12 = boolean_le(a3, b3);
+    assert(boolean_opposites_12 == true);
+    // false >= false -> "true"^^xsd:boolean
+    let boolean_opposites_13 = boolean_ge(a3, b3);
+    assert(boolean_opposites_13 == true);
+    // ! false -> "true"^^xsd:boolean
+    let boolean_opposites_14 = fn_not(a3);
+    assert(boolean_opposites_14 == true);
+    // STR(false) -> "false"
+    let boolean_opposites_15 = boolean_to_string(a3);
+    assert(boolean_opposites_15.0 == "false".as_bytes());
+    assert(boolean_opposites_15.1 == 5);
+}
+
+/// xs:double: arithmetic, order and rounding.
+#[test]
+fn differential_oracle_double() {
+    let a0 = XsdDouble::from_bits(input(0x3fb999999999999a as u64));
+    let b0 = XsdDouble::from_bits(input(0x3fc999999999999a as u64));
+    // "1e-1"^^xsd:double = "2e-1"^^xsd:double -> "false"^^xsd:boolean
+    let double_0 = numeric_equal_double(a0, b0);
+    assert(double_0 == false);
+    // "1e-1"^^xsd:double < "2e-1"^^xsd:double -> "true"^^xsd:boolean
+    let double_1 = numeric_less_than_double(a0, b0);
+    assert(double_1 == true);
+    // "1e-1"^^xsd:double > "2e-1"^^xsd:double -> "false"^^xsd:boolean
+    let double_2 = numeric_greater_than_double(a0, b0);
+    assert(double_2 == false);
+    // "1e-1"^^xsd:double <= "2e-1"^^xsd:double -> "true"^^xsd:boolean
+    let double_3 = numeric_le_double(a0, b0);
+    assert(double_3 == true);
+    // "1e-1"^^xsd:double >= "2e-1"^^xsd:double -> "false"^^xsd:boolean
+    let double_4 = numeric_ge_double(a0, b0);
+    assert(double_4 == false);
+    // "1e-1"^^xsd:double + "2e-1"^^xsd:double -> "3.0000000000000004E-1"^^xsd:double
+    let double_5 = numeric_add_double(a0, b0);
+    assert(double_5.to_bits() == 0x3fd3333333333334 as u64);
+    // "1e-1"^^xsd:double - "2e-1"^^xsd:double -> "-1.0E-1"^^xsd:double
+    let double_6 = numeric_subtract_double(a0, b0);
+    assert(double_6.to_bits() == 0xbfb999999999999a as u64);
+    // "1e-1"^^xsd:double * "2e-1"^^xsd:double -> "2.0000000000000004E-2"^^xsd:double
+    let double_7 = numeric_multiply_double(a0, b0);
+    assert(double_7.to_bits() == 0x3f947ae147ae147c as u64);
+    // "1e-1"^^xsd:double / "2e-1"^^xsd:double -> "5.0E-1"^^xsd:double
+    let double_8 = numeric_divide_double(a0, b0);
+    assert(double_8.to_bits() == 0x3fe0000000000000 as u64);
+    // ABS("1e-1"^^xsd:double) -> "1.0E-1"^^xsd:double
+    let double_9 = abs_double(a0);
+    assert(double_9.to_bits() == 0x3fb999999999999a as u64);
+    // ROUND("1e-1"^^xsd:double) -> "0"^^xsd:double
+    let double_10 = round_double(a0);
+    assert(double_10.to_bits() == 0x0000000000000000 as u64);
+    // CEIL("1e-1"^^xsd:double) -> "1"^^xsd:double
+    let double_11 = ceil_double(a0);
+    assert(double_11.to_bits() == 0x3ff0000000000000 as u64);
+    // FLOOR("1e-1"^^xsd:double) -> "0"^^xsd:double
+    let double_12 = floor_double(a0);
+    assert(double_12.to_bits() == 0x0000000000000000 as u64);
+    // xsd:float("1e-1"^^xsd:double) -> "0.1"^^xsd:float
+    let double_13 = cast_double_to_float(a0);
+    assert(double_13.to_bits() == 0x3dcccccd);
+    // "2e-1"^^xsd:double = "1e-1"^^xsd:double -> "false"^^xsd:boolean
+    let double_14 = numeric_equal_double(b0, a0);
+    assert(double_14 == false);
+    // "2e-1"^^xsd:double < "1e-1"^^xsd:double -> "false"^^xsd:boolean
+    let double_15 = numeric_less_than_double(b0, a0);
+    assert(double_15 == false);
+    // "2e-1"^^xsd:double > "1e-1"^^xsd:double -> "true"^^xsd:boolean
+    let double_16 = numeric_greater_than_double(b0, a0);
+    assert(double_16 == true);
+    // "2e-1"^^xsd:double <= "1e-1"^^xsd:double -> "false"^^xsd:boolean
+    let double_17 = numeric_le_double(b0, a0);
+    assert(double_17 == false);
+    // "2e-1"^^xsd:double >= "1e-1"^^xsd:double -> "true"^^xsd:boolean
+    let double_18 = numeric_ge_double(b0, a0);
+    assert(double_18 == true);
+    // "2e-1"^^xsd:double + "1e-1"^^xsd:double -> "3.0000000000000004E-1"^^xsd:double
+    let double_19 = numeric_add_double(b0, a0);
+    assert(double_19.to_bits() == 0x3fd3333333333334 as u64);
+    // "2e-1"^^xsd:double - "1e-1"^^xsd:double -> "1.0E-1"^^xsd:double
+    let double_20 = numeric_subtract_double(b0, a0);
+    assert(double_20.to_bits() == 0x3fb999999999999a as u64);
+    // "2e-1"^^xsd:double * "1e-1"^^xsd:double -> "2.0000000000000004E-2"^^xsd:double
+    let double_21 = numeric_multiply_double(b0, a0);
+    assert(double_21.to_bits() == 0x3f947ae147ae147c as u64);
+    // "2e-1"^^xsd:double / "1e-1"^^xsd:double -> "2"^^xsd:double
+    let double_22 = numeric_divide_double(b0, a0);
+    assert(double_22.to_bits() == 0x4000000000000000 as u64);
+    // ABS("2e-1"^^xsd:double) -> "2.0E-1"^^xsd:double
+    let double_23 = abs_double(b0);
+    assert(double_23.to_bits() == 0x3fc999999999999a as u64);
+    // ROUND("2e-1"^^xsd:double) -> "0"^^xsd:double
+    let double_24 = round_double(b0);
+    assert(double_24.to_bits() == 0x0000000000000000 as u64);
+    // CEIL("2e-1"^^xsd:double) -> "1"^^xsd:double
+    let double_25 = ceil_double(b0);
+    assert(double_25.to_bits() == 0x3ff0000000000000 as u64);
+    // FLOOR("2e-1"^^xsd:double) -> "0"^^xsd:double
+    let double_26 = floor_double(b0);
+    assert(double_26.to_bits() == 0x0000000000000000 as u64);
+    // xsd:float("2e-1"^^xsd:double) -> "0.2"^^xsd:float
+    let double_27 = cast_double_to_float(b0);
+    assert(double_27.to_bits() == 0x3e4ccccd);
+    let a1 = XsdDouble::from_bits(input(0xc004000000000000 as u64));
+    let b1 = XsdDouble::from_bits(input(0x3fe0000000000000 as u64));
+    // "-2.5e0"^^xsd:double = "5e-1"^^xsd:double -> "false"^^xsd:boolean
+    let double_28 = numeric_equal_double(a1, b1);
+    assert(double_28 == false);
+    // "-2.5e0"^^xsd:double < "5e-1"^^xsd:double -> "true"^^xsd:boolean
+    let double_29 = numeric_less_than_double(a1, b1);
+    assert(double_29 == true);
+    // "-2.5e0"^^xsd:double > "5e-1"^^xsd:double -> "false"^^xsd:boolean
+    let double_30 = numeric_greater_than_double(a1, b1);
+    assert(double_30 == false);
+    // "-2.5e0"^^xsd:double <= "5e-1"^^xsd:double -> "true"^^xsd:boolean
+    let double_31 = numeric_le_double(a1, b1);
+    assert(double_31 == true);
+    // "-2.5e0"^^xsd:double >= "5e-1"^^xsd:double -> "false"^^xsd:boolean
+    let double_32 = numeric_ge_double(a1, b1);
+    assert(double_32 == false);
+    // "-2.5e0"^^xsd:double + "5e-1"^^xsd:double -> "-2"^^xsd:double
+    let double_33 = numeric_add_double(a1, b1);
+    assert(double_33.to_bits() == 0xc000000000000000 as u64);
+    // "-2.5e0"^^xsd:double - "5e-1"^^xsd:double -> "-3"^^xsd:double
+    let double_34 = numeric_subtract_double(a1, b1);
+    assert(double_34.to_bits() == 0xc008000000000000 as u64);
+    // "-2.5e0"^^xsd:double * "5e-1"^^xsd:double -> "-1.25E0"^^xsd:double
+    let double_35 = numeric_multiply_double(a1, b1);
+    assert(double_35.to_bits() == 0xbff4000000000000 as u64);
+    // "-2.5e0"^^xsd:double / "5e-1"^^xsd:double -> "-5"^^xsd:double
+    let double_36 = numeric_divide_double(a1, b1);
+    assert(double_36.to_bits() == 0xc014000000000000 as u64);
+    // ABS("-2.5e0"^^xsd:double) -> "2.5E0"^^xsd:double
+    let double_37 = abs_double(a1);
+    assert(double_37.to_bits() == 0x4004000000000000 as u64);
+    // ROUND("-2.5e0"^^xsd:double) -> "-2"^^xsd:double
+    let double_38 = round_double(a1);
+    assert(double_38.to_bits() == 0xc000000000000000 as u64);
+    // CEIL("-2.5e0"^^xsd:double) -> "-2"^^xsd:double
+    let double_39 = ceil_double(a1);
+    assert(double_39.to_bits() == 0xc000000000000000 as u64);
+    // FLOOR("-2.5e0"^^xsd:double) -> "-3"^^xsd:double
+    let double_40 = floor_double(a1);
+    assert(double_40.to_bits() == 0xc008000000000000 as u64);
+    // xsd:float("-2.5e0"^^xsd:double) -> "-2.5"^^xsd:float
+    let double_41 = cast_double_to_float(a1);
+    assert(double_41.to_bits() == 0xc0200000);
+    // "5e-1"^^xsd:double = "-2.5e0"^^xsd:double -> "false"^^xsd:boolean
+    let double_42 = numeric_equal_double(b1, a1);
+    assert(double_42 == false);
+    // "5e-1"^^xsd:double < "-2.5e0"^^xsd:double -> "false"^^xsd:boolean
+    let double_43 = numeric_less_than_double(b1, a1);
+    assert(double_43 == false);
+    // "5e-1"^^xsd:double > "-2.5e0"^^xsd:double -> "true"^^xsd:boolean
+    let double_44 = numeric_greater_than_double(b1, a1);
+    assert(double_44 == true);
+    // "5e-1"^^xsd:double <= "-2.5e0"^^xsd:double -> "false"^^xsd:boolean
+    let double_45 = numeric_le_double(b1, a1);
+    assert(double_45 == false);
+    // "5e-1"^^xsd:double >= "-2.5e0"^^xsd:double -> "true"^^xsd:boolean
+    let double_46 = numeric_ge_double(b1, a1);
+    assert(double_46 == true);
+    // "5e-1"^^xsd:double + "-2.5e0"^^xsd:double -> "-2"^^xsd:double
+    let double_47 = numeric_add_double(b1, a1);
+    assert(double_47.to_bits() == 0xc000000000000000 as u64);
+    // "5e-1"^^xsd:double - "-2.5e0"^^xsd:double -> "3"^^xsd:double
+    let double_48 = numeric_subtract_double(b1, a1);
+    assert(double_48.to_bits() == 0x4008000000000000 as u64);
+    // "5e-1"^^xsd:double * "-2.5e0"^^xsd:double -> "-1.25E0"^^xsd:double
+    let double_49 = numeric_multiply_double(b1, a1);
+    assert(double_49.to_bits() == 0xbff4000000000000 as u64);
+    // "5e-1"^^xsd:double / "-2.5e0"^^xsd:double -> "-2.0E-1"^^xsd:double
+    let double_50 = numeric_divide_double(b1, a1);
+    assert(double_50.to_bits() == 0xbfc999999999999a as u64);
+    // ABS("5e-1"^^xsd:double) -> "5.0E-1"^^xsd:double
+    let double_51 = abs_double(b1);
+    assert(double_51.to_bits() == 0x3fe0000000000000 as u64);
+    // ROUND("5e-1"^^xsd:double) -> "1"^^xsd:double
+    let double_52 = round_double(b1);
+    assert(double_52.to_bits() == 0x3ff0000000000000 as u64);
+    // CEIL("5e-1"^^xsd:double) -> "1"^^xsd:double
+    let double_53 = ceil_double(b1);
+    assert(double_53.to_bits() == 0x3ff0000000000000 as u64);
+    // FLOOR("5e-1"^^xsd:double) -> "0"^^xsd:double
+    let double_54 = floor_double(b1);
+    assert(double_54.to_bits() == 0x0000000000000000 as u64);
+    // xsd:float("5e-1"^^xsd:double) -> "0.5"^^xsd:float
+    let double_55 = cast_double_to_float(b1);
+    assert(double_55.to_bits() == 0x3f000000);
+    let a2 = XsdDouble::from_bits(input(0x0000000000000000 as u64));
+    let b2 = XsdDouble::from_bits(input(0x8000000000000000 as u64));
+    // "0e0"^^xsd:double = "-0e0"^^xsd:double -> "true"^^xsd:boolean
+    let double_56 = numeric_equal_double(a2, b2);
+    assert(double_56 == true);
+    // "0e0"^^xsd:double < "-0e0"^^xsd:double -> "false"^^xsd:boolean
+    let double_57 = numeric_less_than_double(a2, b2);
+    assert(double_57 == false);
+    // "0e0"^^xsd:double > "-0e0"^^xsd:double -> "false"^^xsd:boolean
+    let double_58 = numeric_greater_than_double(a2, b2);
+    assert(double_58 == false);
+    // "0e0"^^xsd:double <= "-0e0"^^xsd:double -> "true"^^xsd:boolean
+    let double_59 = numeric_le_double(a2, b2);
+    assert(double_59 == true);
+    // "0e0"^^xsd:double >= "-0e0"^^xsd:double -> "true"^^xsd:boolean
+    let double_60 = numeric_ge_double(a2, b2);
+    assert(double_60 == true);
+    // "0e0"^^xsd:double + "-0e0"^^xsd:double -> "0"^^xsd:double
+    let double_61 = numeric_add_double(a2, b2);
+    assert(double_61.to_bits() == 0x0000000000000000 as u64);
+    // "0e0"^^xsd:double - "-0e0"^^xsd:double -> "0"^^xsd:double
+    let double_62 = numeric_subtract_double(a2, b2);
+    assert(double_62.to_bits() == 0x0000000000000000 as u64);
+    // "0e0"^^xsd:double * "-0e0"^^xsd:double -> "-0"^^xsd:double
+    let double_63 = numeric_multiply_double(a2, b2);
+    assert(double_63.to_bits() == 0x8000000000000000 as u64);
+    // "0e0"^^xsd:double / "-0e0"^^xsd:double -> "NaN"^^xsd:double
+    let double_64 = numeric_divide_double(a2, b2);
+    assert(double_64.is_nan() == true);
+    // ABS("0e0"^^xsd:double) -> "0"^^xsd:double
+    let double_65 = abs_double(a2);
+    assert(double_65.to_bits() == 0x0000000000000000 as u64);
+    // ROUND("0e0"^^xsd:double) -> "0"^^xsd:double
+    let double_66 = round_double(a2);
+    assert(double_66.to_bits() == 0x0000000000000000 as u64);
+    // CEIL("0e0"^^xsd:double) -> "0"^^xsd:double
+    let double_67 = ceil_double(a2);
+    assert(double_67.to_bits() == 0x0000000000000000 as u64);
+    // FLOOR("0e0"^^xsd:double) -> "0"^^xsd:double
+    let double_68 = floor_double(a2);
+    assert(double_68.to_bits() == 0x0000000000000000 as u64);
+    // xsd:float("0e0"^^xsd:double) -> "0.0"^^xsd:float
+    let double_69 = cast_double_to_float(a2);
+    assert(double_69.to_bits() == 0x00000000);
+    // "-0e0"^^xsd:double = "0e0"^^xsd:double -> "true"^^xsd:boolean
+    let double_70 = numeric_equal_double(b2, a2);
+    assert(double_70 == true);
+    // "-0e0"^^xsd:double < "0e0"^^xsd:double -> "false"^^xsd:boolean
+    let double_71 = numeric_less_than_double(b2, a2);
+    assert(double_71 == false);
+    // "-0e0"^^xsd:double > "0e0"^^xsd:double -> "false"^^xsd:boolean
+    let double_72 = numeric_greater_than_double(b2, a2);
+    assert(double_72 == false);
+    // "-0e0"^^xsd:double <= "0e0"^^xsd:double -> "true"^^xsd:boolean
+    let double_73 = numeric_le_double(b2, a2);
+    assert(double_73 == true);
+    // "-0e0"^^xsd:double >= "0e0"^^xsd:double -> "true"^^xsd:boolean
+    let double_74 = numeric_ge_double(b2, a2);
+    assert(double_74 == true);
+    // "-0e0"^^xsd:double + "0e0"^^xsd:double -> "0"^^xsd:double
+    let double_75 = numeric_add_double(b2, a2);
+    assert(double_75.to_bits() == 0x0000000000000000 as u64);
+    // "-0e0"^^xsd:double - "0e0"^^xsd:double -> "-0"^^xsd:double
+    let double_76 = numeric_subtract_double(b2, a2);
+    assert(double_76.to_bits() == 0x8000000000000000 as u64);
+    // "-0e0"^^xsd:double * "0e0"^^xsd:double -> "-0"^^xsd:double
+    let double_77 = numeric_multiply_double(b2, a2);
+    assert(double_77.to_bits() == 0x8000000000000000 as u64);
+    // "-0e0"^^xsd:double / "0e0"^^xsd:double -> "NaN"^^xsd:double
+    let double_78 = numeric_divide_double(b2, a2);
+    assert(double_78.is_nan() == true);
+    // ABS("-0e0"^^xsd:double) -> "0"^^xsd:double
+    let double_79 = abs_double(b2);
+    assert(double_79.to_bits() == 0x0000000000000000 as u64);
+    // ROUND("-0e0"^^xsd:double) -> "-0"^^xsd:double
+    let double_80 = round_double(b2);
+    assert(double_80.to_bits() == 0x8000000000000000 as u64);
+    // CEIL("-0e0"^^xsd:double) -> "-0"^^xsd:double
+    let double_81 = ceil_double(b2);
+    assert(double_81.to_bits() == 0x8000000000000000 as u64);
+    // FLOOR("-0e0"^^xsd:double) -> "-0"^^xsd:double
+    let double_82 = floor_double(b2);
+    assert(double_82.to_bits() == 0x8000000000000000 as u64);
+    // xsd:float("-0e0"^^xsd:double) -> "-0.0"^^xsd:float
+    let double_83 = cast_double_to_float(b2);
+    assert(double_83.to_bits() == 0x80000000);
+    let a3 = XsdDouble::from_bits(input(0x7ff0000000000000 as u64));
+    let b3 = XsdDouble::from_bits(input(0xfff0000000000000 as u64));
+    // "INF"^^xsd:double = "-INF"^^xsd:double -> "false"^^xsd:boolean
+    let double_84 = numeric_equal_double(a3, b3);
+    assert(double_84 == false);
+    // "INF"^^xsd:double < "-INF"^^xsd:double -> "false"^^xsd:boolean
+    let double_85 = numeric_less_than_double(a3, b3);
+    assert(double_85 == false);
+    // "INF"^^xsd:double > "-INF"^^xsd:double -> "true"^^xsd:boolean
+    let double_86 = numeric_greater_than_double(a3, b3);
+    assert(double_86 == true);
+    // "INF"^^xsd:double <= "-INF"^^xsd:double -> "false"^^xsd:boolean
+    let double_87 = numeric_le_double(a3, b3);
+    assert(double_87 == false);
+    // "INF"^^xsd:double >= "-INF"^^xsd:double -> "true"^^xsd:boolean
+    let double_88 = numeric_ge_double(a3, b3);
+    assert(double_88 == true);
+    // "INF"^^xsd:double + "-INF"^^xsd:double -> "NaN"^^xsd:double
+    let double_89 = numeric_add_double(a3, b3);
+    assert(double_89.is_nan() == true);
+    // "INF"^^xsd:double - "-INF"^^xsd:double -> "INF"^^xsd:double
+    let double_90 = numeric_subtract_double(a3, b3);
+    assert(double_90.to_bits() == 0x7ff0000000000000 as u64);
+    // "INF"^^xsd:double * "-INF"^^xsd:double -> "-INF"^^xsd:double
+    let double_91 = numeric_multiply_double(a3, b3);
+    assert(double_91.to_bits() == 0xfff0000000000000 as u64);
+    // "INF"^^xsd:double / "-INF"^^xsd:double -> "NaN"^^xsd:double
+    let double_92 = numeric_divide_double(a3, b3);
+    assert(double_92.is_nan() == true);
+    // ABS("INF"^^xsd:double) -> "INF"^^xsd:double
+    let double_93 = abs_double(a3);
+    assert(double_93.to_bits() == 0x7ff0000000000000 as u64);
+    // ROUND("INF"^^xsd:double) -> "INF"^^xsd:double
+    let double_94 = round_double(a3);
+    assert(double_94.to_bits() == 0x7ff0000000000000 as u64);
+    // CEIL("INF"^^xsd:double) -> "INF"^^xsd:double
+    let double_95 = ceil_double(a3);
+    assert(double_95.to_bits() == 0x7ff0000000000000 as u64);
+    // FLOOR("INF"^^xsd:double) -> "INF"^^xsd:double
+    let double_96 = floor_double(a3);
+    assert(double_96.to_bits() == 0x7ff0000000000000 as u64);
+    // xsd:float("INF"^^xsd:double) -> "INF"^^xsd:float
+    let double_97 = cast_double_to_float(a3);
+    assert(double_97.to_bits() == 0x7f800000);
+    // "-INF"^^xsd:double = "INF"^^xsd:double -> "false"^^xsd:boolean
+    let double_98 = numeric_equal_double(b3, a3);
+    assert(double_98 == false);
+    // "-INF"^^xsd:double < "INF"^^xsd:double -> "true"^^xsd:boolean
+    let double_99 = numeric_less_than_double(b3, a3);
+    assert(double_99 == true);
+    // "-INF"^^xsd:double > "INF"^^xsd:double -> "false"^^xsd:boolean
+    let double_100 = numeric_greater_than_double(b3, a3);
+    assert(double_100 == false);
+    // "-INF"^^xsd:double <= "INF"^^xsd:double -> "true"^^xsd:boolean
+    let double_101 = numeric_le_double(b3, a3);
+    assert(double_101 == true);
+    // "-INF"^^xsd:double >= "INF"^^xsd:double -> "false"^^xsd:boolean
+    let double_102 = numeric_ge_double(b3, a3);
+    assert(double_102 == false);
+    // "-INF"^^xsd:double + "INF"^^xsd:double -> "NaN"^^xsd:double
+    let double_103 = numeric_add_double(b3, a3);
+    assert(double_103.is_nan() == true);
+    // "-INF"^^xsd:double - "INF"^^xsd:double -> "-INF"^^xsd:double
+    let double_104 = numeric_subtract_double(b3, a3);
+    assert(double_104.to_bits() == 0xfff0000000000000 as u64);
+    // "-INF"^^xsd:double * "INF"^^xsd:double -> "-INF"^^xsd:double
+    let double_105 = numeric_multiply_double(b3, a3);
+    assert(double_105.to_bits() == 0xfff0000000000000 as u64);
+    // "-INF"^^xsd:double / "INF"^^xsd:double -> "NaN"^^xsd:double
+    let double_106 = numeric_divide_double(b3, a3);
+    assert(double_106.is_nan() == true);
+    // ABS("-INF"^^xsd:double) -> "INF"^^xsd:double
+    let double_107 = abs_double(b3);
+    assert(double_107.to_bits() == 0x7ff0000000000000 as u64);
+    // ROUND("-INF"^^xsd:double) -> "-INF"^^xsd:double
+    let double_108 = round_double(b3);
+    assert(double_108.to_bits() == 0xfff0000000000000 as u64);
+    // CEIL("-INF"^^xsd:double) -> "-INF"^^xsd:double
+    let double_109 = ceil_double(b3);
+    assert(double_109.to_bits() == 0xfff0000000000000 as u64);
+    // FLOOR("-INF"^^xsd:double) -> "-INF"^^xsd:double
+    let double_110 = floor_double(b3);
+    assert(double_110.to_bits() == 0xfff0000000000000 as u64);
+    // xsd:float("-INF"^^xsd:double) -> "-INF"^^xsd:float
+    let double_111 = cast_double_to_float(b3);
+    assert(double_111.to_bits() == 0xff800000);
+    let a4 = XsdDouble::from_bits(input(0x7ff8000000000000 as u64));
+    let b4 = XsdDouble::from_bits(input(0x3ff0000000000000 as u64));
+    // "NaN"^^xsd:double = "1e0"^^xsd:double -> "false"^^xsd:boolean
+    let double_112 = numeric_equal_double(a4, b4);
+    assert(double_112 == false);
+    // "NaN"^^xsd:double < "1e0"^^xsd:double -> "false"^^xsd:boolean
+    let double_113 = numeric_less_than_double(a4, b4);
+    assert(double_113 == false);
+    // "NaN"^^xsd:double > "1e0"^^xsd:double -> "false"^^xsd:boolean
+    let double_114 = numeric_greater_than_double(a4, b4);
+    assert(double_114 == false);
+    // "NaN"^^xsd:double <= "1e0"^^xsd:double -> "false"^^xsd:boolean
+    let double_115 = numeric_le_double(a4, b4);
+    assert(double_115 == false);
+    // "NaN"^^xsd:double >= "1e0"^^xsd:double -> "false"^^xsd:boolean
+    let double_116 = numeric_ge_double(a4, b4);
+    assert(double_116 == false);
+    // "NaN"^^xsd:double + "1e0"^^xsd:double -> "NaN"^^xsd:double
+    let double_117 = numeric_add_double(a4, b4);
+    assert(double_117.is_nan() == true);
+    // "NaN"^^xsd:double - "1e0"^^xsd:double -> "NaN"^^xsd:double
+    let double_118 = numeric_subtract_double(a4, b4);
+    assert(double_118.is_nan() == true);
+    // "NaN"^^xsd:double * "1e0"^^xsd:double -> "NaN"^^xsd:double
+    let double_119 = numeric_multiply_double(a4, b4);
+    assert(double_119.is_nan() == true);
+    // "NaN"^^xsd:double / "1e0"^^xsd:double -> "NaN"^^xsd:double
+    let double_120 = numeric_divide_double(a4, b4);
+    assert(double_120.is_nan() == true);
+    // ABS("NaN"^^xsd:double) -> "NaN"^^xsd:double
+    let double_121 = abs_double(a4);
+    assert(double_121.is_nan() == true);
+    // ROUND("NaN"^^xsd:double) -> "NaN"^^xsd:double
+    let double_122 = round_double(a4);
+    assert(double_122.is_nan() == true);
+    // CEIL("NaN"^^xsd:double) -> "NaN"^^xsd:double
+    let double_123 = ceil_double(a4);
+    assert(double_123.is_nan() == true);
+    // FLOOR("NaN"^^xsd:double) -> "NaN"^^xsd:double
+    let double_124 = floor_double(a4);
+    assert(double_124.is_nan() == true);
+    // xsd:float("NaN"^^xsd:double) -> "NaN"^^xsd:float
+    let double_125 = cast_double_to_float(a4);
+    assert(double_125.is_nan() == true);
+    // "1e0"^^xsd:double = "NaN"^^xsd:double -> "false"^^xsd:boolean
+    let double_126 = numeric_equal_double(b4, a4);
+    assert(double_126 == false);
+    // "1e0"^^xsd:double < "NaN"^^xsd:double -> "false"^^xsd:boolean
+    let double_127 = numeric_less_than_double(b4, a4);
+    assert(double_127 == false);
+    // "1e0"^^xsd:double > "NaN"^^xsd:double -> "false"^^xsd:boolean
+    let double_128 = numeric_greater_than_double(b4, a4);
+    assert(double_128 == false);
+    // "1e0"^^xsd:double <= "NaN"^^xsd:double -> "false"^^xsd:boolean
+    let double_129 = numeric_le_double(b4, a4);
+    assert(double_129 == false);
+    // "1e0"^^xsd:double >= "NaN"^^xsd:double -> "false"^^xsd:boolean
+    let double_130 = numeric_ge_double(b4, a4);
+    assert(double_130 == false);
+    // "1e0"^^xsd:double + "NaN"^^xsd:double -> "NaN"^^xsd:double
+    let double_131 = numeric_add_double(b4, a4);
+    assert(double_131.is_nan() == true);
+    // "1e0"^^xsd:double - "NaN"^^xsd:double -> "NaN"^^xsd:double
+    let double_132 = numeric_subtract_double(b4, a4);
+    assert(double_132.is_nan() == true);
+    // "1e0"^^xsd:double * "NaN"^^xsd:double -> "NaN"^^xsd:double
+    let double_133 = numeric_multiply_double(b4, a4);
+    assert(double_133.is_nan() == true);
+    // "1e0"^^xsd:double / "NaN"^^xsd:double -> "NaN"^^xsd:double
+    let double_134 = numeric_divide_double(b4, a4);
+    assert(double_134.is_nan() == true);
+    // ABS("1e0"^^xsd:double) -> "1"^^xsd:double
+    let double_135 = abs_double(b4);
+    assert(double_135.to_bits() == 0x3ff0000000000000 as u64);
+    // ROUND("1e0"^^xsd:double) -> "1"^^xsd:double
+    let double_136 = round_double(b4);
+    assert(double_136.to_bits() == 0x3ff0000000000000 as u64);
+    // CEIL("1e0"^^xsd:double) -> "1"^^xsd:double
+    let double_137 = ceil_double(b4);
+    assert(double_137.to_bits() == 0x3ff0000000000000 as u64);
+    // FLOOR("1e0"^^xsd:double) -> "1"^^xsd:double
+    let double_138 = floor_double(b4);
+    assert(double_138.to_bits() == 0x3ff0000000000000 as u64);
+    // xsd:float("1e0"^^xsd:double) -> "1.0"^^xsd:float
+    let double_139 = cast_double_to_float(b4);
+    assert(double_139.to_bits() == 0x3f800000);
+    let a5 = XsdDouble::from_bits(input(0x7fefffffffffffff as u64));
+    let b5 = XsdDouble::from_bits(input(0x7c9008896bcf54fa as u64));
+    // "1.7976931348623157e308"^^xsd:double = "1e292"^^xsd:double -> "false"^^xsd:boolean
+    let double_140 = numeric_equal_double(a5, b5);
+    assert(double_140 == false);
+    // "1.7976931348623157e308"^^xsd:double < "1e292"^^xsd:double -> "false"^^xsd:boolean
+    let double_141 = numeric_less_than_double(a5, b5);
+    assert(double_141 == false);
+    // "1.7976931348623157e308"^^xsd:double > "1e292"^^xsd:double -> "true"^^xsd:boolean
+    let double_142 = numeric_greater_than_double(a5, b5);
+    assert(double_142 == true);
+    // "1.7976931348623157e308"^^xsd:double <= "1e292"^^xsd:double -> "false"^^xsd:boolean
+    let double_143 = numeric_le_double(a5, b5);
+    assert(double_143 == false);
+    // "1.7976931348623157e308"^^xsd:double >= "1e292"^^xsd:double -> "true"^^xsd:boolean
+    let double_144 = numeric_ge_double(a5, b5);
+    assert(double_144 == true);
+    // "1.7976931348623157e308"^^xsd:double + "1e292"^^xsd:double -> "INF"^^xsd:double
+    let double_145 = numeric_add_double(a5, b5);
+    assert(double_145.to_bits() == 0x7ff0000000000000 as u64);
+    // "1.7976931348623157e308"^^xsd:double - "1e292"^^xsd:double -> "1.7976931348623155E308"^^xsd:double
+    let double_146 = numeric_subtract_double(a5, b5);
+    assert(double_146.to_bits() == 0x7feffffffffffffe as u64);
+    // "1.7976931348623157e308"^^xsd:double * "1e292"^^xsd:double -> "INF"^^xsd:double
+    let double_147 = numeric_multiply_double(a5, b5);
+    assert(double_147.to_bits() == 0x7ff0000000000000 as u64);
+    // "1.7976931348623157e308"^^xsd:double / "1e292"^^xsd:double -> "1.7976931348623156E16"^^xsd:double
+    let double_148 = numeric_divide_double(a5, b5);
+    assert(double_148.to_bits() == 0x434feef63f97d79a as u64);
+    // ABS("1.7976931348623157e308"^^xsd:double) -> "1.7976931348623157E308"^^xsd:double
+    let double_149 = abs_double(a5);
+    assert(double_149.to_bits() == 0x7fefffffffffffff as u64);
+    // ROUND("1.7976931348623157e308"^^xsd:double) -> "1.7976931348623157E308"^^xsd:double
+    let double_150 = round_double(a5);
+    assert(double_150.to_bits() == 0x7fefffffffffffff as u64);
+    // CEIL("1.7976931348623157e308"^^xsd:double) -> "1.7976931348623157E308"^^xsd:double
+    let double_151 = ceil_double(a5);
+    assert(double_151.to_bits() == 0x7fefffffffffffff as u64);
+    // FLOOR("1.7976931348623157e308"^^xsd:double) -> "1.7976931348623157E308"^^xsd:double
+    let double_152 = floor_double(a5);
+    assert(double_152.to_bits() == 0x7fefffffffffffff as u64);
+    // xsd:float("1.7976931348623157e308"^^xsd:double) -> "INF"^^xsd:float
+    let double_153 = cast_double_to_float(a5);
+    assert(double_153.to_bits() == 0x7f800000);
+    // "1e292"^^xsd:double = "1.7976931348623157e308"^^xsd:double -> "false"^^xsd:boolean
+    let double_154 = numeric_equal_double(b5, a5);
+    assert(double_154 == false);
+    // "1e292"^^xsd:double < "1.7976931348623157e308"^^xsd:double -> "true"^^xsd:boolean
+    let double_155 = numeric_less_than_double(b5, a5);
+    assert(double_155 == true);
+    // "1e292"^^xsd:double > "1.7976931348623157e308"^^xsd:double -> "false"^^xsd:boolean
+    let double_156 = numeric_greater_than_double(b5, a5);
+    assert(double_156 == false);
+    // "1e292"^^xsd:double <= "1.7976931348623157e308"^^xsd:double -> "true"^^xsd:boolean
+    let double_157 = numeric_le_double(b5, a5);
+    assert(double_157 == true);
+    // "1e292"^^xsd:double >= "1.7976931348623157e308"^^xsd:double -> "false"^^xsd:boolean
+    let double_158 = numeric_ge_double(b5, a5);
+    assert(double_158 == false);
+    // "1e292"^^xsd:double + "1.7976931348623157e308"^^xsd:double -> "INF"^^xsd:double
+    let double_159 = numeric_add_double(b5, a5);
+    assert(double_159.to_bits() == 0x7ff0000000000000 as u64);
+    // "1e292"^^xsd:double - "1.7976931348623157e308"^^xsd:double -> "-1.7976931348623155E308"^^xsd:double
+    let double_160 = numeric_subtract_double(b5, a5);
+    assert(double_160.to_bits() == 0xffeffffffffffffe as u64);
+    // "1e292"^^xsd:double * "1.7976931348623157e308"^^xsd:double -> "INF"^^xsd:double
+    let double_161 = numeric_multiply_double(b5, a5);
+    assert(double_161.to_bits() == 0x7ff0000000000000 as u64);
+    // "1e292"^^xsd:double / "1.7976931348623157e308"^^xsd:double -> "5.562684646268005E-17"^^xsd:double
+    let double_162 = numeric_divide_double(b5, a5);
+    assert(double_162.to_bits() == 0x3c9008896bcf54fb as u64);
+    // ABS("1e292"^^xsd:double) -> "1.0E292"^^xsd:double
+    let double_163 = abs_double(b5);
+    assert(double_163.to_bits() == 0x7c9008896bcf54fa as u64);
+    // ROUND("1e292"^^xsd:double) -> "1.0E292"^^xsd:double
+    let double_164 = round_double(b5);
+    assert(double_164.to_bits() == 0x7c9008896bcf54fa as u64);
+    // CEIL("1e292"^^xsd:double) -> "1.0E292"^^xsd:double
+    let double_165 = ceil_double(b5);
+    assert(double_165.to_bits() == 0x7c9008896bcf54fa as u64);
+    // FLOOR("1e292"^^xsd:double) -> "1.0E292"^^xsd:double
+    let double_166 = floor_double(b5);
+    assert(double_166.to_bits() == 0x7c9008896bcf54fa as u64);
+    // xsd:float("1e292"^^xsd:double) -> "INF"^^xsd:float
+    let double_167 = cast_double_to_float(b5);
+    assert(double_167.to_bits() == 0x7f800000);
+    let a6 = XsdDouble::from_bits(input(0x0010000000000000 as u64));
+    let b6 = XsdDouble::from_bits(input(0x4008000000000000 as u64));
+    // "2.2250738585072014e-308"^^xsd:double = "3e0"^^xsd:double -> "false"^^xsd:boolean
+    let double_168 = numeric_equal_double(a6, b6);
+    assert(double_168 == false);
+    // "2.2250738585072014e-308"^^xsd:double < "3e0"^^xsd:double -> "true"^^xsd:boolean
+    let double_169 = numeric_less_than_double(a6, b6);
+    assert(double_169 == true);
+    // "2.2250738585072014e-308"^^xsd:double > "3e0"^^xsd:double -> "false"^^xsd:boolean
+    let double_170 = numeric_greater_than_double(a6, b6);
+    assert(double_170 == false);
+    // "2.2250738585072014e-308"^^xsd:double <= "3e0"^^xsd:double -> "true"^^xsd:boolean
+    let double_171 = numeric_le_double(a6, b6);
+    assert(double_171 == true);
+    // "2.2250738585072014e-308"^^xsd:double >= "3e0"^^xsd:double -> "false"^^xsd:boolean
+    let double_172 = numeric_ge_double(a6, b6);
+    assert(double_172 == false);
+    // "2.2250738585072014e-308"^^xsd:double + "3e0"^^xsd:double -> "3"^^xsd:double
+    let double_173 = numeric_add_double(a6, b6);
+    assert(double_173.to_bits() == 0x4008000000000000 as u64);
+    // "2.2250738585072014e-308"^^xsd:double - "3e0"^^xsd:double -> "-3"^^xsd:double
+    let double_174 = numeric_subtract_double(a6, b6);
+    assert(double_174.to_bits() == 0xc008000000000000 as u64);
+    // "2.2250738585072014e-308"^^xsd:double * "3e0"^^xsd:double -> "6.675221575521604E-308"^^xsd:double
+    let double_175 = numeric_multiply_double(a6, b6);
+    assert(double_175.to_bits() == 0x0028000000000000 as u64);
+    // "2.2250738585072014e-308"^^xsd:double / "3e0"^^xsd:double -> "7.41691286169067E-309"^^xsd:double
+    let double_176 = numeric_divide_double(a6, b6);
+    assert(double_176.to_bits() == 0x0005555555555555 as u64);
+    // ABS("2.2250738585072014e-308"^^xsd:double) -> "2.2250738585072014E-308"^^xsd:double
+    let double_177 = abs_double(a6);
+    assert(double_177.to_bits() == 0x0010000000000000 as u64);
+    // ROUND("2.2250738585072014e-308"^^xsd:double) -> "0"^^xsd:double
+    let double_178 = round_double(a6);
+    assert(double_178.to_bits() == 0x0000000000000000 as u64);
+    // CEIL("2.2250738585072014e-308"^^xsd:double) -> "1"^^xsd:double
+    let double_179 = ceil_double(a6);
+    assert(double_179.to_bits() == 0x3ff0000000000000 as u64);
+    // FLOOR("2.2250738585072014e-308"^^xsd:double) -> "0"^^xsd:double
+    let double_180 = floor_double(a6);
+    assert(double_180.to_bits() == 0x0000000000000000 as u64);
+    // xsd:float("2.2250738585072014e-308"^^xsd:double) -> "0.0"^^xsd:float
+    let double_181 = cast_double_to_float(a6);
+    assert(double_181.to_bits() == 0x00000000);
+    // "3e0"^^xsd:double = "2.2250738585072014e-308"^^xsd:double -> "false"^^xsd:boolean
+    let double_182 = numeric_equal_double(b6, a6);
+    assert(double_182 == false);
+    // "3e0"^^xsd:double < "2.2250738585072014e-308"^^xsd:double -> "false"^^xsd:boolean
+    let double_183 = numeric_less_than_double(b6, a6);
+    assert(double_183 == false);
+    // "3e0"^^xsd:double > "2.2250738585072014e-308"^^xsd:double -> "true"^^xsd:boolean
+    let double_184 = numeric_greater_than_double(b6, a6);
+    assert(double_184 == true);
+    // "3e0"^^xsd:double <= "2.2250738585072014e-308"^^xsd:double -> "false"^^xsd:boolean
+    let double_185 = numeric_le_double(b6, a6);
+    assert(double_185 == false);
+    // "3e0"^^xsd:double >= "2.2250738585072014e-308"^^xsd:double -> "true"^^xsd:boolean
+    let double_186 = numeric_ge_double(b6, a6);
+    assert(double_186 == true);
+    // "3e0"^^xsd:double + "2.2250738585072014e-308"^^xsd:double -> "3"^^xsd:double
+    let double_187 = numeric_add_double(b6, a6);
+    assert(double_187.to_bits() == 0x4008000000000000 as u64);
+    // "3e0"^^xsd:double - "2.2250738585072014e-308"^^xsd:double -> "3"^^xsd:double
+    let double_188 = numeric_subtract_double(b6, a6);
+    assert(double_188.to_bits() == 0x4008000000000000 as u64);
+    // "3e0"^^xsd:double * "2.2250738585072014e-308"^^xsd:double -> "6.675221575521604E-308"^^xsd:double
+    let double_189 = numeric_multiply_double(b6, a6);
+    assert(double_189.to_bits() == 0x0028000000000000 as u64);
+    // "3e0"^^xsd:double / "2.2250738585072014e-308"^^xsd:double -> "1.348269851146737E308"^^xsd:double
+    let double_190 = numeric_divide_double(b6, a6);
+    assert(double_190.to_bits() == 0x7fe8000000000000 as u64);
+    // ABS("3e0"^^xsd:double) -> "3"^^xsd:double
+    let double_191 = abs_double(b6);
+    assert(double_191.to_bits() == 0x4008000000000000 as u64);
+    // ROUND("3e0"^^xsd:double) -> "3"^^xsd:double
+    let double_192 = round_double(b6);
+    assert(double_192.to_bits() == 0x4008000000000000 as u64);
+    // CEIL("3e0"^^xsd:double) -> "3"^^xsd:double
+    let double_193 = ceil_double(b6);
+    assert(double_193.to_bits() == 0x4008000000000000 as u64);
+    // FLOOR("3e0"^^xsd:double) -> "3"^^xsd:double
+    let double_194 = floor_double(b6);
+    assert(double_194.to_bits() == 0x4008000000000000 as u64);
+    // xsd:float("3e0"^^xsd:double) -> "3.0"^^xsd:float
+    let double_195 = cast_double_to_float(b6);
+    assert(double_195.to_bits() == 0x40400000);
+    let a7 = XsdDouble::from_bits(input(0x0000000000000001 as u64));
+    let b7 = XsdDouble::from_bits(input(0xbfe0000000000000 as u64));
+    // "5e-324"^^xsd:double = "-5e-1"^^xsd:double -> "false"^^xsd:boolean
+    let double_196 = numeric_equal_double(a7, b7);
+    assert(double_196 == false);
+    // "5e-324"^^xsd:double < "-5e-1"^^xsd:double -> "false"^^xsd:boolean
+    let double_197 = numeric_less_than_double(a7, b7);
+    assert(double_197 == false);
+    // "5e-324"^^xsd:double > "-5e-1"^^xsd:double -> "true"^^xsd:boolean
+    let double_198 = numeric_greater_than_double(a7, b7);
+    assert(double_198 == true);
+    // "5e-324"^^xsd:double <= "-5e-1"^^xsd:double -> "false"^^xsd:boolean
+    let double_199 = numeric_le_double(a7, b7);
+    assert(double_199 == false);
+    // "5e-324"^^xsd:double >= "-5e-1"^^xsd:double -> "true"^^xsd:boolean
+    let double_200 = numeric_ge_double(a7, b7);
+    assert(double_200 == true);
+    // "5e-324"^^xsd:double + "-5e-1"^^xsd:double -> "-5.0E-1"^^xsd:double
+    let double_201 = numeric_add_double(a7, b7);
+    assert(double_201.to_bits() == 0xbfe0000000000000 as u64);
+    // "5e-324"^^xsd:double - "-5e-1"^^xsd:double -> "5.0E-1"^^xsd:double
+    let double_202 = numeric_subtract_double(a7, b7);
+    assert(double_202.to_bits() == 0x3fe0000000000000 as u64);
+    // "5e-324"^^xsd:double * "-5e-1"^^xsd:double -> "-0"^^xsd:double
+    let double_203 = numeric_multiply_double(a7, b7);
+    assert(double_203.to_bits() == 0x8000000000000000 as u64);
+    // "5e-324"^^xsd:double / "-5e-1"^^xsd:double -> "-1.0E-323"^^xsd:double
+    let double_204 = numeric_divide_double(a7, b7);
+    assert(double_204.to_bits() == 0x8000000000000002 as u64);
+    // ABS("5e-324"^^xsd:double) -> "5.0E-324"^^xsd:double
+    let double_205 = abs_double(a7);
+    assert(double_205.to_bits() == 0x0000000000000001 as u64);
+    // ROUND("5e-324"^^xsd:double) -> "0"^^xsd:double
+    let double_206 = round_double(a7);
+    assert(double_206.to_bits() == 0x0000000000000000 as u64);
+    // CEIL("5e-324"^^xsd:double) -> "1"^^xsd:double
+    let double_207 = ceil_double(a7);
+    assert(double_207.to_bits() == 0x3ff0000000000000 as u64);
+    // FLOOR("5e-324"^^xsd:double) -> "0"^^xsd:double
+    let double_208 = floor_double(a7);
+    assert(double_208.to_bits() == 0x0000000000000000 as u64);
+    // xsd:float("5e-324"^^xsd:double) -> "0.0"^^xsd:float
+    let double_209 = cast_double_to_float(a7);
+    assert(double_209.to_bits() == 0x00000000);
+    // "-5e-1"^^xsd:double = "5e-324"^^xsd:double -> "false"^^xsd:boolean
+    let double_210 = numeric_equal_double(b7, a7);
+    assert(double_210 == false);
+    // "-5e-1"^^xsd:double < "5e-324"^^xsd:double -> "true"^^xsd:boolean
+    let double_211 = numeric_less_than_double(b7, a7);
+    assert(double_211 == true);
+    // "-5e-1"^^xsd:double > "5e-324"^^xsd:double -> "false"^^xsd:boolean
+    let double_212 = numeric_greater_than_double(b7, a7);
+    assert(double_212 == false);
+    // "-5e-1"^^xsd:double <= "5e-324"^^xsd:double -> "true"^^xsd:boolean
+    let double_213 = numeric_le_double(b7, a7);
+    assert(double_213 == true);
+    // "-5e-1"^^xsd:double >= "5e-324"^^xsd:double -> "false"^^xsd:boolean
+    let double_214 = numeric_ge_double(b7, a7);
+    assert(double_214 == false);
+    // "-5e-1"^^xsd:double + "5e-324"^^xsd:double -> "-5.0E-1"^^xsd:double
+    let double_215 = numeric_add_double(b7, a7);
+    assert(double_215.to_bits() == 0xbfe0000000000000 as u64);
+    // "-5e-1"^^xsd:double - "5e-324"^^xsd:double -> "-5.0E-1"^^xsd:double
+    let double_216 = numeric_subtract_double(b7, a7);
+    assert(double_216.to_bits() == 0xbfe0000000000000 as u64);
+    // "-5e-1"^^xsd:double * "5e-324"^^xsd:double -> "-0"^^xsd:double
+    let double_217 = numeric_multiply_double(b7, a7);
+    assert(double_217.to_bits() == 0x8000000000000000 as u64);
+    // "-5e-1"^^xsd:double / "5e-324"^^xsd:double -> "-INF"^^xsd:double
+    let double_218 = numeric_divide_double(b7, a7);
+    assert(double_218.to_bits() == 0xfff0000000000000 as u64);
+    // ABS("-5e-1"^^xsd:double) -> "5.0E-1"^^xsd:double
+    let double_219 = abs_double(b7);
+    assert(double_219.to_bits() == 0x3fe0000000000000 as u64);
+    // ROUND("-5e-1"^^xsd:double) -> "-0"^^xsd:double
+    let double_220 = round_double(b7);
+    assert(double_220.to_bits() == 0x8000000000000000 as u64);
+    // CEIL("-5e-1"^^xsd:double) -> "-0"^^xsd:double
+    let double_221 = ceil_double(b7);
+    assert(double_221.to_bits() == 0x8000000000000000 as u64);
+    // FLOOR("-5e-1"^^xsd:double) -> "-1"^^xsd:double
+    let double_222 = floor_double(b7);
+    assert(double_222.to_bits() == 0xbff0000000000000 as u64);
+    // xsd:float("-5e-1"^^xsd:double) -> "-0.5"^^xsd:float
+    let double_223 = cast_double_to_float(b7);
+    assert(double_223.to_bits() == 0xbf000000);
+    let a8 = XsdDouble::from_bits(input(0x3fdfffffffffffff as u64));
+    let b8 = XsdDouble::from_bits(input(0x4330000000000002 as u64));
+    // "4.9999999999999994e-1"^^xsd:double = "4.503599627370498e15"^^xsd:double -> "false"^^xsd:boolean
+    let double_224 = numeric_equal_double(a8, b8);
+    assert(double_224 == false);
+    // "4.9999999999999994e-1"^^xsd:double < "4.503599627370498e15"^^xsd:double -> "true"^^xsd:boolean
+    let double_225 = numeric_less_than_double(a8, b8);
+    assert(double_225 == true);
+    // "4.9999999999999994e-1"^^xsd:double > "4.503599627370498e15"^^xsd:double -> "false"^^xsd:boolean
+    let double_226 = numeric_greater_than_double(a8, b8);
+    assert(double_226 == false);
+    // "4.9999999999999994e-1"^^xsd:double <= "4.503599627370498e15"^^xsd:double -> "true"^^xsd:boolean
+    let double_227 = numeric_le_double(a8, b8);
+    assert(double_227 == true);
+    // "4.9999999999999994e-1"^^xsd:double >= "4.503599627370498e15"^^xsd:double -> "false"^^xsd:boolean
+    let double_228 = numeric_ge_double(a8, b8);
+    assert(double_228 == false);
+    // "4.9999999999999994e-1"^^xsd:double + "4.503599627370498e15"^^xsd:double -> "4.503599627370498E15"^^xsd:double
+    let double_229 = numeric_add_double(a8, b8);
+    assert(double_229.to_bits() == 0x4330000000000002 as u64);
+    // "4.9999999999999994e-1"^^xsd:double - "4.503599627370498e15"^^xsd:double -> "-4.503599627370498E15"^^xsd:double
+    let double_230 = numeric_subtract_double(a8, b8);
+    assert(double_230.to_bits() == 0xc330000000000002 as u64);
+    // "4.9999999999999994e-1"^^xsd:double * "4.503599627370498e15"^^xsd:double -> "2.2517998136852485E15"^^xsd:double
+    let double_231 = numeric_multiply_double(a8, b8);
+    assert(double_231.to_bits() == 0x4320000000000001 as u64);
+    // "4.9999999999999994e-1"^^xsd:double / "4.503599627370498e15"^^xsd:double -> "1.1102230246251559E-16"^^xsd:double
+    let double_232 = numeric_divide_double(a8, b8);
+    assert(double_232.to_bits() == 0x3c9ffffffffffffb as u64);
+    // ABS("4.9999999999999994e-1"^^xsd:double) -> "4.9999999999999994E-1"^^xsd:double
+    let double_233 = abs_double(a8);
+    assert(double_233.to_bits() == 0x3fdfffffffffffff as u64);
+    // ROUND("4.9999999999999994e-1"^^xsd:double) -> "0"^^xsd:double
+    let double_234 = round_double(a8);
+    assert(double_234.to_bits() == 0x0000000000000000 as u64);
+    // CEIL("4.9999999999999994e-1"^^xsd:double) -> "1"^^xsd:double
+    let double_235 = ceil_double(a8);
+    assert(double_235.to_bits() == 0x3ff0000000000000 as u64);
+    // FLOOR("4.9999999999999994e-1"^^xsd:double) -> "0"^^xsd:double
+    let double_236 = floor_double(a8);
+    assert(double_236.to_bits() == 0x0000000000000000 as u64);
+    // xsd:float("4.9999999999999994e-1"^^xsd:double) -> "0.5"^^xsd:float
+    let double_237 = cast_double_to_float(a8);
+    assert(double_237.to_bits() == 0x3f000000);
+    // "4.503599627370498e15"^^xsd:double = "4.9999999999999994e-1"^^xsd:double -> "false"^^xsd:boolean
+    let double_238 = numeric_equal_double(b8, a8);
+    assert(double_238 == false);
+    // "4.503599627370498e15"^^xsd:double < "4.9999999999999994e-1"^^xsd:double -> "false"^^xsd:boolean
+    let double_239 = numeric_less_than_double(b8, a8);
+    assert(double_239 == false);
+    // "4.503599627370498e15"^^xsd:double > "4.9999999999999994e-1"^^xsd:double -> "true"^^xsd:boolean
+    let double_240 = numeric_greater_than_double(b8, a8);
+    assert(double_240 == true);
+    // "4.503599627370498e15"^^xsd:double <= "4.9999999999999994e-1"^^xsd:double -> "false"^^xsd:boolean
+    let double_241 = numeric_le_double(b8, a8);
+    assert(double_241 == false);
+    // "4.503599627370498e15"^^xsd:double >= "4.9999999999999994e-1"^^xsd:double -> "true"^^xsd:boolean
+    let double_242 = numeric_ge_double(b8, a8);
+    assert(double_242 == true);
+    // "4.503599627370498e15"^^xsd:double + "4.9999999999999994e-1"^^xsd:double -> "4.503599627370498E15"^^xsd:double
+    let double_243 = numeric_add_double(b8, a8);
+    assert(double_243.to_bits() == 0x4330000000000002 as u64);
+    // "4.503599627370498e15"^^xsd:double - "4.9999999999999994e-1"^^xsd:double -> "4.503599627370498E15"^^xsd:double
+    let double_244 = numeric_subtract_double(b8, a8);
+    assert(double_244.to_bits() == 0x4330000000000002 as u64);
+    // "4.503599627370498e15"^^xsd:double * "4.9999999999999994e-1"^^xsd:double -> "2.2517998136852485E15"^^xsd:double
+    let double_245 = numeric_multiply_double(b8, a8);
+    assert(double_245.to_bits() == 0x4320000000000001 as u64);
+    // "4.503599627370498e15"^^xsd:double / "4.9999999999999994e-1"^^xsd:double -> "9.007199254740998E15"^^xsd:double
+    let double_246 = numeric_divide_double(b8, a8);
+    assert(double_246.to_bits() == 0x4340000000000003 as u64);
+    // ABS("4.503599627370498e15"^^xsd:double) -> "4.503599627370498E15"^^xsd:double
+    let double_247 = abs_double(b8);
+    assert(double_247.to_bits() == 0x4330000000000002 as u64);
+    // ROUND("4.503599627370498e15"^^xsd:double) -> "4.503599627370498E15"^^xsd:double
+    let double_248 = round_double(b8);
+    assert(double_248.to_bits() == 0x4330000000000002 as u64);
+    // CEIL("4.503599627370498e15"^^xsd:double) -> "4.503599627370498E15"^^xsd:double
+    let double_249 = ceil_double(b8);
+    assert(double_249.to_bits() == 0x4330000000000002 as u64);
+    // FLOOR("4.503599627370498e15"^^xsd:double) -> "4.503599627370498E15"^^xsd:double
+    let double_250 = floor_double(b8);
+    assert(double_250.to_bits() == 0x4330000000000002 as u64);
+    // xsd:float("4.503599627370498e15"^^xsd:double) -> "4503599600000000"^^xsd:float
+    let double_251 = cast_double_to_float(b8);
+    assert(double_251.to_bits() == 0x59800000);
+    let a9 = XsdDouble::from_bits(input(0x4170000010000000 as u64));
+    let b9 = XsdDouble::from_bits(input(0xb66244ce242c5561 as u64));
+    // "1.6777217e7"^^xsd:double = "-1e-46"^^xsd:double -> "false"^^xsd:boolean
+    let double_252 = numeric_equal_double(a9, b9);
+    assert(double_252 == false);
+    // "1.6777217e7"^^xsd:double < "-1e-46"^^xsd:double -> "false"^^xsd:boolean
+    let double_253 = numeric_less_than_double(a9, b9);
+    assert(double_253 == false);
+    // "1.6777217e7"^^xsd:double > "-1e-46"^^xsd:double -> "true"^^xsd:boolean
+    let double_254 = numeric_greater_than_double(a9, b9);
+    assert(double_254 == true);
+    // "1.6777217e7"^^xsd:double <= "-1e-46"^^xsd:double -> "false"^^xsd:boolean
+    let double_255 = numeric_le_double(a9, b9);
+    assert(double_255 == false);
+    // "1.6777217e7"^^xsd:double >= "-1e-46"^^xsd:double -> "true"^^xsd:boolean
+    let double_256 = numeric_ge_double(a9, b9);
+    assert(double_256 == true);
+    // "1.6777217e7"^^xsd:double + "-1e-46"^^xsd:double -> "16777217"^^xsd:double
+    let double_257 = numeric_add_double(a9, b9);
+    assert(double_257.to_bits() == 0x4170000010000000 as u64);
+    // "1.6777217e7"^^xsd:double - "-1e-46"^^xsd:double -> "16777217"^^xsd:double
+    let double_258 = numeric_subtract_double(a9, b9);
+    assert(double_258.to_bits() == 0x4170000010000000 as u64);
+    // "1.6777217e7"^^xsd:double * "-1e-46"^^xsd:double -> "-1.6777217E-39"^^xsd:double
+    let double_259 = numeric_multiply_double(a9, b9);
+    assert(double_259.to_bits() == 0xb7e244ce36712385 as u64);
+    // "1.6777217e7"^^xsd:double / "-1e-46"^^xsd:double -> "-1.6777217E53"^^xsd:double
+    let double_260 = numeric_divide_double(a9, b9);
+    assert(double_260.to_bits() == 0xcafc06a6085ad9b2 as u64);
+    // ABS("1.6777217e7"^^xsd:double) -> "16777217"^^xsd:double
+    let double_261 = abs_double(a9);
+    assert(double_261.to_bits() == 0x4170000010000000 as u64);
+    // ROUND("1.6777217e7"^^xsd:double) -> "16777217"^^xsd:double
+    let double_262 = round_double(a9);
+    assert(double_262.to_bits() == 0x4170000010000000 as u64);
+    // CEIL("1.6777217e7"^^xsd:double) -> "16777217"^^xsd:double
+    let double_263 = ceil_double(a9);
+    assert(double_263.to_bits() == 0x4170000010000000 as u64);
+    // FLOOR("1.6777217e7"^^xsd:double) -> "16777217"^^xsd:double
+    let double_264 = floor_double(a9);
+    assert(double_264.to_bits() == 0x4170000010000000 as u64);
+    // xsd:float("1.6777217e7"^^xsd:double) -> "16777216.0"^^xsd:float
+    let double_265 = cast_double_to_float(a9);
+    assert(double_265.to_bits() == 0x4b800000);
+    // "-1e-46"^^xsd:double = "1.6777217e7"^^xsd:double -> "false"^^xsd:boolean
+    let double_266 = numeric_equal_double(b9, a9);
+    assert(double_266 == false);
+    // "-1e-46"^^xsd:double < "1.6777217e7"^^xsd:double -> "true"^^xsd:boolean
+    let double_267 = numeric_less_than_double(b9, a9);
+    assert(double_267 == true);
+    // "-1e-46"^^xsd:double > "1.6777217e7"^^xsd:double -> "false"^^xsd:boolean
+    let double_268 = numeric_greater_than_double(b9, a9);
+    assert(double_268 == false);
+    // "-1e-46"^^xsd:double <= "1.6777217e7"^^xsd:double -> "true"^^xsd:boolean
+    let double_269 = numeric_le_double(b9, a9);
+    assert(double_269 == true);
+    // "-1e-46"^^xsd:double >= "1.6777217e7"^^xsd:double -> "false"^^xsd:boolean
+    let double_270 = numeric_ge_double(b9, a9);
+    assert(double_270 == false);
+    // "-1e-46"^^xsd:double + "1.6777217e7"^^xsd:double -> "16777217"^^xsd:double
+    let double_271 = numeric_add_double(b9, a9);
+    assert(double_271.to_bits() == 0x4170000010000000 as u64);
+    // "-1e-46"^^xsd:double - "1.6777217e7"^^xsd:double -> "-16777217"^^xsd:double
+    let double_272 = numeric_subtract_double(b9, a9);
+    assert(double_272.to_bits() == 0xc170000010000000 as u64);
+    // "-1e-46"^^xsd:double * "1.6777217e7"^^xsd:double -> "-1.6777217E-39"^^xsd:double
+    let double_273 = numeric_multiply_double(b9, a9);
+    assert(double_273.to_bits() == 0xb7e244ce36712385 as u64);
+    // "-1e-46"^^xsd:double / "1.6777217e7"^^xsd:double -> "-5.960464122267716E-54"^^xsd:double
+    let double_274 = numeric_divide_double(b9, a9);
+    assert(double_274.to_bits() == 0xb4e244ce11e7874f as u64);
+    // ABS("-1e-46"^^xsd:double) -> "1.0E-46"^^xsd:double
+    let double_275 = abs_double(b9);
+    assert(double_275.to_bits() == 0x366244ce242c5561 as u64);
+    // ROUND("-1e-46"^^xsd:double) -> "-0"^^xsd:double
+    let double_276 = round_double(b9);
+    assert(double_276.to_bits() == 0x8000000000000000 as u64);
+    // CEIL("-1e-46"^^xsd:double) -> "-0"^^xsd:double
+    let double_277 = ceil_double(b9);
+    assert(double_277.to_bits() == 0x8000000000000000 as u64);
+    // FLOOR("-1e-46"^^xsd:double) -> "-1"^^xsd:double
+    let double_278 = floor_double(b9);
+    assert(double_278.to_bits() == 0xbff0000000000000 as u64);
+    // xsd:float("-1e-46"^^xsd:double) -> "-0.0"^^xsd:float
+    let double_279 = cast_double_to_float(b9);
+    assert(double_279.to_bits() == 0x80000000);
+}
+
+/// xs:float: arithmetic, order and rounding.
+#[test]
+fn differential_oracle_float() {
+    let a0 = XsdFloat::from_bits(input(0x3dcccccd as u32));
+    let b0 = XsdFloat::from_bits(input(0x3e4ccccd as u32));
+    // "1e-1"^^xsd:float = "2e-1"^^xsd:float -> "false"^^xsd:boolean
+    let float_0 = numeric_equal_float(a0, b0);
+    assert(float_0 == false);
+    // "1e-1"^^xsd:float < "2e-1"^^xsd:float -> "true"^^xsd:boolean
+    let float_1 = numeric_less_than_float(a0, b0);
+    assert(float_1 == true);
+    // "1e-1"^^xsd:float > "2e-1"^^xsd:float -> "false"^^xsd:boolean
+    let float_2 = numeric_greater_than_float(a0, b0);
+    assert(float_2 == false);
+    // "1e-1"^^xsd:float <= "2e-1"^^xsd:float -> "true"^^xsd:boolean
+    let float_3 = numeric_le_float(a0, b0);
+    assert(float_3 == true);
+    // "1e-1"^^xsd:float >= "2e-1"^^xsd:float -> "false"^^xsd:boolean
+    let float_4 = numeric_ge_float(a0, b0);
+    assert(float_4 == false);
+    // "1e-1"^^xsd:float + "2e-1"^^xsd:float -> "3.0E-1"^^xsd:float
+    let float_5 = numeric_add_float(a0, b0);
+    assert(float_5.to_bits() == 0x3e99999a);
+    // "1e-1"^^xsd:float - "2e-1"^^xsd:float -> "-1.0E-1"^^xsd:float
+    let float_6 = numeric_subtract_float(a0, b0);
+    assert(float_6.to_bits() == 0xbdcccccd);
+    // "1e-1"^^xsd:float * "2e-1"^^xsd:float -> "2.0000001E-2"^^xsd:float
+    let float_7 = numeric_multiply_float(a0, b0);
+    assert(float_7.to_bits() == 0x3ca3d70b);
+    // "1e-1"^^xsd:float / "2e-1"^^xsd:float -> "5.0E-1"^^xsd:float
+    let float_8 = numeric_divide_float(a0, b0);
+    assert(float_8.to_bits() == 0x3f000000);
+    // ABS("1e-1"^^xsd:float) -> "1.0E-1"^^xsd:float
+    let float_9 = abs_float(a0);
+    assert(float_9.to_bits() == 0x3dcccccd);
+    // ROUND("1e-1"^^xsd:float) -> "0"^^xsd:float
+    let float_10 = round_float(a0);
+    assert(float_10.to_bits() == 0x00000000);
+    // CEIL("1e-1"^^xsd:float) -> "1"^^xsd:float
+    let float_11 = ceil_float(a0);
+    assert(float_11.to_bits() == 0x3f800000);
+    // FLOOR("1e-1"^^xsd:float) -> "0"^^xsd:float
+    let float_12 = floor_float(a0);
+    assert(float_12.to_bits() == 0x00000000);
+    // "2e-1"^^xsd:float = "1e-1"^^xsd:float -> "false"^^xsd:boolean
+    let float_13 = numeric_equal_float(b0, a0);
+    assert(float_13 == false);
+    // "2e-1"^^xsd:float < "1e-1"^^xsd:float -> "false"^^xsd:boolean
+    let float_14 = numeric_less_than_float(b0, a0);
+    assert(float_14 == false);
+    // "2e-1"^^xsd:float > "1e-1"^^xsd:float -> "true"^^xsd:boolean
+    let float_15 = numeric_greater_than_float(b0, a0);
+    assert(float_15 == true);
+    // "2e-1"^^xsd:float <= "1e-1"^^xsd:float -> "false"^^xsd:boolean
+    let float_16 = numeric_le_float(b0, a0);
+    assert(float_16 == false);
+    // "2e-1"^^xsd:float >= "1e-1"^^xsd:float -> "true"^^xsd:boolean
+    let float_17 = numeric_ge_float(b0, a0);
+    assert(float_17 == true);
+    // "2e-1"^^xsd:float + "1e-1"^^xsd:float -> "3.0E-1"^^xsd:float
+    let float_18 = numeric_add_float(b0, a0);
+    assert(float_18.to_bits() == 0x3e99999a);
+    // "2e-1"^^xsd:float - "1e-1"^^xsd:float -> "1.0E-1"^^xsd:float
+    let float_19 = numeric_subtract_float(b0, a0);
+    assert(float_19.to_bits() == 0x3dcccccd);
+    // "2e-1"^^xsd:float * "1e-1"^^xsd:float -> "2.0000001E-2"^^xsd:float
+    let float_20 = numeric_multiply_float(b0, a0);
+    assert(float_20.to_bits() == 0x3ca3d70b);
+    // "2e-1"^^xsd:float / "1e-1"^^xsd:float -> "2"^^xsd:float
+    let float_21 = numeric_divide_float(b0, a0);
+    assert(float_21.to_bits() == 0x40000000);
+    // ABS("2e-1"^^xsd:float) -> "2.0E-1"^^xsd:float
+    let float_22 = abs_float(b0);
+    assert(float_22.to_bits() == 0x3e4ccccd);
+    // ROUND("2e-1"^^xsd:float) -> "0"^^xsd:float
+    let float_23 = round_float(b0);
+    assert(float_23.to_bits() == 0x00000000);
+    // CEIL("2e-1"^^xsd:float) -> "1"^^xsd:float
+    let float_24 = ceil_float(b0);
+    assert(float_24.to_bits() == 0x3f800000);
+    // FLOOR("2e-1"^^xsd:float) -> "0"^^xsd:float
+    let float_25 = floor_float(b0);
+    assert(float_25.to_bits() == 0x00000000);
+    let a1 = XsdFloat::from_bits(input(0xc0200000 as u32));
+    let b1 = XsdFloat::from_bits(input(0x3f000000 as u32));
+    // "-2.5e0"^^xsd:float = "5e-1"^^xsd:float -> "false"^^xsd:boolean
+    let float_26 = numeric_equal_float(a1, b1);
+    assert(float_26 == false);
+    // "-2.5e0"^^xsd:float < "5e-1"^^xsd:float -> "true"^^xsd:boolean
+    let float_27 = numeric_less_than_float(a1, b1);
+    assert(float_27 == true);
+    // "-2.5e0"^^xsd:float > "5e-1"^^xsd:float -> "false"^^xsd:boolean
+    let float_28 = numeric_greater_than_float(a1, b1);
+    assert(float_28 == false);
+    // "-2.5e0"^^xsd:float <= "5e-1"^^xsd:float -> "true"^^xsd:boolean
+    let float_29 = numeric_le_float(a1, b1);
+    assert(float_29 == true);
+    // "-2.5e0"^^xsd:float >= "5e-1"^^xsd:float -> "false"^^xsd:boolean
+    let float_30 = numeric_ge_float(a1, b1);
+    assert(float_30 == false);
+    // "-2.5e0"^^xsd:float + "5e-1"^^xsd:float -> "-2"^^xsd:float
+    let float_31 = numeric_add_float(a1, b1);
+    assert(float_31.to_bits() == 0xc0000000);
+    // "-2.5e0"^^xsd:float - "5e-1"^^xsd:float -> "-3"^^xsd:float
+    let float_32 = numeric_subtract_float(a1, b1);
+    assert(float_32.to_bits() == 0xc0400000);
+    // "-2.5e0"^^xsd:float * "5e-1"^^xsd:float -> "-1.25E0"^^xsd:float
+    let float_33 = numeric_multiply_float(a1, b1);
+    assert(float_33.to_bits() == 0xbfa00000);
+    // "-2.5e0"^^xsd:float / "5e-1"^^xsd:float -> "-5"^^xsd:float
+    let float_34 = numeric_divide_float(a1, b1);
+    assert(float_34.to_bits() == 0xc0a00000);
+    // ABS("-2.5e0"^^xsd:float) -> "2.5E0"^^xsd:float
+    let float_35 = abs_float(a1);
+    assert(float_35.to_bits() == 0x40200000);
+    // ROUND("-2.5e0"^^xsd:float) -> "-2"^^xsd:float
+    let float_36 = round_float(a1);
+    assert(float_36.to_bits() == 0xc0000000);
+    // CEIL("-2.5e0"^^xsd:float) -> "-2"^^xsd:float
+    let float_37 = ceil_float(a1);
+    assert(float_37.to_bits() == 0xc0000000);
+    // FLOOR("-2.5e0"^^xsd:float) -> "-3"^^xsd:float
+    let float_38 = floor_float(a1);
+    assert(float_38.to_bits() == 0xc0400000);
+    // "5e-1"^^xsd:float = "-2.5e0"^^xsd:float -> "false"^^xsd:boolean
+    let float_39 = numeric_equal_float(b1, a1);
+    assert(float_39 == false);
+    // "5e-1"^^xsd:float < "-2.5e0"^^xsd:float -> "false"^^xsd:boolean
+    let float_40 = numeric_less_than_float(b1, a1);
+    assert(float_40 == false);
+    // "5e-1"^^xsd:float > "-2.5e0"^^xsd:float -> "true"^^xsd:boolean
+    let float_41 = numeric_greater_than_float(b1, a1);
+    assert(float_41 == true);
+    // "5e-1"^^xsd:float <= "-2.5e0"^^xsd:float -> "false"^^xsd:boolean
+    let float_42 = numeric_le_float(b1, a1);
+    assert(float_42 == false);
+    // "5e-1"^^xsd:float >= "-2.5e0"^^xsd:float -> "true"^^xsd:boolean
+    let float_43 = numeric_ge_float(b1, a1);
+    assert(float_43 == true);
+    // "5e-1"^^xsd:float + "-2.5e0"^^xsd:float -> "-2"^^xsd:float
+    let float_44 = numeric_add_float(b1, a1);
+    assert(float_44.to_bits() == 0xc0000000);
+    // "5e-1"^^xsd:float - "-2.5e0"^^xsd:float -> "3"^^xsd:float
+    let float_45 = numeric_subtract_float(b1, a1);
+    assert(float_45.to_bits() == 0x40400000);
+    // "5e-1"^^xsd:float * "-2.5e0"^^xsd:float -> "-1.25E0"^^xsd:float
+    let float_46 = numeric_multiply_float(b1, a1);
+    assert(float_46.to_bits() == 0xbfa00000);
+    // "5e-1"^^xsd:float / "-2.5e0"^^xsd:float -> "-2.0E-1"^^xsd:float
+    let float_47 = numeric_divide_float(b1, a1);
+    assert(float_47.to_bits() == 0xbe4ccccd);
+    // ABS("5e-1"^^xsd:float) -> "5.0E-1"^^xsd:float
+    let float_48 = abs_float(b1);
+    assert(float_48.to_bits() == 0x3f000000);
+    // ROUND("5e-1"^^xsd:float) -> "1"^^xsd:float
+    let float_49 = round_float(b1);
+    assert(float_49.to_bits() == 0x3f800000);
+    // CEIL("5e-1"^^xsd:float) -> "1"^^xsd:float
+    let float_50 = ceil_float(b1);
+    assert(float_50.to_bits() == 0x3f800000);
+    // FLOOR("5e-1"^^xsd:float) -> "0"^^xsd:float
+    let float_51 = floor_float(b1);
+    assert(float_51.to_bits() == 0x00000000);
+    let a2 = XsdFloat::from_bits(input(0x00000000 as u32));
+    let b2 = XsdFloat::from_bits(input(0x80000000 as u32));
+    // "0e0"^^xsd:float = "-0e0"^^xsd:float -> "true"^^xsd:boolean
+    let float_52 = numeric_equal_float(a2, b2);
+    assert(float_52 == true);
+    // "0e0"^^xsd:float < "-0e0"^^xsd:float -> "false"^^xsd:boolean
+    let float_53 = numeric_less_than_float(a2, b2);
+    assert(float_53 == false);
+    // "0e0"^^xsd:float > "-0e0"^^xsd:float -> "false"^^xsd:boolean
+    let float_54 = numeric_greater_than_float(a2, b2);
+    assert(float_54 == false);
+    // "0e0"^^xsd:float <= "-0e0"^^xsd:float -> "true"^^xsd:boolean
+    let float_55 = numeric_le_float(a2, b2);
+    assert(float_55 == true);
+    // "0e0"^^xsd:float >= "-0e0"^^xsd:float -> "true"^^xsd:boolean
+    let float_56 = numeric_ge_float(a2, b2);
+    assert(float_56 == true);
+    // "0e0"^^xsd:float + "-0e0"^^xsd:float -> "0"^^xsd:float
+    let float_57 = numeric_add_float(a2, b2);
+    assert(float_57.to_bits() == 0x00000000);
+    // "0e0"^^xsd:float - "-0e0"^^xsd:float -> "0"^^xsd:float
+    let float_58 = numeric_subtract_float(a2, b2);
+    assert(float_58.to_bits() == 0x00000000);
+    // "0e0"^^xsd:float * "-0e0"^^xsd:float -> "-0"^^xsd:float
+    let float_59 = numeric_multiply_float(a2, b2);
+    assert(float_59.to_bits() == 0x80000000);
+    // "0e0"^^xsd:float / "-0e0"^^xsd:float -> "NaN"^^xsd:float
+    let float_60 = numeric_divide_float(a2, b2);
+    assert(float_60.is_nan() == true);
+    // ABS("0e0"^^xsd:float) -> "0"^^xsd:float
+    let float_61 = abs_float(a2);
+    assert(float_61.to_bits() == 0x00000000);
+    // ROUND("0e0"^^xsd:float) -> "0"^^xsd:float
+    let float_62 = round_float(a2);
+    assert(float_62.to_bits() == 0x00000000);
+    // CEIL("0e0"^^xsd:float) -> "0"^^xsd:float
+    let float_63 = ceil_float(a2);
+    assert(float_63.to_bits() == 0x00000000);
+    // FLOOR("0e0"^^xsd:float) -> "0"^^xsd:float
+    let float_64 = floor_float(a2);
+    assert(float_64.to_bits() == 0x00000000);
+    // "-0e0"^^xsd:float = "0e0"^^xsd:float -> "true"^^xsd:boolean
+    let float_65 = numeric_equal_float(b2, a2);
+    assert(float_65 == true);
+    // "-0e0"^^xsd:float < "0e0"^^xsd:float -> "false"^^xsd:boolean
+    let float_66 = numeric_less_than_float(b2, a2);
+    assert(float_66 == false);
+    // "-0e0"^^xsd:float > "0e0"^^xsd:float -> "false"^^xsd:boolean
+    let float_67 = numeric_greater_than_float(b2, a2);
+    assert(float_67 == false);
+    // "-0e0"^^xsd:float <= "0e0"^^xsd:float -> "true"^^xsd:boolean
+    let float_68 = numeric_le_float(b2, a2);
+    assert(float_68 == true);
+    // "-0e0"^^xsd:float >= "0e0"^^xsd:float -> "true"^^xsd:boolean
+    let float_69 = numeric_ge_float(b2, a2);
+    assert(float_69 == true);
+    // "-0e0"^^xsd:float + "0e0"^^xsd:float -> "0"^^xsd:float
+    let float_70 = numeric_add_float(b2, a2);
+    assert(float_70.to_bits() == 0x00000000);
+    // "-0e0"^^xsd:float - "0e0"^^xsd:float -> "-0"^^xsd:float
+    let float_71 = numeric_subtract_float(b2, a2);
+    assert(float_71.to_bits() == 0x80000000);
+    // "-0e0"^^xsd:float * "0e0"^^xsd:float -> "-0"^^xsd:float
+    let float_72 = numeric_multiply_float(b2, a2);
+    assert(float_72.to_bits() == 0x80000000);
+    // "-0e0"^^xsd:float / "0e0"^^xsd:float -> "NaN"^^xsd:float
+    let float_73 = numeric_divide_float(b2, a2);
+    assert(float_73.is_nan() == true);
+    // ABS("-0e0"^^xsd:float) -> "0"^^xsd:float
+    let float_74 = abs_float(b2);
+    assert(float_74.to_bits() == 0x00000000);
+    // ROUND("-0e0"^^xsd:float) -> "-0"^^xsd:float
+    let float_75 = round_float(b2);
+    assert(float_75.to_bits() == 0x80000000);
+    // CEIL("-0e0"^^xsd:float) -> "-0"^^xsd:float
+    let float_76 = ceil_float(b2);
+    assert(float_76.to_bits() == 0x80000000);
+    // FLOOR("-0e0"^^xsd:float) -> "-0"^^xsd:float
+    let float_77 = floor_float(b2);
+    assert(float_77.to_bits() == 0x80000000);
+    let a3 = XsdFloat::from_bits(input(0x7f800000 as u32));
+    let b3 = XsdFloat::from_bits(input(0xff800000 as u32));
+    // "INF"^^xsd:float = "-INF"^^xsd:float -> "false"^^xsd:boolean
+    let float_78 = numeric_equal_float(a3, b3);
+    assert(float_78 == false);
+    // "INF"^^xsd:float < "-INF"^^xsd:float -> "false"^^xsd:boolean
+    let float_79 = numeric_less_than_float(a3, b3);
+    assert(float_79 == false);
+    // "INF"^^xsd:float > "-INF"^^xsd:float -> "true"^^xsd:boolean
+    let float_80 = numeric_greater_than_float(a3, b3);
+    assert(float_80 == true);
+    // "INF"^^xsd:float <= "-INF"^^xsd:float -> "false"^^xsd:boolean
+    let float_81 = numeric_le_float(a3, b3);
+    assert(float_81 == false);
+    // "INF"^^xsd:float >= "-INF"^^xsd:float -> "true"^^xsd:boolean
+    let float_82 = numeric_ge_float(a3, b3);
+    assert(float_82 == true);
+    // "INF"^^xsd:float + "-INF"^^xsd:float -> "NaN"^^xsd:float
+    let float_83 = numeric_add_float(a3, b3);
+    assert(float_83.is_nan() == true);
+    // "INF"^^xsd:float - "-INF"^^xsd:float -> "INF"^^xsd:float
+    let float_84 = numeric_subtract_float(a3, b3);
+    assert(float_84.to_bits() == 0x7f800000);
+    // "INF"^^xsd:float * "-INF"^^xsd:float -> "-INF"^^xsd:float
+    let float_85 = numeric_multiply_float(a3, b3);
+    assert(float_85.to_bits() == 0xff800000);
+    // "INF"^^xsd:float / "-INF"^^xsd:float -> "NaN"^^xsd:float
+    let float_86 = numeric_divide_float(a3, b3);
+    assert(float_86.is_nan() == true);
+    // ABS("INF"^^xsd:float) -> "INF"^^xsd:float
+    let float_87 = abs_float(a3);
+    assert(float_87.to_bits() == 0x7f800000);
+    // ROUND("INF"^^xsd:float) -> "INF"^^xsd:float
+    let float_88 = round_float(a3);
+    assert(float_88.to_bits() == 0x7f800000);
+    // CEIL("INF"^^xsd:float) -> "INF"^^xsd:float
+    let float_89 = ceil_float(a3);
+    assert(float_89.to_bits() == 0x7f800000);
+    // FLOOR("INF"^^xsd:float) -> "INF"^^xsd:float
+    let float_90 = floor_float(a3);
+    assert(float_90.to_bits() == 0x7f800000);
+    // "-INF"^^xsd:float = "INF"^^xsd:float -> "false"^^xsd:boolean
+    let float_91 = numeric_equal_float(b3, a3);
+    assert(float_91 == false);
+    // "-INF"^^xsd:float < "INF"^^xsd:float -> "true"^^xsd:boolean
+    let float_92 = numeric_less_than_float(b3, a3);
+    assert(float_92 == true);
+    // "-INF"^^xsd:float > "INF"^^xsd:float -> "false"^^xsd:boolean
+    let float_93 = numeric_greater_than_float(b3, a3);
+    assert(float_93 == false);
+    // "-INF"^^xsd:float <= "INF"^^xsd:float -> "true"^^xsd:boolean
+    let float_94 = numeric_le_float(b3, a3);
+    assert(float_94 == true);
+    // "-INF"^^xsd:float >= "INF"^^xsd:float -> "false"^^xsd:boolean
+    let float_95 = numeric_ge_float(b3, a3);
+    assert(float_95 == false);
+    // "-INF"^^xsd:float + "INF"^^xsd:float -> "NaN"^^xsd:float
+    let float_96 = numeric_add_float(b3, a3);
+    assert(float_96.is_nan() == true);
+    // "-INF"^^xsd:float - "INF"^^xsd:float -> "-INF"^^xsd:float
+    let float_97 = numeric_subtract_float(b3, a3);
+    assert(float_97.to_bits() == 0xff800000);
+    // "-INF"^^xsd:float * "INF"^^xsd:float -> "-INF"^^xsd:float
+    let float_98 = numeric_multiply_float(b3, a3);
+    assert(float_98.to_bits() == 0xff800000);
+    // "-INF"^^xsd:float / "INF"^^xsd:float -> "NaN"^^xsd:float
+    let float_99 = numeric_divide_float(b3, a3);
+    assert(float_99.is_nan() == true);
+    // ABS("-INF"^^xsd:float) -> "INF"^^xsd:float
+    let float_100 = abs_float(b3);
+    assert(float_100.to_bits() == 0x7f800000);
+    // ROUND("-INF"^^xsd:float) -> "-INF"^^xsd:float
+    let float_101 = round_float(b3);
+    assert(float_101.to_bits() == 0xff800000);
+    // CEIL("-INF"^^xsd:float) -> "-INF"^^xsd:float
+    let float_102 = ceil_float(b3);
+    assert(float_102.to_bits() == 0xff800000);
+    // FLOOR("-INF"^^xsd:float) -> "-INF"^^xsd:float
+    let float_103 = floor_float(b3);
+    assert(float_103.to_bits() == 0xff800000);
+    let a4 = XsdFloat::from_bits(input(0x7fc00000 as u32));
+    let b4 = XsdFloat::from_bits(input(0x3f800000 as u32));
+    // "NaN"^^xsd:float = "1e0"^^xsd:float -> "false"^^xsd:boolean
+    let float_104 = numeric_equal_float(a4, b4);
+    assert(float_104 == false);
+    // "NaN"^^xsd:float < "1e0"^^xsd:float -> "false"^^xsd:boolean
+    let float_105 = numeric_less_than_float(a4, b4);
+    assert(float_105 == false);
+    // "NaN"^^xsd:float > "1e0"^^xsd:float -> "false"^^xsd:boolean
+    let float_106 = numeric_greater_than_float(a4, b4);
+    assert(float_106 == false);
+    // "NaN"^^xsd:float <= "1e0"^^xsd:float -> "false"^^xsd:boolean
+    let float_107 = numeric_le_float(a4, b4);
+    assert(float_107 == false);
+    // "NaN"^^xsd:float >= "1e0"^^xsd:float -> "false"^^xsd:boolean
+    let float_108 = numeric_ge_float(a4, b4);
+    assert(float_108 == false);
+    // "NaN"^^xsd:float + "1e0"^^xsd:float -> "NaN"^^xsd:float
+    let float_109 = numeric_add_float(a4, b4);
+    assert(float_109.is_nan() == true);
+    // "NaN"^^xsd:float - "1e0"^^xsd:float -> "NaN"^^xsd:float
+    let float_110 = numeric_subtract_float(a4, b4);
+    assert(float_110.is_nan() == true);
+    // "NaN"^^xsd:float * "1e0"^^xsd:float -> "NaN"^^xsd:float
+    let float_111 = numeric_multiply_float(a4, b4);
+    assert(float_111.is_nan() == true);
+    // "NaN"^^xsd:float / "1e0"^^xsd:float -> "NaN"^^xsd:float
+    let float_112 = numeric_divide_float(a4, b4);
+    assert(float_112.is_nan() == true);
+    // ABS("NaN"^^xsd:float) -> "NaN"^^xsd:float
+    let float_113 = abs_float(a4);
+    assert(float_113.is_nan() == true);
+    // ROUND("NaN"^^xsd:float) -> "NaN"^^xsd:float
+    let float_114 = round_float(a4);
+    assert(float_114.is_nan() == true);
+    // CEIL("NaN"^^xsd:float) -> "NaN"^^xsd:float
+    let float_115 = ceil_float(a4);
+    assert(float_115.is_nan() == true);
+    // FLOOR("NaN"^^xsd:float) -> "NaN"^^xsd:float
+    let float_116 = floor_float(a4);
+    assert(float_116.is_nan() == true);
+    // "1e0"^^xsd:float = "NaN"^^xsd:float -> "false"^^xsd:boolean
+    let float_117 = numeric_equal_float(b4, a4);
+    assert(float_117 == false);
+    // "1e0"^^xsd:float < "NaN"^^xsd:float -> "false"^^xsd:boolean
+    let float_118 = numeric_less_than_float(b4, a4);
+    assert(float_118 == false);
+    // "1e0"^^xsd:float > "NaN"^^xsd:float -> "false"^^xsd:boolean
+    let float_119 = numeric_greater_than_float(b4, a4);
+    assert(float_119 == false);
+    // "1e0"^^xsd:float <= "NaN"^^xsd:float -> "false"^^xsd:boolean
+    let float_120 = numeric_le_float(b4, a4);
+    assert(float_120 == false);
+    // "1e0"^^xsd:float >= "NaN"^^xsd:float -> "false"^^xsd:boolean
+    let float_121 = numeric_ge_float(b4, a4);
+    assert(float_121 == false);
+    // "1e0"^^xsd:float + "NaN"^^xsd:float -> "NaN"^^xsd:float
+    let float_122 = numeric_add_float(b4, a4);
+    assert(float_122.is_nan() == true);
+    // "1e0"^^xsd:float - "NaN"^^xsd:float -> "NaN"^^xsd:float
+    let float_123 = numeric_subtract_float(b4, a4);
+    assert(float_123.is_nan() == true);
+    // "1e0"^^xsd:float * "NaN"^^xsd:float -> "NaN"^^xsd:float
+    let float_124 = numeric_multiply_float(b4, a4);
+    assert(float_124.is_nan() == true);
+    // "1e0"^^xsd:float / "NaN"^^xsd:float -> "NaN"^^xsd:float
+    let float_125 = numeric_divide_float(b4, a4);
+    assert(float_125.is_nan() == true);
+    // ABS("1e0"^^xsd:float) -> "1"^^xsd:float
+    let float_126 = abs_float(b4);
+    assert(float_126.to_bits() == 0x3f800000);
+    // ROUND("1e0"^^xsd:float) -> "1"^^xsd:float
+    let float_127 = round_float(b4);
+    assert(float_127.to_bits() == 0x3f800000);
+    // CEIL("1e0"^^xsd:float) -> "1"^^xsd:float
+    let float_128 = ceil_float(b4);
+    assert(float_128.to_bits() == 0x3f800000);
+    // FLOOR("1e0"^^xsd:float) -> "1"^^xsd:float
+    let float_129 = floor_float(b4);
+    assert(float_129.to_bits() == 0x3f800000);
+    let a5 = XsdFloat::from_bits(input(0x7f7fffff as u32));
+    let b5 = XsdFloat::from_bits(input(0x72fc6f7c as u32));
+    // "3.4028235e38"^^xsd:float = "1e31"^^xsd:float -> "false"^^xsd:boolean
+    let float_130 = numeric_equal_float(a5, b5);
+    assert(float_130 == false);
+    // "3.4028235e38"^^xsd:float < "1e31"^^xsd:float -> "false"^^xsd:boolean
+    let float_131 = numeric_less_than_float(a5, b5);
+    assert(float_131 == false);
+    // "3.4028235e38"^^xsd:float > "1e31"^^xsd:float -> "true"^^xsd:boolean
+    let float_132 = numeric_greater_than_float(a5, b5);
+    assert(float_132 == true);
+    // "3.4028235e38"^^xsd:float <= "1e31"^^xsd:float -> "false"^^xsd:boolean
+    let float_133 = numeric_le_float(a5, b5);
+    assert(float_133 == false);
+    // "3.4028235e38"^^xsd:float >= "1e31"^^xsd:float -> "true"^^xsd:boolean
+    let float_134 = numeric_ge_float(a5, b5);
+    assert(float_134 == true);
+    // "3.4028235e38"^^xsd:float + "1e31"^^xsd:float -> "3.4028235E38"^^xsd:float
+    let float_135 = numeric_add_float(a5, b5);
+    assert(float_135.to_bits() == 0x7f7fffff);
+    // "3.4028235e38"^^xsd:float - "1e31"^^xsd:float -> "3.4028235E38"^^xsd:float
+    let float_136 = numeric_subtract_float(a5, b5);
+    assert(float_136.to_bits() == 0x7f7fffff);
+    // "3.4028235e38"^^xsd:float * "1e31"^^xsd:float -> "INF"^^xsd:float
+    let float_137 = numeric_multiply_float(a5, b5);
+    assert(float_137.to_bits() == 0x7f800000);
+    // "3.4028235e38"^^xsd:float / "1e31"^^xsd:float -> "34028236"^^xsd:float
+    let float_138 = numeric_divide_float(a5, b5);
+    assert(float_138.to_bits() == 0x4c01ceb3);
+    // ABS("3.4028235e38"^^xsd:float) -> "3.4028235E38"^^xsd:float
+    let float_139 = abs_float(a5);
+    assert(float_139.to_bits() == 0x7f7fffff);
+    // ROUND("3.4028235e38"^^xsd:float) -> "3.4028235E38"^^xsd:float
+    let float_140 = round_float(a5);
+    assert(float_140.to_bits() == 0x7f7fffff);
+    // CEIL("3.4028235e38"^^xsd:float) -> "3.4028235E38"^^xsd:float
+    let float_141 = ceil_float(a5);
+    assert(float_141.to_bits() == 0x7f7fffff);
+    // FLOOR("3.4028235e38"^^xsd:float) -> "3.4028235E38"^^xsd:float
+    let float_142 = floor_float(a5);
+    assert(float_142.to_bits() == 0x7f7fffff);
+    // "1e31"^^xsd:float = "3.4028235e38"^^xsd:float -> "false"^^xsd:boolean
+    let float_143 = numeric_equal_float(b5, a5);
+    assert(float_143 == false);
+    // "1e31"^^xsd:float < "3.4028235e38"^^xsd:float -> "true"^^xsd:boolean
+    let float_144 = numeric_less_than_float(b5, a5);
+    assert(float_144 == true);
+    // "1e31"^^xsd:float > "3.4028235e38"^^xsd:float -> "false"^^xsd:boolean
+    let float_145 = numeric_greater_than_float(b5, a5);
+    assert(float_145 == false);
+    // "1e31"^^xsd:float <= "3.4028235e38"^^xsd:float -> "true"^^xsd:boolean
+    let float_146 = numeric_le_float(b5, a5);
+    assert(float_146 == true);
+    // "1e31"^^xsd:float >= "3.4028235e38"^^xsd:float -> "false"^^xsd:boolean
+    let float_147 = numeric_ge_float(b5, a5);
+    assert(float_147 == false);
+    // "1e31"^^xsd:float + "3.4028235e38"^^xsd:float -> "3.4028235E38"^^xsd:float
+    let float_148 = numeric_add_float(b5, a5);
+    assert(float_148.to_bits() == 0x7f7fffff);
+    // "1e31"^^xsd:float - "3.4028235e38"^^xsd:float -> "-3.4028235E38"^^xsd:float
+    let float_149 = numeric_subtract_float(b5, a5);
+    assert(float_149.to_bits() == 0xff7fffff);
+    // "1e31"^^xsd:float * "3.4028235e38"^^xsd:float -> "INF"^^xsd:float
+    let float_150 = numeric_multiply_float(b5, a5);
+    assert(float_150.to_bits() == 0x7f800000);
+    // "1e31"^^xsd:float / "3.4028235e38"^^xsd:float -> "2.938736E-8"^^xsd:float
+    let float_151 = numeric_divide_float(b5, a5);
+    assert(float_151.to_bits() == 0x32fc6f7d);
+    // ABS("1e31"^^xsd:float) -> "1.0E31"^^xsd:float
+    let float_152 = abs_float(b5);
+    assert(float_152.to_bits() == 0x72fc6f7c);
+    // ROUND("1e31"^^xsd:float) -> "1.0E31"^^xsd:float
+    let float_153 = round_float(b5);
+    assert(float_153.to_bits() == 0x72fc6f7c);
+    // CEIL("1e31"^^xsd:float) -> "1.0E31"^^xsd:float
+    let float_154 = ceil_float(b5);
+    assert(float_154.to_bits() == 0x72fc6f7c);
+    // FLOOR("1e31"^^xsd:float) -> "1.0E31"^^xsd:float
+    let float_155 = floor_float(b5);
+    assert(float_155.to_bits() == 0x72fc6f7c);
+    let a6 = XsdFloat::from_bits(input(0x00800000 as u32));
+    let b6 = XsdFloat::from_bits(input(0x40400000 as u32));
+    // "1.1754944e-38"^^xsd:float = "3e0"^^xsd:float -> "false"^^xsd:boolean
+    let float_156 = numeric_equal_float(a6, b6);
+    assert(float_156 == false);
+    // "1.1754944e-38"^^xsd:float < "3e0"^^xsd:float -> "true"^^xsd:boolean
+    let float_157 = numeric_less_than_float(a6, b6);
+    assert(float_157 == true);
+    // "1.1754944e-38"^^xsd:float > "3e0"^^xsd:float -> "false"^^xsd:boolean
+    let float_158 = numeric_greater_than_float(a6, b6);
+    assert(float_158 == false);
+    // "1.1754944e-38"^^xsd:float <= "3e0"^^xsd:float -> "true"^^xsd:boolean
+    let float_159 = numeric_le_float(a6, b6);
+    assert(float_159 == true);
+    // "1.1754944e-38"^^xsd:float >= "3e0"^^xsd:float -> "false"^^xsd:boolean
+    let float_160 = numeric_ge_float(a6, b6);
+    assert(float_160 == false);
+    // "1.1754944e-38"^^xsd:float + "3e0"^^xsd:float -> "3"^^xsd:float
+    let float_161 = numeric_add_float(a6, b6);
+    assert(float_161.to_bits() == 0x40400000);
+    // "1.1754944e-38"^^xsd:float - "3e0"^^xsd:float -> "-3"^^xsd:float
+    let float_162 = numeric_subtract_float(a6, b6);
+    assert(float_162.to_bits() == 0xc0400000);
+    // "1.1754944e-38"^^xsd:float * "3e0"^^xsd:float -> "3.526483E-38"^^xsd:float
+    let float_163 = numeric_multiply_float(a6, b6);
+    assert(float_163.to_bits() == 0x01400000);
+    // "1.1754944e-38"^^xsd:float / "3e0"^^xsd:float -> "3.918315E-39"^^xsd:float
+    let float_164 = numeric_divide_float(a6, b6);
+    assert(float_164.to_bits() == 0x002aaaab);
+    // ABS("1.1754944e-38"^^xsd:float) -> "1.1754944E-38"^^xsd:float
+    let float_165 = abs_float(a6);
+    assert(float_165.to_bits() == 0x00800000);
+    // ROUND("1.1754944e-38"^^xsd:float) -> "0"^^xsd:float
+    let float_166 = round_float(a6);
+    assert(float_166.to_bits() == 0x00000000);
+    // CEIL("1.1754944e-38"^^xsd:float) -> "1"^^xsd:float
+    let float_167 = ceil_float(a6);
+    assert(float_167.to_bits() == 0x3f800000);
+    // FLOOR("1.1754944e-38"^^xsd:float) -> "0"^^xsd:float
+    let float_168 = floor_float(a6);
+    assert(float_168.to_bits() == 0x00000000);
+    // "3e0"^^xsd:float = "1.1754944e-38"^^xsd:float -> "false"^^xsd:boolean
+    let float_169 = numeric_equal_float(b6, a6);
+    assert(float_169 == false);
+    // "3e0"^^xsd:float < "1.1754944e-38"^^xsd:float -> "false"^^xsd:boolean
+    let float_170 = numeric_less_than_float(b6, a6);
+    assert(float_170 == false);
+    // "3e0"^^xsd:float > "1.1754944e-38"^^xsd:float -> "true"^^xsd:boolean
+    let float_171 = numeric_greater_than_float(b6, a6);
+    assert(float_171 == true);
+    // "3e0"^^xsd:float <= "1.1754944e-38"^^xsd:float -> "false"^^xsd:boolean
+    let float_172 = numeric_le_float(b6, a6);
+    assert(float_172 == false);
+    // "3e0"^^xsd:float >= "1.1754944e-38"^^xsd:float -> "true"^^xsd:boolean
+    let float_173 = numeric_ge_float(b6, a6);
+    assert(float_173 == true);
+    // "3e0"^^xsd:float + "1.1754944e-38"^^xsd:float -> "3"^^xsd:float
+    let float_174 = numeric_add_float(b6, a6);
+    assert(float_174.to_bits() == 0x40400000);
+    // "3e0"^^xsd:float - "1.1754944e-38"^^xsd:float -> "3"^^xsd:float
+    let float_175 = numeric_subtract_float(b6, a6);
+    assert(float_175.to_bits() == 0x40400000);
+    // "3e0"^^xsd:float * "1.1754944e-38"^^xsd:float -> "3.526483E-38"^^xsd:float
+    let float_176 = numeric_multiply_float(b6, a6);
+    assert(float_176.to_bits() == 0x01400000);
+    // "3e0"^^xsd:float / "1.1754944e-38"^^xsd:float -> "2.5521178E38"^^xsd:float
+    let float_177 = numeric_divide_float(b6, a6);
+    assert(float_177.to_bits() == 0x7f400000);
+    // ABS("3e0"^^xsd:float) -> "3"^^xsd:float
+    let float_178 = abs_float(b6);
+    assert(float_178.to_bits() == 0x40400000);
+    // ROUND("3e0"^^xsd:float) -> "3"^^xsd:float
+    let float_179 = round_float(b6);
+    assert(float_179.to_bits() == 0x40400000);
+    // CEIL("3e0"^^xsd:float) -> "3"^^xsd:float
+    let float_180 = ceil_float(b6);
+    assert(float_180.to_bits() == 0x40400000);
+    // FLOOR("3e0"^^xsd:float) -> "3"^^xsd:float
+    let float_181 = floor_float(b6);
+    assert(float_181.to_bits() == 0x40400000);
+    let a7 = XsdFloat::from_bits(input(0x00000001 as u32));
+    let b7 = XsdFloat::from_bits(input(0xbf000000 as u32));
+    // "1e-45"^^xsd:float = "-5e-1"^^xsd:float -> "false"^^xsd:boolean
+    let float_182 = numeric_equal_float(a7, b7);
+    assert(float_182 == false);
+    // "1e-45"^^xsd:float < "-5e-1"^^xsd:float -> "false"^^xsd:boolean
+    let float_183 = numeric_less_than_float(a7, b7);
+    assert(float_183 == false);
+    // "1e-45"^^xsd:float > "-5e-1"^^xsd:float -> "true"^^xsd:boolean
+    let float_184 = numeric_greater_than_float(a7, b7);
+    assert(float_184 == true);
+    // "1e-45"^^xsd:float <= "-5e-1"^^xsd:float -> "false"^^xsd:boolean
+    let float_185 = numeric_le_float(a7, b7);
+    assert(float_185 == false);
+    // "1e-45"^^xsd:float >= "-5e-1"^^xsd:float -> "true"^^xsd:boolean
+    let float_186 = numeric_ge_float(a7, b7);
+    assert(float_186 == true);
+    // "1e-45"^^xsd:float + "-5e-1"^^xsd:float -> "-5.0E-1"^^xsd:float
+    let float_187 = numeric_add_float(a7, b7);
+    assert(float_187.to_bits() == 0xbf000000);
+    // "1e-45"^^xsd:float - "-5e-1"^^xsd:float -> "5.0E-1"^^xsd:float
+    let float_188 = numeric_subtract_float(a7, b7);
+    assert(float_188.to_bits() == 0x3f000000);
+    // "1e-45"^^xsd:float * "-5e-1"^^xsd:float -> "-0"^^xsd:float
+    let float_189 = numeric_multiply_float(a7, b7);
+    assert(float_189.to_bits() == 0x80000000);
+    // "1e-45"^^xsd:float / "-5e-1"^^xsd:float -> "-3.0E-45"^^xsd:float
+    let float_190 = numeric_divide_float(a7, b7);
+    assert(float_190.to_bits() == 0x80000002);
+    // ABS("1e-45"^^xsd:float) -> "1.0E-45"^^xsd:float
+    let float_191 = abs_float(a7);
+    assert(float_191.to_bits() == 0x00000001);
+    // ROUND("1e-45"^^xsd:float) -> "0"^^xsd:float
+    let float_192 = round_float(a7);
+    assert(float_192.to_bits() == 0x00000000);
+    // CEIL("1e-45"^^xsd:float) -> "1"^^xsd:float
+    let float_193 = ceil_float(a7);
+    assert(float_193.to_bits() == 0x3f800000);
+    // FLOOR("1e-45"^^xsd:float) -> "0"^^xsd:float
+    let float_194 = floor_float(a7);
+    assert(float_194.to_bits() == 0x00000000);
+    // "-5e-1"^^xsd:float = "1e-45"^^xsd:float -> "false"^^xsd:boolean
+    let float_195 = numeric_equal_float(b7, a7);
+    assert(float_195 == false);
+    // "-5e-1"^^xsd:float < "1e-45"^^xsd:float -> "true"^^xsd:boolean
+    let float_196 = numeric_less_than_float(b7, a7);
+    assert(float_196 == true);
+    // "-5e-1"^^xsd:float > "1e-45"^^xsd:float -> "false"^^xsd:boolean
+    let float_197 = numeric_greater_than_float(b7, a7);
+    assert(float_197 == false);
+    // "-5e-1"^^xsd:float <= "1e-45"^^xsd:float -> "true"^^xsd:boolean
+    let float_198 = numeric_le_float(b7, a7);
+    assert(float_198 == true);
+    // "-5e-1"^^xsd:float >= "1e-45"^^xsd:float -> "false"^^xsd:boolean
+    let float_199 = numeric_ge_float(b7, a7);
+    assert(float_199 == false);
+    // "-5e-1"^^xsd:float + "1e-45"^^xsd:float -> "-5.0E-1"^^xsd:float
+    let float_200 = numeric_add_float(b7, a7);
+    assert(float_200.to_bits() == 0xbf000000);
+    // "-5e-1"^^xsd:float - "1e-45"^^xsd:float -> "-5.0E-1"^^xsd:float
+    let float_201 = numeric_subtract_float(b7, a7);
+    assert(float_201.to_bits() == 0xbf000000);
+    // "-5e-1"^^xsd:float * "1e-45"^^xsd:float -> "-0"^^xsd:float
+    let float_202 = numeric_multiply_float(b7, a7);
+    assert(float_202.to_bits() == 0x80000000);
+    // "-5e-1"^^xsd:float / "1e-45"^^xsd:float -> "-INF"^^xsd:float
+    let float_203 = numeric_divide_float(b7, a7);
+    assert(float_203.to_bits() == 0xff800000);
+    // ABS("-5e-1"^^xsd:float) -> "5.0E-1"^^xsd:float
+    let float_204 = abs_float(b7);
+    assert(float_204.to_bits() == 0x3f000000);
+    // ROUND("-5e-1"^^xsd:float) -> "-0"^^xsd:float
+    let float_205 = round_float(b7);
+    assert(float_205.to_bits() == 0x80000000);
+    // CEIL("-5e-1"^^xsd:float) -> "-0"^^xsd:float
+    let float_206 = ceil_float(b7);
+    assert(float_206.to_bits() == 0x80000000);
+    // FLOOR("-5e-1"^^xsd:float) -> "-1"^^xsd:float
+    let float_207 = floor_float(b7);
+    assert(float_207.to_bits() == 0xbf800000);
+    let a8 = XsdFloat::from_bits(input(0x3effffff as u32));
+    let b8 = XsdFloat::from_bits(input(0x4affffff as u32));
+    // "4.9999997e-1"^^xsd:float = "8.3886075e6"^^xsd:float -> "false"^^xsd:boolean
+    let float_208 = numeric_equal_float(a8, b8);
+    assert(float_208 == false);
+    // "4.9999997e-1"^^xsd:float < "8.3886075e6"^^xsd:float -> "true"^^xsd:boolean
+    let float_209 = numeric_less_than_float(a8, b8);
+    assert(float_209 == true);
+    // "4.9999997e-1"^^xsd:float > "8.3886075e6"^^xsd:float -> "false"^^xsd:boolean
+    let float_210 = numeric_greater_than_float(a8, b8);
+    assert(float_210 == false);
+    // "4.9999997e-1"^^xsd:float <= "8.3886075e6"^^xsd:float -> "true"^^xsd:boolean
+    let float_211 = numeric_le_float(a8, b8);
+    assert(float_211 == true);
+    // "4.9999997e-1"^^xsd:float >= "8.3886075e6"^^xsd:float -> "false"^^xsd:boolean
+    let float_212 = numeric_ge_float(a8, b8);
+    assert(float_212 == false);
+    // "4.9999997e-1"^^xsd:float + "8.3886075e6"^^xsd:float -> "8388608"^^xsd:float
+    let float_213 = numeric_add_float(a8, b8);
+    assert(float_213.to_bits() == 0x4b000000);
+    // "4.9999997e-1"^^xsd:float - "8.3886075e6"^^xsd:float -> "-8388607"^^xsd:float
+    let float_214 = numeric_subtract_float(a8, b8);
+    assert(float_214.to_bits() == 0xcafffffe);
+    // "4.9999997e-1"^^xsd:float * "8.3886075e6"^^xsd:float -> "4.1943035E6"^^xsd:float
+    let float_215 = numeric_multiply_float(a8, b8);
+    assert(float_215.to_bits() == 0x4a7ffffe);
+    // "4.9999997e-1"^^xsd:float / "8.3886075e6"^^xsd:float -> "5.9604645E-8"^^xsd:float
+    let float_216 = numeric_divide_float(a8, b8);
+    assert(float_216.to_bits() == 0x33800000);
+    // ABS("4.9999997e-1"^^xsd:float) -> "4.9999997E-1"^^xsd:float
+    let float_217 = abs_float(a8);
+    assert(float_217.to_bits() == 0x3effffff);
+    // ROUND("4.9999997e-1"^^xsd:float) -> "0"^^xsd:float
+    let float_218 = round_float(a8);
+    assert(float_218.to_bits() == 0x00000000);
+    // CEIL("4.9999997e-1"^^xsd:float) -> "1"^^xsd:float
+    let float_219 = ceil_float(a8);
+    assert(float_219.to_bits() == 0x3f800000);
+    // FLOOR("4.9999997e-1"^^xsd:float) -> "0"^^xsd:float
+    let float_220 = floor_float(a8);
+    assert(float_220.to_bits() == 0x00000000);
+    // "8.3886075e6"^^xsd:float = "4.9999997e-1"^^xsd:float -> "false"^^xsd:boolean
+    let float_221 = numeric_equal_float(b8, a8);
+    assert(float_221 == false);
+    // "8.3886075e6"^^xsd:float < "4.9999997e-1"^^xsd:float -> "false"^^xsd:boolean
+    let float_222 = numeric_less_than_float(b8, a8);
+    assert(float_222 == false);
+    // "8.3886075e6"^^xsd:float > "4.9999997e-1"^^xsd:float -> "true"^^xsd:boolean
+    let float_223 = numeric_greater_than_float(b8, a8);
+    assert(float_223 == true);
+    // "8.3886075e6"^^xsd:float <= "4.9999997e-1"^^xsd:float -> "false"^^xsd:boolean
+    let float_224 = numeric_le_float(b8, a8);
+    assert(float_224 == false);
+    // "8.3886075e6"^^xsd:float >= "4.9999997e-1"^^xsd:float -> "true"^^xsd:boolean
+    let float_225 = numeric_ge_float(b8, a8);
+    assert(float_225 == true);
+    // "8.3886075e6"^^xsd:float + "4.9999997e-1"^^xsd:float -> "8388608"^^xsd:float
+    let float_226 = numeric_add_float(b8, a8);
+    assert(float_226.to_bits() == 0x4b000000);
+    // "8.3886075e6"^^xsd:float - "4.9999997e-1"^^xsd:float -> "8388607"^^xsd:float
+    let float_227 = numeric_subtract_float(b8, a8);
+    assert(float_227.to_bits() == 0x4afffffe);
+    // "8.3886075e6"^^xsd:float * "4.9999997e-1"^^xsd:float -> "4.1943035E6"^^xsd:float
+    let float_228 = numeric_multiply_float(b8, a8);
+    assert(float_228.to_bits() == 0x4a7ffffe);
+    // "8.3886075e6"^^xsd:float / "4.9999997e-1"^^xsd:float -> "16777216"^^xsd:float
+    let float_229 = numeric_divide_float(b8, a8);
+    assert(float_229.to_bits() == 0x4b800000);
+    // ABS("8.3886075e6"^^xsd:float) -> "8.3886075E6"^^xsd:float
+    let float_230 = abs_float(b8);
+    assert(float_230.to_bits() == 0x4affffff);
+    // ROUND("8.3886075e6"^^xsd:float) -> "8388608"^^xsd:float
+    let float_231 = round_float(b8);
+    assert(float_231.to_bits() == 0x4b000000);
+    // CEIL("8.3886075e6"^^xsd:float) -> "8388608"^^xsd:float
+    let float_232 = ceil_float(b8);
+    assert(float_232.to_bits() == 0x4b000000);
+    // FLOOR("8.3886075e6"^^xsd:float) -> "8388607"^^xsd:float
+    let float_233 = floor_float(b8);
+    assert(float_233.to_bits() == 0x4afffffe);
+}
+
+/// Casts between xs:integer and the floating point types.
+#[test]
+fn differential_oracle_small_integer_cast() {
+    let a0 = input(0);
+    // xsd:double(0) -> "0"^^xsd:double
+    let small_integer_cast_0 = cast_integer_to_double(a0);
+    assert(small_integer_cast_0.to_bits() == 0x0000000000000000 as u64);
+    // xsd:float(0) -> "0"^^xsd:float
+    let small_integer_cast_1 = cast_integer_to_float(a0);
+    assert(small_integer_cast_1.to_bits() == 0x00000000);
+    let a1 = input(127);
+    // xsd:double(127) -> "127.0"^^xsd:double
+    let small_integer_cast_2 = cast_integer_to_double(a1);
+    assert(small_integer_cast_2.to_bits() == 0x405fc00000000000 as u64);
+    // xsd:float(127) -> "127.0"^^xsd:float
+    let small_integer_cast_3 = cast_integer_to_float(a1);
+    assert(small_integer_cast_3.to_bits() == 0x42fe0000);
+    let a2 = input(-128);
+    // xsd:double(-128) -> "-128.0"^^xsd:double
+    let small_integer_cast_4 = cast_integer_to_double(a2);
+    assert(small_integer_cast_4.to_bits() == 0xc060000000000000 as u64);
+    // xsd:float(-128) -> "-128.0"^^xsd:float
+    let small_integer_cast_5 = cast_integer_to_float(a2);
+    assert(small_integer_cast_5.to_bits() == 0xc3000000);
+    let a3 = input(-3);
+    // xsd:double(-3) -> "-3.0"^^xsd:double
+    let small_integer_cast_6 = cast_integer_to_double(a3);
+    assert(small_integer_cast_6.to_bits() == 0xc008000000000000 as u64);
+    // xsd:float(-3) -> "-3.0"^^xsd:float
+    let small_integer_cast_7 = cast_integer_to_float(a3);
+    assert(small_integer_cast_7.to_bits() == 0xc0400000);
+}
+
+/// xs:integer(xs:float): cut toward zero.
+#[test]
+fn differential_oracle_float_to_integer() {
+    let a0 = XsdFloat::from_bits(input(0x4079999a as u32));
+    // xsd:integer("3.9e0"^^xsd:float) -> "3"^^xsd:integer
+    let float_to_integer_0 = cast_float_to_integer(a0).unwrap();
+    assert(float_to_integer_0 == 3);
+    let a1 = XsdFloat::from_bits(input(0xc079999a as u32));
+    // xsd:integer("-3.9e0"^^xsd:float) -> "-3"^^xsd:integer
+    let float_to_integer_1 = cast_float_to_integer(a1).unwrap();
+    assert(float_to_integer_1 == -3);
+    let a2 = XsdFloat::from_bits(input(0xbf000000 as u32));
+    // xsd:integer("-5e-1"^^xsd:float) -> "0"^^xsd:integer
+    let float_to_integer_2 = cast_float_to_integer(a2).unwrap();
+    assert(float_to_integer_2 == 0);
+    let a3 = XsdFloat::from_bits(input(0x4affffff as u32));
+    // xsd:integer("8.3886075e6"^^xsd:float) -> "8388607"^^xsd:integer
+    let float_to_integer_3 = cast_float_to_integer(a3).unwrap();
+    assert(float_to_integer_3 == 8388607);
+    let a4 = XsdFloat::from_bits(input(0x4b800000 as u32));
+    // xsd:integer("1.6777216e7"^^xsd:float) -> "16777216"^^xsd:integer
+    let float_to_integer_4 = cast_float_to_integer(a4).unwrap();
+    assert(float_to_integer_4 == 16777216);
+    let a5 = XsdFloat::from_bits(input(0x5effffff as u32));
+    // xsd:integer("9.2233715e18"^^xsd:float) -> "9223371487098961920"^^xsd:integer
+    let float_to_integer_5 = cast_float_to_integer(a5).unwrap();
+    assert(float_to_integer_5 == 9223371487098961920);
+    let a6 = XsdFloat::from_bits(input(0xdeffffff as u32));
+    // xsd:integer("-9.2233715e18"^^xsd:float) -> "-9223371487098961920"^^xsd:integer
+    let float_to_integer_6 = cast_float_to_integer(a6).unwrap();
+    assert(float_to_integer_6 == -9223371487098961920);
+    let a7 = XsdFloat::from_bits(input(0x00000001 as u32));
+    // xsd:integer("1e-45"^^xsd:float) -> "0"^^xsd:integer
+    let float_to_integer_7 = cast_float_to_integer(a7).unwrap();
+    assert(float_to_integer_7 == 0);
+}
+
+/// xs:integer(xs:string).
+#[test]
+fn differential_oracle_integer_from_string() {
+    let a0 = input("42");
+    // xsd:integer("42") -> "42"^^xsd:integer
+    let integer_from_string_0 = string_to_integer(a0.as_bytes(), input(2));
+    assert(integer_from_string_0.1 == true);
+    assert(integer_from_string_0.0 == 42);
+    // xsd:integer("42") -> "42"^^xsd:integer
+    let integer_from_string_1 = fn_number_from_string(a0);
+    assert(integer_from_string_1.1 == true);
+    assert(integer_from_string_1.0 == 42);
+    let a1 = input("-0042\0\0\0");
+    // xsd:integer("-0042") -> "-42"^^xsd:integer
+    let integer_from_string_2 = string_to_integer(a1.as_bytes(), input(5));
+    assert(integer_from_string_2.1 == true);
+    assert(integer_from_string_2.0 == -42);
+    // xsd:integer("-0042") -> "-42"^^xsd:integer
+    let integer_from_string_3 = fn_number_from_string(a1);
+    assert(integer_from_string_3.1 == true);
+    assert(integer_from_string_3.0 == -42);
+    let a2 = input("+7\0\0");
+    // xsd:integer("+7") -> "7"^^xsd:integer
+    let integer_from_string_4 = string_to_integer(a2.as_bytes(), input(2));
+    assert(integer_from_string_4.1 == true);
+    assert(integer_from_string_4.0 == 7);
+    // xsd:integer("+7") -> "7"^^xsd:integer
+    let integer_from_string_5 = fn_number_from_string(a2);
+    assert(integer_from_string_5.1 == true);
+    assert(integer_from_string_5.0 == 7);
+    let a3 = input("-0");
+    // xsd:integer("-0") -> "0"^^xsd:integer
+    let integer_from_string_6 = string_to_integer(a3.as_bytes(), input(2));
+    assert(integer_from_string_6.1 == true);
+    assert(integer_from_string_6.0 == 0);
+    // xsd:integer("-0") -> "0"^^xsd:integer
+    let integer_from_string_7 = fn_number_from_string(a3);
+    assert(integer_from_string_7.1 == true);
+    assert(integer_from_string_7.0 == 0);
+    let a4 = input("9223372036854775807\0");
+    // xsd:integer("9223372036854775807") -> "9223372036854775807"^^xsd:integer
+    let integer_from_string_8 = string_to_integer(a4.as_bytes(), input(19));
+    assert(integer_from_string_8.1 == true);
+    assert(integer_from_string_8.0 == 9223372036854775807);
+    // xsd:integer("9223372036854775807") -> "9223372036854775807"^^xsd:integer
+    let integer_from_string_9 = fn_number_from_string(a4);
+    assert(integer_from_string_9.1 == true);
+    assert(integer_from_string_9.0 == 9223372036854775807);
+    let a5 = input("-9223372036854775807");
+    // xsd:integer("-9223372036854775807") -> "-9223372036854775807"^^xsd:integer
+    let integer_from_string_10 = string_to_integer(a5.as_bytes(), input(20));
+    assert(integer_from_string_10.1 == true);
+    assert(integer_from_string_10.0 == -9223372036854775807);
+    // xsd:integer("-9223372036854775807") -> "-9223372036854775807"^^xsd:integer
+    let integer_from_string_11 = fn_number_from_string(a5);
+    assert(integer_from_string_11.1 == true);
+    assert(integer_from_string_11.0 == -9223372036854775807);
+    let a6 = input("\0\0");
+    // xsd:integer("") -> error
+    let integer_from_string_12 = string_to_integer(a6.as_bytes(), input(0));
+    assert(integer_from_string_12.1 == false);
+    // xsd:integer("") -> error
+    let integer_from_string_13 = fn_number_from_string(a6);
+    assert(integer_from_string_13.1 == false);
+    let a7 = input("-");
+    // xsd:integer("-") -> error
+    let integer_from_string_14 = string_to_integer(a7.as_bytes(), input(1));
+    assert(integer_from_string_14.1 == false);
+    // xsd:integer("-") -> error
+    let integer_from_string_15 = fn_number_from_string(a7);
+    assert(integer_from_string_15.1 == false);
+    let a8 = input("1-");
+    // xsd:integer("1-") -> error
+    let integer_from_string_16 = string_to_integer(a8.as_bytes(), input(2));
+    assert(integer_from_string_16.1 == false);
+    // xsd:integer("1-") -> error
+    let integer_from_string_17 = fn_number_from_string(a8);
+    assert(integer_from_string_17.1 == false);
+    let a9 = input("1 2");
+    // xsd:integer("1 2") -> error
+    let integer_from_string_18 = string_to_integer(a9.as_bytes(), input(3));
+    assert(integer_from_string_18.1 == false);
+    // xsd:integer("1 2") -> error
+    let integer_from_string_19 = fn_number_from_string(a9);
+    assert(integer_from_string_19.1 == false);
+    let a10 = input("12a\0");
+    // xsd:integer("12a") -> error
+    let integer_from_string_20 = string_to_integer(a10.as_bytes(), input(3));
+    assert(integer_from_string_20.1 == false);
+    // xsd:integer("12a") -> error
+    let integer_from_string_21 = fn_number_from_string(a10);
+    assert(integer_from_string_21.1 == false);
+    let a11 = input("0x1f");
+    // xsd:integer("0x1f") -> error
+    let integer_from_string_22 = string_to_integer(a11.as_bytes(), input(4));
+    assert(integer_from_string_22.1 == false);
+    // xsd:integer("0x1f") -> error
+    let integer_from_string_23 = fn_number_from_string(a11);
+    assert(integer_from_string_23.1 == false);
+    let a12 = input("١");
+    // xsd:integer("\u{661}") -> error
+    let integer_from_string_24 = string_to_integer(a12.as_bytes(), input(2));
+    assert(integer_from_string_24.1 == false);
+    // xsd:integer("\u{661}") -> error
+    let integer_from_string_25 = fn_number_from_string(a12);
+    assert(integer_from_string_25.1 == false);
+}
+
+/// xs:boolean(xs:string), and the effective boolean value of a string.
+#[test]
+fn differential_oracle_boolean_from_string() {
+    let a0 = input("true\0\0\0\0");
+    // xsd:boolean("true") -> "true"^^xsd:boolean
+    let boolean_from_string_0 = string_to_boolean(a0.as_bytes(), input(4));
+    assert(boolean_from_string_0.1 == true);
+    assert(boolean_from_string_0.0 == true);
+    // "true" && true -> "true"^^xsd:boolean
+    let boolean_from_string_1 = fn_boolean_from_string(a0.as_bytes(), input(4));
+    assert(boolean_from_string_1 == true);
+    let a1 = input("false");
+    // xsd:boolean("false") -> "false"^^xsd:boolean
+    let boolean_from_string_2 = string_to_boolean(a1.as_bytes(), input(5));
+    assert(boolean_from_string_2.1 == true);
+    assert(boolean_from_string_2.0 == false);
+    // "false" && true -> "true"^^xsd:boolean
+    let boolean_from_string_3 = fn_boolean_from_string(a1.as_bytes(), input(5));
+    assert(boolean_from_string_3 == true);
+    let a2 = input("1");
+    // xsd:boolean("1") -> "true"^^xsd:boolean
+    let boolean_from_string_4 = string_to_boolean(a2.as_bytes(), input(1));
+    assert(boolean_from_string_4.1 == true);
+    assert(boolean_from_string_4.0 == true);
+    // "1" && true -> "true"^^xsd:boolean
+    let boolean_from_string_5 = fn_boolean_from_string(a2.as_bytes(), input(1));
+    assert(boolean_from_string_5 == true);
+    let a3 = input("0\0");
+    // xsd:boolean("0") -> "false"^^xsd:boolean
+    let boolean_from_string_6 = string_to_boolean(a3.as_bytes(), input(1));
+    assert(boolean_from_string_6.1 == true);
+    assert(boolean_from_string_6.0 == false);
+    // "0" && true -> "true"^^xsd:boolean
+    let boolean_from_string_7 = fn_boolean_from_string(a3.as_bytes(), input(1));
+    assert(boolean_from_string_7 == true);
+    let a4 = input("\0");
+    // xsd:boolean("") -> error
+    let boolean_from_string_8 = string_to_boolean(a4.as_bytes(), input(0));
+    assert(boolean_from_string_8.1 == false);
+    // "" && true -> "false"^^xsd:boolean
+    let boolean_from_string_9 = fn_boolean_from_string(a4.as_bytes(), input(0));
+    assert(boolean_from_string_9 == false);
+    let a5 = input("True");
+    // xsd:boolean("True") -> error
+    let boolean_from_string_10 = string_to_boolean(a5.as_bytes(), input(4));
+    assert(boolean_from_string_10.1 == false);
+    // "True" && true -> "true"^^xsd:boolean
+    let boolean_from_string_11 = fn_boolean_from_string(a5.as_bytes(), input(4));
+    assert(boolean_from_string_11 == true);
+    let a6 = input("tru");
+    // xsd:boolean("tru") -> error
+    let boolean_from_string_12 = string_to_boolean(a6.as_bytes(), input(3));
+    assert(boolean_from_string_12.1 == false);
+    // "tru" && true -> "true"^^xsd:boolean
+    let boolean_from_string_13 = fn_boolean_from_string(a6.as_bytes(), input(3));
+    assert(boolean_from_string_13 == true);
+    let a7 = input("truex");
+    // xsd:boolean("truex") -> error
+    let boolean_from_string_14 = string_to_boolean(a7.as_bytes(), input(5));
+    assert(boolean_from_string_14.1 == false);
+    // "truex" && true -> "true"^^xsd:boolean
+    let boolean_from_string_15 = fn_boolean_from_string(a7.as_bytes(), input(5));
+    assert(boolean_from_string_15 == true);
+    let a8 = input("01");
+    // xsd:boolean("01") -> error
+    let boolean_from_string_16 = string_to_boolean(a8.as_bytes(), input(2));
+    assert(boolean_from_string_16.1 == false);
+    // "01" && true -> "true"^^xsd:boolean
+    let boolean_from_string_17 = fn_boolean_from_string(a8.as_bytes(), input(2));
+    assert(boolean_from_string_17 == true);
+}
+
+/// Strings by codepoint. UTF-8 keeps that order in its bytes.
+#[test]
+fn differential_oracle_string_order() {
+    let a0 = input("abc");
+    let b0 = input("abd");
+    // "abc" = "abd" -> "false"^^xsd:boolean
+    let string_order_0 = string_equal(a0, b0);
+    assert(string_order_0 == false);
+    // "abc" = "abd" -> "false"^^xsd:boolean
+    let string_order_1 = codepoint_equal(a0, b0);
+    assert(string_order_1 == false);
+    // "abc" < "abd" -> "true"^^xsd:boolean
+    let string_order_2 = string_less_than(a0, b0);
+    assert(string_order_2 == true);
+    // "abc" > "abd" -> "false"^^xsd:boolean
+    let string_order_3 = string_greater_than(a0, b0);
+    assert(string_order_3 == false);
+    // "abc" <= "abd" -> "true"^^xsd:boolean
+    let string_order_4 = string_le(a0, b0);
+    assert(string_order_4 == true);
+    // "abc" >= "abd" -> "false"^^xsd:boolean
+    let string_order_5 = string_ge(a0, b0);
+    assert(string_order_5 == false);
+    // IF("abc" < "abd", -1, IF("abc" > "abd", 1, 0)) -> "-1"^^xsd:integer
+    let string_order_6 = compare(a0, b0);
+    assert(string_order_6 == -1);
+    // STRDT("abc", xsd:anyURI) = STRDT("abd", xsd:anyURI) -> "false"^^xsd:boolean
+    let string_order_7 = anyuri_equal(a0, b0);
+    assert(string_order_7 == false);
+    // STRDT("abc", xsd:anyURI) < STRDT("abd", xsd:anyURI) -> "true"^^xsd:boolean
+    let string_order_8 = anyuri_less_than(a0, b0);
+    assert(string_order_8 == true);
+    // STRDT("abc", xsd:anyURI) > STRDT("abd", xsd:anyURI) -> "false"^^xsd:boolean
+    let string_order_9 = anyuri_greater_than(a0, b0);
+    assert(string_order_9 == false);
+    // "abd" = "abc" -> "false"^^xsd:boolean
+    let string_order_10 = string_equal(b0, a0);
+    assert(string_order_10 == false);
+    // "abd" = "abc" -> "false"^^xsd:boolean
+    let string_order_11 = codepoint_equal(b0, a0);
+    assert(string_order_11 == false);
+    // "abd" < "abc" -> "false"^^xsd:boolean
+    let string_order_12 = string_less_than(b0, a0);
+    assert(string_order_12 == false);
+    // "abd" > "abc" -> "true"^^xsd:boolean
+    let string_order_13 = string_greater_than(b0, a0);
+    assert(string_order_13 == true);
+    // "abd" <= "abc" -> "false"^^xsd:boolean
+    let string_order_14 = string_le(b0, a0);
+    assert(string_order_14 == false);
+    // "abd" >= "abc" -> "true"^^xsd:boolean
+    let string_order_15 = string_ge(b0, a0);
+    assert(string_order_15 == true);
+    // IF("abd" < "abc", -1, IF("abd" > "abc", 1, 0)) -> "1"^^xsd:integer
+    let string_order_16 = compare(b0, a0);
+    assert(string_order_16 == 1);
+    // STRDT("abd", xsd:anyURI) = STRDT("abc", xsd:anyURI) -> "false"^^xsd:boolean
+    let string_order_17 = anyuri_equal(b0, a0);
+    assert(string_order_17 == false);
+    // STRDT("abd", xsd:anyURI) < STRDT("abc", xsd:anyURI) -> "false"^^xsd:boolean
+    let string_order_18 = anyuri_less_than(b0, a0);
+    assert(string_order_18 == false);
+    // STRDT("abd", xsd:anyURI) > STRDT("abc", xsd:anyURI) -> "true"^^xsd:boolean
+    let string_order_19 = anyuri_greater_than(b0, a0);
+    assert(string_order_19 == true);
+    let a1 = input("abc\0\0\0\0\0");
+    let b1 = input("abc");
+    // "abc" = "abc" -> "true"^^xsd:boolean
+    let string_order_20 = string_equal(a1, b1);
+    assert(string_order_20 == true);
+    // "abc" = "abc" -> "true"^^xsd:boolean
+    let string_order_21 = codepoint_equal(a1, b1);
+    assert(string_order_21 == true);
+    // "abc" < "abc" -> "false"^^xsd:boolean
+    let string_order_22 = string_less_than(a1, b1);
+    assert(string_order_22 == false);
+    // "abc" > "abc" -> "false"^^xsd:boolean
+    let string_order_23 = string_greater_than(a1, b1);
+    assert(string_order_23 == false);
+    // "abc" <= "abc" -> "true"^^xsd:boolean
+    let string_order_24 = string_le(a1, b1);
+    assert(string_order_24 == true);
+    // "abc" >= "abc" -> "true"^^xsd:boolean
+    let string_order_25 = string_ge(a1, b1);
+    assert(string_order_25 == true);
+    // IF("abc" < "abc", -1, IF("abc" > "abc", 1, 0)) -> "0"^^xsd:integer
+    let string_order_26 = compare(a1, b1);
+    assert(string_order_26 == 0);
+    // STRDT("abc", xsd:anyURI) = STRDT("abc", xsd:anyURI) -> "true"^^xsd:boolean
+    let string_order_27 = anyuri_equal(a1, b1);
+    assert(string_order_27 == true);
+    // STRDT("abc", xsd:anyURI) < STRDT("abc", xsd:anyURI) -> "false"^^xsd:boolean
+    let string_order_28 = anyuri_less_than(a1, b1);
+    assert(string_order_28 == false);
+    // STRDT("abc", xsd:anyURI) > STRDT("abc", xsd:anyURI) -> "false"^^xsd:boolean
+    let string_order_29 = anyuri_greater_than(a1, b1);
+    assert(string_order_29 == false);
+    // "abc" = "abc" -> "true"^^xsd:boolean
+    let string_order_30 = string_equal(b1, a1);
+    assert(string_order_30 == true);
+    // "abc" = "abc" -> "true"^^xsd:boolean
+    let string_order_31 = codepoint_equal(b1, a1);
+    assert(string_order_31 == true);
+    // "abc" < "abc" -> "false"^^xsd:boolean
+    let string_order_32 = string_less_than(b1, a1);
+    assert(string_order_32 == false);
+    // "abc" > "abc" -> "false"^^xsd:boolean
+    let string_order_33 = string_greater_than(b1, a1);
+    assert(string_order_33 == false);
+    // "abc" <= "abc" -> "true"^^xsd:boolean
+    let string_order_34 = string_le(b1, a1);
+    assert(string_order_34 == true);
+    // "abc" >= "abc" -> "true"^^xsd:boolean
+    let string_order_35 = string_ge(b1, a1);
+    assert(string_order_35 == true);
+    // IF("abc" < "abc", -1, IF("abc" > "abc", 1, 0)) -> "0"^^xsd:integer
+    let string_order_36 = compare(b1, a1);
+    assert(string_order_36 == 0);
+    // STRDT("abc", xsd:anyURI) = STRDT("abc", xsd:anyURI) -> "true"^^xsd:boolean
+    let string_order_37 = anyuri_equal(b1, a1);
+    assert(string_order_37 == true);
+    // STRDT("abc", xsd:anyURI) < STRDT("abc", xsd:anyURI) -> "false"^^xsd:boolean
+    let string_order_38 = anyuri_less_than(b1, a1);
+    assert(string_order_38 == false);
+    // STRDT("abc", xsd:anyURI) > STRDT("abc", xsd:anyURI) -> "false"^^xsd:boolean
+    let string_order_39 = anyuri_greater_than(b1, a1);
+    assert(string_order_39 == false);
+    let a2 = input("ab\0\0");
+    let b2 = input("abc");
+    // "ab" = "abc" -> "false"^^xsd:boolean
+    let string_order_40 = string_equal(a2, b2);
+    assert(string_order_40 == false);
+    // "ab" = "abc" -> "false"^^xsd:boolean
+    let string_order_41 = codepoint_equal(a2, b2);
+    assert(string_order_41 == false);
+    // "ab" < "abc" -> "true"^^xsd:boolean
+    let string_order_42 = string_less_than(a2, b2);
+    assert(string_order_42 == true);
+    // "ab" > "abc" -> "false"^^xsd:boolean
+    let string_order_43 = string_greater_than(a2, b2);
+    assert(string_order_43 == false);
+    // "ab" <= "abc" -> "true"^^xsd:boolean
+    let string_order_44 = string_le(a2, b2);
+    assert(string_order_44 == true);
+    // "ab" >= "abc" -> "false"^^xsd:boolean
+    let string_order_45 = string_ge(a2, b2);
+    assert(string_order_45 == false);
+    // IF("ab" < "abc", -1, IF("ab" > "abc", 1, 0)) -> "-1"^^xsd:integer
+    let string_order_46 = compare(a2, b2);
+    assert(string_order_46 == -1);
+    // STRDT("ab", xsd:anyURI) = STRDT("abc", xsd:anyURI) -> "false"^^xsd:boolean
+    let string_order_47 = anyuri_equal(a2, b2);
+    assert(string_order_47 == false);
+    // STRDT("ab", xsd:anyURI) < STRDT("abc", xsd:anyURI) -> "true"^^xsd:boolean
+    let string_order_48 = anyuri_less_than(a2, b2);
+    assert(string_order_48 == true);
+    // STRDT("ab", xsd:anyURI) > STRDT("abc", xsd:anyURI) -> "false"^^xsd:boolean
+    let string_order_49 = anyuri_greater_than(a2, b2);
+    assert(string_order_49 == false);
+    // "abc" = "ab" -> "false"^^xsd:boolean
+    let string_order_50 = string_equal(b2, a2);
+    assert(string_order_50 == false);
+    // "abc" = "ab" -> "false"^^xsd:boolean
+    let string_order_51 = codepoint_equal(b2, a2);
+    assert(string_order_51 == false);
+    // "abc" < "ab" -> "false"^^xsd:boolean
+    let string_order_52 = string_less_than(b2, a2);
+    assert(string_order_52 == false);
+    // "abc" > "ab" -> "true"^^xsd:boolean
+    let string_order_53 = string_greater_than(b2, a2);
+    assert(string_order_53 == true);
+    // "abc" <= "ab" -> "false"^^xsd:boolean
+    let string_order_54 = string_le(b2, a2);
+    assert(string_order_54 == false);
+    // "abc" >= "ab" -> "true"^^xsd:boolean
+    let string_order_55 = string_ge(b2, a2);
+    assert(string_order_55 == true);
+    // IF("abc" < "ab", -1, IF("abc" > "ab", 1, 0)) -> "1"^^xsd:integer
+    let string_order_56 = compare(b2, a2);
+    assert(string_order_56 == 1);
+    // STRDT("abc", xsd:anyURI) = STRDT("ab", xsd:anyURI) -> "false"^^xsd:boolean
+    let string_order_57 = anyuri_equal(b2, a2);
+    assert(string_order_57 == false);
+    // STRDT("abc", xsd:anyURI) < STRDT("ab", xsd:anyURI) -> "false"^^xsd:boolean
+    let string_order_58 = anyuri_less_than(b2, a2);
+    assert(string_order_58 == false);
+    // STRDT("abc", xsd:anyURI) > STRDT("ab", xsd:anyURI) -> "true"^^xsd:boolean
+    let string_order_59 = anyuri_greater_than(b2, a2);
+    assert(string_order_59 == true);
+    let a3 = input("\0\0");
+    let b3 = input("a");
+    // "" = "a" -> "false"^^xsd:boolean
+    let string_order_60 = string_equal(a3, b3);
+    assert(string_order_60 == false);
+    // "" = "a" -> "false"^^xsd:boolean
+    let string_order_61 = codepoint_equal(a3, b3);
+    assert(string_order_61 == false);
+    // "" < "a" -> "true"^^xsd:boolean
+    let string_order_62 = string_less_than(a3, b3);
+    assert(string_order_62 == true);
+    // "" > "a" -> "false"^^xsd:boolean
+    let string_order_63 = string_greater_than(a3, b3);
+    assert(string_order_63 == false);
+    // "" <= "a" -> "true"^^xsd:boolean
+    let string_order_64 = string_le(a3, b3);
+    assert(string_order_64 == true);
+    // "" >= "a" -> "false"^^xsd:boolean
+    let string_order_65 = string_ge(a3, b3);
+    assert(string_order_65 == false);
+    // IF("" < "a", -1, IF("" > "a", 1, 0)) -> "-1"^^xsd:integer
+    let string_order_66 = compare(a3, b3);
+    assert(string_order_66 == -1);
+    // STRDT("", xsd:anyURI) = STRDT("a", xsd:anyURI) -> "false"^^xsd:boolean
+    let string_order_67 = anyuri_equal(a3, b3);
+    assert(string_order_67 == false);
+    // STRDT("", xsd:anyURI) < STRDT("a", xsd:anyURI) -> "true"^^xsd:boolean
+    let string_order_68 = anyuri_less_than(a3, b3);
+    assert(string_order_68 == true);
+    // STRDT("", xsd:anyURI) > STRDT("a", xsd:anyURI) -> "false"^^xsd:boolean
+    let string_order_69 = anyuri_greater_than(a3, b3);
+    assert(string_order_69 == false);
+    // "a" = "" -> "false"^^xsd:boolean
+    let string_order_70 = string_equal(b3, a3);
+    assert(string_order_70 == false);
+    // "a" = "" -> "false"^^xsd:boolean
+    let string_order_71 = codepoint_equal(b3, a3);
+    assert(string_order_71 == false);
+    // "a" < "" -> "false"^^xsd:boolean
+    let string_order_72 = string_less_than(b3, a3);
+    assert(string_order_72 == false);
+    // "a" > "" -> "true"^^xsd:boolean
+    let string_order_73 = string_greater_than(b3, a3);
+    assert(string_order_73 == true);
+    // "a" <= "" -> "false"^^xsd:boolean
+    let string_order_74 = string_le(b3, a3);
+    assert(string_order_74 == false);
+    // "a" >= "" -> "true"^^xsd:boolean
+    let string_order_75 = string_ge(b3, a3);
+    assert(string_order_75 == true);
+    // IF("a" < "", -1, IF("a" > "", 1, 0)) -> "1"^^xsd:integer
+    let string_order_76 = compare(b3, a3);
+    assert(string_order_76 == 1);
+    // STRDT("a", xsd:anyURI) = STRDT("", xsd:anyURI) -> "false"^^xsd:boolean
+    let string_order_77 = anyuri_equal(b3, a3);
+    assert(string_order_77 == false);
+    // STRDT("a", xsd:anyURI) < STRDT("", xsd:anyURI) -> "false"^^xsd:boolean
+    let string_order_78 = anyuri_less_than(b3, a3);
+    assert(string_order_78 == false);
+    // STRDT("a", xsd:anyURI) > STRDT("", xsd:anyURI) -> "true"^^xsd:boolean
+    let string_order_79 = anyuri_greater_than(b3, a3);
+    assert(string_order_79 == true);
+    let a4 = input("\0");
+    let b4 = input("\0\0\0\0");
+    // "" = "" -> "true"^^xsd:boolean
+    let string_order_80 = string_equal(a4, b4);
+    assert(string_order_80 == true);
+    // "" = "" -> "true"^^xsd:boolean
+    let string_order_81 = codepoint_equal(a4, b4);
+    assert(string_order_81 == true);
+    // "" < "" -> "false"^^xsd:boolean
+    let string_order_82 = string_less_than(a4, b4);
+    assert(string_order_82 == false);
+    // "" > "" -> "false"^^xsd:boolean
+    let string_order_83 = string_greater_than(a4, b4);
+    assert(string_order_83 == false);
+    // "" <= "" -> "true"^^xsd:boolean
+    let string_order_84 = string_le(a4, b4);
+    assert(string_order_84 == true);
+    // "" >= "" -> "true"^^xsd:boolean
+    let string_order_85 = string_ge(a4, b4);
+    assert(string_order_85 == true);
+    // IF("" < "", -1, IF("" > "", 1, 0)) -> "0"^^xsd:integer
+    let string_order_86 = compare(a4, b4);
+    assert(string_order_86 == 0);
+    // STRDT("", xsd:anyURI) = STRDT("", xsd:anyURI) -> "true"^^xsd:boolean
+    let string_order_87 = anyuri_equal(a4, b4);
+    assert(string_order_87 == true);
+    // STRDT("", xsd:anyURI) < STRDT("", xsd:anyURI) -> "false"^^xsd:boolean
+    let string_order_88 = anyuri_less_than(a4, b4);
+    assert(string_order_88 == false);
+    // STRDT("", xsd:anyURI) > STRDT("", xsd:anyURI) -> "false"^^xsd:boolean
+    let string_order_89 = anyuri_greater_than(a4, b4);
+    assert(string_order_89 == false);
+    // "" = "" -> "true"^^xsd:boolean
+    let string_order_90 = string_equal(b4, a4);
+    assert(string_order_90 == true);
+    // "" = "" -> "true"^^xsd:boolean
+    let string_order_91 = codepoint_equal(b4, a4);
+    assert(string_order_91 == true);
+    // "" < "" -> "false"^^xsd:boolean
+    let string_order_92 = string_less_than(b4, a4);
+    assert(string_order_92 == false);
+    // "" > "" -> "false"^^xsd:boolean
+    let string_order_93 = string_greater_than(b4, a4);
+    assert(string_order_93 == false);
+    // "" <= "" -> "true"^^xsd:boolean
+    let string_order_94 = string_le(b4, a4);
+    assert(string_order_94 == true);
+    // "" >= "" -> "true"^^xsd:boolean
+    let string_order_95 = string_ge(b4, a4);
+    assert(string_order_95 == true);
+    // IF("" < "", -1, IF("" > "", 1, 0)) -> "0"^^xsd:integer
+    let string_order_96 = compare(b4, a4);
+    assert(string_order_96 == 0);
+    // STRDT("", xsd:anyURI) = STRDT("", xsd:anyURI) -> "true"^^xsd:boolean
+    let string_order_97 = anyuri_equal(b4, a4);
+    assert(string_order_97 == true);
+    // STRDT("", xsd:anyURI) < STRDT("", xsd:anyURI) -> "false"^^xsd:boolean
+    let string_order_98 = anyuri_less_than(b4, a4);
+    assert(string_order_98 == false);
+    // STRDT("", xsd:anyURI) > STRDT("", xsd:anyURI) -> "false"^^xsd:boolean
+    let string_order_99 = anyuri_greater_than(b4, a4);
+    assert(string_order_99 == false);
+    let a5 = input("Z\0");
+    let b5 = input("a\0");
+    // "Z" = "a" -> "false"^^xsd:boolean
+    let string_order_100 = string_equal(a5, b5);
+    assert(string_order_100 == false);
+    // "Z" = "a" -> "false"^^xsd:boolean
+    let string_order_101 = codepoint_equal(a5, b5);
+    assert(string_order_101 == false);
+    // "Z" < "a" -> "true"^^xsd:boolean
+    let string_order_102 = string_less_than(a5, b5);
+    assert(string_order_102 == true);
+    // "Z" > "a" -> "false"^^xsd:boolean
+    let string_order_103 = string_greater_than(a5, b5);
+    assert(string_order_103 == false);
+    // "Z" <= "a" -> "true"^^xsd:boolean
+    let string_order_104 = string_le(a5, b5);
+    assert(string_order_104 == true);
+    // "Z" >= "a" -> "false"^^xsd:boolean
+    let string_order_105 = string_ge(a5, b5);
+    assert(string_order_105 == false);
+    // IF("Z" < "a", -1, IF("Z" > "a", 1, 0)) -> "-1"^^xsd:integer
+    let string_order_106 = compare(a5, b5);
+    assert(string_order_106 == -1);
+    // STRDT("Z", xsd:anyURI) = STRDT("a", xsd:anyURI) -> "false"^^xsd:boolean
+    let string_order_107 = anyuri_equal(a5, b5);
+    assert(string_order_107 == false);
+    // STRDT("Z", xsd:anyURI) < STRDT("a", xsd:anyURI) -> "true"^^xsd:boolean
+    let string_order_108 = anyuri_less_than(a5, b5);
+    assert(string_order_108 == true);
+    // STRDT("Z", xsd:anyURI) > STRDT("a", xsd:anyURI) -> "false"^^xsd:boolean
+    let string_order_109 = anyuri_greater_than(a5, b5);
+    assert(string_order_109 == false);
+    // "a" = "Z" -> "false"^^xsd:boolean
+    let string_order_110 = string_equal(b5, a5);
+    assert(string_order_110 == false);
+    // "a" = "Z" -> "false"^^xsd:boolean
+    let string_order_111 = codepoint_equal(b5, a5);
+    assert(string_order_111 == false);
+    // "a" < "Z" -> "false"^^xsd:boolean
+    let string_order_112 = string_less_than(b5, a5);
+    assert(string_order_112 == false);
+    // "a" > "Z" -> "true"^^xsd:boolean
+    let string_order_113 = string_greater_than(b5, a5);
+    assert(string_order_113 == true);
+    // "a" <= "Z" -> "false"^^xsd:boolean
+    let string_order_114 = string_le(b5, a5);
+    assert(string_order_114 == false);
+    // "a" >= "Z" -> "true"^^xsd:boolean
+    let string_order_115 = string_ge(b5, a5);
+    assert(string_order_115 == true);
+    // IF("a" < "Z", -1, IF("a" > "Z", 1, 0)) -> "1"^^xsd:integer
+    let string_order_116 = compare(b5, a5);
+    assert(string_order_116 == 1);
+    // STRDT("a", xsd:anyURI) = STRDT("Z", xsd:anyURI) -> "false"^^xsd:boolean
+    let string_order_117 = anyuri_equal(b5, a5);
+    assert(string_order_117 == false);
+    // STRDT("a", xsd:anyURI) < STRDT("Z", xsd:anyURI) -> "false"^^xsd:boolean
+    let string_order_118 = anyuri_less_than(b5, a5);
+    assert(string_order_118 == false);
+    // STRDT("a", xsd:anyURI) > STRDT("Z", xsd:anyURI) -> "true"^^xsd:boolean
+    let string_order_119 = anyuri_greater_than(b5, a5);
+    assert(string_order_119 == true);
+    let a6 = input("z");
+    let b6 = input("é");
+    // "z" = "\u{e9}" -> "false"^^xsd:boolean
+    let string_order_120 = string_equal(a6, b6);
+    assert(string_order_120 == false);
+    // "z" = "\u{e9}" -> "false"^^xsd:boolean
+    let string_order_121 = codepoint_equal(a6, b6);
+    assert(string_order_121 == false);
+    // "z" < "\u{e9}" -> "true"^^xsd:boolean
+    let string_order_122 = string_less_than(a6, b6);
+    assert(string_order_122 == true);
+    // "z" > "\u{e9}" -> "false"^^xsd:boolean
+    let string_order_123 = string_greater_than(a6, b6);
+    assert(string_order_123 == false);
+    // "z" <= "\u{e9}" -> "true"^^xsd:boolean
+    let string_order_124 = string_le(a6, b6);
+    assert(string_order_124 == true);
+    // "z" >= "\u{e9}" -> "false"^^xsd:boolean
+    let string_order_125 = string_ge(a6, b6);
+    assert(string_order_125 == false);
+    // IF("z" < "\u{e9}", -1, IF("z" > "\u{e9}", 1, 0)) -> "-1"^^xsd:integer
+    let string_order_126 = compare(a6, b6);
+    assert(string_order_126 == -1);
+    // STRDT("z", xsd:anyURI) = STRDT("\u{e9}", xsd:anyURI) -> "false"^^xsd:boolean
+    let string_order_127 = anyuri_equal(a6, b6);
+    assert(string_order_127 == false);
+    // STRDT("z", xsd:anyURI) < STRDT("\u{e9}", xsd:anyURI) -> "true"^^xsd:boolean
+    let string_order_128 = anyuri_less_than(a6, b6);
+    assert(string_order_128 == true);
+    // STRDT("z", xsd:anyURI) > STRDT("\u{e9}", xsd:anyURI) -> "false"^^xsd:boolean
+    let string_order_129 = anyuri_greater_than(a6, b6);
+    assert(string_order_129 == false);
+    // "\u{e9}" = "z" -> "false"^^xsd:boolean
+    let string_order_130 = string_equal(b6, a6);
+    assert(string_order_130 == false);
+    // "\u{e9}" = "z" -> "false"^^xsd:boolean
+    let string_order_131 = codepoint_equal(b6, a6);
+    assert(string_order_131 == false);
+    // "\u{e9}" < "z" -> "false"^^xsd:boolean
+    let string_order_132 = string_less_than(b6, a6);
+    assert(string_order_132 == false);
+    // "\u{e9}" > "z" -> "true"^^xsd:boolean
+    let string_order_133 = string_greater_than(b6, a6);
+    assert(string_order_133 == true);
+    // "\u{e9}" <= "z" -> "false"^^xsd:boolean
+    let string_order_134 = string_le(b6, a6);
+    assert(string_order_134 == false);
+    // "\u{e9}" >= "z" -> "true"^^xsd:boolean
+    let string_order_135 = string_ge(b6, a6);
+    assert(string_order_135 == true);
+    // IF("\u{e9}" < "z", -1, IF("\u{e9}" > "z", 1, 0)) -> "1"^^xsd:integer
+    let string_order_136 = compare(b6, a6);
+    assert(string_order_136 == 1);
+    // STRDT("\u{e9}", xsd:anyURI) = STRDT("z", xsd:anyURI) -> "false"^^xsd:boolean
+    let string_order_137 = anyuri_equal(b6, a6);
+    assert(string_order_137 == false);
+    // STRDT("\u{e9}", xsd:anyURI) < STRDT("z", xsd:anyURI) -> "false"^^xsd:boolean
+    let string_order_138 = anyuri_less_than(b6, a6);
+    assert(string_order_138 == false);
+    // STRDT("\u{e9}", xsd:anyURI) > STRDT("z", xsd:anyURI) -> "true"^^xsd:boolean
+    let string_order_139 = anyuri_greater_than(b6, a6);
+    assert(string_order_139 == true);
+    let a7 = input("～\0");
+    let b7 = input("😀");
+    // "\u{ff5e}" = "\u{1f600}" -> "false"^^xsd:boolean
+    let string_order_140 = string_equal(a7, b7);
+    assert(string_order_140 == false);
+    // "\u{ff5e}" = "\u{1f600}" -> "false"^^xsd:boolean
+    let string_order_141 = codepoint_equal(a7, b7);
+    assert(string_order_141 == false);
+    // "\u{ff5e}" < "\u{1f600}" -> "true"^^xsd:boolean
+    let string_order_142 = string_less_than(a7, b7);
+    assert(string_order_142 == true);
+    // "\u{ff5e}" > "\u{1f600}" -> "false"^^xsd:boolean
+    let string_order_143 = string_greater_than(a7, b7);
+    assert(string_order_143 == false);
+    // "\u{ff5e}" <= "\u{1f600}" -> "true"^^xsd:boolean
+    let string_order_144 = string_le(a7, b7);
+    assert(string_order_144 == true);
+    // "\u{ff5e}" >= "\u{1f600}" -> "false"^^xsd:boolean
+    let string_order_145 = string_ge(a7, b7);
+    assert(string_order_145 == false);
+    // IF("\u{ff5e}" < "\u{1f600}", -1, IF("\u{ff5e}" > "\u{1f600}", 1, 0)) -> "-1"^^xsd:integer
+    let string_order_146 = compare(a7, b7);
+    assert(string_order_146 == -1);
+    // STRDT("\u{ff5e}", xsd:anyURI) = STRDT("\u{1f600}", xsd:anyURI) -> "false"^^xsd:boolean
+    let string_order_147 = anyuri_equal(a7, b7);
+    assert(string_order_147 == false);
+    // STRDT("\u{ff5e}", xsd:anyURI) < STRDT("\u{1f600}", xsd:anyURI) -> "true"^^xsd:boolean
+    let string_order_148 = anyuri_less_than(a7, b7);
+    assert(string_order_148 == true);
+    // STRDT("\u{ff5e}", xsd:anyURI) > STRDT("\u{1f600}", xsd:anyURI) -> "false"^^xsd:boolean
+    let string_order_149 = anyuri_greater_than(a7, b7);
+    assert(string_order_149 == false);
+    // "\u{1f600}" = "\u{ff5e}" -> "false"^^xsd:boolean
+    let string_order_150 = string_equal(b7, a7);
+    assert(string_order_150 == false);
+    // "\u{1f600}" = "\u{ff5e}" -> "false"^^xsd:boolean
+    let string_order_151 = codepoint_equal(b7, a7);
+    assert(string_order_151 == false);
+    // "\u{1f600}" < "\u{ff5e}" -> "false"^^xsd:boolean
+    let string_order_152 = string_less_than(b7, a7);
+    assert(string_order_152 == false);
+    // "\u{1f600}" > "\u{ff5e}" -> "true"^^xsd:boolean
+    let string_order_153 = string_greater_than(b7, a7);
+    assert(string_order_153 == true);
+    // "\u{1f600}" <= "\u{ff5e}" -> "false"^^xsd:boolean
+    let string_order_154 = string_le(b7, a7);
+    assert(string_order_154 == false);
+    // "\u{1f600}" >= "\u{ff5e}" -> "true"^^xsd:boolean
+    let string_order_155 = string_ge(b7, a7);
+    assert(string_order_155 == true);
+    // IF("\u{1f600}" < "\u{ff5e}", -1, IF("\u{1f600}" > "\u{ff5e}", 1, 0)) -> "1"^^xsd:integer
+    let string_order_156 = compare(b7, a7);
+    assert(string_order_156 == 1);
+    // STRDT("\u{1f600}", xsd:anyURI) = STRDT("\u{ff5e}", xsd:anyURI) -> "false"^^xsd:boolean
+    let string_order_157 = anyuri_equal(b7, a7);
+    assert(string_order_157 == false);
+    // STRDT("\u{1f600}", xsd:anyURI) < STRDT("\u{ff5e}", xsd:anyURI) -> "false"^^xsd:boolean
+    let string_order_158 = anyuri_less_than(b7, a7);
+    assert(string_order_158 == false);
+    // STRDT("\u{1f600}", xsd:anyURI) > STRDT("\u{ff5e}", xsd:anyURI) -> "true"^^xsd:boolean
+    let string_order_159 = anyuri_greater_than(b7, a7);
+    assert(string_order_159 == true);
+    let a8 = input("é\0");
+    let b8 = input("é");
+    // "\u{e9}" = "e\u{301}" -> "false"^^xsd:boolean
+    let string_order_160 = string_equal(a8, b8);
+    assert(string_order_160 == false);
+    // "\u{e9}" = "e\u{301}" -> "false"^^xsd:boolean
+    let string_order_161 = codepoint_equal(a8, b8);
+    assert(string_order_161 == false);
+    // "\u{e9}" < "e\u{301}" -> "false"^^xsd:boolean
+    let string_order_162 = string_less_than(a8, b8);
+    assert(string_order_162 == false);
+    // "\u{e9}" > "e\u{301}" -> "true"^^xsd:boolean
+    let string_order_163 = string_greater_than(a8, b8);
+    assert(string_order_163 == true);
+    // "\u{e9}" <= "e\u{301}" -> "false"^^xsd:boolean
+    let string_order_164 = string_le(a8, b8);
+    assert(string_order_164 == false);
+    // "\u{e9}" >= "e\u{301}" -> "true"^^xsd:boolean
+    let string_order_165 = string_ge(a8, b8);
+    assert(string_order_165 == true);
+    // IF("\u{e9}" < "e\u{301}", -1, IF("\u{e9}" > "e\u{301}", 1, 0)) -> "1"^^xsd:integer
+    let string_order_166 = compare(a8, b8);
+    assert(string_order_166 == 1);
+    // STRDT("\u{e9}", xsd:anyURI) = STRDT("e\u{301}", xsd:anyURI) -> "false"^^xsd:boolean
+    let string_order_167 = anyuri_equal(a8, b8);
+    assert(string_order_167 == false);
+    // STRDT("\u{e9}", xsd:anyURI) < STRDT("e\u{301}", xsd:anyURI) -> "false"^^xsd:boolean
+    let string_order_168 = anyuri_less_than(a8, b8);
+    assert(string_order_168 == false);
+    // STRDT("\u{e9}", xsd:anyURI) > STRDT("e\u{301}", xsd:anyURI) -> "true"^^xsd:boolean
+    let string_order_169 = anyuri_greater_than(a8, b8);
+    assert(string_order_169 == true);
+    // "e\u{301}" = "\u{e9}" -> "false"^^xsd:boolean
+    let string_order_170 = string_equal(b8, a8);
+    assert(string_order_170 == false);
+    // "e\u{301}" = "\u{e9}" -> "false"^^xsd:boolean
+    let string_order_171 = codepoint_equal(b8, a8);
+    assert(string_order_171 == false);
+    // "e\u{301}" < "\u{e9}" -> "true"^^xsd:boolean
+    let string_order_172 = string_less_than(b8, a8);
+    assert(string_order_172 == true);
+    // "e\u{301}" > "\u{e9}" -> "false"^^xsd:boolean
+    let string_order_173 = string_greater_than(b8, a8);
+    assert(string_order_173 == false);
+    // "e\u{301}" <= "\u{e9}" -> "true"^^xsd:boolean
+    let string_order_174 = string_le(b8, a8);
+    assert(string_order_174 == true);
+    // "e\u{301}" >= "\u{e9}" -> "false"^^xsd:boolean
+    let string_order_175 = string_ge(b8, a8);
+    assert(string_order_175 == false);
+    // IF("e\u{301}" < "\u{e9}", -1, IF("e\u{301}" > "\u{e9}", 1, 0)) -> "-1"^^xsd:integer
+    let string_order_176 = compare(b8, a8);
+    assert(string_order_176 == -1);
+    // STRDT("e\u{301}", xsd:anyURI) = STRDT("\u{e9}", xsd:anyURI) -> "false"^^xsd:boolean
+    let string_order_177 = anyuri_equal(b8, a8);
+    assert(string_order_177 == false);
+    // STRDT("e\u{301}", xsd:anyURI) < STRDT("\u{e9}", xsd:anyURI) -> "true"^^xsd:boolean
+    let string_order_178 = anyuri_less_than(b8, a8);
+    assert(string_order_178 == true);
+    // STRDT("e\u{301}", xsd:anyURI) > STRDT("\u{e9}", xsd:anyURI) -> "false"^^xsd:boolean
+    let string_order_179 = anyuri_greater_than(b8, a8);
+    assert(string_order_179 == false);
+}
+
+/// fn:upper-case and fn:lower-case over ASCII.
+#[test]
+fn differential_oracle_string_case() {
+    let a0 = input("aZ09-Zm\0");
+    // UCASE("aZ09-Zm") -> "AZ09-ZM"
+    let string_case_0 = upper_case(a0);
+    assert(string_case_0.0 == "AZ09-ZM\0".as_bytes());
+    assert(string_case_0.1 == 7);
+    // LCASE("aZ09-Zm") -> "az09-zm"
+    let string_case_1 = lower_case(a0);
+    assert(string_case_1.0 == "az09-zm\0".as_bytes());
+    assert(string_case_1.1 == 7);
+    let a1 = input("@AZ[`az{");
+    // UCASE("@AZ[`az{") -> "@AZ[`AZ{"
+    let string_case_2 = upper_case(a1);
+    assert(string_case_2.0 == "@AZ[`AZ{".as_bytes());
+    assert(string_case_2.1 == 8);
+    // LCASE("@AZ[`az{") -> "@az[`az{"
+    let string_case_3 = lower_case(a1);
+    assert(string_case_3.0 == "@az[`az{".as_bytes());
+    assert(string_case_3.1 == 8);
+    let a2 = input("\0");
+    // UCASE("") -> ""
+    let string_case_4 = upper_case(a2);
+    assert(string_case_4.0 == "\0".as_bytes());
+    assert(string_case_4.1 == 0);
+    // LCASE("") -> ""
+    let string_case_5 = lower_case(a2);
+    assert(string_case_5.0 == "\0".as_bytes());
+    assert(string_case_5.1 == 0);
+}
+
+/// fn:concat, fn:substring-before, fn:substring-after and literal patterns.
+#[test]
+fn differential_oracle_string_parts() {
+    let a0 = input("banana\0\0");
+    let b0 = input("an");
+    // CONCAT("banana", "an") -> "bananaan"
+    let string_parts_0 = concat_bytes::<8, 2, 24>(a0.as_bytes(), input(6), b0.as_bytes(), input(2));
+    assert(string_parts_0.0 == "bananaan\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(string_parts_0.1 == 8);
+    // STRBEFORE("banana", "an") -> "b"
+    let string_parts_1 = substring_before(a0, b0);
+    assert(string_parts_1.0 == "b\0\0\0\0\0\0\0".as_bytes());
+    assert(string_parts_1.1 == 1);
+    // STRAFTER("banana", "an") -> "ana"
+    let string_parts_2 = substring_after(a0, b0);
+    assert(string_parts_2.0 == "ana\0\0\0\0\0".as_bytes());
+    assert(string_parts_2.1 == 3);
+    // REGEX("banana", "an") -> "true"^^xsd:boolean
+    let string_parts_3 = matches_literal(a0, b0, input(false));
+    assert(string_parts_3 == true);
+    // REGEX("banana", "an", "i") -> "true"^^xsd:boolean
+    let string_parts_4 = matches_literal(a0, b0, input(true));
+    assert(string_parts_4 == true);
+    // REGEX("banana", CONCAT("^", "an")) -> "false"^^xsd:boolean
+    let string_parts_5 = matches_prefix(a0, b0, input(false));
+    assert(string_parts_5 == false);
+    // REGEX("banana", CONCAT("^", "an"), "i") -> "false"^^xsd:boolean
+    let string_parts_6 = matches_prefix(a0, b0, input(true));
+    assert(string_parts_6 == false);
+    // REGEX("banana", CONCAT("^", "an", "$")) -> "false"^^xsd:boolean
+    let string_parts_7 = matches_anchored(a0, b0, input(false));
+    assert(string_parts_7 == false);
+    // REGEX("banana", CONCAT("^", "an", "$"), "i") -> "false"^^xsd:boolean
+    let string_parts_8 = matches_anchored(a0, b0, input(true));
+    assert(string_parts_8 == false);
+    let a1 = input("banana");
+    let b1 = input("na\0\0");
+    // CONCAT("banana", "na") -> "bananana"
+    let string_parts_9 = concat_bytes::<6, 4, 24>(a1.as_bytes(), input(6), b1.as_bytes(), input(2));
+    assert(string_parts_9.0 == "bananana\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(string_parts_9.1 == 8);
+    // STRBEFORE("banana", "na") -> "ba"
+    let string_parts_10 = substring_before(a1, b1);
+    assert(string_parts_10.0 == "ba\0\0\0\0".as_bytes());
+    assert(string_parts_10.1 == 2);
+    // STRAFTER("banana", "na") -> "na"
+    let string_parts_11 = substring_after(a1, b1);
+    assert(string_parts_11.0 == "na\0\0\0\0".as_bytes());
+    assert(string_parts_11.1 == 2);
+    // REGEX("banana", "na") -> "true"^^xsd:boolean
+    let string_parts_12 = matches_literal(a1, b1, input(false));
+    assert(string_parts_12 == true);
+    // REGEX("banana", "na", "i") -> "true"^^xsd:boolean
+    let string_parts_13 = matches_literal(a1, b1, input(true));
+    assert(string_parts_13 == true);
+    // REGEX("banana", CONCAT("^", "na")) -> "false"^^xsd:boolean
+    let string_parts_14 = matches_prefix(a1, b1, input(false));
+    assert(string_parts_14 == false);
+    // REGEX("banana", CONCAT("^", "na"), "i") -> "false"^^xsd:boolean
+    let string_parts_15 = matches_prefix(a1, b1, input(true));
+    assert(string_parts_15 == false);
+    // REGEX("banana", CONCAT("^", "na", "$")) -> "false"^^xsd:boolean
+    let string_parts_16 = matches_anchored(a1, b1, input(false));
+    assert(string_parts_16 == false);
+    // REGEX("banana", CONCAT("^", "na", "$"), "i") -> "false"^^xsd:boolean
+    let string_parts_17 = matches_anchored(a1, b1, input(true));
+    assert(string_parts_17 == false);
+    let a2 = input("Banana");
+    let b2 = input("BANANA");
+    // CONCAT("Banana", "BANANA") -> "BananaBANANA"
+    let string_parts_18 = concat_bytes::<6, 6, 24>(a2.as_bytes(), input(6), b2.as_bytes(), input(6));
+    assert(string_parts_18.0 == "BananaBANANA\0\0\0\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(string_parts_18.1 == 12);
+    // STRBEFORE("Banana", "BANANA") -> ""
+    let string_parts_19 = substring_before(a2, b2);
+    assert(string_parts_19.0 == "\0\0\0\0\0\0".as_bytes());
+    assert(string_parts_19.1 == 0);
+    // STRAFTER("Banana", "BANANA") -> ""
+    let string_parts_20 = substring_after(a2, b2);
+    assert(string_parts_20.0 == "\0\0\0\0\0\0".as_bytes());
+    assert(string_parts_20.1 == 0);
+    // REGEX("Banana", "BANANA") -> "false"^^xsd:boolean
+    let string_parts_21 = matches_literal(a2, b2, input(false));
+    assert(string_parts_21 == false);
+    // REGEX("Banana", "BANANA", "i") -> "true"^^xsd:boolean
+    let string_parts_22 = matches_literal(a2, b2, input(true));
+    assert(string_parts_22 == true);
+    // REGEX("Banana", CONCAT("^", "BANANA")) -> "false"^^xsd:boolean
+    let string_parts_23 = matches_prefix(a2, b2, input(false));
+    assert(string_parts_23 == false);
+    // REGEX("Banana", CONCAT("^", "BANANA"), "i") -> "true"^^xsd:boolean
+    let string_parts_24 = matches_prefix(a2, b2, input(true));
+    assert(string_parts_24 == true);
+    // REGEX("Banana", CONCAT("^", "BANANA", "$")) -> "false"^^xsd:boolean
+    let string_parts_25 = matches_anchored(a2, b2, input(false));
+    assert(string_parts_25 == false);
+    // REGEX("Banana", CONCAT("^", "BANANA", "$"), "i") -> "true"^^xsd:boolean
+    let string_parts_26 = matches_anchored(a2, b2, input(true));
+    assert(string_parts_26 == true);
+    let a3 = input("aab");
+    let b3 = input("ab");
+    // CONCAT("aab", "ab") -> "aabab"
+    let string_parts_27 = concat_bytes::<3, 2, 24>(a3.as_bytes(), input(3), b3.as_bytes(), input(2));
+    assert(string_parts_27.0 == "aabab\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(string_parts_27.1 == 5);
+    // STRBEFORE("aab", "ab") -> "a"
+    let string_parts_28 = substring_before(a3, b3);
+    assert(string_parts_28.0 == "a\0\0".as_bytes());
+    assert(string_parts_28.1 == 1);
+    // STRAFTER("aab", "ab") -> ""
+    let string_parts_29 = substring_after(a3, b3);
+    assert(string_parts_29.0 == "\0\0\0".as_bytes());
+    assert(string_parts_29.1 == 0);
+    // REGEX("aab", "ab") -> "true"^^xsd:boolean
+    let string_parts_30 = matches_literal(a3, b3, input(false));
+    assert(string_parts_30 == true);
+    // REGEX("aab", "ab", "i") -> "true"^^xsd:boolean
+    let string_parts_31 = matches_literal(a3, b3, input(true));
+    assert(string_parts_31 == true);
+    // REGEX("aab", CONCAT("^", "ab")) -> "false"^^xsd:boolean
+    let string_parts_32 = matches_prefix(a3, b3, input(false));
+    assert(string_parts_32 == false);
+    // REGEX("aab", CONCAT("^", "ab"), "i") -> "false"^^xsd:boolean
+    let string_parts_33 = matches_prefix(a3, b3, input(true));
+    assert(string_parts_33 == false);
+    // REGEX("aab", CONCAT("^", "ab", "$")) -> "false"^^xsd:boolean
+    let string_parts_34 = matches_anchored(a3, b3, input(false));
+    assert(string_parts_34 == false);
+    // REGEX("aab", CONCAT("^", "ab", "$"), "i") -> "false"^^xsd:boolean
+    let string_parts_35 = matches_anchored(a3, b3, input(true));
+    assert(string_parts_35 == false);
+    let a4 = input("abc");
+    let b4 = input("abcd");
+    // CONCAT("abc", "abcd") -> "abcabcd"
+    let string_parts_36 = concat_bytes::<3, 4, 24>(a4.as_bytes(), input(3), b4.as_bytes(), input(4));
+    assert(string_parts_36.0 == "abcabcd\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(string_parts_36.1 == 7);
+    // STRBEFORE("abc", "abcd") -> ""
+    let string_parts_37 = substring_before(a4, b4);
+    assert(string_parts_37.0 == "\0\0\0".as_bytes());
+    assert(string_parts_37.1 == 0);
+    // STRAFTER("abc", "abcd") -> ""
+    let string_parts_38 = substring_after(a4, b4);
+    assert(string_parts_38.0 == "\0\0\0".as_bytes());
+    assert(string_parts_38.1 == 0);
+    // REGEX("abc", "abcd") -> "false"^^xsd:boolean
+    let string_parts_39 = matches_literal(a4, b4, input(false));
+    assert(string_parts_39 == false);
+    // REGEX("abc", "abcd", "i") -> "false"^^xsd:boolean
+    let string_parts_40 = matches_literal(a4, b4, input(true));
+    assert(string_parts_40 == false);
+    // REGEX("abc", CONCAT("^", "abcd")) -> "false"^^xsd:boolean
+    let string_parts_41 = matches_prefix(a4, b4, input(false));
+    assert(string_parts_41 == false);
+    // REGEX("abc", CONCAT("^", "abcd"), "i") -> "false"^^xsd:boolean
+    let string_parts_42 = matches_prefix(a4, b4, input(true));
+    assert(string_parts_42 == false);
+    // REGEX("abc", CONCAT("^", "abcd", "$")) -> "false"^^xsd:boolean
+    let string_parts_43 = matches_anchored(a4, b4, input(false));
+    assert(string_parts_43 == false);
+    // REGEX("abc", CONCAT("^", "abcd", "$"), "i") -> "false"^^xsd:boolean
+    let string_parts_44 = matches_anchored(a4, b4, input(true));
+    assert(string_parts_44 == false);
+    let a5 = input("abc\0");
+    let b5 = input("x");
+    // CONCAT("abc", "x") -> "abcx"
+    let string_parts_45 = concat_bytes::<4, 1, 24>(a5.as_bytes(), input(3), b5.as_bytes(), input(1));
+    assert(string_parts_45.0 == "abcx\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(string_parts_45.1 == 4);
+    // STRBEFORE("abc", "x") -> ""
+    let string_parts_46 = substring_before(a5, b5);
+    assert(string_parts_46.0 == "\0\0\0\0".as_bytes());
+    assert(string_parts_46.1 == 0);
+    // STRAFTER("abc", "x") -> ""
+    let string_parts_47 = substring_after(a5, b5);
+    assert(string_parts_47.0 == "\0\0\0\0".as_bytes());
+    assert(string_parts_47.1 == 0);
+    // REGEX("abc", "x") -> "false"^^xsd:boolean
+    let string_parts_48 = matches_literal(a5, b5, input(false));
+    assert(string_parts_48 == false);
+    // REGEX("abc", "x", "i") -> "false"^^xsd:boolean
+    let string_parts_49 = matches_literal(a5, b5, input(true));
+    assert(string_parts_49 == false);
+    // REGEX("abc", CONCAT("^", "x")) -> "false"^^xsd:boolean
+    let string_parts_50 = matches_prefix(a5, b5, input(false));
+    assert(string_parts_50 == false);
+    // REGEX("abc", CONCAT("^", "x"), "i") -> "false"^^xsd:boolean
+    let string_parts_51 = matches_prefix(a5, b5, input(true));
+    assert(string_parts_51 == false);
+    // REGEX("abc", CONCAT("^", "x", "$")) -> "false"^^xsd:boolean
+    let string_parts_52 = matches_anchored(a5, b5, input(false));
+    assert(string_parts_52 == false);
+    // REGEX("abc", CONCAT("^", "x", "$"), "i") -> "false"^^xsd:boolean
+    let string_parts_53 = matches_anchored(a5, b5, input(true));
+    assert(string_parts_53 == false);
+    let a6 = input("abc\0");
+    let b6 = input("\0");
+    // CONCAT("abc", "") -> "abc"
+    let string_parts_54 = concat_bytes::<4, 1, 24>(a6.as_bytes(), input(3), b6.as_bytes(), input(0));
+    assert(string_parts_54.0 == "abc\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(string_parts_54.1 == 3);
+    // STRBEFORE("abc", "") -> ""
+    let string_parts_55 = substring_before(a6, b6);
+    assert(string_parts_55.0 == "\0\0\0\0".as_bytes());
+    assert(string_parts_55.1 == 0);
+    // STRAFTER("abc", "") -> "abc"
+    let string_parts_56 = substring_after(a6, b6);
+    assert(string_parts_56.0 == "abc\0".as_bytes());
+    assert(string_parts_56.1 == 3);
+    // REGEX("abc", "") -> "true"^^xsd:boolean
+    let string_parts_57 = matches_literal(a6, b6, input(false));
+    assert(string_parts_57 == true);
+    // REGEX("abc", "", "i") -> "true"^^xsd:boolean
+    let string_parts_58 = matches_literal(a6, b6, input(true));
+    assert(string_parts_58 == true);
+    // REGEX("abc", CONCAT("^", "")) -> "true"^^xsd:boolean
+    let string_parts_59 = matches_prefix(a6, b6, input(false));
+    assert(string_parts_59 == true);
+    // REGEX("abc", CONCAT("^", ""), "i") -> "true"^^xsd:boolean
+    let string_parts_60 = matches_prefix(a6, b6, input(true));
+    assert(string_parts_60 == true);
+    // REGEX("abc", CONCAT("^", "", "$")) -> "false"^^xsd:boolean
+    let string_parts_61 = matches_anchored(a6, b6, input(false));
+    assert(string_parts_61 == false);
+    // REGEX("abc", CONCAT("^", "", "$"), "i") -> "false"^^xsd:boolean
+    let string_parts_62 = matches_anchored(a6, b6, input(true));
+    assert(string_parts_62 == false);
+    let a7 = input("\0");
+    let b7 = input("a");
+    // CONCAT("", "a") -> "a"
+    let string_parts_63 = concat_bytes::<1, 1, 24>(a7.as_bytes(), input(0), b7.as_bytes(), input(1));
+    assert(string_parts_63.0 == "a\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(string_parts_63.1 == 1);
+    // STRBEFORE("", "a") -> ""
+    let string_parts_64 = substring_before(a7, b7);
+    assert(string_parts_64.0 == "\0".as_bytes());
+    assert(string_parts_64.1 == 0);
+    // STRAFTER("", "a") -> ""
+    let string_parts_65 = substring_after(a7, b7);
+    assert(string_parts_65.0 == "\0".as_bytes());
+    assert(string_parts_65.1 == 0);
+    // REGEX("", "a") -> "false"^^xsd:boolean
+    let string_parts_66 = matches_literal(a7, b7, input(false));
+    assert(string_parts_66 == false);
+    // REGEX("", "a", "i") -> "false"^^xsd:boolean
+    let string_parts_67 = matches_literal(a7, b7, input(true));
+    assert(string_parts_67 == false);
+    // REGEX("", CONCAT("^", "a")) -> "false"^^xsd:boolean
+    let string_parts_68 = matches_prefix(a7, b7, input(false));
+    assert(string_parts_68 == false);
+    // REGEX("", CONCAT("^", "a"), "i") -> "false"^^xsd:boolean
+    let string_parts_69 = matches_prefix(a7, b7, input(true));
+    assert(string_parts_69 == false);
+    // REGEX("", CONCAT("^", "a", "$")) -> "false"^^xsd:boolean
+    let string_parts_70 = matches_anchored(a7, b7, input(false));
+    assert(string_parts_70 == false);
+    // REGEX("", CONCAT("^", "a", "$"), "i") -> "false"^^xsd:boolean
+    let string_parts_71 = matches_anchored(a7, b7, input(true));
+    assert(string_parts_71 == false);
+    let a8 = input("\0\0");
+    let b8 = input("\0\0");
+    // CONCAT("", "") -> ""
+    let string_parts_72 = concat_bytes::<2, 2, 24>(a8.as_bytes(), input(0), b8.as_bytes(), input(0));
+    assert(string_parts_72.0 == "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(string_parts_72.1 == 0);
+    // STRBEFORE("", "") -> ""
+    let string_parts_73 = substring_before(a8, b8);
+    assert(string_parts_73.0 == "\0\0".as_bytes());
+    assert(string_parts_73.1 == 0);
+    // STRAFTER("", "") -> ""
+    let string_parts_74 = substring_after(a8, b8);
+    assert(string_parts_74.0 == "\0\0".as_bytes());
+    assert(string_parts_74.1 == 0);
+    // REGEX("", "") -> "true"^^xsd:boolean
+    let string_parts_75 = matches_literal(a8, b8, input(false));
+    assert(string_parts_75 == true);
+    // REGEX("", "", "i") -> "true"^^xsd:boolean
+    let string_parts_76 = matches_literal(a8, b8, input(true));
+    assert(string_parts_76 == true);
+    // REGEX("", CONCAT("^", "")) -> "true"^^xsd:boolean
+    let string_parts_77 = matches_prefix(a8, b8, input(false));
+    assert(string_parts_77 == true);
+    // REGEX("", CONCAT("^", ""), "i") -> "true"^^xsd:boolean
+    let string_parts_78 = matches_prefix(a8, b8, input(true));
+    assert(string_parts_78 == true);
+    // REGEX("", CONCAT("^", "", "$")) -> "true"^^xsd:boolean
+    let string_parts_79 = matches_anchored(a8, b8, input(false));
+    assert(string_parts_79 == true);
+    // REGEX("", CONCAT("^", "", "$"), "i") -> "true"^^xsd:boolean
+    let string_parts_80 = matches_anchored(a8, b8, input(true));
+    assert(string_parts_80 == true);
+    let a9 = input("café 😀!\0");
+    let b9 = input("😀");
+    // CONCAT("caf\u{e9} \u{1f600}!", "\u{1f600}") -> "caf\u{e9} \u{1f600}!\u{1f600}"
+    let string_parts_81 = concat_bytes::<12, 4, 24>(a9.as_bytes(), input(11), b9.as_bytes(), input(4));
+    assert(string_parts_81.0 == "café 😀!😀\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(string_parts_81.1 == 15);
+    // STRBEFORE("caf\u{e9} \u{1f600}!", "\u{1f600}") -> "caf\u{e9} "
+    let string_parts_82 = substring_before(a9, b9);
+    assert(string_parts_82.0 == "café \0\0\0\0\0\0".as_bytes());
+    assert(string_parts_82.1 == 6);
+    // STRAFTER("caf\u{e9} \u{1f600}!", "\u{1f600}") -> "!"
+    let string_parts_83 = substring_after(a9, b9);
+    assert(string_parts_83.0 == "!\0\0\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(string_parts_83.1 == 1);
+    // REGEX("caf\u{e9} \u{1f600}!", "\u{1f600}") -> "true"^^xsd:boolean
+    let string_parts_84 = matches_literal(a9, b9, input(false));
+    assert(string_parts_84 == true);
+    // REGEX("caf\u{e9} \u{1f600}!", "\u{1f600}", "i") -> "true"^^xsd:boolean
+    let string_parts_85 = matches_literal(a9, b9, input(true));
+    assert(string_parts_85 == true);
+    // REGEX("caf\u{e9} \u{1f600}!", CONCAT("^", "\u{1f600}")) -> "false"^^xsd:boolean
+    let string_parts_86 = matches_prefix(a9, b9, input(false));
+    assert(string_parts_86 == false);
+    // REGEX("caf\u{e9} \u{1f600}!", CONCAT("^", "\u{1f600}"), "i") -> "false"^^xsd:boolean
+    let string_parts_87 = matches_prefix(a9, b9, input(true));
+    assert(string_parts_87 == false);
+    // REGEX("caf\u{e9} \u{1f600}!", CONCAT("^", "\u{1f600}", "$")) -> "false"^^xsd:boolean
+    let string_parts_88 = matches_anchored(a9, b9, input(false));
+    assert(string_parts_88 == false);
+    // REGEX("caf\u{e9} \u{1f600}!", CONCAT("^", "\u{1f600}", "$"), "i") -> "false"^^xsd:boolean
+    let string_parts_89 = matches_anchored(a9, b9, input(true));
+    assert(string_parts_89 == false);
+    let a10 = input("日本語");
+    let b10 = input("本\0\0\0");
+    // CONCAT("\u{65e5}\u{672c}\u{8a9e}", "\u{672c}") -> "\u{65e5}\u{672c}\u{8a9e}\u{672c}"
+    let string_parts_90 = concat_bytes::<9, 6, 24>(a10.as_bytes(), input(9), b10.as_bytes(), input(3));
+    assert(string_parts_90.0 == "日本語本\0\0\0\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(string_parts_90.1 == 12);
+    // STRBEFORE("\u{65e5}\u{672c}\u{8a9e}", "\u{672c}") -> "\u{65e5}"
+    let string_parts_91 = substring_before(a10, b10);
+    assert(string_parts_91.0 == "日\0\0\0\0\0\0".as_bytes());
+    assert(string_parts_91.1 == 3);
+    // STRAFTER("\u{65e5}\u{672c}\u{8a9e}", "\u{672c}") -> "\u{8a9e}"
+    let string_parts_92 = substring_after(a10, b10);
+    assert(string_parts_92.0 == "語\0\0\0\0\0\0".as_bytes());
+    assert(string_parts_92.1 == 3);
+    // REGEX("\u{65e5}\u{672c}\u{8a9e}", "\u{672c}") -> "true"^^xsd:boolean
+    let string_parts_93 = matches_literal(a10, b10, input(false));
+    assert(string_parts_93 == true);
+    // REGEX("\u{65e5}\u{672c}\u{8a9e}", "\u{672c}", "i") -> "true"^^xsd:boolean
+    let string_parts_94 = matches_literal(a10, b10, input(true));
+    assert(string_parts_94 == true);
+    // REGEX("\u{65e5}\u{672c}\u{8a9e}", CONCAT("^", "\u{672c}")) -> "false"^^xsd:boolean
+    let string_parts_95 = matches_prefix(a10, b10, input(false));
+    assert(string_parts_95 == false);
+    // REGEX("\u{65e5}\u{672c}\u{8a9e}", CONCAT("^", "\u{672c}"), "i") -> "false"^^xsd:boolean
+    let string_parts_96 = matches_prefix(a10, b10, input(true));
+    assert(string_parts_96 == false);
+    // REGEX("\u{65e5}\u{672c}\u{8a9e}", CONCAT("^", "\u{672c}", "$")) -> "false"^^xsd:boolean
+    let string_parts_97 = matches_anchored(a10, b10, input(false));
+    assert(string_parts_97 == false);
+    // REGEX("\u{65e5}\u{672c}\u{8a9e}", CONCAT("^", "\u{672c}", "$"), "i") -> "false"^^xsd:boolean
+    let string_parts_98 = matches_anchored(a10, b10, input(true));
+    assert(string_parts_98 == false);
+}
+
+/// fn:replace with a literal pattern, which is the second value of each comment.
+#[test]
+fn differential_oracle_replace() {
+    let a0 = input("banana\0\0");
+    let b0 = input("an");
+    // REPLACE("banana", "an", "xy") -> "bxyxya"
+    let replace_0 = replace_literal::<8, 2, 2, 16>(a0, b0, input("xy"));
+    assert(replace_0.0 == "bxyxya\0\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(replace_0.1 == 6);
+    // REPLACE("banana", "an", "") -> "ba"
+    let replace_1 = replace_literal::<8, 2, 1, 16>(a0, b0, input("\0"));
+    assert(replace_1.0 == "ba\0\0\0\0\0\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(replace_1.1 == 2);
+    let a1 = input("aaaa");
+    let b1 = input("aa\0");
+    // REPLACE("aaaa", "aa", "xy") -> "xyxy"
+    let replace_2 = replace_literal::<4, 3, 2, 16>(a1, b1, input("xy"));
+    assert(replace_2.0 == "xyxy\0\0\0\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(replace_2.1 == 4);
+    // REPLACE("aaaa", "aa", "") -> ""
+    let replace_3 = replace_literal::<4, 3, 1, 16>(a1, b1, input("\0"));
+    assert(replace_3.0 == "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(replace_3.1 == 0);
+    let a2 = input("aaa");
+    let b2 = input("aa");
+    // REPLACE("aaa", "aa", "xy") -> "xya"
+    let replace_4 = replace_literal::<3, 2, 2, 16>(a2, b2, input("xy"));
+    assert(replace_4.0 == "xya\0\0\0\0\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(replace_4.1 == 3);
+    // REPLACE("aaa", "aa", "") -> "a"
+    let replace_5 = replace_literal::<3, 2, 1, 16>(a2, b2, input("\0"));
+    assert(replace_5.0 == "a\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(replace_5.1 == 1);
+    let a3 = input("abc");
+    let b3 = input("x");
+    // REPLACE("abc", "x", "xy") -> "abc"
+    let replace_6 = replace_literal::<3, 1, 2, 16>(a3, b3, input("xy"));
+    assert(replace_6.0 == "abc\0\0\0\0\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(replace_6.1 == 3);
+    // REPLACE("abc", "x", "") -> "abc"
+    let replace_7 = replace_literal::<3, 1, 1, 16>(a3, b3, input("\0"));
+    assert(replace_7.0 == "abc\0\0\0\0\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(replace_7.1 == 3);
+    let a4 = input("café\0");
+    let b4 = input("é");
+    // REPLACE("caf\u{e9}", "\u{e9}", "xy") -> "cafxy"
+    let replace_8 = replace_literal::<6, 2, 2, 16>(a4, b4, input("xy"));
+    assert(replace_8.0 == "cafxy\0\0\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(replace_8.1 == 5);
+    // REPLACE("caf\u{e9}", "\u{e9}", "") -> "caf"
+    let replace_9 = replace_literal::<6, 2, 1, 16>(a4, b4, input("\0"));
+    assert(replace_9.0 == "caf\0\0\0\0\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(replace_9.1 == 3);
+    let a5 = input("abc\0");
+    let b5 = input("abc");
+    // REPLACE("abc", "abc", "xy") -> "xy"
+    let replace_10 = replace_literal::<4, 3, 2, 16>(a5, b5, input("xy"));
+    assert(replace_10.0 == "xy\0\0\0\0\0\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(replace_10.1 == 2);
+    // REPLACE("abc", "abc", "") -> ""
+    let replace_11 = replace_literal::<4, 3, 1, 16>(a5, b5, input("\0"));
+    assert(replace_11.0 == "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(replace_11.1 == 0);
+}
+
+/// fn:normalize-space, in SPARQL two calls of REPLACE.
+#[test]
+fn differential_oracle_normalize_space() {
+    let a0 = input("  a  b c \0\0\0");
+    // REPLACE(REPLACE("  a  b c ", " +", " "), "^ | $", "") -> "a b c"
+    let normalize_space_0 = normalize_space(a0);
+    assert(normalize_space_0.0 == "a b c\0\0\0\0\0\0\0".as_bytes());
+    assert(normalize_space_0.1 == 5);
+    let a1 = input("a b");
+    // REPLACE(REPLACE("a b", " +", " "), "^ | $", "") -> "a b"
+    let normalize_space_1 = normalize_space(a1);
+    assert(normalize_space_1.0 == "a b".as_bytes());
+    assert(normalize_space_1.1 == 3);
+}
+
+/// fn:encode-for-uri.
+#[test]
+fn differential_oracle_encode_for_uri() {
+    let a0 = input("aZ09-_.~");
+    // ENCODE_FOR_URI("aZ09-_.~") -> "aZ09-_.~"
+    let encode_for_uri_0 = encode_for_uri::<8, 48>(a0);
+    assert(encode_for_uri_0.0 == "aZ09-_.~\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(encode_for_uri_0.1 == 8);
+    let a1 = input("a b/c?d#e&f\0");
+    // ENCODE_FOR_URI("a b/c?d#e&f") -> "a%20b%2Fc%3Fd%23e%26f"
+    let encode_for_uri_1 = encode_for_uri::<12, 48>(a1);
+    assert(encode_for_uri_1.0 == "a%20b%2Fc%3Fd%23e%26f\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(encode_for_uri_1.1 == 21);
+    let a2 = input("!*'()%+");
+    // ENCODE_FOR_URI("!*'()%+") -> "%21%2A%27%28%29%25%2B"
+    let encode_for_uri_2 = encode_for_uri::<7, 48>(a2);
+    assert(encode_for_uri_2.0 == "%21%2A%27%28%29%25%2B\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(encode_for_uri_2.1 == 21);
+    let a3 = input("café 😀\0\0");
+    // ENCODE_FOR_URI("caf\u{e9} \u{1f600}") -> "caf%C3%A9%20%F0%9F%98%80"
+    let encode_for_uri_3 = encode_for_uri::<12, 48>(a3);
+    assert(encode_for_uri_3.0 == "caf%C3%A9%20%F0%9F%98%80\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(encode_for_uri_3.1 == 24);
+    let a4 = input("\0");
+    // ENCODE_FOR_URI("") -> ""
+    let encode_for_uri_4 = encode_for_uri::<1, 48>(a4);
+    assert(encode_for_uri_4.0 == "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".as_bytes());
+    assert(encode_for_uri_4.1 == 0);
+}
+
+/// SPARQL `LANGMATCHES`.
+#[test]
+fn differential_oracle_lang_matches() {
+    let a0 = input("en");
+    let b0 = input("en");
+    // LANGMATCHES("en", "en") -> "true"^^xsd:boolean
+    let lang_matches_0 = lang_matches(a0, b0);
+    assert(lang_matches_0 == true);
+    let a1 = input("en-GB\0\0\0");
+    let b1 = input("EN");
+    // LANGMATCHES("en-GB", "EN") -> "true"^^xsd:boolean
+    let lang_matches_1 = lang_matches(a1, b1);
+    assert(lang_matches_1 == true);
+    let a2 = input("en-gb-oed");
+    let b2 = input("en-GB");
+    // LANGMATCHES("en-gb-oed", "en-GB") -> "true"^^xsd:boolean
+    let lang_matches_2 = lang_matches(a2, b2);
+    assert(lang_matches_2 == true);
+    let a3 = input("enx");
+    let b3 = input("en");
+    // LANGMATCHES("enx", "en") -> "false"^^xsd:boolean
+    let lang_matches_3 = lang_matches(a3, b3);
+    assert(lang_matches_3 == false);
+    let a4 = input("en");
+    let b4 = input("en-GB");
+    // LANGMATCHES("en", "en-GB") -> "false"^^xsd:boolean
+    let lang_matches_4 = lang_matches(a4, b4);
+    assert(lang_matches_4 == false);
+    let a5 = input("en\0\0");
+    let b5 = input("*");
+    // LANGMATCHES("en", "*") -> "true"^^xsd:boolean
+    let lang_matches_5 = lang_matches(a5, b5);
+    assert(lang_matches_5 == true);
+    let a6 = input("\0\0");
+    let b6 = input("*\0\0");
+    // LANGMATCHES("", "*") -> "false"^^xsd:boolean
+    let lang_matches_6 = lang_matches(a6, b6);
+    assert(lang_matches_6 == false);
+    let a7 = input("en");
+    let b7 = input("\0");
+    // LANGMATCHES("en", "") -> "false"^^xsd:boolean
+    let lang_matches_7 = lang_matches(a7, b7);
+    assert(lang_matches_7 == false);
+    let a8 = input("de-CH");
+    let b8 = input("*-CH");
+    // LANGMATCHES("de-CH", "*-CH") -> "false"^^xsd:boolean
+    let lang_matches_8 = lang_matches(a8, b8);
+    assert(lang_matches_8 == false);
+    let a9 = input("en-GB");
+    let b9 = input("en-");
+    // LANGMATCHES("en-GB", "en-") -> "false"^^xsd:boolean
+    let lang_matches_9 = lang_matches(a9, b9);
+    assert(lang_matches_9 == false);
+}
+
+/// SPARQL `SHA256`, `SHA384` and `SHA512`, also over two blocks.
+#[test]
+fn differential_oracle_sha2() {
+    let a0 = input("\0");
+    // SHA256("") -> "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let sha2_0 = sha256_hex(a0);
+    assert(sha2_0.0 == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".as_bytes());
+    assert(sha2_0.1 == 64);
+    // SHA384("") -> "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b"
+    let sha2_1 = sha384_hex(a0);
+    assert(sha2_1.0 == "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b".as_bytes());
+    assert(sha2_1.1 == 96);
+    // SHA512("") -> "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
+    let sha2_2 = sha512_hex(a0);
+    assert(sha2_2.0 == "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e".as_bytes());
+    assert(sha2_2.1 == 128);
+    let a1 = input("café\0\0\0");
+    // SHA256("caf\u{e9}") -> "850f7dc43910ff890f8879c0ed26fe697c93a067ad93a7d50f466a7028a9bf4e"
+    let sha2_3 = sha256_hex(a1);
+    assert(sha2_3.0 == "850f7dc43910ff890f8879c0ed26fe697c93a067ad93a7d50f466a7028a9bf4e".as_bytes());
+    assert(sha2_3.1 == 64);
+    // SHA384("caf\u{e9}") -> "286ef187ce8fa0c9b3096a918ec6c4c96cb825267802c44f4e0d765728da7b1baf026fc292e273124d886911737e3689"
+    let sha2_4 = sha384_hex(a1);
+    assert(sha2_4.0 == "286ef187ce8fa0c9b3096a918ec6c4c96cb825267802c44f4e0d765728da7b1baf026fc292e273124d886911737e3689".as_bytes());
+    assert(sha2_4.1 == 96);
+    // SHA512("caf\u{e9}") -> "0c9dac7fe613719170790f08a5f7b9f5ef876c7b57ff429074bf417969c2c54107d924daf5e706568afca4712d91da1cfdf77588d76403a845177e23e3aeb8ce"
+    let sha2_5 = sha512_hex(a1);
+    assert(sha2_5.0 == "0c9dac7fe613719170790f08a5f7b9f5ef876c7b57ff429074bf417969c2c54107d924daf5e706568afca4712d91da1cfdf77588d76403a845177e23e3aeb8ce".as_bytes());
+    assert(sha2_5.1 == 128);
+    let a2 = input("01234567890123456789012345678901234567890123456789012345\0\0\0\0");
+    // SHA256("01234567890123456789012345678901234567890123456789012345") -> "83aa034bda83e458a0dc9cbce0d4e354716aa0ff770ed37ac0ed2b292052e4af"
+    let sha2_6 = sha256_hex(a2);
+    assert(sha2_6.0 == "83aa034bda83e458a0dc9cbce0d4e354716aa0ff770ed37ac0ed2b292052e4af".as_bytes());
+    assert(sha2_6.1 == 64);
+    // SHA384("01234567890123456789012345678901234567890123456789012345") -> "8d100fdfeb8fa4f5ec14dac8ed603b248013038729bfa786e3143d7817119efcdabf1a5442dcfc71b28a697c0a0e885d"
+    let sha2_7 = sha384_hex(a2);
+    assert(sha2_7.0 == "8d100fdfeb8fa4f5ec14dac8ed603b248013038729bfa786e3143d7817119efcdabf1a5442dcfc71b28a697c0a0e885d".as_bytes());
+    assert(sha2_7.1 == 96);
+    // SHA512("01234567890123456789012345678901234567890123456789012345") -> "b39f1dec7f6f53b4ce1911c25cabb702604ab826ac676bd858735054919acf6d34c627fb928f7dc5f74154cb4d58faeb5934025551806e629b284d6331747cfa"
+    let sha2_8 = sha512_hex(a2);
+    assert(sha2_8.0 == "b39f1dec7f6f53b4ce1911c25cabb702604ab826ac676bd858735054919acf6d34c627fb928f7dc5f74154cb4d58faeb5934025551806e629b284d6331747cfa".as_bytes());
+    assert(sha2_8.1 == 128);
+}
+
+/// NOT oracle rows: here noir_XPath gives another answer than SPARQL and XPath. If this test
+/// fails, it may have been repaired. Then move the row in the generator from DIFFERENCES to
+/// its section.
+#[test]
+fn known_differences() {
+    // The time zone is lost, and with it the hour that the clock shows.
+    // "2024-06-15T08:00:00+05:00"^^xsd:dateTime + "P0DT1H0M00S"^^xsd:dayTimeDuration -> "2024-06-15T09:00:00+05:00"^^xsd:dateTime
+    let temporal_a0 = datetime_from_components_with_tz(input(2024), input(6), input(15), input(8), input(0), input(0), input(0), input(300));
+    let temporal_b0 = duration_from_microseconds(input(3600000000));
+    let temporal_0 = datetime_add_duration(temporal_a0, temporal_b0);
+    assert(datetime_to_epoch_microseconds(temporal_0) as i64 == 1718424000000000);
+    assert(datetime_timezone_offset(temporal_0) == 0);
+    // The same for the difference.
+    // "2024-06-15T08:00:00+05:00"^^xsd:dateTime - "P0DT1H0M00S"^^xsd:dayTimeDuration -> "2024-06-15T07:00:00+05:00"^^xsd:dateTime
+    let temporal_a1 = datetime_from_components_with_tz(input(2024), input(6), input(15), input(8), input(0), input(0), input(0), input(300));
+    let temporal_b1 = duration_from_microseconds(input(3600000000));
+    let temporal_1 = datetime_subtract_duration(temporal_a1, temporal_b1);
+    assert(datetime_to_epoch_microseconds(temporal_1) as i64 == 1718416800000000);
+    assert(datetime_timezone_offset(temporal_1) == 0);
+    // The days before 0000-03-01 are off by one: this answer is -0292-02-30.
+    // "-0292-03-01Z"^^xsd:date + "P0DT0H0M00S"^^xsd:dayTimeDuration -> "-0292-03-01Z"^^xsd:date
+    let temporal_a2 = date_from_components_with_tz(input(-292), input(3), input(1), input(0));
+    let temporal_b2 = duration_from_microseconds(input(0));
+    let temporal_2 = date_add_duration(temporal_a2, temporal_b2);
+    assert(year_from_date(temporal_2) == -292);
+    assert(month_from_date(temporal_2) == 2);
+    assert(day_from_date(temporal_2) == 30);
+    assert(temporal_2.tz_offset_minutes == 0);
+    // The same for xs:dateTime.
+    // DAY("-0001-06-30T00:00:00Z"^^xsd:dateTime) -> "30"^^xsd:integer
+    let temporal_a3 = datetime_from_components_with_tz(input(-1), input(6), input(30), input(0), input(0), input(0), input(0), input(0));
+    let temporal_3 = day_from_datetime(temporal_a3);
+    assert(temporal_3 == 1);
+    // The time zone is passed over. The year starts five hours earlier there.
+    // "2024Z"^^xsd:gYear = "2024+05:00"^^xsd:gYear -> "false"^^xsd:boolean
+    let temporal_a4 = XsdGYear::new_with_tz(input(2024), input(0));
+    let temporal_b4 = XsdGYear::new_with_tz(input(2024), input(300));
+    let temporal_4 = gyear_equal(temporal_a4, temporal_b4);
+    assert(temporal_4 == true);
+    // Half a month is cut off. XPath rounds it up.
+    // "P0Y11M"^^xsd:yearMonthDuration / 2 -> "P6M"^^xsd:yearMonthDuration
+    let temporal_a5 = XsdYearMonthDuration::new(input(11));
+    let temporal_b5 = input(2);
+    let temporal_5 = ym_duration_divide(temporal_a5, temporal_b5);
+    assert(temporal_5.total_months == 5);
+    // Only the letters of ASCII change.
+    // UCASE("\u{e9}") -> "\u{c9}"
+    let value_a0 = input("é");
+    let value_0 = upper_case(value_a0);
+    assert(value_0.0 == "é".as_bytes());
+    assert(value_0.1 == 2);
+    // The same for the flag `i` of a pattern.
+    // REGEX("\u{e9}", "\u{c9}", "i") -> "true"^^xsd:boolean
+    let value_a1 = input("é");
+    let value_b1 = input("É");
+    let value_1 = matches_literal(value_a1, value_b1, input(true));
+    assert(value_1 == false);
+    // A string without a language tag has the tag "", which the range "" matches.
+    // LANGMATCHES("", "") -> "true"^^xsd:boolean
+    let value_a2 = input("\0");
+    let value_b2 = input("\0");
+    let value_2 = lang_matches(value_a2, value_b2);
+    assert(value_2 == false);
+    // A buffer for the pattern that is larger than the one for the string matches nothing.
+    // REGEX("abc", "b") -> "true"^^xsd:boolean
+    let value_a3 = input("abc");
+    let value_b3 = input("b\0\0\0");
+    let value_3 = matches_literal(value_a3, value_b3, input(false));
+    assert(value_3 == false);
+    // Spaces around the number do not count in XPath.
+    // xsd:integer(" 5") -> "5"^^xsd:integer
+    let value_a4 = input(" 5");
+    let value_4 = string_to_integer(value_a4.as_bytes(), input(2));
+    assert(value_4.1 == false);
+    assert(value_4.0 == 0);
+    // The same for a boolean.
+    // xsd:boolean("true ") -> "true"^^xsd:boolean
+    let value_a5 = input("true ");
+    let value_5 = string_to_boolean(value_a5.as_bytes(), input(5));
+    assert(value_5.1 == false);
+    assert(value_5.0 == false);
+    // Two signs pass, and count as the last one.
+    // xsd:integer("+-1") -> error
+    let value_a6 = input("+-1");
+    let value_6 = fn_number_from_string(value_a6);
+    assert(value_6.1 == true);
+}
+
+// Coverage: 2894 live assertions (0 commented out).

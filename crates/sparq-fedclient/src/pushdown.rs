@@ -18,8 +18,8 @@
 //!   or more sources is **not** in any exclusive group — it is a cross-source join the
 //!   operators phase fans out (kept out of pushdown, never under-answered).
 //! * [`push_group`] — the **maximal sub-algebra builder**. For one exclusive group it builds
-//!   the most precise [`SubQuery`] the group's source can answer: the projection trimmed to
-//!   exactly the **join + output** variables (everything else is internal to the group), the
+//!   [`SubQuery`] for the group. It retains all available variables for local filters
+//!   or an empty projection. Otherwise it selects the join and output variables. It pushes
 //!   FILTER conjuncts the source's [`FilterClass`](crate::source::FilterClass) covers AND
 //!   that pass the **exact common-variable check** (below), and `ORDER BY` / `LIMIT` only
 //!   when the capability's `order_limit` allows. The shape is chosen by interface:
@@ -36,8 +36,8 @@
 //! * [`render_values_block`] / [`bind_block_size`] — the **bind-join block** primitive used
 //!   to join *across* groups: a `VALUES` block for a full endpoint (block size
 //!   [`DEFAULT_BIND_BLOCK`]), a `maxMpR`-bounded block for brTPF, no block for plain TPF.
-//!   This mirrors `sparq-engine`'s `service.rs::render_values_block` / `bind_block_size`
-//!   (`pub(crate)`, so re-declared here exactly as Phase 2 re-declares the `Transport` seam).
+//!   The renderer accepts planner terms. The SERVICE renderer in `sparq-engine-service`
+//!   takes RDF terms instead.
 //!
 //! # Correctness — pushdown only ever NARROWS
 //!
@@ -51,21 +51,10 @@
 //! a cross-source pattern, an `ORDER`/`LIMIT` the capability omits) is left for the local
 //! engine on the residual — pushdown is correctness-preserving by construction.
 //!
-//! # What is STUBBED / deferred (no overclaim)
+//! # SELECT requests
 //!
-//! * The FILTER conjuncts are a **light, pre-parsed model** ([`Filter`]) — variable set +
-//!   a rendered SPARQL fragment + the class it needs. Wiring the *real* parsed-query FILTER
-//!   algebra (from `spargebra`) into this model, and the disjunctive/combined-filter
-//!   decomposition the design §4.3 names, is Phase 5's job when the operators consume a whole
-//!   query rather than a bare BGP. Phase 4 ships the per-conjunct pushability decision (class
-//!   check + common-variable check) the operators call, tested on the model directly.
-//! * The bind-join block here is the **rendered block + the size policy**; the operator that
-//!   *gathers* upstream bindings, slices them into blocks, and streams the per-block matches
-//!   is the Phase-5 `operators`/`stream` work. Phase 4 owns the block construction the
-//!   operator emits, not the streaming feeder.
-//! * `ORDER BY` is pushed as a passthrough of caller-supplied sort keys; the client does not
-//!   yet parse a query's `ORDER BY` into keys (Phase 5) — `push_group` takes the keys as an
-//!   argument so the lowering is testable now.
+//! [`crate::select::Select`] splits FILTER conjunctions, keeps disjunctions intact and
+//! extracts variable sort keys. [`crate::execute`] batches bindings for eligible joins.
 //
 // sq-7byx (epic sq-dnko): Phase-4 capability-aware pushdown — exclusive-group
 // decomposition + maximal sub-algebra builder + the exact common-variable check + the
@@ -203,11 +192,8 @@ impl OrderKey {
 /// rendered SPARQL expression fragment, and the [`FilterClass`] a source must support to
 /// evaluate it remotely.
 ///
-/// This is the deliberately-light Phase-4 model — the operators phase (Phase 5) lowers the
-/// parsed query's FILTER algebra (and decomposes a conjunction / disjunction) into a slice of
-/// these. Phase 4 owns the **per-conjunct pushability decision** over this model: a conjunct
-/// is pushed only when the source's class covers `needs` AND it passes the common-variable
-/// check ([`common_variable_check`]). sq-7byx.
+/// [`crate::select::Select`] splits conjunctions into separate filters. Disjunctions
+/// stay intact. [`push_group`] checks the class, variables and expression before pushdown.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Filter {
     /// The variable names this conjunct references (without the leading `?`). All must be
@@ -355,7 +341,11 @@ pub struct ExclusiveGroup {
 /// a pattern into a group it does not exclusively belong to.
 ///
 /// Determinism: groups are returned sorted by their smallest pattern index, and each group's
-/// `patterns` ascending. sq-7byx.
+/// `patterns` ascending.
+///
+/// # Panics
+/// Panics if two exclusive patterns for the same source are compared and either
+/// index is outside the BGP.
 pub fn exclusive_groups(selection: &[PatternSources], bgp: &Bgp) -> Vec<ExclusiveGroup> {
     // The exclusive patterns and their single source.
     let mut exclusive: Vec<(usize, usize)> = Vec::new(); // (pattern_index, source_index)
@@ -416,9 +406,8 @@ pub fn exclusive_groups(selection: &[PatternSources], bgp: &Bgp) -> Vec<Exclusiv
     out
 }
 
-/// The variables a group's patterns produce (bound terms in any position), de-duplicated,
-/// in pattern-then-position order. These are the variables a pushed FILTER conjunct may
-/// reference and the maximum a projection can keep. sq-7byx.
+/// Variable names in pattern and position order, without duplicates. Out-of-range
+/// pattern indices are ignored.
 pub fn group_vars(group: &ExclusiveGroup, bgp: &Bgp) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for &pi in &group.patterns {
@@ -472,11 +461,10 @@ pub struct PushedGroup {
 /// Build the **maximal evaluable sub-algebra** the group's source can answer (design §4.3).
 ///
 /// `output_vars` are the variables the whole query needs out of this group (its projection +
-/// any variable it joins to another group on); the pushed projection is trimmed to exactly
-/// the intersection of those with the group's variables — everything else is internal to the
-/// group and need not come back. `filters` are the query's FILTER conjuncts; each is pushed
-/// **iff** the source's [`Capability::pushable_filters`] class covers it AND it passes
-/// [`common_variable_check`] — otherwise it is recorded in `local_filters` for the residual.
+/// any variable it joins to another group on). The projection keeps matching variables
+/// in group order. Local filters or an empty intersection cause the query to select
+/// all available variables. `filters` contains the conjuncts. Pushdown requires the
+/// source to support the filter class and the filter to pass [`common_variable_check`].
 /// A conjunct whose expression is not exactly one SPARQL expression over its declared
 /// variables (see [`Filter::expr`]) is kept local too. A constant or an expression using
 /// RAND, UUID, STRUUID, BNODE or NOW always stays local.
@@ -496,9 +484,7 @@ pub struct PushedGroup {
 ///   multi-pattern BGP.)
 ///
 /// Returns `None` when the group is empty, names a pattern index out of range for the BGP,
-/// has a pattern position that cannot be written as one SPARQL term (see
-/// [`crate::planner::RenderError`]), or has an order key whose variable is not a SPARQL
-/// `VARNAME`: fail closed rather than emit a partial or altered query. sq-7byx.
+/// contains an unrenderable pattern in the request, or would push an invalid order key.
 pub fn push_group(
     group: &ExclusiveGroup,
     bgp: &Bgp,

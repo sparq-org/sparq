@@ -212,3 +212,27 @@ test("killEndpointRunningQuery – forwards abort and exposes failure status", a
   );
   assert.equal(requestInit?.signal, controller.signal);
 });
+
+test("the registry keeps empty path segments inside a proxy prefix", async () => {
+  const endpoint = "https://example.test/a//b/sparql/?format=json#fragment";
+  const calls: string[] = [];
+  const request: typeof fetch = async (input) => {
+    calls.push(String(input));
+    return Response.json({ queries: [] });
+  };
+  await fetchEndpointRunningQueries(endpoint, undefined, request);
+  await killEndpointRunningQuery(endpoint, "id", undefined, request);
+  assert.deepEqual(calls, ["https://example.test/a//b/queries", "https://example.test/a//b/queries/id"]);
+});
+
+test("finishing and cancelling affect only the chosen query", () => {
+  const first = trackQuery("first", "ASK {}", "local");
+  const second = trackQuery("second", "ASK {}", "native");
+  assert.equal(killQuery(second.id), true);
+  assert.equal(first.signal.aborted, false);
+  assert.equal(second.signal.aborted, true);
+  first.finish();
+  assert.deepEqual(getRunning().map((q) => q.id), [second.id]);
+  assert.equal(killQuery(first.id), false);
+  second.finish();
+});

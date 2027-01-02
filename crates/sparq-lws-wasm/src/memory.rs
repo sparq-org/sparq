@@ -26,8 +26,8 @@
 //!
 //! # What this does and does not catch
 //!
-//! It catches *sustained* pressure: a pod whose retained bytes have crept up to the ceiling refuses
-//! further writes with 507. Because the accounting is of **live** bytes rather than of pages ever
+//! It checks every request, including reads, against the module's projected peak. A request
+//! at exactly the ceiling is admitted. Because the accounting is of **live** bytes, not pages ever
 //! grown, bytes returned to the allocator lower the total again and restore headroom — something a
 //! pages-grown high-water mark could never do.
 //!
@@ -172,7 +172,7 @@ unsafe impl GlobalAlloc for BoundedAlloc {
 #[global_allocator]
 static ALLOCATOR: BoundedAlloc = BoundedAlloc;
 
-/// Projected peak heap footprint while a request carrying `body_bytes` is in flight.
+/// Projected peak heap bytes equal live bytes plus four times `body_bytes` plus 1 MiB.
 ///
 /// Saturating throughout: on `wasm32` `usize` is 32-bit, so a hostile length must clamp rather than
 /// wrap into a small number that would wrongly be admitted.
@@ -217,8 +217,8 @@ pub fn set_ceiling_bytes(bytes: usize) {
 /// Convert a JavaScript number to a byte ceiling.
 ///
 /// Returns `None` for a negative or non-finite value so a mistyped host argument is reported as an
-/// error rather than silently disabling the bound. A value beyond the address space is clamped to
-/// `usize::MAX`, which is unbounded in practice.
+/// error. Fractions round down, so a positive value below one byte disables the check.
+/// Values above `usize::MAX` are clamped to that maximum, which still sets a finite ceiling.
 pub fn ceiling_from_js(bytes: f64) -> Option<usize> {
     if !bytes.is_finite() || bytes < 0.0 {
         return None;

@@ -9,7 +9,8 @@
 // Run via:   npm run test:unit   (gui/app)
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import type { SparqlResults, WasmModule } from "@sparq/client";
+import type { PolicyModule, SparqlResults, WasmModule, WasmStoreCtor } from "@sparq/client";
+import { previewPolicy } from "./odrl-web.js";
 import { wasm } from "../../test-support/wasm.js";
 import { containmentLabels } from "./policy-containment.js";
 
@@ -118,4 +119,16 @@ test("only collection evidence in either document qualifies a negative containme
       assert.equal(labels.unknown, "Unknown");
     }
   }
+});
+
+test("the preview limit counts UTF-8 bytes and accepts an exact fit", () => {
+  const Store = {
+    loadDataset() { throw new Error("reached the loader"); },
+  } as unknown as WasmStoreCtor;
+  const preview = (dataset: string) => previewPolicy(Store, {} as PolicyModule, {
+    dataset, format: "trig", policy: "", action: "", target: "", requesters: [], query: SAMPLE_QUERY,
+  });
+  const atLimit = "# " + "é".repeat((4 << 20) - 1);
+  assert.throws(() => preview(atLimit), /reached the loader/);
+  assert.throws(() => preview(atLimit + "x"), /too large/);
 });

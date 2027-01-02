@@ -6,6 +6,7 @@
 use super::{eval, oracle, parse_program, souffle, stratify};
 use rustc_hash::FxHashSet;
 use sparq_core::dict::{Dict, Id};
+use sparq_core::Graph;
 
 const EX: &str = "http://ex/";
 const P: &str = "@prefix ex: <http://ex/> .\n";
@@ -157,15 +158,65 @@ fn parse_rejects_duplicate_aggregate_outputs_and_unbound_filter_var() {
 #[test]
 fn parse_rejects_fresh_violation_of_aggregate_output() {
     let mut d = Dict::new();
-    let e = parse_program(
-        &mut d,
-        &format!(
-            "{P}[?x, ex:t, ?c] :- [?x, ex:p, ?c], \
-             AGGREGATE([?x, ex:v, ?y] ON ?x BIND COUNT(?y) AS ?c) ."
-        ),
-    )
-    .unwrap_err();
-    assert!(e.contains("must be fresh"), "{e}");
+    for body in [
+        "[?x, ex:p, ?c], AGGREGATE([?x, ex:v, ?y] ON ?x BIND COUNT(?y) AS ?c)",
+        "[?x, ex:p, ?x], AGGREGATE([?c, ex:v, ?y] ON ?c BIND COUNT(?y) AS ?c)",
+        "AGGREGATE([?x, ex:v, ?y] ON ?x BIND COUNT(?y) AS ?c), \
+         AGGREGATE([?c, ex:v, ?z] ON ?c BIND COUNT(?z) AS ?n)",
+    ] {
+        let e = parse_program(&mut d, &format!("{P}[?x, ex:t, ?c] :- {body} .")).unwrap_err();
+        assert!(e.contains("must be fresh"), "{e}");
+    }
+}
+
+/// A constant in a rule means the term that the same text means in Turtle, so that it can
+/// match the data. Text that is no such term is an error.
+#[test]
+fn constants_are_read_as_in_turtle() {
+    let mut d = Dict::new();
+    let src = |term: &str| format!("{P}[?x, ex:q, {term}] :- [?x, ex:p, {term}] .");
+    for term in [
+        r#""plain""#,
+        r#""""#,
+        r#""a \"word\"""#,
+        r#""ends in \\""#,
+        r#""tab\tline\nreturn\rback\bfeed\f'\'""#,
+        r#""\u00e9 \U0001F600 é 😀""#,
+        r#""\"]\" #"^^<http://ex/type>"#,
+        r#"<http://ex/caf\u00e9>"#,
+        "<http://ex/café>",
+        "-5",
+        "+5",
+    ] {
+        let turtle = format!("<http://ex/s> <http://ex/p> {term} .");
+        let (turtle_dict, triples) = Graph::parse_to_triples(&turtle, "turtle").unwrap();
+        let [s, p, o] = triples[0].map(|x| d.intern(&turtle_dict.term(x)));
+        let q = iri(&mut d, "q");
+        let expected = [[s, q, o]].into_iter().collect();
+        let got = derived(&mut d, &[[s, p, o]], &src(term));
+        assert_eq!(got, expected, "{term}");
+    }
+    for no_term in [
+        "-",
+        "+",
+        r#""\x""#,
+        r#""\u12""#,
+        r#""\uD800""#,
+        r#""open"#,
+        r#""open\""#,
+        r#""open\"#,
+        "<http://ex/a b>",
+        r#"<http://ex/\u0020>"#,
+        r#"<http://ex/\n>"#,
+        "<relative>",
+        "<http://ex/open",
+    ] {
+        // Also where the text ends with it.
+        for src in [src(no_term), format!("{P}[?x, ex:q, {no_term}")] {
+            let e = parse_program(&mut d, &src).expect_err(no_term);
+            assert!(e.contains("parse error (line 2)"), "{no_term}: {e}");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

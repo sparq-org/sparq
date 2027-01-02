@@ -147,6 +147,16 @@ fn label_identified_union_leak_is_caught() {
 }
 
 #[test]
+fn one_pattern_joins_nothing() {
+    // One pattern matches both nodes with the shared label. No join equates
+    // them, so there is nothing to refuse.
+    let exec = dataset(COLLIDING)
+        .query_traced("SELECT ?city WHERE { ?a <http://ex/city> ?city }")
+        .unwrap();
+    assert_eq!(exec.result.rows.len(), 2);
+}
+
+#[test]
 fn verifier_independently_requires_obligation_prover_handshake() {
     let ds = dataset(CLEAN);
     let q = "SELECT ?sector WHERE { <http://ex/alice> <http://ex/worksAt> ?org . ?org <http://ex/sector> ?sector }";

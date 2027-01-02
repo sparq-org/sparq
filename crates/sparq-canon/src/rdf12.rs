@@ -65,15 +65,14 @@
 //!   relabelling while every input remains isomorphism-stable under that `D`.
 //! - Dataset-level (quads, named graphs) and single-graph (triples) entry
 //!   points are both provided, each with a `*_with` hash-generic sibling.
-//! - The HNDQ poison-graph call limit is enforced (default 4000) and surfaces as
-//!   [`CanonError::Canonicalization`], so pathological inputs fail closed.
+//! - Exceeding 4000 HNDQ calls or 2^24 permutation steps returns
+//!   [`CanonError::Canonicalization`].
 //!
 //! ## Constrained ground-triple-term variant (no nested blank nodes)
 //!
-//! [`canonicalize_rdf12_ground_terms`] (and its `issue_dataset` /
-//! `canonicalize_triples` / `*_with` siblings) is a **thin wrapper** over the
-//! full profile that first checks every triple term is **ground** — contains
-//! no blank node at any nesting depth — and fails closed with
+//! [`canonicalize_rdf12_ground_terms`] and its `*_ground_terms` and
+//! `*_ground_terms_with` siblings wrap the full profile. They first check that
+//! every triple term is **ground** (no blank nodes at any depth) and return
 //! [`CanonError::NestedBlankNode`] otherwise. This is the common
 //! credential/VC shape (asserted/quoted statements about ground content), and
 //! it is semantically the *least* adventurous slice of this profile: with all
@@ -115,6 +114,7 @@ use crate::CanonError;
 use digest::Digest;
 use oxrdf::{BlankNode, GraphName, NamedOrBlankNode, Quad, Term, Triple};
 use sha2::Sha256;
+use sparq_jsonld::sort::{sort_by, sort_by_cached_key};
 use std::collections::BTreeMap;
 
 /// The default HNDQ call limit (matches the standard `rdf-canon` path's guard).
@@ -177,12 +177,12 @@ fn subject_nesting_depth(subject: &NamedOrBlankNode) -> usize {
 /// **including triple terms**, into its canonical N-Quads document under the
 /// sparq `rdf12-triple-terms` profile (SHA-256).
 ///
-/// On triple-term-free input this is byte-identical to the standard
-/// [`crate::canonicalize`]. With triple terms it additionally relabels blank
+/// On the RDF 1.1 suite vectors this agrees with [`crate::canonicalize`].
+/// With triple terms it additionally relabels blank
 /// nodes nested inside triple-term objects via the HNDQ descent.
 ///
 /// This is **not** W3C RDFC-1.0; W3C has published no RDF-1.2 dataset
-/// canonicalization specification. See the [module docs](self).
+/// canonicalization specification. See the [module docs](crate::rdf12).
 pub fn canonicalize_rdf12(dataset: &[Quad]) -> Result<String, CanonError> {
     canonicalize_rdf12_with::<Sha256>(dataset)
 }
@@ -193,10 +193,8 @@ pub fn canonicalize_rdf12(dataset: &[Quad]) -> Result<String, CanonError> {
 /// profile, for parity with the standard delegated path's
 /// [`crate::canonicalize_quads_with`].
 ///
-/// The relabelling and line order are determined by hash comparison, so a
-/// different `D` may produce a different (but still canonical and
-/// isomorphism-stable) `c14nN` assignment; the SHA-256 default
-/// ([`canonicalize_rdf12`]) is byte-identical to before.
+/// The digest determines blank-node labels. Output lines sort by their serialized
+/// text after relabelling.
 pub fn canonicalize_rdf12_with<D: Digest>(dataset: &[Quad]) -> Result<String, CanonError> {
     let issued = issue_dataset_rdf12_with::<D>(dataset)?;
     Ok(serialize_canonical(dataset, &issued))
@@ -229,9 +227,8 @@ pub fn issue_dataset_rdf12_with<D: Digest>(
 /// treated as the default graph), **including triple terms**, into a
 /// [`crate::CanonicalGraph`] under the `rdf12-triple-terms` profile.
 ///
-/// On triple-term-free input this agrees byte-for-byte with the standard
-/// [`crate::canonicalize_triples`]. See the [module docs](self) for the
-/// non-standard caveat.
+/// Like [`canonicalize_rdf12`], this accepts directional literals and removes
+/// repeated lines after issuing labels.
 pub fn canonicalize_triples_rdf12(triples: &[Triple]) -> Result<crate::CanonicalGraph, CanonError> {
     canonicalize_triples_rdf12_with::<Sha256>(triples)
 }
@@ -282,8 +279,8 @@ pub fn canonicalize_triples_rdf12_with<D: Digest>(
     })
 }
 
-/// **NON-STANDARD.** Canonicalizes a [`sparq_core::Graph`]'s content, including
-/// triple terms, under the `rdf12-triple-terms` profile. See
+/// **NON-STANDARD.** Canonicalizes only the default graph of a [`sparq_core::Graph`],
+/// including triple terms, under the `rdf12-triple-terms` profile. See
 /// [`canonicalize_triples_rdf12`].
 pub fn canonicalize_graph_content_rdf12(
     g: &sparq_core::Graph,
@@ -384,7 +381,7 @@ pub fn canonicalize_triples_rdf12_ground_terms_with<D: Digest>(
 }
 
 /// **NON-STANDARD (constrained).** Like [`canonicalize_graph_content_rdf12`],
-/// but requires every triple term stored in the graph to be **ground** (no
+/// but requires every triple term in the default graph to be **ground** (no
 /// blank node at any nesting depth) and fails closed with
 /// [`CanonError::NestedBlankNode`] otherwise. The [`sparq_core::Graph`]-level
 /// parity sibling of [`canonicalize_triples_rdf12_ground_terms`] (
@@ -600,7 +597,7 @@ impl CanonState {
                 let result = state.hash_n_degree_quads::<D>(n, &temp, &mut counter)?;
                 hash_path_list.push(result);
             }
-            hash_path_list.sort_by(|a, b| a.hash.cmp(&b.hash));
+            sort_by(&mut hash_path_list, |a, b| a.hash.cmp(&b.hash));
             // Same label-independent tie-break as the standard path (SPARQ PATCH §1):
             // each run of tied hashes is ordered by a structural key, so the two
             // paths keep agreeing on triple-term-free input.
@@ -612,8 +609,9 @@ impl CanonState {
                         .take_while(|r| r.hash == hash_path_list[start].hash)
                         .count();
                 if end - start > 1 {
-                    hash_path_list[start..end]
-                        .sort_by_cached_key(|r| state.canonical_tie_break_key(&r.issuer));
+                    sort_by_cached_key(&mut hash_path_list[start..end], |r| {
+                        state.canonical_tie_break_key(&r.issuer)
+                    });
                 }
                 start = end;
             }
@@ -664,7 +662,7 @@ impl CanonState {
                 serialize_quad_line(&relabelled)
             })
             .collect();
-        nquads.sort();
+        sort_by(&mut nquads, String::cmp);
         Ok(hash_hex::<D>(nquads.concat().as_bytes()))
     }
 
@@ -884,7 +882,7 @@ impl CanonState {
                 lines.push(serialize_quad_line(&map_bnodes_quad(quad, &label)));
             }
         }
-        lines.sort_unstable();
+        sort_by(&mut lines, String::cmp);
         lines.dedup();
         lines.concat()
     }
@@ -1119,7 +1117,7 @@ fn canonical_lines(
             canonical_line_no_newline(&relabelled)
         })
         .collect();
-    lines.sort();
+    sort_by(&mut lines, String::cmp);
     lines.dedup();
     lines
 }

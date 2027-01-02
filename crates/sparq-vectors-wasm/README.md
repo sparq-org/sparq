@@ -38,8 +38,8 @@ try {
   Use `turtle`, `ntriples`, `trig` or `nquads`. All graphs contribute to one graph.
 - `embedLabels(dimension)` replaces the active vectors with `HashEmbedder` hashes
   and returns the number of embedded IRIs. This compares spelling, not meaning.
-- `loadVectors(json)` accepts a JSON object string mapping absolute IRIs to nonempty
-  arrays of finite numbers. All arrays must have the same length. Duplicate keys,
+- `loadVectors(json)` accepts a nonempty JSON object string mapping absolute IRIs to nonempty
+  arrays of finite `f32` values. All arrays must have the same length. Duplicate keys,
   all-zero vectors, bad IRIs and invalid components throw an error naming the entry.
   The result is an object `{dimension, loaded, notInData}`. Unknown IRIs are counted
   and left out of the search.

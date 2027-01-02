@@ -36,9 +36,8 @@
 
 use ed25519_dalek::VerifyingKey;
 
-/// The multicodec code for an Ed25519 public key (unsigned-varint `0xed01`). This is
-/// the **standard** W3C `did:key` Ed25519 prefix — the `z6Mk…` form — i.e. byte
-/// sequence `0xed 0x01` followed by the 32-byte compressed point.
+/// The Ed25519 public key multicodec code `0xed`. Its varint encoding `0xed 0x01`
+/// precedes the 32-byte compressed point in a `did:key` Ed25519 identifier (`z6Mk…`).
 pub const MULTICODEC_ED25519_PUB: u64 = 0xed;
 
 /// A parsed DID: its method (`key` / `web`) and method-specific id, with any
@@ -137,6 +136,7 @@ pub trait MlDsa44Resolver {
 
 /// Self-certifying offline `did:key` resolver. [`DidResolver`] requires Ed25519
 /// and [`MlDsa44Resolver`] requires the FPWD ML-DSA-44 Multikey.
+/// The offline Ed25519 resolver accepts the same key for every proof purpose.
 pub struct DidKeyResolver;
 
 /// Encode the FPWD ML-DSA-44 Multikey (varint 0x1210 followed by the raw key).
@@ -213,7 +213,7 @@ pub fn did_key_for(vk: &VerifyingKey) -> String {
 
 /// Decode a `did:key` method-specific id (the `z6Mk…` string) to an Ed25519
 /// [`VerifyingKey`]. Fail-closed on a wrong multibase prefix, bad base58, the wrong
-/// multicodec, or a non-32-byte point.
+/// multicodec or a longer encoding of it, or a non-32-byte point.
 pub(crate) fn decode_did_key_id(id: &str) -> Result<VerifyingKey, DidError> {
     let b58 = id
         .strip_prefix('z')
@@ -221,15 +221,15 @@ pub(crate) fn decode_did_key_id(id: &str) -> Result<VerifyingKey, DidError> {
     let bytes = bs58::decode(b58)
         .into_vec()
         .map_err(|e| DidError::BadKeyMaterial(format!("base58: {}", e)))?;
-    let (code, rest) = decode_varint(&bytes)
-        .ok_or_else(|| DidError::BadKeyMaterial("truncated multicodec varint".to_string()))?;
-    if code != MULTICODEC_ED25519_PUB {
-        return Err(DidError::BadKeyMaterial(format!(
-            "unsupported multicodec 0x{:x} (sparq-vc uses Ed25519 0x{:x})",
-            code, MULTICODEC_ED25519_PUB
-        )));
-    }
-    let arr: [u8; 32] = rest
+    let point = bytes
+        .strip_prefix(encode_varint(MULTICODEC_ED25519_PUB).as_slice())
+        .ok_or_else(|| {
+            DidError::BadKeyMaterial(format!(
+                "the multicodec is not Ed25519 (0x{:x}): {}",
+                MULTICODEC_ED25519_PUB, id
+            ))
+        })?;
+    let arr: [u8; 32] = point
         .try_into()
         .map_err(|_| DidError::BadKeyMaterial(format!("expected 32-byte Ed25519 point: {}", id)))?;
     VerifyingKey::from_bytes(&arr)
@@ -479,25 +479,6 @@ fn encode_varint(mut v: u64) -> Vec<u8> {
         }
     }
     out
-}
-
-/// Decode an unsigned-LEB128 varint from the front of `bytes`; returns
-/// `(value, rest)`. `None` on a truncated or over-long (> 64-bit) varint
-/// (fail-closed).
-fn decode_varint(bytes: &[u8]) -> Option<(u64, &[u8])> {
-    let mut value: u64 = 0;
-    let mut shift = 0u32;
-    for (i, &b) in bytes.iter().enumerate() {
-        if shift >= 64 {
-            return None; // over-long
-        }
-        value |= ((b & 0x7f) as u64) << shift;
-        if b & 0x80 == 0 {
-            return Some((value, &bytes[i + 1..]));
-        }
-        shift += 7;
-    }
-    None // truncated
 }
 
 #[cfg(test)]

@@ -14,7 +14,7 @@ import {
   tintStep,
   type ClassNode,
 } from "./overview-model.js";
-import { classLinksQuery, instanceTotalQuery, pairPredicatesQuery } from "./overview-query.js";
+import { classLinksQuery, instanceTotalQuery, observedClassesQuery, pairPredicatesQuery, predicateCountsQuery } from "./overview-query.js";
 
 const link = (sub: string, sup: string) => ({ sub, super: sup });
 const outline = (roots: ClassNode[]) =>
@@ -91,4 +91,16 @@ test("link queries count a statement once and leave rdf:type out", () => {
   }
   // A resource in both a class and its subclass is one instance of the pair.
   assert.ok(instanceTotalQuery({ kind: "default" }, ["http://e/A"]).includes("COUNT(DISTINCT ?s)"));
+});
+
+test("observed classes count the requested end even across graphs", () => {
+  const scope = { kind: "all" } as const;
+  for (const [end, variable] of [["subject", "?s"], ["object", "?o"]] as const) {
+    const query = observedClassesQuery(scope, "urn:p", end, 12);
+    assert.ok(query.includes(`COUNT(DISTINCT ${variable})`));
+    assert.ok(query.includes(`${variable} <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> ?c`));
+    assert.match(query, /GRAPH \?graph0 .*\n.*GRAPH \?graph1 /);
+    assert.match(query, /DESC\(\?n\) \?c LIMIT 12$/);
+  }
+  assert.match(predicateCountsQuery(scope, 9), /SELECT DISTINCT \?s \?p \?o WHERE/);
 });

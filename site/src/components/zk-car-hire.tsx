@@ -35,11 +35,16 @@ import { cn } from "@/lib/utils";
 import {
   proveAgeEligibility,
   prewarmProver,
-  verifyCapturedManifest,
+  loadVerifier,
   PROVABLE_AGES,
   type ProofResult,
-  type VerifyResult,
 } from "@/lib/zk-prover";
+import {
+  verifyCapturedProofs,
+  type CapturedManifest,
+  type VerificationKeys,
+} from "@/lib/zk-captured";
+import { withBasePath } from "@/lib/base-path";
 import { AGE_THRESHOLD, isFalseClaim } from "@/lib/age-claim";
 import {
   CREDENTIAL_TURTLE,
@@ -62,29 +67,33 @@ type Phase =
   | { kind: "rejected"; message: string } // under-age → unsatisfiable
   | { kind: "error"; message: string };
 
-// [OPUS-4.8] sq-8dx2 — the verify-only fallback phases (captured manifest + live
-// in-tab verify), kept separate from the live-prove Phase so each path's status copy
-// stays exact and honest.
+/** What the check of the captured presentation found. */
+interface VerifyResult {
+  /** One entry for each proof, in the order of COMPOSITION_MEMBERS. */
+  proofs: boolean[];
+  byteLength: number;
+  capturedAt: string;
+  verifyMs: number;
+  threads: number;
+}
+
+// The phases of checking the captured presentation, apart from the live-prove Phase so
+// that each path's status text stays exact.
 type VerifyPhase =
   | { kind: "idle" }
   | { kind: "loading" }
-  | { kind: "verifying" }
+  | { kind: "verifying"; proofs: boolean[] } // the results so far
   | { kind: "done"; result: VerifyResult }
   | { kind: "error"; message: string };
 
-// [OPUS-4.8] sq-8dx2 — which engine the page runs. `prove` = fresh live UltraHonk proof
-// of the age-gate (the default — "proving in your tab right now"). `verify` = the
-// captured-manifest fallback: replay a real captured proof and verify it live in-tab
-// (for browsers/devices where proving is too heavy). Both are REAL cryptography; only
-// the age-gate relation is ever checked in-browser either way.
+// Which engine the page runs. `prove` makes and checks one fresh proof in the tab, the
+// age-gate. `verify` checks a whole presentation that the native prover made ahead of time.
 type RunMode = "prove" | "verify";
 
-// [OPUS-4.8] sq-8dx2 — per-circuit progress status for the composition list. `live`
-// rows transition queued→active→verified during a run; `composed` rows are members
-// proven NATIVELY and never run in-browser — they are NEVER shown as "verified",
-// only as composed-not-bundled, so no reader mistakes the demo for a full live
-// composition. `rejected` marks the age-gate when the claim is unsatisfiable.
-type StepStatus = "queued" | "active" | "verified" | "rejected" | "composed";
+// The status of one row. Only a check that ran in the tab makes a row `verified` or
+// `failed`. `composed` marks, in `prove` mode, the proofs that only the native prover makes.
+// `rejected` marks the age-gate when the claim is false, so that no proof exists.
+type StepStatus = "queued" | "active" | "verified" | "failed" | "rejected" | "composed";
 
 // [OPUS-4.8] Prover warm-up lifecycle, surfaced as a subtle indicator — mirrors the
 // SPARQL REPL's Engine pill. The dynamic-import + circuit fetch + Barretenberg WASM
@@ -152,22 +161,35 @@ export function ZkCarHire() {
     }
   }, [age]);
 
-  // [OPUS-4.8] sq-8dx2 — the fallback: fetch the captured ProofManifest and run a REAL
-  // bb.js verifyProof over its bundled age-gate sub-proof, live in your tab. Proving
-  // (the expensive part) was done ahead of time; only the cheap verify runs here, so
-  // this path works where live proving is too heavy. The proof bytes are a genuine
-  // UltraHonk transcript — a tampered byte makes verify return false.
+  // Checks every proof of the captured presentation in the tab. The native prover made them
+  // ahead of time, so this also works where proving is too heavy.
   const runVerify = React.useCallback(async () => {
     try {
       setVerifyPhase({ kind: "loading" });
-      await new Promise((r) => setTimeout(r, 0));
-      setVerifyPhase({ kind: "verifying" });
-      const result = await verifyCapturedManifest();
+      const [manifest, keys, { verifier, threads }] = await Promise.all([
+        fetchJson<CapturedManifest>(CAPTURED_PRESENTATION),
+        fetchJson<VerificationKeys>("/zk/car-hire-keys.json"),
+        loadVerifier(),
+      ]);
       setProver("ready");
-      setVerifyPhase({ kind: "done", result });
-      if (!result.verified) {
-        toast.error("Captured proof did not verify", {
-          description: "The in-tab verifier rejected the bundled proof.",
+      setVerifyPhase({ kind: "verifying", proofs: [] });
+      const start = performance.now();
+      const proofs = await verifyCapturedProofs(manifest, keys, verifier, (soFar) =>
+        setVerifyPhase({ kind: "verifying", proofs: soFar }),
+      );
+      setVerifyPhase({
+        kind: "done",
+        result: {
+          proofs,
+          byteLength: manifest.subProofs.reduce((sum, p) => sum + p.proof.length, 0),
+          capturedAt: manifest.capturedAt,
+          verifyMs: performance.now() - start,
+          threads,
+        },
+      });
+      if (!proofs.every(Boolean)) {
+        toast.error("A captured proof did not verify", {
+          description: "The in-tab verifier rejected at least one of the proofs.",
         });
       }
     } catch (e) {
@@ -206,58 +228,56 @@ export function ZkCarHire() {
     verifyPhase.kind === "loading"
       ? "Loading the Barretenberg verifier (WASM)…"
       : verifyPhase.kind === "verifying"
-        ? "Verifying the captured age-gate proof in your tab…"
+        ? `Verified ${verifyPhase.proofs.length} of ${COMPOSITION_MEMBERS.length} captured proofs…`
         : verifyPhase.kind === "done"
-          ? verifyPhase.result.verified
-            ? "Captured proof verified — in your tab."
-            : "Captured proof did NOT verify."
+          ? verifyPhase.result.proofs.every(Boolean)
+            ? "All captured proofs verified — in your tab."
+            : "Not all captured proofs verified."
           : verifyPhase.kind === "error"
             ? "Verify failed."
-            : "Idle — verify the captured proof.";
+            : "Idle — verify the captured proofs.";
 
   const underAge = age < AGE_THRESHOLD;
 
-  // [OPUS-4.8] sq-8dx2 — derive each composition row's honest status from the live run.
-  // The age-gate (filter) is the ONLY member touched by an in-browser proof/verify; it
-  // tracks the active phase. Every other member is `composed` (proven natively, NOT run
-  // in-browser) and NEVER shows as "verified". This keeps the progress list truthful: a
-  // green tick on a row means a real in-tab check happened, which is only ever the
-  // age-gate.
   const ageGateStatus: StepStatus =
-    mode === "prove"
-      ? phase.kind === "loading" || phase.kind === "proving"
-        ? "active"
-        : phase.kind === "verifying"
-          ? "active"
-          : phase.kind === "done"
-            ? phase.result.verified
-              ? "verified"
-              : "queued"
-            : phase.kind === "rejected"
-              ? "rejected"
-              : "queued"
-      : verifyPhase.kind === "loading" || verifyPhase.kind === "verifying"
-        ? "active"
-        : verifyPhase.kind === "done"
-          ? verifyPhase.result.verified
-            ? "verified"
-            : "queued"
+    phase.kind === "loading" || phase.kind === "proving" || phase.kind === "verifying"
+      ? "active"
+      : phase.kind === "done"
+        ? phase.result.verified
+          ? "verified"
+          : "failed"
+        : phase.kind === "rejected"
+          ? "rejected"
           : "queued";
 
-  const steps = COMPOSITION_MEMBERS.map((m) => ({
-    member: m,
-    status: m.live ? ageGateStatus : ("composed" as StepStatus),
-    gates: ZK_MEMBERS.find((x) => x.member === m.snapshot)?.gate_count ?? null,
+  // The results of the captured proofs, as far as they are checked.
+  const checked =
+    verifyPhase.kind === "verifying"
+      ? verifyPhase.proofs
+      : verifyPhase.kind === "done"
+        ? verifyPhase.result.proofs
+        : [];
+  const capturedStatus = (index: number): StepStatus =>
+    index < checked.length
+      ? checked[index]
+        ? "verified"
+        : "failed"
+      : verifyPhase.kind === "verifying" && index === checked.length
+        ? "active"
+        : "queued";
+
+  const steps = COMPOSITION_MEMBERS.map((member, index) => ({
+    member,
+    status: mode === "verify" ? capturedStatus(index) : member.live ? ageGateStatus : "composed",
+    gates: ZK_MEMBERS.find((x) => x.member === member.snapshot)?.gate_count ?? null,
   }));
 
-  // The composed eligibility verdict is reached ONLY when the one live relation (the
-  // age-gate) was cryptographically checked in your tab. It is honestly scoped: the
-  // other members are composed-not-bundled, so this is "ELIGIBLE — as far as the live
-  // age-gate proves", not a full-composition guarantee. The honesty panel says so.
-  const liveVerified =
+  // The verdict says no more than what the tab checked: the age-gate alone, or each captured
+  // proof by itself. The panel says so next to it.
+  const eligible =
     mode === "prove"
       ? phase.kind === "done" && phase.result.verified
-      : verifyPhase.kind === "done" && verifyPhase.result.verified;
+      : verifyPhase.kind === "done" && verifyPhase.result.proofs.every(Boolean);
 
   return (
     <div className="space-y-8">
@@ -380,7 +400,7 @@ export function ZkCarHire() {
                   ) : (
                     <PackageCheck className="size-4" />
                   )}
-                  Verify captured proof
+                  Verify captured proofs
                 </Button>
                 <p
                   aria-live="polite"
@@ -399,7 +419,7 @@ export function ZkCarHire() {
       <CompositionPanel
         steps={steps}
         mode={mode}
-        eligible={liveVerified}
+        eligible={eligible}
         running={mode === "prove" ? busy : verifyBusy}
       />
 
@@ -425,11 +445,7 @@ export function ZkCarHire() {
   );
 }
 
-// [OPUS-4.8] sq-8dx2 — the live-prove vs captured-verify engine toggle. Live-prove is
-// the default ("a real proof in your tab right now"); the captured-manifest fallback
-// runs only the cheap verify, for browsers/devices where proving is too heavy. Both
-// paths are REAL cryptography — only the age-gate relation is checked in-browser either
-// way (see the composition panel + honesty note).
+// Switches between proving the age-gate in the tab and checking the captured presentation.
 function ModeToggle({
   mode,
   setMode,
@@ -441,7 +457,7 @@ function ModeToggle({
 }) {
   const opts: { key: RunMode; label: string; hint: string }[] = [
     { key: "prove", label: "Live prove", hint: "fresh proof in your tab (default)" },
-    { key: "verify", label: "Captured + verify", hint: "fallback — replays a captured proof" },
+    { key: "verify", label: "Captured + verify", hint: "checks a whole presentation that was proved earlier" },
   ];
   return (
     <div
@@ -476,15 +492,12 @@ function ModeToggle({
   );
 }
 
-// [OPUS-4.8] sq-8dx2 — the per-circuit composition progress list + the aria-live
-// status pill, ending in the composed verdict. The age-gate row transitions live
-// (queued→active→verified); every other member is rendered as "composed natively · not
-// run in-browser" and NEVER shows a verified tick — so a green row always means a real
-// in-tab check happened (which is only ever the age-gate). The composed ELIGIBLE
-// verdict is honestly scoped to what was actually verified live.
+// The progress list, with one row for each proof, and the verdict. A green tick always means
+// that a check ran in the tab.
 function StepIcon({ status }: { status: StepStatus }) {
   if (status === "active") return <Loader2 className="size-4 animate-spin text-primary" />;
   if (status === "verified") return <CircleCheck className="size-4 text-[var(--success)]" />;
+  if (status === "failed") return <CircleAlert className="size-4 text-destructive" />;
   if (status === "rejected") return <CircleAlert className="size-4 text-[var(--warning)]" />;
   if (status === "composed")
     return <CircleDot className="size-4 text-muted-foreground/60" aria-hidden />;
@@ -494,13 +507,15 @@ function StepIcon({ status }: { status: StepStatus }) {
 function stepStatusLabel(status: StepStatus): string {
   switch (status) {
     case "active":
-      return "checking in your tab…";
+      return "checking…";
     case "verified":
-      return "verified in your tab";
+      return "verified";
+    case "failed":
+      return "did not verify";
     case "rejected":
       return "unsatisfiable — no proof";
     case "composed":
-      return "composed natively · not run in-browser";
+      return "native prover only";
     default:
       return "queued";
   }
@@ -517,15 +532,16 @@ function CompositionPanel({
   eligible: boolean;
   running: boolean;
 }) {
-  const liveCount = steps.filter((s) => s.member.live).length;
   const total = steps.length;
   // The aria-live pill summarises the run for assistive tech without scraping rows.
   const pill = running
     ? mode === "prove"
       ? "Proving the age-gate in your tab…"
-      : "Verifying the captured proof in your tab…"
+      : "Verifying the captured proofs in your tab…"
     : eligible
-      ? "ELIGIBLE — the live age-gate proof verified in your tab"
+      ? mode === "prove"
+        ? "ELIGIBLE — the live age-gate proof verified"
+        : `ELIGIBLE — all ${total} captured proofs verified`
       : "Idle — run the composition to check eligibility";
   return (
     <Card data-zk-composition>
@@ -548,16 +564,23 @@ function CompositionPanel({
       </CardHeader>
       <CardContent className="space-y-4">
         <p className="measure text-sm text-muted-foreground">
-          A full car-hire presentation composes one sub-proof per relation:{" "}
-          <strong>2× scan + filter (age ≥ 25) + 2× hidden-issuer + revocation + join
-          (same holder) + holder proof-of-possession</strong>. Below, each member shows
-          its honest status. Exactly <strong>one</strong> of the {total} members — the
-          age-gate <code className="font-mono">filter_int</code> — is proven and verified{" "}
-          <strong>live in your browser</strong>; the other {total - liveCount} are
-          compiled, gate-counted and proven by the native crate over{" "}
-          <code className="font-mono">bb</code>, but are <strong>not</strong> run
-          in-browser here. A green tick means a real in-tab cryptographic check
-          happened.
+          A full car-hire presentation has {total} proofs.{" "}
+          {mode === "prove" ? (
+            <>
+              Your browser makes and checks <strong>one</strong> of them, the age-gate{" "}
+              <code className="font-mono">filter_int</code>. The others need the native
+              prover: choose <strong>Captured + verify</strong> to check proofs that it
+              made earlier.
+            </>
+          ) : (
+            <>
+              The native prover made them earlier, and your browser checks{" "}
+              <strong>each one by itself</strong> with the key of its circuit. It does{" "}
+              <strong>not</strong> check that they belong together. The native verifier did
+              that before they were stored, with the holder proof in a second presentation.
+            </>
+          )}{" "}
+          A green tick means a real in-tab cryptographic check happened.
         </p>
         <ol className="space-y-1.5">
           {steps.map((s, i) => (
@@ -593,13 +616,9 @@ function CompositionPanel({
                 </span>
               </span>
               <span className="shrink-0">
-                {s.member.live ? (
-                  <Badge variant={s.status === "verified" ? "success" : "muted"}>
-                    {stepStatusLabel(s.status)}
-                  </Badge>
-                ) : (
-                  <Badge variant="muted">composed (native)</Badge>
-                )}
+                <Badge variant={s.status === "verified" ? "success" : "muted"}>
+                  {stepStatusLabel(s.status)}
+                </Badge>
               </span>
             </li>
           ))}
@@ -622,8 +641,12 @@ function CompositionPanel({
           </p>
           <p className="mt-1 text-xs opacity-90">
             {eligible
-              ? "as far as the live age-gate proves — the other members are composed natively, not verified in-browser here (research-grade, not externally audited)"
-              : "run the age-gate to reach a verdict"}
+              ? mode === "prove"
+                ? "as far as the live age-gate proves — the other proofs were not checked here (research-grade, not externally audited)"
+                : "as far as each proof shows by itself — your tab did not check that they belong together (research-grade, not externally audited)"
+              : mode === "prove"
+                ? "run the age-gate to reach a verdict"
+                : "verify the captured proofs to reach a verdict"}
           </p>
         </div>
       </CardContent>
@@ -631,7 +654,7 @@ function CompositionPanel({
   );
 }
 
-// [OPUS-4.8] sq-8dx2 — the fallback verdict: a captured proof verified live in-tab.
+// What the check of the captured presentation found.
 function VerifyVerdictPanel({ phase }: { phase: VerifyPhase }) {
   if (phase.kind === "error") {
     return (
@@ -642,59 +665,54 @@ function VerifyVerdictPanel({ phase }: { phase: VerifyPhase }) {
   }
   if (phase.kind !== "done") return null;
   const r = phase.result;
+  const valid = r.proofs.filter(Boolean).length;
+  const ok = valid === r.proofs.length;
   return (
-    <Card data-verify-result data-verify-ok={r.verified ? "true" : "false"}>
+    <Card data-verify-result data-verify-ok={ok ? "true" : "false"}>
       <CardHeader className="flex-row flex-wrap items-center justify-between gap-2 space-y-0">
         <CardTitle className="flex items-center gap-2 text-base">
-          {r.verified ? (
+          {ok ? (
             <CircleCheck className="size-5 text-[var(--success)]" />
           ) : (
             <CircleAlert className="size-5 text-destructive" />
           )}
-          Captured proof — verified live in your tab
+          Captured presentation — checked in your tab
         </CardTitle>
-        <Badge variant={r.verified ? "success" : "muted"} className="tabular">
+        <Badge variant={ok ? "success" : "muted"} className="tabular">
           {r.threads === 1 ? "single-thread" : `${r.threads} threads`}
         </Badge>
       </CardHeader>
       <CardContent className="space-y-4">
         <p className="text-sm text-muted-foreground">
-          This is the <strong>fallback</strong> path: proving (the expensive part) was
-          captured ahead of time into a <code className="font-mono">ProofManifest</code>{" "}
-          (<code className="font-mono">{r.member}</code>) — the bundled bytes are a{" "}
-          <strong>real</strong> UltraHonk transcript, and the verify you just ran is a
-          genuine in-tab <code className="font-mono">bb.js verifyProof</code>. A single
-          tampered byte would make it reject. It proves the same age-gate relation
-          (<em>{r.relation}</em>). This demo path is not designed to keep the compared age confidential.
+          The proofs are <strong>real</strong> UltraHonk transcripts, and your browser just
+          checked each one with <code className="font-mono">bb.js</code>. Changing a single
+          byte of a proof makes its check fail.
         </p>
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <Stat label="Verified in your tab" value={r.verified ? "yes" : "no"} />
-          <Stat
-            label="Proof size"
-            value={`${(r.proofByteLength / 1024).toFixed(1)} KB`}
-            sub={`${Math.round(r.proofByteLength / 32)} fields`}
-          />
+          <Stat label="Verified in your tab" value={`${valid} of ${r.proofs.length}`} />
+          <Stat label="Size of all proofs" value={`${(r.byteLength / 1024).toFixed(0)} KB`} />
           <Stat label="Verify time" value={`${r.verifyMs.toFixed(0)} ms`} sub="non-canonical" />
           <Stat label="Captured" value={r.capturedAt} />
         </div>
         <a
           className="inline-flex items-center gap-1.5 text-xs text-primary underline-offset-4 hover:underline"
-          href={`${siteBasePath()}/zk/car-hire-manifest.json`}
+          href={withBasePath(CAPTURED_PRESENTATION)}
           download
         >
           <PackageCheck className="size-3.5" />
-          Download the captured ProofManifest (JSON)
+          Download the captured proofs (JSON)
         </a>
       </CardContent>
     </Card>
   );
 }
 
-// [OPUS-4.8] sq-8dx2 — basePath for in-site download links (Pages serves under /sparq;
-// local `next dev` and Tauri use ''). Mirrors next.config.ts's NEXT_PUBLIC_BASE_PATH
-// switch and src/lib/zk-prover.ts's fetch path.
-function siteBasePath(): string {
-  return process.env.NEXT_PUBLIC_BASE_PATH ?? "/sparq";
+const CAPTURED_PRESENTATION = "/zk/car-hire-manifest.json";
+
+async function fetchJson<T>(path: string): Promise<T> {
+  const response = await fetch(withBasePath(path));
+  if (!response.ok) throw new Error(`could not load ${path}: ${response.status}`);
+  return response.json();
 }
 
 // [OPUS-4.8] Subtle prover-readiness pill. Reuses the badge tokens; never blocks the
@@ -898,32 +916,18 @@ function DisclosurePanel() {
   );
 }
 
-// [OPUS-4.8] sq-1s2 — the CRITICAL HONESTY rendering: what each circuit-family member
-// verifies, in plain language, with an explicit PUBLIC-vs-HIDDEN split and a LIVE /
-// WIRED / DESIGNED status. Gate counts are joined live from the deterministic snapshot
-// (src/data/zk-circuit-costs.json) via the representative member id — never hard-coded
-// here. This panel must NEVER imply the deployed demo verifies signatures, scans, joins,
-// revocation or holder keys: only the age-gate FILTER (filter_int_d2) is proven live.
-function statusLabel(s: FamilyStatus): string {
-  return s === "live" ? "live in your tab" : s === "wired" ? "wired (native)" : "designed";
-}
-
+// What each circuit family proves, with what is public and what is hidden, and whether the
+// browser makes the proof or only checks a captured one. The gate counts come from
+// src/data/zk-circuit-costs.json.
 function StatusBadge({ status }: { status: FamilyStatus }) {
   if (status === "live") {
     return (
       <Badge variant="success">
-        <CircleCheck className="size-3" /> {statusLabel(status)}
+        <CircleCheck className="size-3" /> live in your tab
       </Badge>
     );
   }
-  // wired + designed are BOTH "not proven live in your browser" — keep them visibly
-  // distinct from "live" so no reader mistakes a composed member for a live one.
-  return (
-    <Badge variant={status === "wired" ? "muted" : "warning"}>
-      {status === "designed" && <CircleAlert className="size-3" />}
-      {statusLabel(status)}
-    </Badge>
-  );
+  return <Badge variant="muted">captured, checked in your tab</Badge>;
 }
 
 function WhatThisProvesPanel() {
@@ -940,24 +944,23 @@ function WhatThisProvesPanel() {
           binds its statement to a public commitment and proves one SPARQL-shaped
           primitive over <strong>committed</strong> credential graphs. Below: what each
           verifies, what the desk sees (public) versus what stays the holder’s secret
-          (hidden), and — the honest part — whether it runs <strong>live in your tab</strong>{" "}
-          today or is only compiled / composed.
+          (hidden), and whether your browser makes the proof itself or only checks one that
+          the native prover made earlier.
         </p>
 
-        {/* The load-bearing live-vs-designed distinction, stated up-front. */}
+        {/* The live-vs-captured distinction, stated up-front. */}
         <div className="rounded-lg bg-[color-mix(in_oklch,var(--warning)_10%,transparent)] p-3 text-sm ring-1 ring-[var(--warning)]/25">
           <p className="flex items-start gap-2 text-foreground">
             <CircleAlert className="mt-0.5 size-4 shrink-0 text-[var(--warning)]" />
             <span>
-              <strong>Live vs designed.</strong> Exactly one statement is proven live in
-              your browser: the age-gate <code className="font-mono">FILTER</code>{" "}
-              (<code className="font-mono">filter_int_d2</code>). The other members are{" "}
-              <strong>wired</strong> (compiled + gate-counted + exercised by native tests)
-              or <strong>designed</strong> (gadget complete, with a documented open seam) —
-              <strong> not</strong> run in-browser. The full six-member cross-credential
-              composition has <strong>never been assembled and verified as one unit</strong>.
-              The deployed demo does <strong>not</strong> verify any signature, scan, join,
-              revocation or holder key.
+              <strong>Live vs captured.</strong> Your browser proves exactly one statement
+              itself: the age-gate <code className="font-mono">FILTER</code>{" "}
+              (<code className="font-mono">filter_int_d2</code>). The other proofs are{" "}
+              <strong>captured</strong>: the native prover made them, and your browser checks
+              each one by itself. The native verifier accepted the captured answer to the
+              query as one unit, and the holder proof in a second presentation. That verifier
+              is <strong>not externally audited</strong>, and your browser does{" "}
+              <strong>not</strong> repeat its check that the proofs belong together.
             </span>
           </p>
         </div>
@@ -1030,12 +1033,10 @@ function CircuitFamilyPanel() {
       </CardHeader>
       <CardContent className="space-y-3">
         <p className="measure text-sm text-muted-foreground">
-          A full car-hire presentation composes one sub-proof per relation. This
-          page proves the <strong>age-gate</strong> member live in your tab; the
-          others are real sparq circuits (compiled + gate-counted today) that the
-          native crate proves over <code className="font-mono">bb</code> and that
-          compose into one <code className="font-mono">ProofManifest</code>. Wiring
-          the remaining members into the browser is tracked as a follow-up.
+          The circuits behind a car-hire presentation. Your browser proves the{" "}
+          <strong>age-gate</strong> live. The native crate proves the others over{" "}
+          <code className="font-mono">bb</code>, and your browser can check its captured
+          proofs.
         </p>
         <div tabIndex={0} className="overflow-x-auto rounded-lg ring-1 ring-foreground/10">
           <table className="w-full text-left text-sm">
@@ -1049,20 +1050,17 @@ function CircuitFamilyPanel() {
             </thead>
             <tbody>
               {CIRCUIT_FAMILY.map((c) => {
-                // Gate count is sourced live from the deterministic snapshot JSON, not
-                // re-typed here — the row's own `gates` is a build-time consistency check.
-                const snapshot = ZK_MEMBERS.find((m) => m.member === c.name);
-                const gates = snapshot ? snapshot.gate_count : c.gates;
+                const gates = ZK_MEMBERS.find((m) => m.member === c.name)?.gate_count;
                 return (
                   <tr key={c.name} className="border-t align-top">
                     <td className="px-4 py-2.5 font-mono text-[12.5px]">{c.name}</td>
                     <td className="px-4 py-2.5 text-muted-foreground">{c.role}</td>
-                    <td className="tabular px-4 py-2.5">{gates.toLocaleString()}</td>
+                    <td className="tabular px-4 py-2.5">{gates?.toLocaleString() ?? "—"}</td>
                     <td className="px-4 py-2.5">
                       {c.live ? (
                         <Badge variant="success">live</Badge>
                       ) : (
-                        <Badge variant="muted">composed</Badge>
+                        <Badge variant="muted">captured</Badge>
                       )}
                     </td>
                   </tr>
@@ -1104,7 +1102,7 @@ function HonestyPanel() {
           transparent, no-trusted-setup proof system whose proofs are kilobytes of
           field elements — not the ~200&nbsp;byte single proof of a Groth16 SNARK, and
           there is no compact mode (a sub-KB single proof would need recursive
-          aggregation, which is out of scope here). This page uses the keccak-oracle
+          aggregation, which is out of scope here). The live proof uses the keccak-oracle
           flavour (<code className="font-mono">verifierTarget:&nbsp;&apos;evm&apos;</code>),
           which is ~43% smaller than the default while keeping its ZK masking. As a hard guardrail, the demo never
           uses any <code className="font-mono">*-no-zk</code> flavour

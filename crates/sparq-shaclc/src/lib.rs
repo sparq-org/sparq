@@ -27,11 +27,9 @@
 //! push parsing on the zero-dependency generated term model) stay public in
 //! [`raw`].
 //!
-//! This is the compact-syntax parser the products use (#3709): `sparq-wasm`'s
-//! `Store.parseShaclCompact` calls [`parse_strict`]. The hand-rolled parser in
-//! `sparq-shacl` (feature `scs`) is deprecated. It stays for one more release
-//! and as the oracle of `tests/differential_scs.rs`, which compares the two on
-//! every fixture both accept.
+//! With `scs` enabled, `sparq-wasm`'s `Store.parseShaclCompact` calls
+//! [`parse_strict`]. The deprecated `sparq-shacl` parser (feature `scs`)
+//! serves as the oracle in `tests/differential_scs.rs` for shared fixtures.
 //!
 //! Both directions ship: parsing (above) and the derived
 //! **residual-consumption printer** — [`write()`] starts with the whole graph
@@ -47,9 +45,8 @@ pub mod raw;
 
 use oxrdf::{Literal, NamedOrBlankNode, Term, Triple};
 
-/// The default base IRI when an SCS document declares no `BASE` directive,
-/// matching the shaclc-js / W3C-corpus convention (and `sparq-shacl`'s
-/// `scs::DEFAULT_BASE`).
+/// Pass this base IRI to [`parse`] to use the corpus convention in the absence
+/// of a `BASE` directive. It matches `sparq-shacl`’s `scs::DEFAULT_BASE`.
 pub const DEFAULT_BASE: &str = "urn:x-base:default";
 
 /// Both parsers accept 64 open brackets in a valid document. Each `{`, `(`,
@@ -71,17 +68,15 @@ pub enum Profile {
     Extended,
 }
 
-/// A SHACL Compact Syntax parse error (1-based source position, plus the
-/// generated parser's stable machine-readable code, e.g.
-/// `"UNDECLARED_PREFIX"` or `"UNEXPECTED_TOKEN"`). An invalid `base` argument
-/// has no source position and sets both coordinates to zero.
+/// A SHACL Compact Syntax error. Source positions start at one. Both coordinates
+/// are zero for an invalid `base` or when no position is available.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShaclcError {
-    /// 1-based line of the offending token.
+    /// Line of the offending token, or zero if unavailable.
     pub line: usize,
-    /// 1-based column (byte-counted) of the offending token.
+    /// 1-based byte column of the offending token, or zero if unavailable.
     pub column: usize,
-    /// Stable machine-readable error code from the generated parser.
+    /// Machine-readable code from the parser or the conversion and validation steps.
     pub code: Option<&'static str>,
     /// Human-readable message.
     pub message: String,
@@ -98,9 +93,8 @@ impl std::error::Error for ShaclcError {}
 /// What a parse leaves behind besides the triples.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
-    /// Prefixes in declaration order — the five predeclared ones
-    /// (`rdf` / `rdfs` / `sh` / `xsd` / `owl`) first, then `PREFIX`
-    /// declarations.
+    /// Final binding of each prefix in first declaration order. The predeclared
+    /// `rdf`, `rdfs`, `sh`, `xsd` and `owl` come first, even if rebound.
     pub prefixes: Vec<(String, String)>,
     /// The final base IRI (the `BASE` directive if declared, else the
     /// `base` argument).
@@ -267,6 +261,15 @@ oxrdf_bridge!(crate::raw::shaclc12ext, bridge_ext);
 /// for `base`. The parser checks only that its characters are allowed in an
 /// `IRIREF`. Resolution removes dot segments from reference paths.
 ///
+/// Triples retain emission order and duplicates. Even empty input emits the
+/// document’s `owl:Ontology` triple last. Blank node labels start at `b0` on
+/// each call. Keep them separate when combining documents.
+///
+/// # Errors
+///
+/// Returns [`ShaclcError`] for excluded base characters, syntax or nesting
+/// errors, invalid generated terms or ill-formed language tags.
+///
 /// A language tag that is not well-formed ([BCP 47], for example `@e` or
 /// `@en-b`) is an error with code `"INVALID_LANGUAGE_TAG"`, as in Turtle. The
 /// generated parsers in [`raw`] do not check this.
@@ -302,10 +305,8 @@ pub fn parse_extended(text: &str, base: &str) -> Result<(Vec<Triple>, Outcome), 
     parse(text, base, Profile::Extended)
 }
 
-/// The residual "not compact-expressible" write verdict: the graph could
-/// not be printed faithfully in the chosen profile. Carries the exact
-/// unconsumed triples so callers can report (or route) them — printing is
-/// all-or-nothing, never silently lossy.
+/// The graph could not be printed faithfully in the chosen profile. No partial
+/// document is returned. See [`Self::residual`] for the limits on copying triples.
 #[derive(Debug, Clone)]
 pub struct ShaclcWriteError {
     /// Human-readable verdict.
@@ -330,13 +331,16 @@ impl std::fmt::Display for ShaclcWriteError {
 impl std::error::Error for ShaclcWriteError {}
 
 /// Prints shapes triples as a SHACL Compact Syntax document with the chosen
-/// [`Profile`] — the residual-consumption print mode: the document IRI is
-/// read off the graph (an IRI typed `owl:Ontology`; `base_iri` is a
-/// preference among candidates), `prefixes` come from an [`Outcome`] or the
-/// caller (predeclared ones are implicit), and a graph the profile cannot
-/// express returns the typed [`ShaclcWriteError`] verdict instead of a
-/// lossy document. A returned document re-parses to a graph isomorphic to
-/// `triples`.
+/// [`Profile`]. The document IRI is the first printable fragment-free IRI typed
+/// `owl:Ontology`, preferring a match for `base_iri` without its fragment.
+/// Repeated triples count once in the printed graph. Unusable prefix labels and
+/// unresolved namespace IRIs are skipped. The document re-parses to a graph
+/// isomorphic to `triples`.
+///
+/// # Errors
+///
+/// Returns [`ShaclcWriteError`] if the ontology triple is missing (including
+/// empty input) or any triple cannot be printed in the chosen profile.
 ///
 /// Both profiles refuse IRIs that would change on parsing (`http://e/a/../b`) and
 /// language tags that are not well-formed.

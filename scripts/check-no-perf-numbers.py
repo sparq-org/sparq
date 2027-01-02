@@ -42,6 +42,8 @@ PERF_PATTERNS = [
     # speed-up ratios: "12× faster", "1.27x faster", "3× speedup"
     (re.compile(rf"{NUM}\s*(?:×|x)\s*(?:faster|slower|speed-?up)", re.I), "speed-up ratio"),
     (re.compile(rf"{NUM}\s*(?:×|x)\b(?=.{{0,30}}(?:faster|slower|speedup|throughput|latency))", re.I), "ratio (perf context)"),
+    # A multiplication sign before whitespace has no word boundary.
+    (re.compile(rf"{NUM}\s*×(?=\s.{{0,29}}(?:faster|slower|speedup|throughput|latency)\b)", re.I), "ratio (perf context)"),
     # bytes-per-record layout *measurements* (vs. fixed layout constants, see allow)
     (re.compile(rf"{NUM}\s*B/(?:triple|term|posting|row|node)\b", re.I), "size per record (B/record)"),
     (re.compile(rf"{NUM}\s*bytes?/(?:triple|term|posting|row|node)\b", re.I), "size per record (bytes/record)"),
@@ -53,7 +55,7 @@ ALLOW_LINE_SUBSTRINGS = [
     # algorithm / spec constants (not measurements)
     "k1=1.2", "b=0.75", "BM25",
     # platform / spec limits
-    "wasm32", "4 GB", "2 GB", "4 GiB",
+    "wasm32", "4 GiB",
     # the canonical perf homes — a line that POINTS to them is fine
     "sparq.jeswr.org/dev/bench", "bench/benchmarks.d/", "bench/CATALOG.md",
     "perf-baseline.json", "perf dashboard",
@@ -108,21 +110,28 @@ def is_typst_paper(path: str) -> bool:
     return path.endswith(".typ") and path.startswith(TYPST_SCAN_PREFIXES)
 
 
+def line_allowed(line: str) -> bool:
+    # Capacity limits do not exempt a throughput such as GB/s.
+    return any(sub in line for sub in ALLOW_LINE_SUBSTRINGS) or bool(
+        re.search(r"\b[24] GB\b(?!/)", line)
+    )
+
+
 def tracked_sources() -> list[str]:
     """All git-tracked files in scope (markdown everywhere; `.typ` only under the
     paper / specs trees). Deterministic, no untracked scratch."""
     out = subprocess.run(
-        ["git", "ls-files", *SCAN_GLOBS],
+        ["git", "ls-files", "-z", *SCAN_GLOBS],
         capture_output=True, text=True, check=True,
     ).stdout
     return [
-        p for p in out.splitlines()
+        p for p in out.split("\0")
         if p and (p.endswith(".md") or is_typst_paper(p))
     ]
 
 
 def is_exempt_path(path: str) -> bool:
-    return any(path == p or path.startswith(p) for p in ALLOW_PATH_PREFIXES)
+    return any(path == p or (p.endswith("/") and path.startswith(p)) for p in ALLOW_PATH_PREFIXES)
 
 
 class FileReadError(Exception):
@@ -135,7 +144,7 @@ class FileReadError(Exception):
 
 def scan_file(path: str) -> list[tuple[int, str, str]]:
     findings: list[tuple[int, str, str]] = []
-    in_code_fence = False
+    fence = None
     try:
         with open(path, encoding="utf-8") as fh:
             for lineno, raw in enumerate(fh, 1):
@@ -147,12 +156,15 @@ def scan_file(path: str) -> list[tuple[int, str, str]]:
                 stripped = re.sub(r"^(?:\s*>)+\s*", "", line).lstrip()
                 # Track fenced code blocks; perf numbers inside example output /
                 # console transcripts are illustrative, not doc claims — skip them.
-                if stripped.startswith("```") or stripped.startswith("~~~"):
-                    in_code_fence = not in_code_fence
+                marker = re.match(r"(`{3,}|~{3,})(.*)", stripped)
+                if fence:
+                    if marker and marker[1].startswith(fence) and not marker[2].strip():
+                        fence = None
                     continue
-                if in_code_fence:
+                if marker and (marker[1][0] == "~" or "`" not in marker[2]):
+                    fence = marker[1]
                     continue
-                if any(sub in line for sub in ALLOW_LINE_SUBSTRINGS):
+                if line_allowed(line):
                     continue
                 for pat, label in PERF_PATTERNS:
                     m = pat.search(line)
@@ -199,8 +211,7 @@ TYPST_ACCESSOR_CALL_RE = re.compile(
 def _strip_typst_noise(line: str, in_block_comment: bool) -> tuple[str, bool]:
     """Return (scannable-text, still-in-block-comment) for one Typst source line.
 
-    Removes `/* … */` block-comment spans (possibly multi-line), `//` line comments,
-    and accessor-call argument spans — what's left is the free-typed prose the gate
+    Removes block and line comments — what's left is the free-typed prose the gate
     actually judges. Conservative: a `//` or `/*` inside a string literal is rare in
     these papers and erring toward STRIPPING (a false-negative on a contrived line)
     is the safe direction for an author-ergonomics gate; the result tables themselves
@@ -227,10 +238,7 @@ def _strip_typst_noise(line: str, in_block_comment: bool) -> tuple[str, bool]:
             break
         out.append(line[i])
         i += 1
-    text = "".join(out)
-    # Remove accessor-call argument spans (the canonical-data path).
-    text = TYPST_ACCESSOR_CALL_RE.sub(" ", text)
-    return text, in_block_comment
+    return "".join(out), in_block_comment
 
 
 def scan_typst_file(path: str) -> list[tuple[int, str, str]]:
@@ -239,15 +247,15 @@ def scan_typst_file(path: str) -> list[tuple[int, str, str]]:
     in_block_comment = False
     try:
         with open(path, encoding="utf-8") as fh:
-            for lineno, raw in enumerate(fh, 1):
-                line = raw.rstrip("\n")
-                # The inline allow-substrings (incl. the explicit `perf-ok:` opt-out and
-                # the canonical-home pointers) apply here too, on the RAW line.
-                if any(sub in line for sub in ALLOW_LINE_SUBSTRINGS):
-                    continue
-                scannable, in_block_comment = _strip_typst_noise(line, in_block_comment)
-                if not scannable.strip():
-                    continue
+            lines = []
+            for raw in fh:
+                code, in_block_comment = _strip_typst_noise(raw.rstrip("\n"), in_block_comment)
+                lines.append("" if line_allowed(raw) else code)
+        # A key can be on the next line. Preserve the original line numbers.
+        masked = TYPST_ACCESSOR_CALL_RE.sub(lambda m: " " + "\n" * m[0].count("\n"),
+                                            "\n".join(lines))
+        for lineno, scannable in enumerate(masked.split("\n"), 1):
+            if scannable.strip():
                 for pat, label in PERF_PATTERNS:
                     m = pat.search(scannable)
                     if m:
@@ -330,7 +338,7 @@ def scan_evidence_json(path: str) -> list[tuple[int, str, str]]:
             for v in obj:
                 walk(v, field_name)
         elif isinstance(obj, str) and field_name in EVIDENCE_PROSE_FIELDS:
-            if any(sub in obj for sub in ALLOW_LINE_SUBSTRINGS):
+            if line_allowed(obj):
                 return
             for pat, label in PERF_PATTERNS:
                 m = pat.search(obj)

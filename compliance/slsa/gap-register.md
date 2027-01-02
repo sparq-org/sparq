@@ -36,10 +36,10 @@ this branch (`cert-slsa`, based on `main` at the time of writing):
   (`ci(supply-chain): … cargo-auditable/vet (sq-toze.2/.3/.8)`, merged 2026-06-15): cargo-auditable
   in `release.yml#package`, cargo-vet GATING in `supply-chain.yml#vet`. The bead is being closed
   out as part of that merge. The SLSA claim cites the implemented controls.
-- **sq-toze.9 (GX-8, reproducible-build evidence)** — **doc DONE / bead still OPEN** (GX-8 above):
+- **sq-toze.9 (GX-8, reproducible-build evidence)** — **doc DONE, bead closed, enforcement not built** (GX-8 above):
   the reproducibility *evidence* now exists ([`reproducible-build.md`](./reproducible-build.md) — a
   measured 22-byte, single-root-cause diff), so the "honest non-repro reason" the gap demanded is
-  delivered; what keeps the bead open is the optional CI rebuild-and-diff ratchet that would flip
+  delivered; what is missing is the optional CI rebuild-and-diff ratchet that would flip
   it from *characterised* to *enforced*. Does not block the L2 claim; strengthens the
   higher-assurance/CRA-integrity story.
 

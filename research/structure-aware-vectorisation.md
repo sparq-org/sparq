@@ -5,11 +5,11 @@
 
 # Structure-aware vectorisation and flexible grounding for sparq
 
-**Status:** design record, 2026-06-20. Validated against an adversarial literature-grounding
-review (verdict: ARM with must-fix edits — all applied here). This document is the plan of
-record; the cited reports and crate sources are the references. **No benchmark numbers appear
-anywhere in this document — none exist yet; every empirical claim is gated on a measurement
-that has not been run.**
+**Status:** built behind features of [`sparq-vectors`](../crates/sparq-vectors/README.md) that are
+off by default: `structure` (phases 0 to 4), `structure-shacl` (the priors read from shapes),
+`neuro-symbolic` (phase 5) and `kge` (the trainer and the ablation of phase 6). This is the design
+of 20 June 2026, checked against the literature. **It holds no benchmark numbers, and a claim about
+quality counts only with a measurement** (`bench/benchmarks.d/kge-ablation.toml`).
 
 This sits alongside the existing GenAI design records — [`genai-design.md`](genai-design.md)
 (the four-crate plan: `sparq-sim`, `sparq-introspect`, `sparq-nlq`, `sparq-vectors`),

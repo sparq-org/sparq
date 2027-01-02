@@ -29,9 +29,7 @@
 //! the integer order restricted to the bit domain -- so `EQ`/`NE` are ordinary
 //! boolean equality and `LT`/`LE`/`GT`/`GE` are XPath's degenerate
 //! `op:boolean-less-than` / `op:boolean-greater-than` results, meaningful rather
-//! than errors. `bit_verdict` below restates `filter_value::integer_verdict`'s
-//! shape over `bool` operands; it is a deliberate, small restatement because
-//! that function is private to its module and this member must not edit it.
+//! than errors.
 //!
 //! HONESTY (load-bearing). This member inherits the dual-leaf method's
 //! documented INV-VL downgrade: value<->lexical agreement on the value-FILTER
@@ -45,37 +43,14 @@
 //! `sparq_zk::dual_leaf_v2::encode_boolean` +
 //! `sparq_zk_compose::build::build_filter_value_dl_bool`.
 
-use crate::filter_value::{LANG_NONE, OP_EQ, OP_GE, OP_GT, OP_LE, OP_LT, OP_NE};
-use crate::hashes::{h3, TYPE_CODE_LITERAL};
+use crate::filter_value::check_leaf;
+use crate::order::holds;
 
 /// Constrain `v` to the bit domain `{0, 1}`: `v * (v - 1) == 0` has exactly those
 /// two roots over the field, so this is a complete characterisation and not a
 /// range approximation. Two multiplications; no range decomposition, no lookup.
 fn assert_bit(v: Field) {
     assert(v * (v - 1) == 0, "boolean operand outside the bit domain");
-}
-
-/// The comparison verdict for `value <op> bound` over the XSD boolean order
-/// `false < true`. Restates the shape of `filter_value::integer_verdict` over
-/// `bool` operands (that function is private to its module, which this member
-/// must not edit). Both arms are paid unconditionally (flatten_cfg).
-fn bit_verdict(value: bool, op: u32, bound: bool) -> bool {
-    assert(op <= OP_NE, "unknown comparison operator");
-    let lt = !value & bound;
-    let eq = value == bound;
-    if op == OP_LT {
-        lt
-    } else if op == OP_LE {
-        lt | eq
-    } else if op == OP_GT {
-        !lt & !eq
-    } else if op == OP_GE {
-        !lt
-    } else if op == OP_EQ {
-        eq
-    } else {
-        !eq
-    }
 }
 
 /// Dual-leaf value-FILTER over a committed `xsd:boolean`, bit-constrained.
@@ -99,8 +74,8 @@ fn bit_verdict(value: bool, op: u32, bound: bool) -> bool {
 ///   `value_component`; it is what selects this lane.
 pub fn filter_value_dl_bool(
     operand_enc: Field,
-    op: u32,
-    bound: u64,
+    op: Field,
+    bound: Field,
     expected: bool,
     value_hook: Field,
     lexical_component: Field,
@@ -109,29 +84,17 @@ pub fn filter_value_dl_bool(
     // The bit domain, on BOTH operands. A handle or bound outside `{0, 1}`
     // denotes no boolean value, so the relation refuses it here.
     assert_bit(value_hook);
-    let bound_field: Field = bound as Field;
-    assert_bit(bound_field);
-
-    // Read the two constrained bits as booleans.
-    let value: bool = value_hook == 1;
-    let bound_bit: bool = bound_field == 1;
-
-    // value_component = h3(VALUE_HOOK, DATATYPE_CONST, LANG_NONE). Rebind from
-    // the bit the comparison uses (cast back to Field), so the bound handle is
-    // provably that bit and not a free field element.
-    let value_canonical: Field = value as Field;
-    let value_component = h3(value_canonical, datatype_const, LANG_NONE);
-
-    // leaf = h3(value_component, lexical_component, TYPE_CODE_LITERAL).
-    let leaf = h3(value_component, lexical_component, TYPE_CODE_LITERAL);
-
-    // Bind to the scan-anchored committed leaf. No in-circuit blake3.
-    assert_eq(leaf, operand_enc, "dual-leaf operand encoding mismatch");
-
-    // The typed comparison verdict, asserted equal to the disclosed one.
-    let result = bit_verdict(value, op, bound_bit);
-    assert_eq(result, expected, "filter verdict mismatch");
+    assert_bit(bound);
+    check_leaf(operand_enc, value_hook, lexical_component, datatype_const);
+    // Only false is below true.
+    let below = bound * (1 - value_hook) == 1;
+    let result = holds(op, below, value_hook == bound, true);
+    assert(result == expected, "filter verdict mismatch");
 }
+
+use crate::filter_value::LANG_NONE;
+use crate::hashes::{h3, TYPE_CODE_LITERAL};
+use crate::order::{OP_EQ, OP_GE, OP_GT, OP_LE, OP_LT, OP_NE};
 
 // Build the dual-leaf operand_enc for a boolean exactly as the member does, so a
 // test's `operand_enc` is the leaf an honest committer would have produced.
@@ -172,6 +135,25 @@ fn accepts_the_degenerate_order_false_lt_true() {
     filter_value_dl_bool(t, OP_GE, 1, true, 1, lexical, dt);
     filter_value_dl_bool(f, OP_LE, 0, true, 0, lexical, dt);
     filter_value_dl_bool(f, OP_NE, 1, true, 0, lexical, dt);
+}
+
+// Both values against both bounds, with every operator.
+#[test]
+fn accepts_every_verdict() {
+    let dt: Field = 0xb001;
+    let lexical: Field = 0xdef;
+    // In the order of the operator numbers: lt, le, gt, ge, eq, ne.
+    let below: [bool; 6] = [true, true, false, false, false, true];
+    let equal: [bool; 6] = [false, true, false, true, true, false];
+    let above: [bool; 6] = [false, false, true, true, false, true];
+    for op in 0..6 {
+        let f = bool_operand_enc(0, dt, lexical);
+        filter_value_dl_bool(f, op as Field, 0, equal[op], 0, lexical, dt);
+        filter_value_dl_bool(f, op as Field, 1, below[op], 0, lexical, dt);
+        let t = bool_operand_enc(1, dt, lexical);
+        filter_value_dl_bool(t, op as Field, 0, above[op], 1, lexical, dt);
+        filter_value_dl_bool(t, op as Field, 1, equal[op], 1, lexical, dt);
+    }
 }
 
 #[test(should_fail_with = "boolean operand outside the bit domain")]

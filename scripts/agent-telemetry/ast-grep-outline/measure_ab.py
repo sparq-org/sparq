@@ -59,6 +59,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from statistics import median
 from typing import Optional
 
 HERE = Path(__file__).resolve().parent
@@ -86,11 +87,13 @@ def _bytes_to_tokens(n_bytes: int) -> float:
 
 
 def _run(cmd: list[str], cwd: Optional[Path] = None) -> str:
-    """Run a command, return stdout text (empty on non-zero — grep exits 1 on no
-    match, which is a legitimate empty payload, not an error)."""
+    """Accept a no-match exit only with an empty result."""
     res = subprocess.run(
         cmd, cwd=str(cwd or REPO_ROOT), capture_output=True, text=True
     )
+    if res.returncode == 1 and not res.stderr and res.stdout.strip() == ("" if cmd[0] == "grep" else "[]"):
+        return res.stdout
+    res.check_returncode()
     return res.stdout
 
 
@@ -163,15 +166,19 @@ def _digest_hits(raw: str) -> str:
     raw = raw.strip()
     if not raw:
         return ""
-    try:
-        hits = json.loads(raw)
-    except json.JSONDecodeError:
-        return raw  # fall back to the raw payload rather than crashing
+    hits = json.loads(raw)
+    if not isinstance(hits, list):
+        raise ValueError("expected a list of hits")
     lines = []
     for h in hits:
-        f = h.get("file", "")
-        start = h.get("range", {}).get("start", {}).get("line", 0)
-        sig = (h.get("lines", "") or "").split("\n")[0]
+        try:
+            f = h["file"]
+            start = h["range"]["start"]["line"]
+            sig = h["lines"].split("\n")[0]
+        except (KeyError, TypeError, AttributeError) as exc:
+            raise ValueError("incomplete hit") from exc
+        if not isinstance(f, str) or not f or type(start) is not int or start < 0:
+            raise ValueError("invalid hit location")
         lines.append(f"{f}:{start + 1}: {sig}")
     return "\n".join(lines)
 
@@ -279,8 +286,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     print("\nper-stratum median Δeff (A−B, +=B cheaper) [NON-CANONICAL, runtime-only]:",
           file=sys.stderr)
     for s, ds in sorted(by_stratum.items()):
-        ds_sorted = sorted(ds)
-        med = ds_sorted[len(ds_sorted) // 2]
+        med = median(ds)
         print(f"  {s:14s} n={len(ds):2d}  median Δeff={med:.1f}", file=sys.stderr)
     return 0
 

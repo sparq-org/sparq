@@ -130,7 +130,7 @@ function readModel(v: Fields): BuilderModel {
     const id = string(g.id);
     if (oneOf(g.kind, ["optional", "union"]) === "optional") return { id, kind: "optional" };
     const branches = list(g.branches, string);
-    return branches.length > 0 ? { id, kind: "union", branches } : bad();
+    return branches.length >= 2 ? { id, kind: "union", branches } : bad();
   });
 
   const nodeIds = new Set(nodes.map((n) => n.id));
@@ -167,6 +167,11 @@ function readModel(v: Fields): BuilderModel {
     };
   });
   const ids = [nodes, statements, filters, aggregates].flatMap((items) => items.map((i) => i.id));
+  ids.push(REQUIRED);
+  for (const group of groups) {
+    ids.push(group.id);
+    if (group.kind === "union") ids.push(...group.branches);
+  }
   if (new Set(ids).size !== ids.length) return bad();
 
   return {

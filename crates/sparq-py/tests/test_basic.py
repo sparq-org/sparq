@@ -146,6 +146,14 @@ def test_optional_leaves_var_out_of_row():
     assert len(unbound) == 1  # carol knows nobody
 
 
+def test_query_subtracts_dates():
+    res = g().query(
+        "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> "
+        "SELECT (\"2024-03-01\"^^xsd:date - \"2024-02-28\"^^xsd:date AS ?d) {}"
+    )
+    assert "P2D" in str(res.rows[0]["d"])
+
+
 def test_query_json():
     out = g().query_json("PREFIX ex: <http://ex/> SELECT ?s WHERE { ?s ex:age 30 }")
     doc = json.loads(out)
@@ -559,6 +567,7 @@ def test_a_frozen_graph_raises_instead_of_serving(tmp_path):
     assert not a.frozen
     a._freeze_for_test("injected swap failure")
     assert a.frozen
+    assert "frozen" in repr(a)
     for call in (
         lambda: a.query("SELECT * WHERE { ?s ?p ?o }"),
         lambda: a.query_json("SELECT * WHERE { ?s ?p ?o }"),

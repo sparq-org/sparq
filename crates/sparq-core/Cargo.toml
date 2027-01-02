@@ -145,7 +145,7 @@ oxiri = { version = "=0.2.11", optional = true }
 # The dependency-free JSON-LD crate. Every build uses its iterative nesting check, because
 # dropping an `oxttl` triple term recurses per level, so loaders bound the depth first. The
 # JSON-LD processor itself is only used, and linked, with the `jsonld` feature.
-sparq-jsonld = { path = "../sparq-jsonld", version = "0.2.0", default-features = false }
+sparq-jsonld = { path = "../sparq-jsonld", version = "0.2.2", default-features = false }
 # sq-f47w1 (survey §B1): RDF/XML ingest for the in-memory loaders. Same
 # oxigraph family as oxrdf/oxttl, OPT-IN behind the `rdfxml` feature (OFF by default) so
 # the tracked lean wasm bundle never links it (it pulls `quick-xml`) and stays under the

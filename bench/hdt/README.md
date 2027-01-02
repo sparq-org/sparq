@@ -51,49 +51,49 @@ rejection oracles already in
 byte-flip rejection); the bench pins the *shape* of a fixed load so a regression
 alerts on the dashboard.
 
-> **Write-path note.** Optionally the **bytes-on-disk of a `save`-produced
-> archive** could become a gate once the in-memory PFC+BitmapTriples encoder
-> (bead `sq-ashy`) is the production write path; until then write still goes
-> through a temp-NT round-trip, so **encode-perf parity is an explicit non-goal**
-> and no write metric is gated here.
+> **Write-path note.** `save` encodes the archive directly from the in-memory
+> graph (`crates/sparq-hdt/src/encode.rs`, bead `sq-ashy`), so the
+> **bytes-on-disk of a `save`-produced archive** could become a gate. This suite
+> measures reading only: **encode-perf parity is an explicit non-goal** and no
+> write metric is gated here.
 
-## Advisory timing (trend-only, NOT a gate)
+## Advisory timing in the local runner
 
-The runner also emits two advisory rows on a deterministic **synthetic** archive
-(default ~250k triples; override with `$HDT_BENCH_N`):
+`snikmeta_decode_s` measures the fixture itself. Two further rows use a deterministic
+**synthetic** archive when generation succeeds. The example defaults to ~250k triples.
+`scripts/ci-bench.sh` defaults to 100000 and runs this suite on main or with
+`GITHUB_REF` unset. `HDT_BENCH_N` overrides either size. Each load uses the
+minimum of three runs.
 
 - `hdt_load_s` — wall-clock to load+decode the `.hdt` to a native `Graph`
   (seconds, **machine-sensitive**, trend-only).
 - `hdt_vs_ntgz_load_s` — the **ratio** of gzipped-N-Triples load time to HDT
   load time on the *same* triples. A unitless ratio **survives box contention**
   (per [`bench/CATALOG.md`](../CATALOG.md)), so it is the more trustworthy
-  advisory signal — but it is **NEVER** asserted; the deterministic counts above
-  are the real gate.
+  advisory signal. `run.sh` checks only the counts above.
+
+On main, `scripts/bench_hardzone.py` separately checks reported metrics against
+published history.
 
 The fuller perf sketches — the ~1M-triple HDT-vs-`.nt.gz` headline and the
 direct-vs-upstream-decoder A/B — live in
 [`crates/sparq-hdt/examples/bench_load.rs`](../../crates/sparq-hdt/examples/bench_load.rs)
-and `examples/bench_direct_vs_upstream.rs` (the `hdt-load-bench` / `hdt-stage-split`
-registry entries).
+and `examples/bench_direct_vs_upstream.rs`. The `hdt-load-bench` entry runs
+`bench_load`. `hdt-stage-split` runs `bench/parse`'s `bench-hdt` command.
 
 ## Competitor: hdt-cpp (decode-only)
 
 The natural HDT peers are the **rdfhdt reference implementations** — **hdt-cpp**
 and **hdt-java** (core LGPL, tools Apache; the `rdfhdt/hdt-cpp` Docker image
-exists; tools `rdf2hdt` / `hdt2rdf` / `hdtSearch`). The **fair** benchmark is
-**load time + memory + triple-pattern resolution on the same `.hdt`**, matching
-the mapped (`mapHDT` / mmap) vs loaded (`loadHDT` / in-RAM) regimes — and **only**
-that axis (query-over-HDT is not like-for-like, see above). The competitor is
-registered in [`bench/competitors.json`](../competitors.json) (`hdt-cpp`) as a
-**docker / `report-cli`** adapter, gather-only (Docker is not on the dev box;
-zero recurring CI cost), behind the `hdt` cargo feature. Numbers ship **empty**
-in git and are populated only by a real measured gather run.
+exists; tools `rdf2hdt` / `hdt2rdf` / `hdtSearch`). The [same-box comparison](../dashboard/competitors.d/hdt.same-box.json)
+records the decode-only gather against the pinned hdt-cpp image. The local
+runner needs no external engine.
 
 ## Files
 
 | file | role |
 |---|---|
-| `crates/sparq-hdt/examples/bench_oracle.rs` | the TSV-emitting runner (the crate is isolated — not a `sparq-cli` dependency, so the runner is a crate example, like FTS's `bench_text` / RSP's `rsp_oracle`) |
+| `crates/sparq-hdt/examples/bench_oracle.rs` | TSV runner selected by `HDT_BIN`. The CLI's optional `hdt` feature is unnecessary here. |
 | `expected.tsv` | the deterministic load-and-decode gate (snikmeta triples / terms / predicates + the direct==upstream id-translation oracle) |
 | `run.sh` | self-asserting entry point CI calls: run the example, assert every `count`-unit metric vs `expected.tsv`, forward the 3-column `<metric>\t<value>\t<unit>` hook contract |
 
@@ -105,6 +105,8 @@ bench/hdt/run.sh                       # asserts + prints the metric TSV; exit 1
 HDT_BENCH_N=1000000 bench/hdt/run.sh   # bigger synthetic archive for the advisory timing
 ```
 
+`HDT_ARCHIVE` changes the fixture but leaves the names and expectations fixed.
+When calling `bench_oracle` directly, its first argument overrides `HDT_ARCHIVE`.
 A divergence in `expected.tsv` means the HDT decode / id-translation /
 triple-pattern resolution changed — regenerate only after confirming the change
 is intended (and update the differential oracle in `tests/roundtrip.rs` if so).

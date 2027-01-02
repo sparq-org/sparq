@@ -26,15 +26,8 @@
 //! materialised single-source *interpreter* that walks that tree lives in
 //! [`crate::operators`].
 //!
-//! # Honest scope (Phase 3, single source)
-//!
-//! This phase lowers + interprets a plan against **one** source and asserts the
-//! materialised answer equals local `sparq-engine` evaluation (the core correctness
-//! property — see [`crate::operators`]). The lowering surface ([`SourceResolver`] +
-//! [`lower_leaf`]) is written for the heterogeneous-source case, but the *interpreter* is
-//! single-source: multi-source UNION-per-leaf fan-out, the bind-join operator, and the
-//! `StreamJoin` feeder are Phase 5. The resolver and lowering are the real, tested seam
-//! those phases build on.
+//! [`crate::operators`] uses this bridge for both single-source execution and
+//! unions of multiple sources per pattern.
 //
 // sq-j27p (epic sq-dnko): Phase-3 planner bridge — index→adapter resolution +
 // per-leaf lowering. Flagged for Fable re-review when available.
