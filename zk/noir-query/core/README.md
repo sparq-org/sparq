@@ -101,13 +101,16 @@ the trailing indices. Short rows fill the remaining tree positions in order, so 
 leaves, root and returned `OpenedCredential<N>` equal the uniform opening. A quad
 too long for the short bound needs a long slot; otherwise no proof exists.
 
-To skip resource bytes, call `suite::{open_digest_credential_hidden,
-open_digest_credential_revealed}` or their `_mixed_` forms with
-`DigestQuadOpening<L, D, G>` rows: subject, predicate and graph are
-`ResourceDigest { bound, kind, framed }`, where `framed` is the term's
-`TERM_DOMAIN` hash over its typed byte frame; the object keeps its bytes. The
-signed root binds `P(kind, framed, 0)`, so leaves, root and identities equal the
-byte opening. Reopen a resource's bytes with `term::open_lexical` if a read needs them.
+To skip term bytes, call `suite::{open_digest_credential_hidden,
+open_digest_credential_revealed}` with `DigestQuadOpening` rows: subject, predicate
+and graph are `ResourceDigest { bound, kind, framed }`, where `framed` is the term's
+`TERM_DOMAIN` hash over its typed byte frame. The object is an `ObjectDigest`, which
+adds `key`, `key_class`, `dt` and `lang`. Creation time and verification method
+enter the same way. Pass the creation time's text as `Some` when a check reads the
+instant; with `None` it is unknown and such a check refuses. The signed root binds
+`P(kind, framed, key)`, so leaves, root and identities equal the byte opening. The
+key class, datatype and language of a literal are claims until a read opens the
+literal's bytes.
 
 Use `open_status_index` for decimal string indices, `open_status_purpose` for
 literal purposes, and `open_multikey` for the private codec. Synthetic credential
@@ -142,13 +145,15 @@ count and ordered unsalted hashes. ECDSA uses two big-endian 128-bit halves of
 the document hash. The dataset commitment still uses the ordered messages.
 
 The `ops_core_profile` adapter holds raw witness structs and normalization only.
-Its `QuadOpening` carries subjects and predicates as `ResourceDigestOpening`
-digests and objects as bytes; normalization derives bound flags and the default
-graph. `ops_core_suite::open_bounded_one` delegates the complete signed opening
-once to `suite::open_digest_credential_hidden`.
-Value consumers use fixed datatype `term::open_key_checked` calls with separate
-scalar bounds. Envelope wiring can share `authenticate_bounded`'s opaque suite
-object and convert it through `from_authenticated_bounded` after policy checks.
+Its `QuadOpening` carries every term by digest: subjects and predicates as
+`ResourceDigestOpening`, the object as `ObjectDigestOpening` with its comparison key
+and literal metadata. The proof metadata uses the same two forms. Normalization derives bound flags and the default graph.
+The signed leaf binds kind, framed digest and key. The key class, datatype and
+language of a literal cell remain claims until `ops_core_reads::check_profiled`
+or `ops_lexical::check_read` opens the literal's bytes, which every consumer
+of those values does on all active rows. Consumers of term identity need no read.
+Envelope wiring shares `authenticate_profile_bounded_mode`'s opaque suite
+object and converts it through `convert_authenticated` after policy checks.
 
 Packing combines short checked chunks into the unchanged field-word encoding.
 Its private split hint is checked by an exact quotient/remainder relation and
@@ -225,7 +230,8 @@ Endpoint comparisons reopen lexical values at their consumer's read site.
 Plain-string equality classifies its operands from the authenticated datatype
 before value-key guards; identity-only comparison does not inspect unused keys.
 Language strings compare by lexical form and tag. Numeric promotion still applies.
-Well-typed literals from disjoint supported families compare false. For two
+Plain strings compared with numbers, dates or booleans produce an expression
+error. Language strings compare unequal to numbers or plain strings. For two
 distinct literal terms, an ill-typed literal or an unsupported datatype causes
 an expression error. Equality and IN check every typed key against its lexical
 form even when a constant belongs to a different family.

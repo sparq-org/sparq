@@ -78,6 +78,16 @@ The research-grade, externally unaudited [Noir query compiler contracts](referen
 cover portable planning, canonical envelope policy, [issuer policy](references/query-method-contracts.md#issuer-policy)
 (`IssuerPolicy::Listed` by default, `TrustList` or `Open`), verifier-selected capacities,
 private holder/status evidence, indexed core SCAN hints and native proof lifecycle.
+ORDER BY, MIN and MAX share one total value order: unbound, blank nodes, IRIs,
+then literals. Literals rank as numbers by exact value, `xsd:string`, booleans,
+dateTimes, dates and language strings (text, then tag). NaN, dateTimeStamps,
+ill-formed literals and unknown datatypes come last, by canonical term order.
+Dates and dateTimes compare all fractional digits. A missing timezone reads as
+UTC, so equal instants tie with or without a zone.
+A GROUP_CONCAT string can feed another GROUP_CONCAT, a private ORDER BY
+or a relational FILTER or HAVING against a simple string constant.
+These consumers use the complete string even when it exceeds a single input slot.
+For example, `HAVING (GROUP_CONCAT(?v) < "z")` compares all the UTF-8 bytes.
 Use `evidence.check_slots(&plan, &credentials)?` to check the envelope counts before proving.
 Present credentials in holder order. Use a default graph with one VerifiableCredential
 root, one issuer IRI on that root and at least one `cred:credentialSubject` on it.
@@ -90,10 +100,13 @@ Use one Merkle member across the input, matching the opening profile. Graph asse
 checks the member before assigning names and returns `Error::Invalid("credential opening suite")`
 for a mismatch. Use `Credential::cells` for signed credentials and
 `interp::CredentialCells::supplied(quads)` for unauthenticated operator fixtures.
-Equality compares compatible values, including promoted numbers. Well-typed literals
-from disjoint supported families compare false, including a language string against
-a plain string or number. For two distinct literal terms, an ill-typed literal or
-an unsupported datatype causes an expression error in FILTER, IN and released expressions.
+Equality compares numbers after promotion. Values of two kinds, such as a
+string and a number, are unequal. Ordering them is an expression error, and so is
+ordering two language-tagged strings.
+For two distinct literal terms, an ill-typed literal, an unsupported datatype or
+an `xsd:string` with U+0000, U+FFFE or U+FFFF causes an expression error in FILTER,
+IN and released expressions. Invalid literals and language-tagged strings have no
+effective boolean value. Dates and dateTimes without a timezone count as UTC.
 Ordering an `xsd:date` against an `xsd:dateTime` produces an expression error
 in either direction. Negating the comparison preserves that error.
 Credential evidence follows presented credentials. Holder slots use the plan's credential capacity.
@@ -121,25 +134,115 @@ For `ASK { ?x <urn:p> ?x }` and `ASK { ?x !<urn:q> ?x }`, Noir SCAN matches subj
 object by RDF term identity and keeps the subject's payload in the private trace.
 Default patterns read the credential merge.
 Use `GRAPH vcq:verifiedIssuers { ?g vcq:verifiedIssuer <urn:issuer> }`
-to match the issuer for a credential graph. Released COUNT results resolve to
-RDF integers within the public row bound. The Noir compiler accepts
+to match the issuer for a credential graph. Release re-encodes the computed
+integer or decimal spelling for COUNT, SUM and AVG and checks its RDF
+identity. The Noir compiler accepts
 `OPTIONAL { ?s <urn:q> ?y FILTER EXISTS { ?x <urn:allows> ?y } }` and its
 `NOT EXISTS` variant. The condition sees both the left binding of `?x` and
 the candidate `?y`. It can combine these tests with other supported filters.
-Subqueries under GRAPH keep the active graph. REDUCED retains duplicates
-in subqueries and before LIMIT or OFFSET. A terminal SELECT REDUCED
-releases unique rows. `BIND(- 1 AS ?n)` binds the integer −1, so EXISTS
+Subqueries under GRAPH keep the active graph. REDUCED removes
+every duplicate, as DISTINCT does. An ordered slice or a hidden ORDER BY column
+uses private key openings and a checked permutation before projection,
+DISTINCT and slicing. Equal keys fall back to the canonical term order of the
+columns that the sorted SELECT projects, in schema order. Hidden keys take no
+part. MIN keeps the
+first of equal operands in canonical input order, MAX the last. Equal numeric keys such as `1`,
+`1.0` and `1E0` can occur in a different order in the engine. Add an
+explicit tie-breaking key before slicing when the distinction matters.
+GROUP_CONCAT sorts private members by the operand’s UTF-8 bytes. Direct
+inline VALUES keep their public source order. The engine may concatenate
+the same bag of members in a different order. Use
+`trace.release(&plan, &vocabulary, &SuiteEncoder)?` to resolve GROUP_CONCAT
+literals. SUM and AVG add their members in canonical table order. This decides the
+result when a floating-point sum rounds or an integer sum overflows on the
+way. An absent grouping variable gives one unbound key on nonempty input.
+GROUP_CONCAT joins `xsd:string` and language-tagged literals. Any other
+operand, an unbound one or a failed expression leaves that group's result unbound.
+All blank nodes tie in ORDER BY, MIN and MAX, whatever their labels.
+COUNT(DISTINCT *) compares solution variables, excluding query blank labels.
+COUNT, MAX and SAMPLE skip unbound and failed operands. MIN has no value when
+an operand is unbound or failed, because unbound sorts first.
+SUM and AVG treat an unbound operand as an error, as SPARQL 1.1 does, so
+one such row leaves the total unbound. A bound nonnumeric member does the
+same. SUM of no rows is zero, and so is AVG when no row has a value. The
+engine skips an unbound variable in both, and leaves AVG unbound when an
+expression fails in every row, so use `SUM(COALESCE(?v, 0))` or `FILTER(BOUND(?v))` for one answer
+from both. For a supported BIND expression such as `COUNT(?v + 1 > 2)`, the
+compiler sets `GroupAggregate::evaluated`.
+Private groups open each lexical operand and follow the engine's numeric
+promotion for integer subtypes, decimals, floats and doubles. Exact totals
+[never round](references/noir-expressions.md#differences-from-the-engine).
+ORDER BY rejects synthetic credential graph names, including aliases.
+GROUP_CONCAT over them has no value, as for blank nodes.
+The public `OpeningProfile::Wide` allows 256-byte object spellings and IRIs
+(including datatype IRIs) with up to 128 language-tag bytes. The same
+profile applies to active and padded openings for all issuer suites.
+Request bounds can select up to four credentials, 256 quads per credential
+and 64 result rows. Each public quad limit rounds up to the first fitting
+bucket in 4, 8, 16, 32, 64, 128 or 256. A direct scan
+feeding a private sort, DISTINCT or an aggregate reserves enough slots
+for all requested quads. This includes a single implicit group and a
+DISTINCT whose ORDER BY uses only released columns. It covers intervening projections,
+filters, aliases and groups. Every inner join uses `Operator::Join` (tag 2)
+and a checked private pair of input indices for each output occurrence.
+The input capacities may multiply to at most 2²⁰. The output has its own
+row bucket. Private reductions reserve the product of the input bounds
+unless the query gives a tighter limit. A direct scan contributes
+at most one match per row when the other input binds its entire variable
+tuple. Scans with different fixed predicates split the quad budget.
+A private sort over OPTIONAL keeps all matching extensions and one
+fallback for each left row without a match. A fully bound scan key allows an
+unconditional OPTIONAL to use checked pair indices. Other shapes charge
+the output scans and sorting against the public work limit. Hidden
+unbound keys sort before bound keys in ascending order. MINUS checks both complete inputs
+and can only remove left rows. Correlated EXISTS predicates in the sort
+input need one check per private input slot. The resulting program must
+fit the public plan size limit.
+A UNION adds its input bounds, including public VALUES.
+HAVING checks the full group table before filtering. An ordered subquery
+inside ASK retains the window even when the Boolean answer has one slot.
+Private slices over a fixed-start path reserve both endpoints per quad.
+Use `Plan::with_credential_quad_bounds` for smaller public limits per slot.
+Request planning, generation and evaluation reject oversized closures with
+`Error::Capacity("path closure relation")` before inspecting graph contents.
+See the [path contract](references/query-method-contracts.md#noir-query-compiler)
+for the public admission rule.
+With two variable endpoints, a private window or aggregate reserves
+space for all reachable pairs. Each positive walk starts and ends on
+a matched step. A nullable path also includes the identity pair for
+every subject and object in the graph. A fixed endpoint can supply its
+own identity even if absent. A variable midpoint in `:p*/:q*` must
+occur in the graph to start a zero-length suffix. The default-graph
+plan can restrict the suffix to the private prefix's midpoints and
+retains one result per matching route. The plan encoding binds both the
+prefix table and the column used by `PathReach.origins`. Every plan includes
+the [version 18 capability word](references/noir-expressions.md#plan-encoding)
+and release record, even when both take their default values.
+`plan.recognizes_shape(mode, bytes)` accepts only the current encoding for
+that mode. Derive the active program and verification key from the current plan.
+When a CONSTRUCT template omits WHERE bindings, the planner keeps
+matching rows through any ordered window and then removes duplicate
+template bindings. Templates with fresh blank nodes keep each occurrence.
+Direct path steps and existential scans also use the dataset bound.
+For longer fixed paths, backwards semijoins discard dead ends before
+forward joins enumerate each complete route with its multiplicity. A bare ASK over an acyclic basic graph pattern with
+query blank nodes uses semijoins to check for a common solution. Smaller
+explicit table buckets preserve the full private scan capacity.
+`BIND(- 1 AS ?n)` binds the integer −1, so EXISTS
 can match that RDF term. Expression errors leave the target unbound.
 For arithmetic comparisons such as `?n + 1 != ?y`, use exact integers
 (including XSD integer subtypes in VALUES) or decimals. An IRI or blank
-node compares unequal to a numeric result. Float and double operands refuse.
+node compares unequal to a numeric result. For floats and doubles, supply
+constants or a finite public `VALUES` domain.
 A private arithmetic operand must fit the credential read profile unless
 its complete cell equals a public parameter. Matching the numeric value
 alone is insufficient.
 
 In EXISTS and NOT EXISTS, captured bindings constrain subquery inputs before
 projection and both sides of OPTIONAL before matching. Dependent nested
-tests also capture locally bound terms.
+tests also capture locally bound terms. Both operands of MINUS share the outer
+solution, so a compatible right row always removes the left row. Planning
+refuses MINUS there when the outer solution may bind no variable.
 The planner refuses unordered slices and SAMPLE/MIN/MAX that can choose a
 capture for FILTER, BIND or an OPTIONAL condition. A group key can feed
 a join and a capture while an unrelated MAX appears in the result. COUNT
@@ -147,7 +250,10 @@ remains available. An outer OPTIONAL may use LIMIT 1 for an unrelated label.
 Inside the body, a sliced OPTIONAL is allowed when only emptiness matters.
 The subprocess driver remains native.
 Use `plan_closed::exists_row_bounds` to keep smaller capture inputs when raising
-the row limits for a fixture. The [closed graph fixture adapter](references/query-method-contracts.md#closed-graph-fixtures)
+the row limits for a fixture. Code generation checks every capture against its
+input capacity. For SELECT, `statement::Layout::new(&plan).rows` follows the
+final projection's public capacity, which can be below the request ceiling.
+The [closed graph fixture adapter](references/query-method-contracts.md#closed-graph-fixtures)
 documents canonical fixture ordering, per-table bounds and the current integration
 boundary. Source generation, interpreter checks, circuit execution and proof
 verification have separate evidence requirements.
@@ -213,8 +319,10 @@ for witness generation and `Compiler::verify` for acceptance. The Rust and
 Node verifiers share `Answer::encode_for_plan`. It checks the bindings and
 order specified by the disclosure plan, and checks uniqueness when
 `Plan::released_set()` marks terminal set equality. Unsliced ORDER BY on
-released columns compares values within the canonical result's groups and breaks
-ties by canonical term order.
+released columns uses the value order and breaks ties by canonical term order.
+Released blank nodes are `b0`, `b1` and so on in order of first appearance in
+the presented rows. Verification refuses any other numbering. Call
+`trace.release` once and present the answer it returns.
 Rebuild requests when folding public arithmetic changes the plan. See the
 [disclosure rules](../../research/zk-minimal-disclosure.md).
 
@@ -334,7 +442,7 @@ or `Request::new_authenticated` to supply the authoritative issuer root.
 For distinct public quad limits per credential slot, use
 `prepare_with_credential_quad_bounds` and
 `Request::new_authenticated_with_quad_bounds`. The default-off `ordered-json` test feature exercises request canonicalization
-with the insertion-order JSON backend. The statement binds the issuer root
+with the insertion-order JSON backend. The public inputs carry the issuer root
 and ordered quad limits as well as the request, commitment and result. The statement
 lane supplies the protocol adapter and holder, status and validity envelope.
 Verification derives its plan and result encoding from the stored request and RDF
@@ -426,21 +534,50 @@ slots. The dataset commitment covers the signed messages in holder order.
 Both indexed paths bind the complete result digest. Revealed mode also binds each
 message, key, verification method and authorized issuer.
 
-Ordinary and closed filter reads through private openings admit `xsd:string`
-and comparison classes `0x01`, `0x03`, `0x05` and `0x08`. Integer subtypes
-share the decimal class. A literal equal to a query constant uses that
-constant. Selectors that fix an object or carry an interval recompute the
-comparison key from each literal's lexical form in the run and both neighbours,
-with no additional datatype rule. A predicate-only selector reads no object
-key. The object limit is 65 bytes and the datatype IRI limit is 41 bytes
-for all indexed term openings. For example, the datatype IRIs for
-`xsd:int` and `xsd:integer` fit within that limit. Longer integer subtype
-IRIs such as `xsd:unsignedInt` require a larger datatype backing.
+Value reads under an indexed profile are the reads of every other profile, so
+they admit every comparison class. Selectors that fix an object or carry an
+interval recompute the comparison key from each literal's lexical form in the
+run and both neighbours. The object limit is 65 bytes and the datatype IRI limit
+is 41 bytes for those literals and for every value read. For example, the
+datatype IRIs for `xsd:int` and `xsd:integer` fit, and `xsd:unsignedInt` does
+not. A term that no selector or expression reads enters by its digest and has no
+length limit in a path opening. A predicate-only selector reads no object key.
 
 Generate a supplied-cell operator program directly from the lowered plan with
 `codegen::generate_operator_fixture(&plan)`. Use `Request::new_operator_fixture`
 when a test needs an unauthenticated fixture request. Authenticated proofs require
 an authenticated request.
+
+Public request bounds can reach four credentials, 256 quads per credential
+and 64 rows per table. `OpeningProfile::Wide` allows up to 256 UTF-8 bytes
+each for resources, object lexicals and datatype IRIs, and 128 bytes for a
+language tag. Select the profile before opening any credentials. Its limits
+apply to each signed object and to every expression read of that object.
+For example, `isNumeric` can check an `xsd:unsignedLong` and return false
+on a language-tagged literal in the same column.
+
+See [expressions on signed RDF terms](references/noir-expressions.md)
+for string, calendar and numeric functions, casts, arithmetic predicates,
+mixed `IN` lists, conditional comparisons, the `GroupAggregate::lexical`,
+`evaluated` and `missing` fields and the version 18 capability flags.
+For supplied-cell fixtures use
+`interp::evaluate_with_vocabulary(&plan, &cells, &encoder, terms)` or
+`dataset.with_vocabulary(terms)` with a `Vec<oxrdf::Term>` of the input
+terms. The proof driver gathers them from the signed documents.
+Equality, ordering and `IN` can need the spelling of a private instant
+even when the public operand has a compact key. The evaluator collects
+public spellings from the request, including `VALUES` and aliases. If a required preimage is absent, `interp::evaluate`
+returns `Error::Invalid("missing RDF vocabulary".into())`.
+For expressions over constants or a finite public `VALUES` domain,
+lowering can compute the alternatives in advance. For predicates it checks whether
+all public candidates fit the comparison keys. If any need extra precision,
+the plan records the engine's Boolean results and errors for the domain.
+Scalar plans bind folded RDF results and mark expression operands in groups.
+`SUM` and `AVG` are unbound when an operand is unbound or its expression fails, except that `AVG` without any value is zero.
+A join can select rows privately from that domain. The generated
+program checks each selection by RDF identity and represents an expression
+error as an unbound term. Term tests, `IF` and `COALESCE` can also consume
+credential columns. Use `Trace::release` to recover computed aggregate literals.
 
 Native holders start with the published Node catalogue's row bucket allow-list.
 For a custom list, start with `capacity::BucketPolicy::default()`, call
@@ -452,8 +589,10 @@ generating a witness. An interpreter capacity failure returns
 `Error::EvaluationCapacity` from both proving methods. To inspect the reason
 locally, configure `Compiler::with_capacity_diagnostics` with a callback that
 implements `UnwindSafe` and `RefUnwindSafe`. These bounds let callers keep using
-`Compiler` with `catch_unwind`. Use the plan hash to identify generated source
-and include the exact public row limit when approving requests. See the
+`Compiler` with `catch_unwind`. The plan hash identifies the source that this
+release generates. A key belongs to the plan hash and the trusted library source,
+so index stored keys by both. Include the exact public row limit when approving
+requests. See the
 [query-method contracts](references/query-method-contracts.md#holder-row-bucket-policy).
 
 The query crate's `envelope_policy::{PolicyInput, derive, public_words}` helper
@@ -475,7 +614,7 @@ externally audited. `check_holder_key` binds each active credential's key, and
 `check_holder_signatures` checks the accumulated required slots once across the batch;
 generated callers must derive those slots from active credentials and the public policy.
 `credential_dataset<N, O, G>(credential, issuer, view)` consumes the direct result of
-`from_authenticated_bounded`, with the same credential index bound at authentication and
+`ops_core_suite::convert_authenticated`, with the same credential index bound at authentication and
 conversion and the public request digest supplied to conversion. The view is internal data,
 never an independent witness. The builder uses the operator order and fixes its sorting depth
 `G` so the smallest tree covers the default/named copies plus the issuer assertion.

@@ -19,6 +19,8 @@ pub const POSITIVE: &str = "PREFIX bank: <https://bank.example/vocab#> ASK { ?p 
 pub const AMOUNTS: &str = "SELECT ?amount WHERE { ?p <https://bank.example/vocab#amount> ?amount }";
 /// Two scans over predicates alone. The record has no refund, so this is false.
 pub const REFUND: &str = "PREFIX bank: <https://bank.example/vocab#> ASK { ?p bank:amount ?amount ; bank:refund ?refund }";
+/// Two blank nodes with a name each, for the canonical form of an answer.
+pub const NAMES: &str = "SELECT ?s ?name WHERE { ?s <urn:name> ?name }";
 pub const BYTES: EcdsaBounds = EcdsaBounds {
     document_bytes: 800,
     config_bytes: 416,
@@ -219,14 +221,14 @@ pub fn request(query: &str, keys: &[IssuerKey], methods: &[&dyn ProofMethod]) ->
 /// Presence needs a positive ASK, so only the positive query is offered it.
 pub fn indexed_profile(q: &str) -> OpeningProfile {
     OpeningProfile::Indexed {
-        run: 1,
+        run: if q == NAMES { 2 } else { 1 },
         presence: q == POSITIVE,
     }
 }
 
 pub fn compiler(root: &Path, crs: &Path) -> Compiler {
     let mut allowed = BucketPolicy::default();
-    for q in [Q1, POSITIVE, AMOUNTS, REFUND] {
+    for q in [Q1, POSITIVE, AMOUNTS, REFUND, NAMES] {
         let plan = sparq_zk_query::lower::lower(q, BOUNDS).unwrap();
         allowed.allow_plan(&plan);
         allowed.allow_plan(&plan.clone().with_opening_profile(indexed_profile(q)));

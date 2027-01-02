@@ -170,45 +170,123 @@ pub fn key_payload(cell: TermCell) -> Field {
 
 // RDF lexical strings contain Unicode scalar values. Lengths remain explicit,
 // including embedded U+0000; malformed UTF-8 is outside the RDF method input.
+// `check_bytes` has established zero padding. A padding byte, like any other
+// byte below 128, is only accepted between two characters.
 fn utf8<let L: u32>(bytes: BoundedVec<u8, L>) {
-    let mut remaining: u8 = 0;
-    let mut low: u8 = 128;
-    let mut high: u8 = 191;
+    let mut state = UTF8_BETWEEN;
     for i in 0..L {
-        if i < bytes.len() {
-            let b = bytes.get_unchecked(i);
-            if remaining > 0 {
-                assert((b >= low) & (b <= high), "opening UTF-8");
-                remaining = remaining - 1;
-                low = 128;
-                high = 191;
-            } else if b >= 128 {
-                assert((b >= 194) & (b <= 244), "opening UTF-8");
-                if b <= 223 {
-                    remaining = 1;
-                } else if b <= 239 {
-                    remaining = 2;
-                } else {
-                    remaining = 3;
-                }
-                low = if b == 224 {
-                    160
-                } else if b == 240 {
-                    144
-                } else {
-                    128
-                };
-                high = if b == 237 {
-                    159
-                } else if b == 244 {
-                    143
-                } else {
-                    191
-                };
+        state = UTF8_NEXT[state as u32 * UTF8_CLASSES + UTF8_CLASS[bytes.get_unchecked(i) as u32] as u32];
+    }
+    assert(state == UTF8_BETWEEN, "opening UTF-8");
+}
+
+// States: between two characters, one or two bytes missing, a first
+// continuation byte of a restricted range, three bytes missing, malformed.
+global UTF8_BETWEEN: u8 = 0;
+global UTF8_ONE: u8 = 1;
+global UTF8_TWO: u8 = 2;
+global UTF8_AFTER_E0: u8 = 3;
+global UTF8_AFTER_ED: u8 = 4;
+global UTF8_AFTER_F0: u8 = 5;
+global UTF8_THREE: u8 = 6;
+global UTF8_AFTER_F4: u8 = 7;
+global UTF8_DEAD: u8 = 8;
+global UTF8_STATES: u32 = 9;
+// Classes 1 to 3 split the continuation bytes at 0x90 and 0xa0.
+global UTF8_CLASSES: u32 = 12;
+global UTF8_CLASS: [u8; 256] = utf8_classes();
+global UTF8_NEXT: [u8; UTF8_STATES * UTF8_CLASSES] = utf8_transitions();
+
+fn utf8_classes() -> [u8; 256] {
+    let mut out = [11; 256];
+    // The first byte of each range and its class.
+    let ranges: [(u32, u8); 14] = [
+        (0, 0), (0x80, 1), (0x90, 2), (0xa0, 3), (0xc0, 11), (0xc2, 4), (0xe0, 5),
+        (0xe1, 6), (0xed, 7), (0xee, 6), (0xf0, 8), (0xf1, 9), (0xf4, 10), (0xf5, 11),
+    ];
+    for range in ranges {
+        for i in range.0..256 { out[i] = range.1; }
+    }
+    out
+}
+
+fn utf8_transitions() -> [u8; UTF8_STATES * UTF8_CLASSES] {
+    let mut out = [UTF8_DEAD; UTF8_STATES * UTF8_CLASSES];
+    out[0] = UTF8_BETWEEN;
+    let first = [UTF8_ONE, UTF8_AFTER_E0, UTF8_TWO, UTF8_AFTER_ED, UTF8_AFTER_F0, UTF8_THREE, UTF8_AFTER_F4];
+    for i in 0..7 { out[4 + i] = first[i]; }
+    // The state, the continuation classes it accepts and the state after them.
+    let edges: [(u8, u32, u32, u8); 7] = [
+        (UTF8_ONE, 1, 4, UTF8_BETWEEN), (UTF8_TWO, 1, 4, UTF8_ONE), (UTF8_THREE, 1, 4, UTF8_TWO),
+        (UTF8_AFTER_E0, 3, 4, UTF8_ONE), (UTF8_AFTER_ED, 1, 3, UTF8_ONE),
+        (UTF8_AFTER_F0, 2, 4, UTF8_TWO), (UTF8_AFTER_F4, 1, 2, UTF8_TWO),
+    ];
+    for edge in edges {
+        for class in edge.1..edge.2 { out[edge.0 as u32 * UTF8_CLASSES + class] = edge.3; }
+    }
+    out
+}
+
+unconstrained fn utf8_walk<let L: u32>(bytes: [u8; L], len: u32) -> bool {
+    let mut state = UTF8_BETWEEN;
+    for i in 0..L {
+        let byte = if i < len { bytes[i] } else { 0 };
+        state = UTF8_NEXT[state as u32 * UTF8_CLASSES + UTF8_CLASS[byte as u32] as u32];
+    }
+    state == UTF8_BETWEEN
+}
+// Decode each character and check its shortest form and its scalar value.
+unconstrained fn utf8_decoded<let L: u32>(bytes: [u8; L], len: u32) -> bool {
+    let mut valid = true;
+    let mut i = 0;
+    while valid & (i < len) {
+        let b = bytes[i] as u32;
+        let size = if b < 0x80 { 1 } else if (b & 0xe0) == 0xc0 { 2 } else if (b & 0xf0) == 0xe0 { 3 }
+            else if (b & 0xf8) == 0xf0 { 4 } else { 0 };
+        if (size == 0) | (i + size > len) { valid = false; } else {
+            let mut point = if size == 1 { b } else if size == 2 { b & 0x1f } else if size == 3 { b & 0x0f } else { b & 0x07 };
+            for j in 1..size {
+                let c = bytes[i + j] as u32;
+                valid = valid & ((c & 0xc0) == 0x80);
+                point = point * 64 + (c & 0x3f);
             }
+            let least = if size == 1 { 0 } else if size == 2 { 0x80 } else if size == 3 { 0x800 } else { 0x10000 };
+            valid = valid & (point >= least) & (point < 0x110000) & ((point < 0xd800) | (point > 0xdfff));
+            i += size;
         }
     }
-    assert(remaining == 0, "opening UTF-8");
+    valid
+}
+unconstrained fn utf8_agreement() {
+    // Both ends of every range that a rule can separate.
+    let edges: [u8; 24] = [0, 0x41, 0x7f, 0x80, 0x8f, 0x90, 0x9f, 0xa0, 0xbf, 0xc0, 0xc1, 0xc2, 0xdf, 0xe0,
+        0xe1, 0xec, 0xed, 0xee, 0xef, 0xf0, 0xf1, 0xf3, 0xf4, 0xf5];
+    for a in 0..256 { for b in 0..256 {
+        let text = [a as u8, b as u8];
+        for len in 0..3 { assert(utf8_walk(text, len) == utf8_decoded(text, len)); }
+    } }
+    for a in edges { for b in edges { for c in edges {
+        assert(utf8_walk([a, b, c], 3) == utf8_decoded([a, b, c], 3));
+        for d in edges {
+            assert(utf8_walk([a, b, c, d], 4) == utf8_decoded([a, b, c, d], 4));
+        }
+    } } }
+}
+#[test]
+fn utf8_walk_agrees_with_decoding() {
+    // Safety: a test over native computations.
+    unsafe { utf8_agreement() }
+}
+#[test]
+fn utf8_accepts_embedded_zero_and_every_length() {
+    utf8(BoundedVec::<u8, 11>::from_array([0x61, 0, 0xc3, 0xa9, 0xe2, 0x82, 0xac, 0xf0, 0x9f, 0x98, 0x80]));
+    utf8(BoundedVec::<u8, 4>::new());
+}
+#[test(should_fail_with = "opening UTF-8")]
+fn utf8_refuses_a_cut_character_at_capacity() { utf8(BoundedVec::<u8, 3>::from_array([0x61, 0xe2, 0x82])); }
+#[test(should_fail_with = "opening UTF-8")]
+fn utf8_refuses_a_cut_character_before_padding() {
+    utf8(BoundedVec::<u8, 4>::from_parts([0x61, 0xe2, 0x82, 0], 3));
 }
 
 // Function inputs retain the caller's error and capacity channels alongside the

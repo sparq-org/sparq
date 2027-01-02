@@ -1,4 +1,6 @@
-//! Test-only operator inputs; no credential-authentication assertion.
+//! Test-only operator inputs and deterministic corpus compiler fixtures.
+#[path = "../../sparq-zk-query/tests/support/corpus.rs"]
+mod descriptors;
 use crate::codec::{err, noir_numbers, witness_json, Result};
 use serde_json::{json, Value};
 use sparq_zk_query::{
@@ -10,6 +12,17 @@ use sparq_zk_query::{
     statement::{self, Layout, Statement},
     witness,
 };
+pub(crate) fn corpus(input: &str) -> Result<Value> {
+    let fixture: Value = crate::codec::parse(input)?;
+    let (plan, mode) = descriptors::corpus_plan(&fixture).map_err(err)?;
+    let package = descriptors::package(&plan, mode).map_err(err)?;
+    Ok(json!({
+        "name": package.name,
+        "files": package.files,
+        "planHash": descriptors::plan_hash(&plan, mode),
+    }))
+}
+
 pub(crate) fn operator(input: &str) -> Result<Value> {
     let input: Value = crate::codec::parse(input)?;
     let b = &input["bounds"];

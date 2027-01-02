@@ -6,6 +6,7 @@ from common import (
     ROOT,
     WORK,
     digest,
+    dump,
     example,
     execute,
     read,
@@ -24,7 +25,7 @@ class Runner:
     def execute(self, case, name, data, edit=None):
         if isinstance(data, bytes):
             data = data.decode()
-        key = sha(str((case, name, sha(data), sha(edit or ""))))
+        key = sha(str((case, name, sha(data), sha(dump(edit)))))
         if key in self.history:
             return self.history[key]
         base = validate.FIX / case
@@ -70,8 +71,7 @@ def agreement(runner, crs):
 
 
 def run(args):
-    traces.BIN = example("assurance_checks")
-    subprocess.run([traces.BIN, validate.FIX], check=True)
+    subprocess.run([example("assurance_checks"), validate.FIX], check=True)
     validate.main(traces.SITES)
     runner = Runner()
     if args.wiring:
@@ -85,7 +85,7 @@ def run(args):
         private = (
             v for v in private if v[1] in ("single-private-payload", "single-private-free-target")
         )
-    traces.campaign(runner, "statement", traces.statement_controls(), 2)
+    traces.campaign(runner, "statement", traces.statement_controls(), 1)
     traces.campaign(runner, "releases", releases, 2 if args.smoke else 21)
-    traces.campaign(runner, "witness", private, 2 if args.smoke else 95)
+    traces.campaign(runner, "witness", private, 2 if args.smoke else 97)
     mutations.main(runner, args.smoke)
