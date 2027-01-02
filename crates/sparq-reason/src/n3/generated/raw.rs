@@ -941,6 +941,19 @@ loop { if p >= len { fl.hit_end = true; break; } let c = u32::from(inp[p]); if !
 if fail { p = sv; fail = false; break; }
 if p == sv { break; } }
 }
+    if !fail {
+{ let sv = p;
+if p + 2 > len { fl.hit_end = true; fail = true; } else if inp[p] == 45 && inp[p + 1] == 45 { p += 2; } else { fail = true; }
+if !fail {
+{ let sv = p;
+if p + 3 > len { fl.hit_end = true; fail = true; } else if inp[p] == 108 && inp[p + 1] == 116 && inp[p + 2] == 114 { p += 3; } else { fail = true; }
+if fail { p = sv; fail = false;
+if p + 3 > len { fl.hit_end = true; fail = true; } else if inp[p] == 114 && inp[p + 1] == 116 && inp[p + 2] == 108 { p += 3; } else { fail = true; }
+}
+}
+}
+if fail { p = sv; fail = false; } }
+}
     if fail { -1 } else { p as isize }
 }
 

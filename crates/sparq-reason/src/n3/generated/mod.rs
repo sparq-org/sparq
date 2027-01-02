@@ -69,7 +69,7 @@ impl Builder<'_> {
             "blank" => self.terms.push(Term::Blank(a.to_string())),
             "var" => self.terms.push(Term::Var(a.to_string())),
             "string" => self.literal(a, parser::XSD_STRING, None),
-            "lang" => self.literal(a, parser::RDF_LANG_STRING, Some(b.to_string())),
+            "lang" => self.literal(a, parser::language_datatype(b), Some(b.to_string())),
             "typed" => {
                 let datatype = std::mem::take(&mut self.iri);
                 self.literal(a, &datatype, None);
@@ -168,7 +168,7 @@ impl Builder<'_> {
 /// Parse an N3 document with the generated parser, like
 /// [`parser::parse_with_base`]. It takes the same nesting, and no `@keywords`.
 pub fn parse_with_base(src: &str, base: &str) -> Result<Parsed, String> {
-    let mut parser = parser::Parser::new("");
+    let mut parser = parser::Parser::new(src);
     parser.base = base.to_string();
     let mut builder = Builder {
         parser,

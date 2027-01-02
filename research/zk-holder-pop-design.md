@@ -1,6 +1,10 @@
 <!-- [OPUS-4.8] Design-for-review authored by Opus 4.8 (Fable 5 unavailable) — re-review when Fable returns. -->
 # Issuer-attested, credential-bound Holder Proof-of-Possession (HolderPoP)
 
+> **Archived code.** This document is about the manifest verifier and its circuits, which left sparq
+> on 2 January 2027. They are not sound and must not be used for real proofs. The code is in
+> [sparq-zk-compose-archive](https://github.com/sparq-org/sparq-zk-compose-archive).
+
 Design record for bead **sq-c2ql** (`area:sparq-zk-compose`, `zk`): close the
 **trusted-holder-A-presents-B's-credential** gap that `sq-cwq` deliberately left
 open. Scope is the credential↔holder *binding* — i.e. proving the presenter is the

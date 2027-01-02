@@ -21,46 +21,6 @@ pub fn generate(plan: &Plan) -> Result<Package, Error> {
     generate_enveloped(plan)
 }
 
-/// The read checker of one value-read site, with the arguments that precede
-/// `parameters`. Under an indexed opening a read checks each opened literal's
-/// key against its own opened datatype over the full object backing, so it
-/// takes no compiled column profile. Ordinary and closed value reads select
-/// the same way.
-pub(crate) fn read_checker(
-    plan: &Plan,
-    identity: bool,
-    profiles: &[u32],
-) -> (&'static str, String) {
-    if matches!(
-        plan.opening_profile(),
-        crate::capacity::OpeningProfile::Indexed { .. }
-    ) {
-        let checker = if identity {
-            "check_identity_indexed"
-        } else {
-            "check_indexed"
-        };
-        return (checker, String::new());
-    }
-    if profiles.iter().any(|&p| p != READ_ALL) {
-        let checker = if identity {
-            "check_identity_profiled"
-        } else {
-            "check_profiled"
-        };
-        return (
-            checker,
-            format!("{}, ", array(profiles.iter().map(u32::to_string))),
-        );
-    }
-    let checker = if identity {
-        "check_identity_equalities"
-    } else {
-        "check_with_parameters"
-    };
-    (checker, String::new())
-}
-
 /// Suite-opening fixture without the canonical envelope or dataset assertion.
 /// Native preparation uses `generate`.
 pub fn generate_suite_fixture(plan: &Plan) -> Result<Package, Error> {
@@ -80,6 +40,7 @@ pub fn generate_enveloped(plan: &Plan) -> Result<Package, Error> {
 /// Emission state shared by the main program and closed operators.
 struct Wiring<'a> {
     plan: &'a Plan,
+    widths: &'a [crate::plan_reads::ReadShape],
     mode: GenerationMode,
     inputs: String,
     /// Complete dataset before selecting the default graph.
@@ -101,6 +62,18 @@ impl Wiring<'_> {
     }
 }
 
+fn columns(from: &[Var], to: &[Var]) -> String {
+    if to.is_empty() {
+        return array([from.len().max(1).to_string()]);
+    }
+    array(to.iter().map(|v| {
+        from.iter()
+            .position(|x| x == v)
+            .unwrap_or(from.len().max(1))
+            .to_string()
+    }))
+}
+
 fn revealed_slot(c: usize) -> String {
     array(
         crate::statement::REVEALED_BLOCKS
@@ -110,6 +83,9 @@ fn revealed_slot(c: usize) -> String {
 }
 
 fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
+    plan.check_final_shape()?;
+    // No emitted comparison may depend on a spelling that it cannot read.
+    plan.check_openings()?;
     let authenticated = mode != GenerationMode::Operator;
     let canonical_envelope = mode == GenerationMode::CanonicalEnvelope;
     let fixture_issuers = crate::credential_graphs::is_profile(plan);
@@ -181,12 +157,9 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                 .expect("index parameter")
         )
     };
+    crate::lexical::check_widths(plan)?;
     let cap = plan.capacity;
-    let opening = plan.opening_profile().limits();
-    let lexical = opening.object;
-    let resource = opening.resource;
-    let method = opening.method;
-    let check_keys = u8::from(source_key_checks());
+    let reads = plan.read_capacities()?;
     let features = plan.envelope_features();
     let (holder, status, validity, freshness) = (
         u8::from(features.holder),
@@ -221,21 +194,22 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                 writeln!(inputs, "    credential_{c}: [core::rdfc::Quad; {n}],\n    credential_proof_{c}: core::ecdsa::Proof<{}, {}>,", bytes.document_bytes, bytes.config_bytes).unwrap();
                 continue;
             }
-            if pq {
-                writeln!(inputs,"    credential_{c}: [core::ops_core_profile::QuadOpening<{resource}, {lexical}>; {n}],\n    credential_proof_{c}: core::suite_pq::{pq_proof}<{n}>,").unwrap();
-                continue;
-            }
+            let proof = if pq {
+                format!("suite_pq::{pq_proof}")
+            } else {
+                "ops_core_suite::BoundedCredentialProof".into()
+            };
             if indexed {
-                indexed::declare(&mut inputs, &access, c, n, resource, lexical);
+                indexed::declare(&mut inputs, plan, &access, c, n);
             }
             if !partial {
-                writeln!(inputs,"    credential_{c}: [core::ops_core_profile::QuadOpening<{resource}, {lexical}>; {n}],").unwrap();
+                writeln!(
+                    inputs,
+                    "    credential_{c}: [core::ops_core_profile::QuadOpening; {n}],"
+                )
+                .unwrap();
             }
-            writeln!(
-                inputs,
-                "    credential_proof_{c}: core::ops_core_suite::BoundedCredentialProof<{n}>,"
-            )
-            .unwrap();
+            writeln!(inputs, "    credential_proof_{c}: core::{proof}<{n}>,").unwrap();
         }
         writeln!(
             inputs,
@@ -267,14 +241,12 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
             .unwrap();
         }
     }
-    if plan.form == ResultForm::Construct {
-        writeln!(
-            inputs,
-            "    graph_labels: [[u32; 2]; {}],",
-            plan.graph_capacity()
-        )
-        .unwrap();
-    }
+    let labels = if let Some([rows, width]) = plan.label_shape() {
+        writeln!(inputs, "    labels: [[u32; {width}]; {rows}],").unwrap();
+        "labels, "
+    } else {
+        ""
+    };
     for (i, node) in plan.nodes.iter().enumerate() {
         writeln!(
             inputs,
@@ -291,18 +263,37 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
             )
             .unwrap();
         }
-        if authenticated {
+        if authenticated && reads[i].text.is_none() {
             if let Operator::Filter(input, expr) = &node.operator {
                 let columns = read_columns(expr, &plan.nodes[*input as usize].output.variables);
                 if !columns.is_empty() {
-                    writeln!(inputs, "    reads_{i}: [[core::suite_entry::BoundedTermOpening<{lexical}, 41, 1>; {}]; {}],",
-                        columns.len(), plan.nodes[*input as usize].output.capacity).unwrap();
+                    emit_read_input(
+                        &mut inputs,
+                        &format!("reads_{i}"),
+                        plan,
+                        &reads,
+                        *input,
+                        &columns,
+                    )?;
                 }
             }
         }
     }
     let mut source = String::new();
     writeln!(source,") {{\n    ops_core::check_parameters(parameters, {});\n    ops_core::check_indices(indices, {});",term_ids.len(),index_ids.len()).unwrap();
+    let marked = plan.marked_terms();
+    if !marked.is_empty() {
+        let positions = array(marked.iter().map(|p| {
+            let position = term_ids.iter().position(|id| id == p);
+            position.expect("term parameter").to_string()
+        }));
+        writeln!(
+            source,
+            "    let operands = ops_core_expr::operands(parameters, {positions});"
+        )
+        .unwrap();
+    }
+    let operands = operands(plan);
     let needs_dataset = plan.nodes.iter().any(|n| {
         matches!(
             n.operator,
@@ -321,6 +312,7 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
     let dataset_name = if needs_dataset { "dataset" } else { "_dataset" };
     let mut wiring = Wiring {
         plan,
+        widths: &reads,
         mode,
         inputs,
         source: if authenticated {
@@ -365,13 +357,17 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
             if ecdsa.is_some() {
                 writeln!(source,"    let (opened_{c}, issuer_{c})=core::ecdsa::open_slot(credential_{c},credential_proof_{c},counts[{c}],credential_flags[{c}],credential_quad_bounds[{c}],credential_index_{c},request_digest,signature_mode,{revealed},policy);").unwrap();
             } else if canonical_envelope {
-                if pq {
-                    writeln!(source,"    let (opened_{c}, issuer_{c}, used_{c})=core::suite_pq::{pq_open}::<{n},{resource},{lexical},{method},{},{holder},{status},{validity},{freshness}>(credential_{c},credential_proof_{c},counts[{c}],credential_flags[{c}],credential_quad_bounds[{c}],credential_index_{c},request_digest,signature_mode,{revealed},policy,envelope_{c},holder_evidence);",cap.credentials).unwrap();
+                let (opener, header) = if pq {
+                    (format!("suite_pq::{pq_open}"), String::new())
                 } else if indexed {
-                    writeln!(source,"    let (opened_{c}, issuer_{c}, used_{c})=core::indexed::full::<{n},{resource},{lexical},{method},{},{holder},{status},{validity},{freshness}>(credential_{c},credential_proof_{c},counts[{c}],credential_flags[{c}],credential_quad_bounds[{c}],credential_index_{c},request_digest,signature_mode,{revealed},policy,envelope_{c},holder_evidence,header_{c});",cap.credentials).unwrap();
+                    ("indexed::full".into(), format!(",header_{c}"))
                 } else {
-                    writeln!(source,"    let (opened_{c}, issuer_{c}, used_{c})=core::ops_core_envelope::open_slot_selected::<{n},{resource},{lexical},{method},{},{holder},{status},{validity},{freshness}>(credential_{c},credential_proof_{c},counts[{c}],credential_flags[{c}],credential_quad_bounds[{c}],credential_index_{c},request_digest,signature_mode,{revealed},policy,envelope_{c},holder_evidence);",cap.credentials).unwrap();
-                }
+                    (
+                        "ops_core_envelope::open_slot_selected".into(),
+                        String::new(),
+                    )
+                };
+                writeln!(source,"    let (opened_{c}, issuer_{c}, used_{c})=core::{opener}::<{n},{},{holder},{status},{validity},{freshness}>(credential_{c},credential_proof_{c},counts[{c}],credential_flags[{c}],credential_quad_bounds[{c}],credential_index_{c},request_digest,signature_mode,{revealed},policy,envelope_{c},holder_evidence{header});",cap.credentials).unwrap();
                 let previous = if c == 0 {
                     "holder_used_start".into()
                 } else {
@@ -379,7 +375,7 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                 };
                 writeln!(source,"    let holder_used_{c}=core::ops_core_envelope::merge_coverage({previous},used_{c});").unwrap();
             } else {
-                writeln!(source,"    let opened_{c} = core::ops_core_suite::open_profile_mode_one::<{n}, {resource}, {lexical}, {check_keys}, {method}>(credential_{c}, credential_proof_{c}, counts[{c}], credential_flags[{c}], credential_quad_bounds[{c}], credential_index_{c}, issuer_root, request_digest, signature_mode, {revealed});").unwrap();
+                writeln!(source,"    let opened_{c} = core::ops_core_suite::open_profile_mode_one::<{n}>(credential_{c}, credential_proof_{c}, counts[{c}], credential_flags[{c}], credential_quad_bounds[{c}], credential_index_{c}, issuer_root, request_digest, signature_mode, {revealed});").unwrap();
             }
             let prior = if c == 0 {
                 "dataset_start".to_owned()
@@ -452,22 +448,36 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
     } else {
         "core::ops_closed_common"
     };
+    if plan.renders_numbers() {
+        writeln!(
+            source,
+            "    let scales: core::ops_number_format::Scales = {:?};",
+            crate::float_output::scales()
+        )
+        .unwrap();
+    }
+    if let Some(mapping) = plan.unicode_mapping() {
+        writeln!(
+            source,
+            "    let case_table: [u128; {}] = {:?};",
+            mapping.data.len(),
+            mapping.data
+        )
+        .unwrap();
+    }
     for (i, node) in plan.nodes.iter().enumerate() {
         let schema = &node.output.variables;
-        let columns = |id: NodeId| -> String {
-            let input = &plan.nodes[id as usize].output.variables;
-            if schema.is_empty() {
-                return format!("[{}]", input.len().max(1));
-            }
-            array(schema.iter().map(|v| {
-                input
-                    .iter()
-                    .position(|a| a == v)
-                    .unwrap_or(input.len().max(1))
-                    .to_string()
-            }))
-        };
+        let [read, datatype, language] = reads[i].widths;
         match &node.operator {
+            _ if reads[i].text.is_some() => {
+                closed::text_filter(
+                    reads[i].text.as_ref().unwrap(),
+                    i,
+                    &mut wiring,
+                    &term_ids,
+                    &mut source,
+                )?;
+            }
             Operator::Closed(op) => closed::generate(op, i, &mut wiring, &term_ids, &mut source)?,
             Operator::Unit => writeln!(source, "    ops_core::unit(t{i});").unwrap(),
             Operator::Scan(slots) => {
@@ -492,37 +502,72 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                 };
                 writeln!(source,"    ops_core::scan({data}.rows, {data}.active, {mapping}, {constants}, t{i}, target_{i}, source_{i});").unwrap();
             }
-            Operator::Join(a, b) => writeln!(
-                source,
-                "    ops_core::join(t{a}, t{b}, {}, {}, t{i});",
-                columns(*a),
-                columns(*b)
-            )
-            .unwrap(),
+            Operator::Join(a, b) => {
+                closed::indexed_join(i, *a, *b, "join", &mut wiring, &mut source)
+            }
+            Operator::Ordered {
+                input,
+                keys,
+                distinct,
+                offset,
+                limit,
+            } => {
+                let src = &plan.nodes[*input as usize].output;
+                let n = src.capacity;
+                writeln!(wiring.inputs, "    permutation_{i}: [u32; {n}],").unwrap();
+                let opened = plan.ordered_columns(node);
+                let index_of = |column: Option<usize>| {
+                    let at = column.and_then(|c| opened.iter().position(|&o| o == c));
+                    at.unwrap_or(opened.len())
+                };
+                writeln!(wiring.inputs, "    ordered_{i}: [[core::suite_entry::BoundedTermOpening<{read}, {datatype}, {language}>; {}]; {n}],", opened.len()).unwrap();
+                let specs =
+                    array(keys.iter().map(|key| {
+                        format!(
+                    "core::ops_sequence::Key {{ column: {}, absolute: {}, descending: {} }}",
+                    index_of(key.column), key.absolute, key.descending
+                )
+                    }));
+                let projected = array(
+                    schema
+                        .iter()
+                        .map(|v| index_of(src.variables.iter().position(|x| x == v)).to_string()),
+                );
+                let opened = array(opened.iter().map(usize::to_string));
+                let sequence = node.output.order == CanonicalOrder::Sequence;
+                let offset = index(*offset);
+                let limit = limit.map(&index).unwrap_or_else(|| "4294967295".into());
+                writeln!(source, "    core::ops_sequence::ordered(t{input}, permutation_{i}, ordered_{i}, {opened}, {specs}, {projected}, {distinct}, {offset}, {limit}, {sequence}, t{i});").unwrap();
+            }
             Operator::Project(a) => writeln!(
                 source,
                 "    ops_core::project(t{a}, {}, t{i});",
-                columns(*a)
+                columns(&plan.nodes[*a as usize].output.variables, schema)
             )
             .unwrap(),
             Operator::Distinct(a) => {
                 let gadget = if i == plan.result as usize && plan.released_set() {
-                    "released_set"
+                    format!("released_set(t{a}, {labels}t{i})")
                 } else {
-                    "distinct"
+                    format!("distinct(t{a}, t{i})")
                 };
-                writeln!(source, "    ops_core::{gadget}(t{a}, t{i});").unwrap()
+                writeln!(source, "    ops_core::{gadget};").unwrap()
             }
             Operator::Filter(a, expr) => {
                 let read_columns = read_columns(expr, &plan.nodes[*a as usize].output.variables);
-                if authenticated && !read_columns.is_empty() {
+                let checked = authenticated && !read_columns.is_empty();
+                let view = if checked {
+                    format!("view_{i}")
+                } else {
+                    format!("t{a}")
+                };
+                if checked {
                     let profiles = filter_read_profiles(plan, *a, expr, &read_columns);
-                    let identity = identity_string_reads(expr);
                     let columns = array(read_columns.iter().map(usize::to_string));
-                    let (checker, extra) = read_checker(plan, identity, &profiles);
                     writeln!(
                         source,
-                        "    core::ops_core_reads::{checker}(t{a}, reads_{i}, {columns}, {extra}parameters);"
+                        "    let {view} = core::ops_core_reads::check_profiled(t{a}, reads_{i}, {columns}, {}, {operands});",
+                        array(profiles.iter().map(u32::to_string))
                     )
                     .unwrap();
                 }
@@ -534,12 +579,18 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                     &index_ids,
                     &mut steps,
                 );
-                writeln!(
-                    source,
-                    "    let predicate_{i} = {evaluator}::evaluate_indexed(t{a}, parameters, indices, {});",
-                    array(steps.iter().map(Step::source))
-                )
-                .unwrap();
+                let program = array(steps.iter().map(Step::source));
+                let opened = authenticated
+                    .then(|| parameter_reads(&steps, &read_columns, &term_ids, plan))
+                    .flatten();
+                let call = if let Some(reads) = opened {
+                    format!(
+                        "{evaluator}::evaluate_opened({view}, {operands}, indices, {program}, reads_{i}, {reads})"
+                    )
+                } else {
+                    format!("{evaluator}::evaluate_indexed({view}, {operands}, indices, {program})")
+                };
+                writeln!(source, "    let predicate_{i} = {call};").unwrap();
                 writeln!(source, "    ops_core::filter(t{a}, predicate_{i}, t{i});").unwrap();
             }
             Operator::Slice {
@@ -554,10 +605,8 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                 limit.map(&index).unwrap_or_else(|| "0".into())
             )
             .unwrap(),
-            Operator::Values(rows) => writeln!(
-                source,
-                "    ops_core::values({}, t{i});",
-                array(rows.iter().map(|r| {
+            Operator::Values(rows) => {
+                let items = array(rows.iter().map(|r| {
                     if r.is_empty() {
                         return array([wiring.unbound()]);
                     }
@@ -565,11 +614,49 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                         r.iter()
                             .map(|p| p.map(&term).unwrap_or_else(|| wiring.unbound())),
                     )
-                }))
-            )
-            .unwrap(),
+                }));
+                // Only a direct GROUP_CONCAT operand also needs the public source order.
+                let items = if node.concat_bindings().is_some()
+                    && plan.nodes.iter().any(|consumer| {
+                        matches!(consumer.operator, Operator::Concat { input, .. } if input as usize == i)
+                    })
+                {
+                    writeln!(source, "    let values_{i} = {items};").unwrap();
+                    format!("values_{i}")
+                } else {
+                    items
+                };
+                writeln!(source, "    ops_core::values({items}, t{i});").unwrap();
+            }
+            Operator::Concat {
+                input,
+                groups,
+                keys,
+                column,
+                distinct,
+                separator,
+            } => {
+                let src = &plan.nodes[*input as usize];
+                let n = src.concat_capacity();
+                let members = if src.concat_bindings().is_some() {
+                    format!("Table {{ len: {n}, rows: values_{input} }}")
+                } else {
+                    format!("t{input}")
+                };
+                let keys = array(keys.iter().map(usize::to_string));
+                let sep = array(separator.bytes().map(|byte| byte.to_string()));
+                let inline = src.concat_bindings().is_some();
+                writeln!(wiring.inputs, "    permutation_{i}: [u32; {n}],").unwrap();
+                writeln!(wiring.inputs, "    members_{i}: [core::suite_entry::BoundedTermOpening<{read}, {datatype}, {language}>; {n}],").unwrap();
+                writeln!(source, "    core::ops_concat::concat({members}, t{groups}, {keys}, {column}, {distinct}, {sep}, {inline}, permutation_{i}, members_{i}, t{i});").unwrap();
+            }
         }
-        writeln!(source, "    {bound_checker}::check_bound(t{i}, bounds[2]);").unwrap();
+        let ceiling = match plan.member_scans.get(&i) {
+            None => "bounds[2]".to_owned(),
+            Some(1) => "bounds[0] * bounds[1]".to_owned(),
+            Some(n) => format!("bounds[0] * bounds[1] * {n}"),
+        };
+        writeln!(source, "    {bound_checker}::check_bound(t{i}, {ceiling});").unwrap();
     }
     let result = plan.result;
     match plan.form {
@@ -577,59 +664,43 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
             let template = crate::construct::wiring(plan, term);
             writeln!(
                 source,
-                "    core::ops_construct::construct(t{result}, {template}, graph_labels, result);"
+                "    core::ops_construct::construct(t{result}, {template}, labels, result);"
             )
             .unwrap();
         }
         ResultForm::Ask => writeln!(source, "    ops_core::ask(t{result}, result);").unwrap(),
+        ResultForm::Select if plan.result_schema().order == CanonicalOrder::Sequence => {
+            writeln!(source, "    ops_core::select_sequence(t{result}, result);").unwrap()
+        }
         ResultForm::Select if plan.released_set() => writeln!(
             source,
             "    core::table::assert_ordered(t{result}, result);"
         )
         .unwrap(),
-        ResultForm::Select => writeln!(source, "    ops_core::select(t{result}, result);").unwrap(),
+        ResultForm::Select if ground_scalar_plan(plan) => writeln!(
+            source,
+            "    ops_core_expr::select_ground(t{result}, result);"
+        )
+        .unwrap(),
+        ResultForm::Select => {
+            writeln!(source, "    ops_core::select(t{result}, {labels}result);").unwrap()
+        }
     }
-    let binder = match plan.form {
-        ResultForm::Ask => "bind_ask",
-        ResultForm::Select | ResultForm::Construct => "bind_select",
-    };
-    let binder = if authenticated {
-        format!("{binder}_authenticated_modes")
-    } else {
-        binder.to_owned()
-    };
     if authenticated {
         writeln!(
             source,
-            "    let envelope = ops_core_statement::envelope_words({});",
-            crate::statement::Layout::envelope_arguments()
+            "    ops_core_statement::check_policy({});",
+            crate::statement::Layout::policy_arguments()
         )
         .unwrap();
     }
-    let issuer_argument = if authenticated {
-        "envelope, credential_quad_bounds, "
-    } else {
-        ""
-    };
-    let revealed_argument = if authenticated {
-        format!(
-            "result_digest, {}, ",
-            crate::statement::Layout::revealed_arguments()
-        )
-    } else {
-        String::new()
-    };
-    writeln!(source, "    ops_core_statement::{binder}({issuer_argument}request_digest, input_commitment, signature_mode, bounds, parameters, indices, result, {revealed_argument}statement_binding);\n}}\n").unwrap();
+    source.push_str("}\n\n");
     let mut program = String::from(
         "// Research query program; the selected library entry point defines its credential contract.\n\
          use core::table::{TermCell, Table};\n\
          use core::{ops_core, ops_core_statement};\n\n",
     );
-    if plan
-        .nodes
-        .iter()
-        .any(|node| matches!(node.operator, Operator::Filter(..) | Operator::Closed(_)))
-    {
+    if source.contains("ops_core_expr::") {
         program.push_str("use core::ops_core_expr;\n");
     }
     if wiring.uses_unbound {
@@ -646,28 +717,71 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
     Ok(Package { name, files })
 }
 
-/// Complete source openings authenticate identity. Value consumers check their
-/// entire bounded input through the read-site adapter below.
-fn source_key_checks() -> bool {
-    false
+// Ground VALUES and deterministic scalar constructors cannot produce blank
+// nodes. Keep the full relabeling path whenever a source could supply one.
+pub(crate) fn ground_scalar_plan(plan: &Plan) -> bool {
+    use crate::plan_closed::ClosedOperator as C;
+    plan.scalar_program
+        && plan.nodes.iter().all(|node| {
+            matches!(
+                node.operator,
+                Operator::Unit
+                    | Operator::Values(_)
+                    | Operator::Project(_)
+                    | Operator::Filter(..)
+                    | Operator::Distinct(_)
+                    | Operator::Slice { .. }
+                    | Operator::Closed(
+                        C::Compute { .. }
+                            | C::Filter { .. }
+                            | C::Group { .. }
+                            | C::Extend { .. }
+                            | C::BindBoolean { .. }
+                    )
+            )
+        })
+}
+
+/// Openings of the credential quads authenticate term identities. A consumer of
+/// values opens its entire bounded input through this read-site adapter.
+fn emit_read_input(
+    inputs: &mut String,
+    name: &str,
+    plan: &Plan,
+    reads: &[crate::plan_reads::ReadShape],
+    input: NodeId,
+    columns: &[usize],
+) -> Result<(), Error> {
+    let limits = reads[input as usize].limits(columns);
+    let columns = columns.len();
+    let rows = plan.nodes[input as usize].output.capacity;
+    writeln!(
+        inputs,
+        "    {name}: [[core::suite_entry::BoundedTermOpening<{}, {}, {}>; {columns}]; {rows}],",
+        limits.object, limits.datatype, limits.language
+    )
+    .unwrap();
+    Ok(())
 }
 
 /// Static variable columns consumed by an expression, checked on its entire input.
 /// Parameter cells are public and reconstructed by the verifier from the request.
 pub(crate) fn read_columns(expr: &Expr, schema: &[Var]) -> Vec<usize> {
-    let mut columns = std::collections::BTreeSet::new();
-    expr.visit_variables(&mut |v| {
-        // An absent variable remains unbound in the expression VM.
-        if let Some(column) = schema.iter().position(|&a| a == v) {
-            columns.insert(column);
-        }
-    });
-    columns.into_iter().collect()
+    let mut typed = BTreeMap::new();
+    read_profiles(expr, &[], &mut typed);
+    schema
+        .iter()
+        .enumerate()
+        .filter_map(|(i, v)| typed.contains_key(v).then_some(i))
+        .collect()
 }
 
 /// Value-read datatype profile bits, equal to `ops_core_suite::READ_*` in the Noir core.
 pub(crate) const READ_STRING: u32 = 1;
+pub(crate) const READ_BOOLEAN: u32 = 32;
 pub(crate) const READ_ALL: u32 = 63;
+/// Validate lexical membership without requiring a representable scalar key.
+pub(crate) const READ_NUMERIC_VALID: u32 = 64;
 
 /// Reads only the constant's [`ConstantClass`], which `Plan::canonical_bytes` encodes.
 fn constant_profile(parameter: Option<&Parameter>) -> u32 {
@@ -678,34 +792,79 @@ fn constant_profile(parameter: Option<&Parameter>) -> u32 {
         ConstantClass::Numeric => 2 | 4,
         // Check both temporal keys before evaluating a mixed pair as an expression error.
         ConstantClass::Date | ConstantClass::DateTime => 8 | 16,
-        ConstantClass::Boolean => 32,
+        ConstantClass::Boolean => READ_BOOLEAN,
         ConstantClass::String => READ_STRING,
         ConstantClass::NonLiteral | ConstantClass::OtherLiteral => READ_ALL,
     }
 }
 
-/// Only ordering against a constant can narrow a variable's read profile.
-/// The hashed plan fixes the operator and constant class. Equality and IN need
-/// every typed key to distinguish an ill-typed literal from a disjoint value.
-/// Identity-only sites strip the plain-string bit after combining all uses.
+/// Ordering against a constant narrows the read to its datatype family.
+/// Term tests use identity or numeric validity. Equality and IN consume typed
+/// keys of the resulting terms. Identity-only sites strip the plain-string bit
+/// after combining all uses.
 pub(crate) fn read_profiles(expr: &Expr, parameters: &[Parameter], out: &mut BTreeMap<Var, u32>) {
-    let mut all = |v| {
-        out.insert(v, READ_ALL);
-    };
+    term_reads(expr, parameters, out, READ_ALL)
+}
+
+/// Track the consumer of a returned term. IF conditions always consume EBV.
+/// Branches and COALESCE arguments inherit the outer consumer, which can
+/// just copy an authenticated term, check numeric validity or need its key.
+pub(crate) fn term_reads(
+    expr: &Expr,
+    parameters: &[Parameter],
+    out: &mut BTreeMap<Var, u32>,
+    required: u32,
+) {
     match expr {
-        Expr::Compare(op, a, b) if *op != Compare::Equal => match (&**a, &**b) {
-            (Expr::Term(Slot::Variable(v)), Expr::Term(Slot::Parameter(p)))
-            | (Expr::Term(Slot::Parameter(p)), Expr::Term(Slot::Variable(v))) => {
-                *out.entry(*v).or_default() |= constant_profile(parameters.get(*p as usize));
+        Expr::Term(Slot::Variable(v)) if required != 0 => {
+            *out.entry(*v).or_default() |= required;
+        }
+        Expr::Term(_) => (),
+        // The numeric predicate checks raw openings, including values
+        // that cannot be represented in the table comparison key.
+        Expr::Call(TermOp::NumericPredicate | TermOp::LiteralComparison, _) => (),
+        Expr::Call(op, args) => {
+            for (i, arg) in args.iter().enumerate() {
+                let profile = match op {
+                    TermOp::Numeric => READ_NUMERIC_VALID,
+                    TermOp::If if i == 0 => READ_ALL,
+                    TermOp::If | TermOp::Coalesce => required,
+                    _ => 0,
+                };
+                term_reads(arg, parameters, out, profile);
             }
-            _ => expr.visit_variables(&mut all),
-        },
-        Expr::And(a, b) | Expr::Or(a, b) => {
+        }
+        Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) => {
+            if matches!(expr, Expr::Compare(op, ..) if *op != Compare::Equal) {
+                if let (Expr::Term(Slot::Variable(v)), Expr::Term(Slot::Parameter(p)))
+                | (Expr::Term(Slot::Parameter(p)), Expr::Term(Slot::Variable(v))) = (&**a, &**b)
+                {
+                    *out.entry(*v).or_default() |= constant_profile(parameters.get(*p as usize));
+                    return;
+                }
+            }
+            // A comparison of a predicate's Boolean result does not turn the
+            // predicate's input into a scalar read.
             read_profiles(a, parameters, out);
             read_profiles(b, parameters, out);
         }
-        Expr::Not(a) => read_profiles(a, parameters, out),
-        _ => expr.visit_variables(&mut all),
+        Expr::Not(a) | Expr::InList { value: a, .. } => read_profiles(a, parameters, out),
+        Expr::In(value, list) => {
+            read_profiles(value, parameters, out);
+            for arg in list {
+                read_profiles(arg, parameters, out);
+            }
+        }
+    }
+}
+
+// A known Boolean column has no other possible datatype. Limit
+// its consumer to that parser even if it uses EBV or equality.
+pub(crate) fn column_profile(plan: &Plan, input: NodeId, var: Var, required: u32) -> u32 {
+    if plan.boolean_column(input, var) {
+        READ_BOOLEAN
+    } else {
+        required
     }
 }
 
@@ -727,13 +886,30 @@ pub(crate) fn filter_read_profiles(
         .iter()
         .map(|&c| {
             let v = plan.nodes()[input as usize].output.variables[c];
-            typed.get(&v).copied().unwrap_or(READ_ALL) & !strip
+            column_profile(
+                plan,
+                input,
+                v,
+                typed.get(&v).copied().unwrap_or(READ_ALL) & !strip,
+            )
         })
         .collect()
 }
 
-// Plain strings use identity only when every use is term equality/membership.
-// Typed literals still require value keys under this mode.
+/// The parameter array of the evaluators. It marks the constants whose
+/// comparison keys alone give the wrong comparison.
+pub(crate) fn operands(plan: &Plan) -> &'static str {
+    if plan.marked_terms().is_empty() {
+        "parameters"
+    } else {
+        "operands"
+    }
+}
+
+/// Plain strings use identity only when every use is a term equality or a
+/// membership whose error and false are the same to the FILTER. A string
+/// without a value is an error against another literal, so a negation reads it.
+/// Typed literals still require value keys under this mode.
 pub(crate) fn identity_string_reads(expr: &Expr) -> bool {
     match expr {
         Expr::Compare(Compare::Equal, a, b) => {
@@ -744,7 +920,6 @@ pub(crate) fn identity_string_reads(expr: &Expr) -> bool {
             matches!(&**value, Expr::Term(_)) && list.iter().all(|e| matches!(e, Expr::Term(_)))
         }
         Expr::And(a, b) | Expr::Or(a, b) => identity_string_reads(a) && identity_string_reads(b),
-        Expr::Not(a) => identity_string_reads(a),
         _ => false,
     }
 }
@@ -770,6 +945,68 @@ impl Step {
     }
 }
 
+// Reusable parameters carry a class and operand order. Lists carry no
+// element classes, so every direct membership test supplies the needle's
+// read column. An unavailable temporal key needs the checked spelling.
+fn parameter_reads(
+    steps: &[Step],
+    columns: &[usize],
+    terms: &[u32],
+    plan: &Plan,
+) -> Option<String> {
+    let mut reads = vec![None; steps.len()];
+    let column = |v: &Step| columns.iter().position(|c| *c == v.parameter);
+    let opened = |v: &Step| column(v).map(|k| format!("(1, {k}, false)"));
+    for (i, s) in steps.iter().enumerate() {
+        if s.op == 8 && steps[s.a].op == 0 {
+            reads[i] = opened(&steps[s.a]);
+        }
+        // An expression-list member (6) consumes the same operands as
+        // binary equality (2). Its needle can be shared by several steps.
+        if !matches!(s.op, 2 | 6) {
+            continue;
+        }
+        let (a, b) = (&steps[s.a], &steps[s.b]);
+        let (variable, constant, reverse) = match (a.op, b.op) {
+            (0, 0) if s.comparison == 0 => {
+                // Mark both columns when either may need a lexical comparison.
+                reads[s.a] = opened(a);
+                reads[s.b] = opened(b);
+                continue;
+            }
+            (0, 1) => (a, b, false),
+            (1, 0) => (b, a, true),
+            _ => continue,
+        };
+        let Some(k) = column(variable) else { continue };
+        let Parameter::Term(term) = &plan.parameters()[terms[constant.parameter] as usize] else {
+            unreachable!("term constant")
+        };
+        let class = ConstantClass::of(term);
+        if s.comparison == 0
+            && !matches!(
+                class,
+                ConstantClass::Numeric
+                    | ConstantClass::Date
+                    | ConstantClass::DateTime
+                    | ConstantClass::OtherLiteral
+            )
+        {
+            continue;
+        }
+        // Zero denotes an instruction without a lexical read.
+        let family = class as u8 + 1;
+        reads[i] = Some(format!("({family}, {k}, {reverse})"));
+    }
+    reads.iter().any(Option::is_some).then(|| {
+        array(
+            reads
+                .into_iter()
+                .map(|r| r.unwrap_or_else(|| "(0, 0, false)".into())),
+        )
+    })
+}
+
 fn expression(
     e: &Expr,
     schema: &[Var],
@@ -778,6 +1015,19 @@ fn expression(
     steps: &mut Vec<Step>,
 ) -> usize {
     let step = match e {
+        Expr::Call(op, args) => {
+            let mut arg = args
+                .iter()
+                .map(|e| expression(e, schema, parameters, indices, steps));
+            let a = arg.next().expect("nonempty term instruction");
+            Step {
+                op: *op as u8,
+                a,
+                b: arg.next().unwrap_or(a),
+                parameter: arg.next().unwrap_or(0),
+                ..Step::default()
+            }
+        }
         Expr::Term(Slot::Variable(v)) => Step {
             op: 0,
             parameter: schema.iter().position(|a| a == v).unwrap_or(schema.len()),
@@ -872,6 +1122,35 @@ fn expression(
 #[cfg(test)]
 mod read_profile_tests {
     use super::*;
+
+    #[test]
+    fn branch_read_profiles_follow_the_result_consumer() {
+        let var = |v| Expr::Term(Slot::Variable(v));
+        let expr = Expr::Call(
+            TermOp::If,
+            vec![
+                var(0),
+                var(1),
+                Expr::Call(TermOp::Coalesce, vec![var(2), var(3)]),
+            ],
+        );
+        let mut reads = BTreeMap::new();
+        term_reads(&expr, &[], &mut reads, 0);
+        assert_eq!(reads, BTreeMap::from([(0, READ_ALL)]));
+        read_profiles(
+            &Expr::Call(TermOp::Numeric, vec![expr.clone()]),
+            &[],
+            &mut reads,
+        );
+        for v in 1..4 {
+            assert_eq!(reads[&v], READ_NUMERIC_VALID);
+        }
+        let mut ebv = BTreeMap::new();
+        read_profiles(&expr, &[], &mut ebv);
+        for v in 0..4 {
+            assert_eq!(ebv[&v], READ_ALL);
+        }
+    }
 
     #[test]
     fn ordering_against_either_temporal_constant_checks_both_keys() {

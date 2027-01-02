@@ -418,13 +418,6 @@
         "visibility": "public"
       },
       {
-        "name": "statement_binding",
-        "type": {
-          "kind": "field"
-        },
-        "visibility": "public"
-      },
-      {
         "name": "credential_0",
         "type": {
           "kind": "array",
@@ -483,7 +476,7 @@
                 "name": "object",
                 "type": {
                   "kind": "struct",
-                  "path": "core::ops_core_profile::ObjectOpening",
+                  "path": "core::ops_core_profile::ObjectDigestOpening",
                   "fields": [
                     {
                       "name": "kind",
@@ -494,75 +487,35 @@
                       }
                     },
                     {
-                      "name": "lexical",
+                      "name": "framed",
                       "type": {
-                        "kind": "array",
-                        "length": 65,
-                        "type": {
-                          "kind": "integer",
-                          "sign": "unsigned",
-                          "width": 8
-                        }
-                      }
-                    },
-                    {
-                      "name": "lexical_len",
-                      "type": {
-                        "kind": "integer",
-                        "sign": "unsigned",
-                        "width": 32
-                      }
-                    },
-                    {
-                      "name": "datatype",
-                      "type": {
-                        "kind": "array",
-                        "length": 41,
-                        "type": {
-                          "kind": "integer",
-                          "sign": "unsigned",
-                          "width": 8
-                        }
-                      }
-                    },
-                    {
-                      "name": "datatype_len",
-                      "type": {
-                        "kind": "integer",
-                        "sign": "unsigned",
-                        "width": 32
-                      }
-                    },
-                    {
-                      "name": "language",
-                      "type": {
-                        "kind": "array",
-                        "length": 1,
-                        "type": {
-                          "kind": "integer",
-                          "sign": "unsigned",
-                          "width": 8
-                        }
-                      }
-                    },
-                    {
-                      "name": "language_len",
-                      "type": {
-                        "kind": "integer",
-                        "sign": "unsigned",
-                        "width": 32
+                        "kind": "field"
                       }
                     },
                     {
                       "name": "key",
                       "type": {
-                        "kind": "array",
-                        "length": 31,
-                        "type": {
-                          "kind": "integer",
-                          "sign": "unsigned",
-                          "width": 8
-                        }
+                        "kind": "field"
+                      }
+                    },
+                    {
+                      "name": "key_class",
+                      "type": {
+                        "kind": "integer",
+                        "sign": "unsigned",
+                        "width": 8
+                      }
+                    },
+                    {
+                      "name": "datatype",
+                      "type": {
+                        "kind": "field"
+                      }
+                    },
+                    {
+                      "name": "language",
+                      "type": {
+                        "kind": "field"
                       }
                     }
                   ]
@@ -611,14 +564,8 @@
               "name": "created",
               "type": {
                 "kind": "struct",
-                "path": "core::suite_entry::BoundedTermOpening",
+                "path": "core::ops_core_profile::ObjectDigestOpening",
                 "fields": [
-                  {
-                    "name": "bound",
-                    "type": {
-                      "kind": "boolean"
-                    }
-                  },
                   {
                     "name": "kind",
                     "type": {
@@ -628,75 +575,35 @@
                     }
                   },
                   {
-                    "name": "lexical",
+                    "name": "framed",
                     "type": {
-                      "kind": "array",
-                      "length": 32,
-                      "type": {
-                        "kind": "integer",
-                        "sign": "unsigned",
-                        "width": 8
-                      }
-                    }
-                  },
-                  {
-                    "name": "lexical_len",
-                    "type": {
-                      "kind": "integer",
-                      "sign": "unsigned",
-                      "width": 32
-                    }
-                  },
-                  {
-                    "name": "datatype",
-                    "type": {
-                      "kind": "array",
-                      "length": 41,
-                      "type": {
-                        "kind": "integer",
-                        "sign": "unsigned",
-                        "width": 8
-                      }
-                    }
-                  },
-                  {
-                    "name": "datatype_len",
-                    "type": {
-                      "kind": "integer",
-                      "sign": "unsigned",
-                      "width": 32
-                    }
-                  },
-                  {
-                    "name": "language",
-                    "type": {
-                      "kind": "array",
-                      "length": 1,
-                      "type": {
-                        "kind": "integer",
-                        "sign": "unsigned",
-                        "width": 8
-                      }
-                    }
-                  },
-                  {
-                    "name": "language_len",
-                    "type": {
-                      "kind": "integer",
-                      "sign": "unsigned",
-                      "width": 32
+                      "kind": "field"
                     }
                   },
                   {
                     "name": "key",
                     "type": {
-                      "kind": "array",
-                      "length": 31,
-                      "type": {
-                        "kind": "integer",
-                        "sign": "unsigned",
-                        "width": 8
-                      }
+                      "kind": "field"
+                    }
+                  },
+                  {
+                    "name": "key_class",
+                    "type": {
+                      "kind": "integer",
+                      "sign": "unsigned",
+                      "width": 8
+                    }
+                  },
+                  {
+                    "name": "datatype",
+                    "type": {
+                      "kind": "field"
+                    }
+                  },
+                  {
+                    "name": "language",
+                    "type": {
+                      "kind": "field"
                     }
                   }
                 ]
@@ -706,7 +613,7 @@
               "name": "method",
               "type": {
                 "kind": "struct",
-                "path": "core::ops_core_profile::ResourceOpening",
+                "path": "core::ops_core_profile::ResourceDigestOpening",
                 "fields": [
                   {
                     "name": "kind",
@@ -717,23 +624,9 @@
                     }
                   },
                   {
-                    "name": "lexical",
+                    "name": "framed",
                     "type": {
-                      "kind": "array",
-                      "length": 128,
-                      "type": {
-                        "kind": "integer",
-                        "sign": "unsigned",
-                        "width": 8
-                      }
-                    }
-                  },
-                  {
-                    "name": "lexical_len",
-                    "type": {
-                      "kind": "integer",
-                      "sign": "unsigned",
-                      "width": 32
+                      "kind": "field"
                     }
                   }
                 ]
@@ -949,6 +842,26 @@
           "kind": "struct",
           "path": "core::ops_core_envelope::CredentialEvidence",
           "fields": [
+            {
+              "name": "created",
+              "type": {
+                "kind": "array",
+                "length": 32,
+                "type": {
+                  "kind": "integer",
+                  "sign": "unsigned",
+                  "width": 8
+                }
+              }
+            },
+            {
+              "name": "created_len",
+              "type": {
+                "kind": "integer",
+                "sign": "unsigned",
+                "width": 32
+              }
+            },
             {
               "name": "holder_slot",
               "type": {
@@ -1192,6 +1105,23 @@
         "visibility": "private"
       },
       {
+        "name": "labels",
+        "type": {
+          "kind": "array",
+          "length": 4,
+          "type": {
+            "kind": "array",
+            "length": 2,
+            "type": {
+              "kind": "integer",
+              "sign": "unsigned",
+              "width": 32
+            }
+          }
+        },
+        "visibility": "private"
+      },
+      {
         "name": "t0",
         "type": {
           "kind": "struct",
@@ -1398,13 +1328,13 @@
     ],
     "return_type": null,
     "error_types": {
-      "81443583697770499": {
-        "error_kind": "string",
-        "string": "non-zero key tail"
-      },
       "251540777268511422": {
         "error_kind": "string",
         "string": "issuer authorization set"
+      },
+      "347349829595707119": {
+        "error_kind": "string",
+        "string": "suite dataset word"
       },
       "361444214588792908": {
         "error_kind": "string",
@@ -1418,10 +1348,6 @@
         "error_kind": "string",
         "string": "credential proof padding"
       },
-      "616500237488781120": {
-        "error_kind": "string",
-        "string": "absent time lexical"
-      },
       "738138546909151295": {
         "error_kind": "string",
         "string": "scan source index"
@@ -1430,21 +1356,9 @@
         "error_kind": "string",
         "string": "schnorr verification equation failed"
       },
-      "748432579770386570": {
-        "error_kind": "string",
-        "string": "boolean key payload"
-      },
       "842086612280710690": {
         "error_kind": "string",
         "string": "table capacity"
-      },
-      "992401946138144806": {
-        "error_kind": "string",
-        "string": "Attempted to read past end of BoundedVec"
-      },
-      "1499104929359656741": {
-        "error_kind": "string",
-        "string": "quads not strictly increasing"
       },
       "1927814410962972087": {
         "error_kind": "string",
@@ -1457,6 +1371,10 @@
       "2183549947278737111": {
         "error_kind": "string",
         "string": "created must be a literal"
+      },
+      "2213793497013283294": {
+        "error_kind": "string",
+        "string": "field order"
       },
       "2336531439293059733": {
         "error_kind": "string",
@@ -1486,6 +1404,10 @@
         "error_kind": "string",
         "string": "disabled holder evidence"
       },
+      "4414902365160923927": {
+        "error_kind": "string",
+        "string": "hexadecimal digits"
+      },
       "4451024933570688834": {
         "error_kind": "string",
         "string": "operator length"
@@ -1502,25 +1424,13 @@
         "error_kind": "string",
         "string": "revealed credential method"
       },
-      "4949284470474153701": {
-        "error_kind": "string",
-        "string": "encoded byte length"
-      },
       "5421095327929394772": {
         "error_kind": "string",
         "string": "attempt to bit-shift with overflow"
       },
-      "5476849662351484621": {
-        "error_kind": "string",
-        "string": "Field failed to decompose into specified 5 limbs"
-      },
       "5518442806234925027": {
         "error_kind": "string",
         "string": "credential padding count"
-      },
-      "6132436094257717876": {
-        "error_kind": "string",
-        "string": "credential method lexical capacity"
       },
       "6276453858708207445": {
         "error_kind": "string",
@@ -1530,10 +1440,6 @@
         "error_kind": "string",
         "string": "issuer identity kind"
       },
-      "6720759575836586765": {
-        "error_kind": "string",
-        "string": "byte capacity"
-      },
       "6793902366074650148": {
         "error_kind": "string",
         "string": "chunk split width"
@@ -1541,10 +1447,6 @@
       "6954557700313815613": {
         "error_kind": "string",
         "string": "identity key is not admitted"
-      },
-      "7220074087796954083": {
-        "error_kind": "string",
-        "string": "empty key payload"
       },
       "7229332138680411635": {
         "error_kind": "string",
@@ -1557,10 +1459,6 @@
       "7393549285676195791": {
         "error_kind": "string",
         "string": "challenge reduction not bound to its preimage"
-      },
-      "7599978336173926558": {
-        "error_kind": "string",
-        "string": "credential resource lexical capacity"
       },
       "7840128645460606212": {
         "error_kind": "string",
@@ -1582,10 +1480,6 @@
         "error_kind": "string",
         "string": "non-literal metadata"
       },
-      "8457678688354705366": {
-        "error_kind": "string",
-        "string": "default graph lexical"
-      },
       "8553246644756511612": {
         "error_kind": "string",
         "string": "credential subject cardinality"
@@ -1605,10 +1499,6 @@
       "9459240211206046829": {
         "error_kind": "string",
         "string": "canonical permutation"
-      },
-      "9537330626372423756": {
-        "error_kind": "string",
-        "string": "Field failed to decompose into specified 251 limbs"
       },
       "9560167555061956828": {
         "error_kind": "string",
@@ -1630,13 +1520,13 @@
         "error_kind": "string",
         "string": "scan first payload"
       },
-      "10843810106516118511": {
-        "error_kind": "string",
-        "string": "language datatype"
-      },
       "10860460569425344761": {
         "error_kind": "string",
         "string": "holder issuer padding"
+      },
+      "10988297048247007779": {
+        "error_kind": "string",
+        "string": "Field failed to decompose into specified 252 limbs"
       },
       "11019205087382408538": {
         "error_kind": "string",
@@ -1649,10 +1539,6 @@
       "11262028598500960660": {
         "error_kind": "string",
         "string": "suite signature mode"
-      },
-      "11316893427002657865": {
-        "error_kind": "string",
-        "string": "lexical opening differs"
       },
       "11486688139626992279": {
         "error_kind": "string",
@@ -1686,10 +1572,6 @@
         "error_kind": "string",
         "string": "call to assert_max_bit_size"
       },
-      "12503300356356875086": {
-        "error_kind": "string",
-        "string": "key disagrees with lexical form"
-      },
       "12505993672147081698": {
         "error_kind": "string",
         "string": "credential normalization count"
@@ -1697,10 +1579,6 @@
       "12618042871270482668": {
         "error_kind": "string",
         "string": "compiled holder policy"
-      },
-      "12659316033304120378": {
-        "error_kind": "string",
-        "string": "authenticated statement binding"
       },
       "12712994401900360598": {
         "error_kind": "string",
@@ -1714,21 +1592,13 @@
         "error_kind": "string",
         "string": "wrong count"
       },
-      "13006455714621752581": {
-        "error_kind": "string",
-        "string": "class disagrees with datatype"
-      },
       "13161506238767563578": {
         "error_kind": "string",
         "string": "term kind"
       },
-      "13177482699382835398": {
+      "13167204294271624359": {
         "error_kind": "string",
-        "string": "credential method backing padding"
-      },
-      "13659395267648872468": {
-        "error_kind": "string",
-        "string": "key requires literal"
+        "string": "released blank label"
       },
       "13959066774647869312": {
         "error_kind": "string",
@@ -1742,10 +1612,6 @@
         "error_kind": "string",
         "string": "identity issuer key rejected"
       },
-      "14364392314410679675": {
-        "error_kind": "string",
-        "string": "datatype specialization differs"
-      },
       "14503113700240496183": {
         "error_kind": "string",
         "string": "revealed signature witness padding"
@@ -1758,13 +1624,13 @@
         "error_kind": "string",
         "string": "nonliteral position"
       },
+      "15373269260896481548": {
+        "error_kind": "string",
+        "string": "scalar digits"
+      },
       "15541584675956317957": {
         "error_kind": "string",
         "string": "disabled holder policy"
-      },
-      "15553396510925455371": {
-        "error_kind": "string",
-        "string": "verification key opening differs"
       },
       "15835548349546956319": {
         "error_kind": "string",
@@ -1802,14 +1668,6 @@
         "error_kind": "string",
         "string": "row request capacity"
       },
-      "17200572207616664197": {
-        "error_kind": "string",
-        "string": "key width"
-      },
-      "17220376482881474570": {
-        "error_kind": "string",
-        "string": "byte prefix length"
-      },
       "17295857793337647986": {
         "error_kind": "string",
         "string": "scan extra binding"
@@ -1837,10 +1695,6 @@
       "17917179939041785066": {
         "error_kind": "string",
         "string": "property cardinality"
-      },
-      "17993512535712032858": {
-        "error_kind": "string",
-        "string": "literal datatype"
       }
     }
   }

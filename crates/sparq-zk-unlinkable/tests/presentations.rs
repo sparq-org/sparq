@@ -7,8 +7,8 @@ use oxrdf::{BlankNode, Literal, NamedNode, Term, Triple};
 use sparq_zk::commit::commit_triples;
 use sparq_zk::nullifier::{epoch, nullifier};
 use sparq_zk::sig::{PublicKey, SecretKey};
-use sparq_zk_compose::manifest::StatusListSnapshot;
-use sparq_zk_compose::verifier::{InMemorySeenNonces, SeenNonces, VerifierNonce};
+use sparq_zk_compose::types::StatusListSnapshot;
+use sparq_zk_compose::nonce::{InMemorySeenNonces, SeenNonces, VerifierNonce};
 use sparq_zk_unlinkable::{
     admit, inputs, public_inputs, Credential, Error, Policy, Refusal, Request, FACTS,
 };

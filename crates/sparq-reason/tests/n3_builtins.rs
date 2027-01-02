@@ -292,6 +292,137 @@ fn math_quotient_exact_division_by_zero_fails() {
     );
 }
 
+/// The object of the one `:r :v ?x` that `premise`, which binds `?x`, derives.
+fn value(premise: &str) -> Option<String> {
+    let c = run(&format!("{{ {premise} }} => {{ :r :v ?x }} ."));
+    r_obj(&c, "v").map(str::to_owned)
+}
+
+const XSD_DOUBLE: &str = "http://www.w3.org/2001/XMLSchema#double";
+
+#[test]
+fn a_quotient_of_typed_doubles_is_an_ieee_quotient() {
+    // The datatype makes it a double, not the spelling of the digits.
+    let double = |d: &str| format!("\"{d}\"^^<{XSD_DOUBLE}>");
+    let x = value(&format!("( {} {} ) math:quotient ?x", double("1"), double("0")));
+    assert_eq!(x, Some(typed_lit("INF", XSD_DOUBLE)));
+    assert_eq!(value("( 1 0 ) math:quotient ?x"), None);
+}
+
+#[test]
+fn a_quotient_is_exact_up_to_the_digits_the_tower_holds() {
+    // 1 / 2^n is 5^n / 10^n, with n decimal places. The tower keeps 34 of them, and a
+    // longer quotient is the nearest double's.
+    let places = |n: u32| {
+        let x = value(&format!("( 1 {} ) math:quotient ?x", 1u64 << n)).unwrap();
+        x.trim_start_matches("\"0.").find('"').unwrap()
+    };
+    assert_eq!(places(33), 33);
+    assert_eq!(places(34), 34);
+    assert!(places(35) < 34);
+}
+
+#[test]
+fn the_largest_exponent_is_exact() {
+    let max = u32::MAX;
+    let x = value(&format!("( 1 {max} ) math:exponentiation ?x"));
+    assert_eq!(x, Some(typed_lit("1", XSD_INT)));
+}
+
+#[test]
+fn a_double_is_rounded_half_up() {
+    for (d, rounded) in [("2.5e0", 3), ("-2.5e0", -2), ("2.4e0", 2), ("7e0", 7)] {
+        let x = value(&format!("{d} math:rounded ?x"));
+        assert_eq!(x, Some(typed_lit(&format!("{rounded}.0e0"), XSD_DOUBLE)), "{d}");
+    }
+}
+
+#[test]
+fn degrees_and_radians_are_solved_for_the_subject() {
+    let number = |x: Option<String>| -> f64 {
+        let x = x.expect("a value");
+        x.split('"').nth(1).unwrap().parse().unwrap()
+    };
+    let pi = std::f64::consts::PI;
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    assert!(near(number(value("?x math:degrees 180")), pi));
+    assert!(near(number(value("?x math:radians 3")), 3.0 * 180.0 / pi));
+    assert!(near(number(value("3 math:degrees ?x")), 3.0 * 180.0 / pi));
+    assert!(near(number(value("180 math:radians ?x")), pi));
+}
+
+#[test]
+fn only_a_list_or_a_formula_has_a_member_count() {
+    assert_eq!(value(":a math:memberCount ?x"), None);
+    assert_eq!(value("\"abc\" math:memberCount ?x"), None);
+    assert_eq!(value("( :a ) math:memberCount ?x"), Some(typed_lit("1", XSD_INT)));
+}
+
+#[test]
+fn a_fixed_point_format_rounds_half_to_even() {
+    for (number, text) in [
+        ("0.1234567", "0.123457"),
+        ("0.1234564", "0.123456"),
+        ("0.1234565", "0.123456"),
+        ("0.1234575", "0.123458"),
+        ("-0.1234567", "-0.123457"),
+        ("1.5", "1.500000"),
+    ] {
+        let x = value(&format!("( \"%f\" {number} ) string:format ?x"));
+        assert_eq!(x, Some(str_lit(text)), "{number}");
+    }
+}
+
+#[test]
+fn a_numeral_past_the_exact_tower_is_compared_by_its_digits() {
+    let big = "1".repeat(45);
+    for (a, b, same) in [
+        (format!("00{big}.500"), format!("+{big}.5"), true),
+        (format!("{big}.0"), big.clone(), true),
+        (format!("-{big}"), format!("-0{big}."), true),
+        (big.clone(), format!("-{big}"), false),
+        (big.clone(), format!("{big}.5"), false),
+    ] {
+        let joined = |n: &str| {
+            value(&format!(
+                "( \"\" \"{n}\"^^<{XSD_DEC}> ) string:concatenation ?x"
+            ))
+        };
+        assert_eq!(joined(&a) == joined(&b), same, "{a} and {b}");
+    }
+}
+
+#[test]
+fn a_date_before_year_zero_has_a_negative_year() {
+    let date = "\"-0044-03-15\"^^<http://www.w3.org/2001/XMLSchema#date>";
+    assert_eq!(value(&format!("{date} time:year ?x")), Some(typed_lit("-44", XSD_INT)));
+    assert_eq!(value(&format!("{date} time:month ?x")), Some(typed_lit("3", XSD_INT)));
+}
+
+#[test]
+fn seconds_since_1970_read_every_part_of_a_date_and_time() {
+    for (at, seconds) in [
+        ("1970-01-02T00:00:00Z", Some(86_400)),
+        ("1970-01-02T05:30:00+05:30", Some(86_400)),
+        ("1970-01-01T18:30:00-05:30", Some(86_400)),
+        ("1970-01-01T24:00:00Z", Some(86_400)),
+        ("1970-01-01T24:00:01Z", None),
+        ("1970-01-01T24:01:00Z", None),
+        // Year 0 is a leap year, and year -1 is not.
+        ("-0001-01-01T00:00:00Z", Some(-62_198_755_200)),
+        ("0001-01-01T00:00:00Z", Some(-62_135_596_800)),
+    ] {
+        let x = value(&format!(
+            "\"{at}\"^^<http://www.w3.org/2001/XMLSchema#dateTime> time:inSeconds ?x"
+        ));
+        assert_eq!(x, seconds.map(|s: i64| typed_lit(&s.to_string(), XSD_INT)), "{at}");
+    }
+    // A decimal without a fraction is a whole number of seconds too.
+    let date = value("?x time:inSeconds 86400.0").unwrap();
+    assert!(date.starts_with("\"1970-01-02T00:00:00"), "{date}");
+    assert_eq!(value("?x time:inSeconds 86400.5"), None);
+}
+
 #[test]
 fn math_member_count_on_a_list_and_a_formula() {
     // math:memberCount of a ( … ) list is its length; of a quoted formula, its DISTINCT triple

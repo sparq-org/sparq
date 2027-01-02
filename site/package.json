@@ -5,14 +5,13 @@
   "description": "sparq feature-showcase website — a live-interactive demonstration of the sparq RDF + SPARQL engine, statically exported for GitHub Pages.",
   "type": "module",
   "scripts": {
-    "dev": "node scripts/sync-wasm.mjs && node scripts/bundle-wasm-esm.mjs && node scripts/sync-benchmarks.mjs && node scripts/sync-zk-catalog.mjs && node scripts/build-papers.mjs && node scripts/build-specs.mjs && next dev --webpack",
+    "dev": "node scripts/sync-wasm.mjs && node scripts/bundle-wasm-esm.mjs && node scripts/sync-benchmarks.mjs && node scripts/build-papers.mjs && node scripts/build-specs.mjs && next dev --webpack",
     "sync-wasm": "node scripts/sync-wasm.mjs",
     "bundle-wasm-esm": "node scripts/bundle-wasm-esm.mjs",
     "sync-benchmarks": "node scripts/sync-benchmarks.mjs",
-    "sync-zk-catalog": "node scripts/sync-zk-catalog.mjs",
     "build-papers": "node scripts/build-papers.mjs",
     "build-specs": "node scripts/build-specs.mjs",
-    "prebuild": "node scripts/sync-wasm.mjs && node scripts/bundle-wasm-esm.mjs && node scripts/sync-benchmarks.mjs && node scripts/sync-zk-catalog.mjs && node scripts/build-papers.mjs && node scripts/build-specs.mjs",
+    "prebuild": "node scripts/sync-wasm.mjs && node scripts/bundle-wasm-esm.mjs && node scripts/sync-benchmarks.mjs && node scripts/build-papers.mjs && node scripts/build-specs.mjs",
     "build": "next build --webpack",
     "postbuild": "node scripts/check-bundle.mjs",
     "prebuild:dev-react": "node scripts/build-papers.mjs",
@@ -31,8 +30,6 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@aztec/bb.js": "5.0.0-nightly.20260324",
-    "@noir-lang/noir_js": "1.0.0-beta.21",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "cmdk": "^1.1.1",

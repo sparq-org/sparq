@@ -109,7 +109,8 @@ Use `FIXES_MAIN=1` only for the fix of a broken main. It bypasses the queue orde
 the red `ci-main` check and the local hold. Release branches starting with `release-plz`
 always need a person. Even fixes wait while an open PR carries `release:landing`
 or an untagged workspace version is missing suite starts on its version commit.
-Each release hold expires with a warning after three hours.
+A release holds the queue this way for at most 90 minutes: the label in any 24 hours, and the
+version commit after its merge. After that the queue goes on with a warning.
 
 **Dependabot.** At the start of each drain, the queue adds the Dependabot pull requests that may
 merge without a person ([`dependabot.py`](../scripts/merge/dependabot.py)). Nobody has to call it

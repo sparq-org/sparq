@@ -74,8 +74,8 @@ operator's PIMS/an external auditor · `OPERATOR` = property of the deployment, 
 >   internal/single-model only, external accredited-cryptographer sign-off is still PENDING
 >   (`sq-qhy4`, P0), and `SECURITY.md` directs a relying party **not** to present a "verified"
 >   result as a production-grade guarantee until that sign-off completes
->   (`SECURITY.md` §"`sparq-zk` and `sparq-zk-compose` — ZK verifier: remediated, but NOT
->   externally audited"; original audit `research/zk-soundness-audit.md`, 12 findings / 5 CRITICAL).
+>   (`SECURITY.md` §"`sparq-zk` and `sparq-zk-compose`: research code,
+>   NOT externally audited"; original audit `research/zk-soundness-audit.md`, 12 findings / 5 CRITICAL).
 > - **`sparq-mpc` provides no confidentiality/correctness/attestation/malicious-security
 >   guarantee** — the MPC cryptography is deferred and not implemented (`SECURITY.md`).
 >

@@ -58,17 +58,6 @@ def example(package, name):
 
 def prepare(work):
     require(run("nargo", "--version").stdout.splitlines()[0] == NARGO, "wrong nargo version")
-    # Keep mutable Nargo inputs, targets and caches out of the source tree.
-    compose = work / "compose"
-    shutil.copytree(ROOT / "zk/compose", compose,
-                    ignore=shutil.ignore_patterns("target", "Prover*.toml"))
-    (work / "dual-leaf-v2").symlink_to(ROOT / "zk/dual-leaf-v2")
-    run(example("sparq-zk-compose", "gpu_inputs"), cwd=work)
-    for name in ("filter_int_d1", "scan_k2_n64_r8"):
-        (work / f"{name}.toml").rename(compose / name / "Prover.toml")
-        run("nargo", "execute", name, "--package", name, cwd=compose)
-        yield name, compose / f"target/{name}.json", compose / f"target/{name}.gz", None
-
     campaign = example("sparq-zk-acir", "campaign")
     case = work / "case.json"
     case.write_text(json.dumps("authenticated-smoke"))
@@ -87,11 +76,11 @@ def prepare(work):
         yield name, artifact, witness, (path / "expected").read_bytes()
 
 
-def tamper(name, witness, dest):
+def tamper(witness, dest):
     # Pinned ACIR v3, one stack frame and a map16 of bin32 words. Change
-    # the private digit, a graph commitment or a request digest byte.
+    # a request digest byte.
     raw = bytearray(gzip.decompress(witness.read_bytes()))
-    index = 5 if name == "filter_int_d1" else 1
+    index = 1
     offset = 8 + index * 35
     require(raw[:6] == bytes.fromhex("0391919200de") and
             raw[offset:offset+3] == bytes([index, 0xc4, 32]), "unexpected witness encoding")
@@ -111,7 +100,7 @@ def compare(args, work, name, artifact, witness, expected, target):
         path = ROOT / "js/zk-query/assets" / (artifact.stem.removeprefix("query_") + ".vk.hex")
         require(bytes.fromhex(path.read_text()) == pinned, "catalogue VK mismatch")
     bad = base / "bad.gz"
-    tamper(name, witness, bad)
+    tamper(witness, bad)
     record = dict(case=name, target=target, witness_sha256=digest(witness),
                   bytecode_sha256=bytecode_digest(artifact), vk_sha256=digest(key), samples=[])
     deterministic = target.endswith("-no-zk")

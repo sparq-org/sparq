@@ -16,53 +16,76 @@ const VC: &str = r#"<urn:record> <http://www.w3.org/1999/02/22-rdf-syntax-ns#typ
 "#;
 
 #[test]
-fn circuit_numbers_blank_nodes_before_sorting_the_released_rows() {
-    let query = "SELECT ?v ?s WHERE { ?s <urn:p> ?v }";
-    let plan = lower::lower(query, BOUNDS).unwrap();
+fn the_circuit_releases_the_canonical_form() {
     let config = sparq_merkle_suite::configuration(
         sparq_merkle_suite::poseidon::SCHNORR_POSEIDON2_MERKLE_2026,
         &oxrdf::NamedNode::new_unchecked("urn:bank:sn"),
         None,
     );
     let issuer = sparq_zk::sig::SecretKey::generate().unwrap();
-    let (a, b) = ("a", "b");
-    let doc = format!("{VC}_:one <urn:p> \"{a}\" .\n_:two <urn:p> \"{b}\" .\n");
+    let objects = [
+        "\"a\"",
+        "\"b\"",
+        "\"10\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+        "\"9.5\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+        "\"a\"@en",
+        "\"2026-01-01\"^^<http://www.w3.org/2001/XMLSchema#date>",
+        "<urn:z>",
+    ];
+    let vocabulary = objects.map(|o| o.parse::<oxrdf::Term>().unwrap());
+    let statements: String = objects
+        .iter()
+        .enumerate()
+        .map(|(i, o)| format!("_:s{i} <urn:p> {o} .\n"))
+        .collect();
     let input = Credential {
         credential: sparq_merkle_suite::poseidon::issue_deterministic(
-            &doc, &config, &issuer, &[7; 32],
+            &format!("{VC}{statements}"),
+            &config,
+            &issuer,
+            &[7; 32],
         )
         .unwrap(),
         issuer: issuer.public_key(),
         issuer_index: 0,
         issuer_siblings: vec![],
     };
-    let mut trace = interp::evaluate(&plan, &[input.cells(0).unwrap()], &SuiteEncoder).unwrap();
-    let vocabulary = [a, b].map(|v| oxrdf::Literal::new_simple_literal(v).into());
-    let result = trace.release(&plan, &vocabulary, &SuiteEncoder).unwrap();
-    result.encode_for_plan(&plan).unwrap();
-    let sparq_zk_query::answer::Answer::Select { variables, rows } = result else {
-        panic!("expected SELECT")
+    let bounds = sparq_zk_query::capacity::Bounds {
+        quads_per_credential: 16,
+        rows_per_table: 8,
+        ..BOUNDS
     };
-    let rows: Vec<Vec<_>> = rows
-        .into_iter()
-        .map(|row| {
-            row.into_iter()
-                .map(|cell| cell.map(|term| term.to_string()))
-                .collect()
-        })
-        .collect();
-    assert_eq!(
-        rows,
-        [
-            [Some("\"a\"".into()), Some("_:b1".into())],
-            [Some("\"b\"".into()), Some("_:b0".into())],
-        ]
-    );
-    let parsed = spargebra::SparqlParser::new().parse_query(query).unwrap();
-    assert!(
-        sparq_proved_evaluator_model::authenticated_rdf::check_select(&parsed, &variables, &rows)
-            .is_err()
-    );
+    for query in [
+        "SELECT ?v ?s WHERE { ?s <urn:p> ?v }",
+        "SELECT ?v ?s WHERE { ?s <urn:p> ?v } ORDER BY ?v",
+        "SELECT ?s ?v WHERE { ?s <urn:p> ?v } ORDER BY DESC(?v)",
+    ] {
+        let plan = lower::lower(query, bounds).unwrap();
+        let cells = [input.cells(0).unwrap()];
+        let mut trace = interp::evaluate(&plan, &cells, &SuiteEncoder).unwrap();
+        let result = trace.release(&plan, &vocabulary, &SuiteEncoder).unwrap();
+        result.encode_for_plan(&plan).unwrap();
+        let sparq_zk_query::answer::Answer::Select { variables, rows } = result else {
+            panic!("expected SELECT")
+        };
+        let rows: Vec<Vec<_>> = rows
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .map(|cell| cell.map(|term| term.to_string()))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(rows.len(), objects.len());
+        let parsed = spargebra::SparqlParser::new().parse_query(query).unwrap();
+        let check = |rows: &[Vec<_>]| {
+            sparq_proved_evaluator_model::authenticated_rdf::check_select(&parsed, &variables, rows)
+        };
+        assert!(check(&rows).is_ok(), "{query}: {rows:?}");
+        let mut swapped = rows.clone();
+        swapped.swap(0, 1);
+        assert!(check(&swapped).is_err(), "{query}");
+    }
 }
 
 #[test]

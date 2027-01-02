@@ -351,7 +351,7 @@ fn replace_public_bytes(
     if original == altered || target != original.map(|byte| number(u64::from(byte))) {
         return Err("public-input alteration did not match the honest statement".into());
     }
-    // Each digest byte occupies one field word. Keep the honest binding word.
+    // Each digest byte occupies one field word.
     target.copy_from_slice(&altered.map(|byte| number(u64::from(byte))));
     Ok(public_input_bytes(&words))
 }
@@ -440,7 +440,7 @@ fn witnesses(
         SignatureMode::Hidden.word(),
         &answer,
     )?;
-    let (mut altered, detail) = match alteration {
+    let (altered, detail) = match alteration {
         "public-result-true" => {
             statement = Statement::for_answer(
                 plan,
@@ -560,14 +560,6 @@ fn witnesses(
     };
     let layout = Layout::new(plan);
     let words = layout.reconstruct_authenticated_with_envelope(plan, &statement, &envelope)?;
-    altered = replace_field(
-        &altered,
-        "statement_binding",
-        &format!(
-            "\"0x{}\"",
-            hex(words.last().ok_or("missing statement binding")?)
-        ),
-    )?;
     if alteration == "request-digest-altered" {
         statement.request_digest = digest;
     }

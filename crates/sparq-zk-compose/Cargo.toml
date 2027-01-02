@@ -8,7 +8,7 @@ repository.workspace = true
 homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "ZK proof composition for sparq: ProofManifest + nargo/bb prover driver + verifier over the per-property Noir circuit family (stage 2)"
+description = "Host side of the shared sparq Noir circuits: nargo/bb driver, result proofs, inference and key-set witnesses"
 publish = false
 
 # The separate result host adapter opts into this capability crate. Core/default
@@ -18,35 +18,8 @@ publish = false
 
 [features]
 default = []
-# Additive private-witness result contract; legacy verifier unchanged.
+# The single-circuit result contract.
 successful-results = []
-# sq-xojl + sq-cfmv: the DUAL-LEAF value lane — the
-# `CircuitId::FilterValueDl` member id + `ProofInputs::FilterValueDl` public
-# inputs (sq-xojl) AND the fail-closed `(commitment-method × circuit)` dispatch
-# matrix (`dispatch` module, sq-cfmv). OFF by default: the default verifier
-# surface is unchanged. Pulls in sparq-zk's `dual-leaf` host encoder so the
-# value-lane public-input reconstruction matches the committed leaf. Carries the
-# documented INV-VL downgrade (#769 accepted, CR-G8 / sq-qhy4); NOT externally
-# audited. LEAN: adds NO new dependency.
-dual-leaf = ["sparq-zk/dual-leaf"]
-# sq-cfmv: passthrough of sparq-zk's `value-only` research dial so the
-# dispatch matrix can be exercised against the `ValueOnlyV1` method. OFF by
-# default; a benchmark/research dial only (never production). Enabling it also
-# turns the value-lane on.
-commitment-value-only = ["dual-leaf", "sparq-zk/commitment-value-only"]
-# -era / sq-3kd2g.6: the WAVE-1 EXTENDED-FRAGMENT surface —
-# the bounded-depth property-path circuit-family member id
-# (`CircuitId::PathReach` / `ProofInputs::PathReach`, over `zk/compose/`'s
-# `path_reach_d{d}_k{k}_n{n}` family, sq-3kd2g.2), the per-solution UNION
-# branch-attribution + VALUES row-index disclosure schema
-# (`manifest::BranchWitness`), and the FAIL-CLOSED fragment dispatch gate
-# (`verifier::dispatch_fragment`) that routes a manifest to the right member and
-# REFUSES anything outside the proven-sound fragment. OFF by default: the default
-# verifier surface is byte-unchanged. LEAN — adds NO new dependency (it consumes
-# `sparq-zk`'s already-present `verify::fragment_query`). Soundness posture
-# UNCHANGED: the verifier is internally re-audited but NOT externally audited
-# (sq-qhy4 pending); no soundness/privacy claim.
-extended-fragment = []
 
 [dependencies]
 # Immutable ACIR cache names and private result term-type openings.
@@ -66,7 +39,6 @@ serde_json = "1"
 libc = { workspace = true }
 
 [dev-dependencies]
-# Deterministic temp dirs for prove/verify e2e.
 # Test-only corpus artifact identities; already resolved in the workspace.
 sha2 = "0.10"
 # Makes the inputs for tests/inference_circuits.rs from proofs of sparq-reason. That crate

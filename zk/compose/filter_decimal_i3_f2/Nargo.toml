@@ -1,7 +1,0 @@
-[package]
-name = "filter_decimal_i3_f2"
-type = "bin"
-authors = ["sparq"]
-
-[dependencies]
-sparq_zk_compose_core = { path = "../compose_core" }

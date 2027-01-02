@@ -7,6 +7,8 @@ import { join } from 'node:path';
 import { createFileManager, compile_program } from '@noir-lang/noir_wasm';
 import { UltraHonkBackend } from '@aztec/bb.js';
 import { createBackend, proofOptions, srsPointsForKey } from '../internal/runtime.mjs';
+import { useArchives } from './archives.mjs';
+useArchives();
 const [work, name, nativeKey, out, mode] = process.argv.slice(2);
 let step = 'WebAssembly compile';
 try {

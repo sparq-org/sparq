@@ -117,7 +117,7 @@ regex-syntax = { version = "0.8", default-features = false }
 # annotation graph's dimension/level IRIs are pinned to the canonical
 # `secprop-ext.ttl` by a real crate edge rather than a copied string table. The
 # default build pulls nothing.
-sparq-secprop-vocab = { path = "../sparq-secprop-vocab", version = "0.2.1", optional = true }
+sparq-secprop-vocab = { path = "../sparq-secprop-vocab", version = "0.2.2", optional = true }
 
 # `three_party` measures its phases. The standard clock stops the program in a browser.
 [target.'cfg(target_family = "wasm")'.dependencies]
@@ -141,7 +141,7 @@ safe_arch = "0.7"
 # sparq-mpc's shipping graph depends on sparq-trust, and the edge direction is
 # cycle-free (sparq-trust does not depend on sparq-mpc).
 [dev-dependencies]
-sparq-trust = { path = "../sparq-trust", version = "0.2.1", features = [
+sparq-trust = { path = "../sparq-trust", version = "0.2.2", features = [
     "secprop-admissibility",
 ] }
 # The reference for the automata of `text_regex`.

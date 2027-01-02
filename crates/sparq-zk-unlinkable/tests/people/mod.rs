@@ -4,7 +4,7 @@ use oxrdf::{Literal, NamedNode, Term, Triple};
 use sparq_zk::commit::commit_triples;
 use sparq_zk::field::Fr;
 use sparq_zk::sig::SecretKey;
-use sparq_zk_compose::manifest::StatusListSnapshot;
+use sparq_zk_compose::types::StatusListSnapshot;
 use sparq_zk_unlinkable::{Credential, Place, Policy};
 
 pub fn iri(name: &str) -> NamedNode {

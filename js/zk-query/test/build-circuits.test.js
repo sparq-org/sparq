@@ -43,6 +43,7 @@ function fixture(t) {
   }));
   writeFileSync(join(assets, 'catalogue.json'), JSON.stringify({ entries: [] }));
   writeFileSync(join(core, 'Nargo.toml'), '[package]\nname = "query_core"\n');
+  writeFileSync(join(core, '..', 'dependencies.lock.json'), '{}');
   const source = text => writeFileSync(join(core, 'src', 'lib.nr'), text);
   const abi = (value, example) => writeFileSync(
     join(host, example ? `scan-abi-${planHash(example)}` : 'scan-abi'),
@@ -94,7 +95,7 @@ syncBuiltinESMExports();
 `);
     }
     return ['build-circuits.mjs', [
-      '--cache', join(directory, cache), '--cases', selection,
+      '--cache', join(directory, cache), ...(selected === null ? [] : ['--cases', selection]),
       ...(update ? ['--write-pins'] : []),
     ], { failPlan, keyWrite, preload }];
   };
@@ -194,6 +195,54 @@ test('changing the source pin requires every existing catalogue plan', t => {
   assertPass(f.build({ selected: [cases[1]] }));
 });
 
+test('a full refresh replaces every stored example after a plan encoding change', t => {
+  const f = fixture(t);
+  const previous = f.snapshot();
+  writeFileSync(join(f.directory, 'wasm', 'plan-version'), 'revised');
+  f.source('revised group aggregation');
+
+  const partial = f.build({ update: true, selected: [cases[0]] });
+  assert.notEqual(partial.status, 0);
+  assert.match(partial.stderr, /must rebuild every catalogue plan/);
+  assert.deepEqual(f.snapshot(), previous);
+
+  const preload = join(f.directory, 'reject-retirement.mjs');
+  writeFileSync(preload, `
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+const remove = fs.rmSync;
+let fail = true;
+fs.rmSync = (path, options) => {
+  if (fail && path.endsWith('.vk.hex')) {
+    fail = false;
+    throw new Error('fixture retirement failure');
+  }
+  return remove(path, options);
+};
+syncBuiltinESMExports();
+`);
+  const interrupted = f.build({ update: true, selected: null, preload });
+  assert.notEqual(interrupted.status, 0);
+  assert.match(interrupted.stderr, /fixture retirement failure/);
+  assert.deepEqual(f.snapshot(), previous);
+
+  assertPass(f.build({ update: true, selected: null }));
+  const entries = f.table().entries;
+  assert.deepEqual(entries.map(e => e.example), cases);
+  for (const entry of JSON.parse(previous['catalogue.json']).entries) {
+    assert.equal(f.hasAsset(entry.acir), false);
+    assert.equal(f.hasAsset(entry.vk), false);
+  }
+  for (const entry of entries) {
+    assert.equal(entry.planHash, sha256('revised' + entry.example.query));
+    assert.equal(entry.packageName, 'query_' + entry.planHash);
+    assert.equal(sha256(f.readAsset(entry.acir)), entry.acirSha256);
+    assert.equal(sha256(Buffer.from(f.readAsset(entry.vk).toString().trim(), 'hex')), entry.vkSha256);
+  }
+  assertPass(f.build({ selected: null }));
+  assert.deepEqual(f.calls(), []);
+});
+
 test('a generator-only ABI change refuses a partial refresh with stale omitted plans', t => {
   const f = fixture(t);
   const last = { name: 'empty', query: 'ASK {}', bounds: {} };
@@ -212,6 +261,25 @@ test('a generator-only ABI change refuses a partial refresh with stale omitted p
   assert.equal(f.table().sourceBundleSha256, JSON.parse(previous['catalogue.json']).sourceBundleSha256);
   assertPass(f.build({ selected: [...cases, last] }));
   assert.deepEqual(f.calls(), []);
+});
+
+test('a changed catalogue reuses only the unchanged plan from the previous cache', t => {
+  const f = fixture(t);
+  // Prepare the new pins elsewhere. Simulate a clean checkout with only the
+  // old cache restored, so existing package assets cannot bypass compilation.
+  f.abi(indexedAbi, cases[0]);
+  assertPass(f.build({ update: true, cache: 'new-pins' }));
+  const expected = f.snapshot();
+  for (const entry of f.table().entries) {
+    f.removeAsset(entry.acir);
+    f.removeAsset(entry.vk);
+  }
+  const result = f.build();
+  assertPass(result);
+  const changed = `query_${planHash(cases[0])}`;
+  assert.deepEqual(f.calls(), [`compile ${changed}`, `write_vk ${changed}`]);
+  assert.match(result.stdout, /1 validated cache hits across 2 plans/);
+  assert.deepEqual(f.snapshot(), expected);
 });
 
 test('an unchanged pin refresh does not replace the catalogue', t => {

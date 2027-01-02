@@ -95,19 +95,17 @@
 //! so an out-of-subset rule never reaches `rules_root` in the first place.
 //!
 //! # Public vs private (the privacy boundary)
-//! - PUBLIC:  `commitments` (the per-graph commitments -- the SAME `C(G)` the
-//!            scan sub-proofs expose and the issuer signed), `rules_root` (WHOSE
-//!            rules), `root` (the disclosed derived triple encoding). As in
-//!            `scan.nr`, a bin-package `main` wrapper would additionally carry
-//!            the verifier nonce `challenge` (unconstrained in the relation,
+//! - PUBLIC:  `commitments` (the per-graph commitments -- the SAME `C(G)`
+//!            the issuer signed), `rules_root` (WHOSE
+//!            rules), `root` (the disclosed derived triple encoding). A
+//!            bin-package `main` wrapper also carries the verifier nonce `challenge` (unconstrained in the relation,
 //!            byte-bound verifier-side).
 //! - PRIVATE: `enc`/`counts` (the graph contents + sizes), the ENTIRE rule
 //!            table (only its ROOT is public -- so the rule TEXT stays hidden
 //!            while its authorship is proved), the derivation DAG
 //!            (`node_*`), and the numbers of its calculations. The antecedent
 //!            base facts appear in no public input: that is the antecedent
-//!            privacy this member adds over the host-side disclosed-base
-//!            re-check.
+//!            privacy this member adds.
 //!
 //! # `owl:sameAs` (the same gate as `derivation.nr`)
 //! This relation re-checks variable sharing by ENCODING EQUALITY, which is term
@@ -128,11 +126,9 @@
 //! # HONEST STATUS (sq-qhy4)
 //! Research-grade, NOT externally audited; it inherits every soundness caveat
 //! of sec 3 (`derivation.nr`). This is the in-circuit RELATION only. Making
-//! the inputs from a ProofTree of `sparq-reason` is the work of a host crate,
-//! and the `verify_manifest` dispatch that would bind such a proof is a
-//! follow-up. Real proofs with the compiled members:
-//! `crates/sparq-zk-compose/tests/inference_circuits.rs`. Nothing here makes the
-//! composition verifier sound.
+//! the inputs from a ProofTree of `sparq-reason` is the work of
+//! `crates/sparq-zk-inference`. Real proofs with the compiled members:
+//! `crates/sparq-zk-compose/tests/inference_circuits.rs`.
 //!
 //! This relation states SOUNDNESS of derivation ("every disclosed derived row
 //! IS entailed by the committed rules"). COMPLETENESS under entailment ("no
@@ -220,7 +216,7 @@ pub(crate) fn rule_leaf<let P: u32, let C: u32>(
 /// that variable id.
 ///
 /// The linear select (rather than a dynamic index) matches the discipline of
-/// `sameas.nr` / `path.nr`. Because the substitution is an ARRAY indexed by
+/// `sameas.nr`. Because the substitution is an ARRAY indexed by
 /// variable id, a variable occurring in several slots necessarily resolves to
 /// the SAME value -- that is where "consistent variable substitution" (design
 /// sec 4.1 move 2) comes from: it is structural, not an extra constraint that
@@ -484,7 +480,7 @@ fn rule_subset_check<let R: u32, let P: u32, let C: u32, let V: u32>(
 /// rule set, but no node can cite it. See the module docs for the full statement and the
 /// public/private split.
 ///
-/// `commitments` (PUBLIC) MUST byte-equal the scan sub-proofs' `commitments[g]`
+/// `commitments` (PUBLIC) MUST byte-equal the signed `commitments[g]`
 /// (the verifier's entailment-binding gate -- NOT enforced here; this is the
 /// in-circuit relation). `rules_root` (PUBLIC) MUST be the rule-graph root the
 /// ISSUER signed (the `issuer.nr` member binds root to key; this relation binds
@@ -531,7 +527,7 @@ pub fn n3_derivation_check<let K: u32, let N: u32, let R: u32, let P: u32, let C
     assert(rule_count >= 1, "empty rule set proves nothing");
 
     // 1. Commitment recompute -- binds every witnessed graph slot to the PUBLIC
-    //    commitment (identical to scan.nr / derivation.nr step 1), so leaf
+    //    commitment (identical to derivation.nr step 1), so leaf
     //    anchoring is membership in the SAME C(G) the issuer signed.
     for g in 0..K {
         assert(counts[g] <= N, "graph size exceeds circuit bucket");

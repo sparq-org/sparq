@@ -43,6 +43,7 @@
 //! are a subset of the full result; a LIMIT past the result size returns the
 //! complete multiset).
 
+use spargebra::SparqlParser;
 use sparq_core::Graph;
 use sparq_engine::{
     ask, ask_with_budget, query, query_prepared_with_budget_detailed, query_with_budget, sip_testing,
@@ -603,6 +604,12 @@ fn cyclic_join_preserves_exists_capture() {
     }
 }
 
+/// The query without the rewrite pass, which leaves out what nothing reads.
+fn as_written(text: &str) -> PreparedQuery {
+    let q = SparqlParser::new().parse_query(&format!("{PFX}{text}"));
+    PreparedQuery::from(q.unwrap())
+}
+
 fn ask_limit_results(
     g: &Graph,
     body: &str,
@@ -613,10 +620,7 @@ fn ask_limit_results(
         format!("ASK {{ {body} }}"),
         format!("SELECT * {{ {body} }} LIMIT {limit}"),
     ]
-    .map(|text| {
-        let q = PreparedQuery::parse(&format!("{PFX}{text}")).unwrap();
-        query_prepared_with_budget_detailed(g, &q, budget)
-    })
+    .map(|text| query_prepared_with_budget_detailed(g, &as_written(&text), budget))
 }
 
 fn assert_ask_limit_failure(
@@ -1931,7 +1935,7 @@ fn cyclic_parents_charge_width_before_projection() {
             true,
         ),
     ] {
-        let q = PreparedQuery::parse(&format!("{PFX}SELECT ?x {{ {body} }} LIMIT 1")).unwrap();
+        let q = as_written(&format!("SELECT ?x {{ {body} }} LIMIT 1"));
         let run = |max_bytes| {
             let budget = QueryBudget {
                 max_bytes: Some(max_bytes),

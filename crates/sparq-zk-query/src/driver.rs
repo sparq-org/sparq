@@ -7,6 +7,7 @@ use crate::{
     codegen,
     credential::{Credential, SuiteEncoder},
     credential_pq::{self, PqCredential, PqPolicy},
+    envelope_policy::TrustMember,
     interp::{self, EncodeTerm},
     lower::lower,
     plan::{CommitmentHash, EnvelopeFeatures, Plan},
@@ -540,12 +541,7 @@ impl Compiler {
                 holder_slots,
             },
         )?;
-        let mut vocabulary = Vec::new();
-        for c in credentials {
-            for quad in c.quads()? {
-                vocabulary.extend([quad.subject.into(), quad.predicate.into(), quad.object]);
-            }
-        }
+        let vocabulary = crate::lexical::vocabulary(credentials.iter().map(|c| c.quads()))?;
         let revealed_signatures = match request.signature_mode() {
             request::SignatureMode::Hidden => vec![],
             request::SignatureMode::Revealed => credential_pq::released_signatures(credentials)?,
@@ -661,7 +657,10 @@ impl Compiler {
             revealed_signatures,
         } = data;
         let encoder = &SuiteEncoder;
-        let dataset = crate::credential::assemble_dataset(cells, issuers, request.digest())?;
+        let mut dataset = crate::credential::assemble_dataset(cells, issuers, request.digest())?;
+        if plan.needs_vocabulary() {
+            dataset.vocabulary.extend_from_slice(vocabulary);
+        }
         let mut trace = interp::evaluate_for_holder(plan, &dataset, encoder, |reason| {
             if let Some(diagnostic) = &self.capacity_diagnostic {
                 diagnostic(reason);
@@ -733,8 +732,9 @@ impl Compiler {
         )
     }
 
-    /// Verify the statement, then apply the verifier's decision to every open
-    /// credential's signing key in slot order, including repeated keys. Listed
+    /// Verify the statement, then apply the verifier's decision to the issuer,
+    /// the verification method and the key of every open credential in slot
+    /// order, including repeated ones. The proof binds each of them. Listed
     /// and digest-pinned requests enforce membership without calling `accept`.
     pub fn verify_with_issuer_decision(
         &self,
@@ -743,16 +743,20 @@ impl Compiler {
         expected_audience: &Identifier,
         store: &dyn ChallengeStore,
         now: impl Fn() -> u64,
-        accept: impl FnOnce(&[sparq_zk::sig::PublicKey]) -> bool,
+        accept: impl FnOnce(&[TrustMember]) -> bool,
     ) -> Result<Answer, Error> {
         self.verify_data(request, presentation, expected_audience, store, now, || {
             if request.issuer_policy() == &IssuerPolicy::Open {
-                let keys: Vec<_> = presentation
-                    .revealed_signatures
-                    .iter()
-                    .map(|s| s.key)
-                    .collect();
-                if !accept(&keys) {
+                let signers = presentation.revealed_signatures.iter().map(|s| {
+                    let issuer = s.identifiers.issuer.clone();
+                    Ok(TrustMember {
+                        issuer: issuer
+                            .ok_or_else(|| Error::Invalid("open issuer disclosure".into()))?,
+                        verification_method: s.identifiers.verification_method.clone(),
+                        key: s.key,
+                    })
+                });
+                if !accept(&signers.collect::<Result<Vec<_>, Error>>()?) {
                     return Err(Error::Invalid("open issuer decision rejected".into()));
                 }
             }
@@ -873,11 +877,9 @@ pub fn release_vocabulary(
     vocabulary: &[Term],
 ) -> Result<Vec<Term>, Error> {
     let mut terms = vocabulary.to_vec();
-    for credential in credentials {
-        for quad in credential.quads()? {
-            terms.extend([quad.subject.into(), quad.predicate.into(), quad.object]);
-        }
-    }
+    terms.extend(crate::lexical::vocabulary(
+        credentials.iter().map(Credential::quads),
+    )?);
     Ok(terms)
 }
 

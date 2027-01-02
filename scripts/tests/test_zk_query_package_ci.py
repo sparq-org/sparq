@@ -2,14 +2,10 @@
 """Research grade and not externally audited. Package execution contracts."""
 from copy import deepcopy
 import importlib.util
-import os
 from pathlib import Path
-import subprocess
 import sys
-import tempfile
 import unittest
 import re
-from unittest.mock import patch
 
 from _workflow_trigger_paths import suite_paths
 from _yaml_seam import yaml_or_local_skip
@@ -62,7 +58,7 @@ class PackageExecution(unittest.TestCase):
         bridge = (ROOT / "crates/sparq-zk-query-wasm/tests/live.rs").read_text()
         listed = re.findall(r'"((?:scripts|test)/[^"]+)"', bridge)
         self.assertEqual(sorted(listed), sorted(live))
-        self.assertIn("[&PROOFS[..], &AGREEMENT[..]]", bridge)
+        self.assertIn(".args(live_files(&package()))", bridge)
 
     def test_package_ledger_partitions_the_complete_inventory(self):
         trees = gate.collect(ROOT)
@@ -96,130 +92,36 @@ class PackageExecution(unittest.TestCase):
         self.assertEqual(cache["with"]["path"], "/tmp/sparq-query-catalogue")
         self.assertIn("js/zk-query/assets/catalogue.json", cache["with"]["key"])
 
-    def test_cache_trial_isolates_both_restores_without_skipping_contracts(self):
+    def test_package_leaves_corpus_agreement_to_its_own_jobs(self):
+        live = (ROOT / "js/zk-query/scripts/live-tests.mjs").read_text()
+        self.assertNotIn("compiler-agreement.mjs", live)
+        self.assertIn("compiler-agreement-part.mjs", (ROOT / "scripts/zk_query_ci.py").read_text())
+        # Both run after merges and by hand.
+        jobs = self.doc["jobs"]
+        self.assertEqual(jobs["query-package"]["if"], "github.event_name != 'pull_request'")
+        self.assertEqual(jobs["query-agreement-shard"]["if"],
+                         "github.event_name != 'pull_request'")
+        self.assertEqual(jobs["query-agreement-shard"]["strategy"]["max-parallel"], 2)
+
+    def test_catalogue_cache_can_restore_an_older_table_with_the_same_tools(self):
         job = self.doc["jobs"]["query-package"]
         self.assertEqual(job["env"]["QUERY_CACHE_SCOPE"],
                          "${{ inputs.query_cache_trial && github.sha || 'shared' }}")
-        self.assertEqual(job["env"]["SPARQ_QUERY_PIPELINE"], "1")
-        steps = {step.get("name"): step for step in job["steps"]}
-        for name in ("Cache native query catalogue compilations", "Restore query compiler agreement"):
-            cache = steps[name]["with"]
-            prefix = cache["restore-keys"].strip()
-            self.assertIn("${{ env.QUERY_CACHE_SCOPE }}", prefix)
-            self.assertNotIn("\n", prefix)
-            self.assertTrue(cache["key"].startswith(prefix))
-        self.assertIn("toolchain.pins.json", steps["Cache native query catalogue compilations"]["with"]["restore-keys"])
-        self.assertEqual(gate.check_query_workflow(ROOT, self.doc), [])
-
-    def test_collect_only_the_current_run_and_attempt(self):
-        spec = importlib.util.spec_from_file_location("collector", ROOT / "js/zk-query/scripts/ci-collect.py")
-        collector = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(collector)
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-
-            def download(argv, **_):
-                self.assertEqual(argv[:4], ["gh", "run", "download", "101"])
-                stage = Path(argv[-1])
-                stage.mkdir()
-                (stage / "entry.json").write_text(argv[5])
-
-            with (patch.object(collector.time, "sleep"),
-                  patch.object(collector.subprocess, "check_output", side_effect=[
-                      '["query-programs-other-2-0","query-programs-abc-1-1","query-programs-abc-2-0"]',
-                      '["query-programs-abc-2-1","query-live-abc-2"]',
-                      '[["abc","success"]]',
-                  ]) as listing, patch.object(collector.subprocess, "run", side_effect=download)):
-                collector.collect(root, "101", "2", "abc")
-            self.assertEqual(listing.call_count, 3)
-            self.assertIn('runs/101/attempts/2/jobs', listing.call_args.args[0][2])
-            self.assertEqual((root / 'query-incoming/live/entry.json').read_text(), 'query-live-abc-2')
-            for stripe in ("0", "1"):
-                self.assertEqual((root / "query-incoming" / stripe / "entry.json").read_text(),
-                                 f"query-programs-abc-2-{stripe}")
-
-    def test_live_work_independent_of_cache_scope_and_plan_hint(self):
-        owner = self.doc["jobs"]["query-package"]
-        helper = self.doc["jobs"]["query-precompute"]
-        collect = next(s for s in owner["steps"] if "ci-collect.py" in s.get("run", ""))
-        self.assertEqual(collect["if"], "github.event_name == 'workflow_dispatch' && !inputs.full_query_proofs")
-        steps = helper["steps"]
-        live = next(i for i, s in enumerate(steps) if "ci-precompute.mjs live" in s.get("run", ""))
-        self.assertEqual(steps[live]["if"], "matrix.stripe == 0 || steps.plan.outputs.warm == 'false'")
-        self.assertIn('if [[ "$STRIPE" == 0 ]]', steps[live]["run"])
-        self.assertIn('offline.py node js/zk-query/scripts/ci-precompute.mjs live', steps[live]["run"])
-        self.assertEqual(steps[live + 1]["if"], "matrix.stripe == 0")
-        self.assertEqual(steps[live + 1]["with"]["path"], "${{ runner.temp }}/query-live/receipt.json")
-        self.assertEqual(steps[live + 2]["if"], "steps.plan.outputs.warm == 'false'")
-        self.assertIn('ci-precompute.mjs "$STRIPE"', steps[live + 2]["run"])
-        self.assertEqual(helper["timeout-minutes"], 90)
-
-    def test_live_requires_matching_successful_helper(self):
-        spec = importlib.util.spec_from_file_location("collector", ROOT / "js/zk-query/scripts/ci-collect.py")
-        collector = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(collector)
-        with tempfile.TemporaryDirectory() as tmp:
-            with (patch.object(collector.time, "sleep"),
-                  patch.object(collector.subprocess, "check_output", side_effect=[
-                      '["query-live-abc-1","query-programs-abc-2-0"]',
-                      '["query-live-abc-2"]', '[["other","success"]]',
-                      '["query-live-abc-2"]', '[["abc","failure"]]',
-                      '["query-live-abc-2"]', '[["abc",null]]',
-                      OSError("unavailable"),
-                  ]) as listing, patch.object(collector.subprocess, "run") as download):
-                collector.collect(Path(tmp), "101", "2", "abc", warm=True)
-            download.assert_not_called()
-            self.assertEqual(listing.call_count, 8)
-
-    def test_agreement_cache_saves_completed_entries_after_live_failure(self):
-        steps = self.doc["jobs"]["query-package"]["steps"]
-        cache = next(s for s in steps if s.get("name") == "Cache native query catalogue compilations")
-        pin = cache["uses"].split("@", 1)[1]
-        restore = next(s for s in steps if s.get("uses") == f"actions/cache/restore@{pin}")
-        live = next(s for s in steps if s.get("name") == "Build and exercise the split query prover package offline")
-        entries = next(s for s in steps if s.get("id") == "query-agreement-entries")
-        save = next(s for s in steps if s.get("uses") == f"actions/cache/save@{pin}")
-        plan = next(s for s in steps if s.get("id") == "plan")
-        receiver = next(s for s in steps if "ci-collect.py" in s.get("run", ""))
-        self.assertEqual(steps[-7:], [restore, plan, receiver, live, entries, save, steps[-1]])
-        helpers = self.doc["jobs"]["query-precompute"]
-        self.assertIn("workflow_dispatch", helpers["if"])
-        self.assertEqual(helpers["strategy"]["max-parallel"], 2)
-        self.assertEqual([row["stripe"] for row in helpers["strategy"]["matrix"]["include"]], [0, 1])
-        self.assertIn(restore, helpers["steps"])
-        self.assertNotIn(gate.LEDGER_ENV, helpers["env"])
-        self.assertNotIn("GH_TOKEN", live["run"])
-        self.assertEqual(steps[-1]["name"], "Verify query package ledger")
+        steps = {s.get("name"): s for s in job["steps"]}
+        cache = steps["Cache native query catalogue compilations"]["with"]
+        prefix, = cache["restore-keys"].strip().splitlines()
+        self.assertTrue(cache["key"].startswith(prefix))
+        for term in ("env.QUERY_CACHE_SCOPE", "runner.os", "runner.arch", "toolchain.pins.json",
+                     "build-circuits.mjs", "artifact.mjs", "cache.mjs"):
+            self.assertIn(term, prefix)
+        self.assertNotIn("catalogue.json", prefix)
+        self.assertIn("js/zk-query/assets/catalogue.json", cache["key"][len(prefix):])
+        live = steps["Build and exercise the split query prover package offline"]
+        self.assertIn("ci-timings.mjs", live["run"])
+        self.assertNotIn("if", live)
         self.assertNotIn("continue-on-error", live)
-        self.assertEqual(entries.get("if"), "${{ !cancelled() }}")
-        self.assertEqual(save.get("if"), "${{ !cancelled() && steps.query-agreement-entries.outputs.present == 'true' }}")
-        self.assertEqual(restore["with"]["path"], "${{ runner.temp }}/query-package-agreement")
-        self.assertEqual(save["with"], {
-            "path": restore["with"]["path"],
-            "key": "${{ steps." + restore["id"] + ".outputs.cache-primary-key }}",
-        })
-        prefix = restore["with"]["restore-keys"].strip()
-        self.assertEqual(restore["with"]["key"], prefix + "${{ github.run_id }}-${{ github.run_attempt }}")
-        for name in ("scripts/compiler-agreement.mjs", "scripts/compiler-agreement-case.mjs", "package-lock.json"):
-            self.assertIn(f"'js/zk-query/{name}'", prefix)
-        self.assertIn('export SPARQ_QUERY_AGREEMENT_CACHE="$RUNNER_TEMP/query-package-agreement"', live["run"].splitlines())
-
-        with tempfile.TemporaryDirectory() as tmp:
-            directory = Path(tmp) / "query-package-agreement"
-            output = Path(tmp) / "output"
-            env = {**os.environ, "RUNNER_TEMP": tmp, "GITHUB_OUTPUT": str(output)}
-            for state in ("absent", "temporary file", "completed entry"):
-                with self.subTest(state=state):
-                    if state == "temporary file":
-                        directory.mkdir()
-                        (directory / "program.tmp").touch()
-                    if state == "completed entry":
-                        (directory / "program.json").write_text("{}")
-                    subprocess.run(["bash", "-e", "-c", entries["run"]], env=env, check=True)
-                    if state == "completed entry":
-                        self.assertEqual(output.read_text(), "present=true\n")
-                    else:
-                        self.assertFalse(output.exists())
+        self.assertEqual(job["steps"][-1]["name"], "Verify query package ledger")
+        self.assertEqual(gate.check_query_workflow(ROOT, self.doc), [])
 
 
 if __name__ == "__main__":
