@@ -32,7 +32,7 @@ export interface Policy {
    * The two indexed profiles select the indexed credential suite and refuse
    * `holderBinding`; `indexed-presence` refuses any plan it cannot open.
    */
-  openingProfile?: 'solid' | 'long-objects' | 'extended' | 'indexed' | 'indexed-presence';
+  openingProfile?: 'solid' | 'long-objects' | 'extended' | 'wide' | 'indexed' | 'indexed-presence';
   /** Required with indexed openings, per credential and scan; 1 to 64. */
   openedRun?: number;
 }

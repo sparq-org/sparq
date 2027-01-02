@@ -6,34 +6,18 @@
 //! committed numeric value has no field-arithmetic binding. To prove a
 //! predicate about the hidden value we re-derive the binding in-circuit for
 //! exactly one short token: witness the digit bytes, rebuild the canonical
-//! token `"<digits>"^^<http://www.w3.org/2001/XMLSchema#integer>`, hash it
-//! with one compression of BLAKE3 (`short_literal` -- a measured, deliberate
-//! exception to the "never hash strings in-circuit" house rule, ~3 orders
-//! below the standard-cryptosuite cliff of plan S2.3),
-//! truncate the digest to the low 31 bytes big-endian (mirroring
-//! `sparq_zk::field::field_from_hash_bytes`), and assert
+//! token `"<digits>"^^<http://www.w3.org/2001/XMLSchema#integer>`, hash it with
+//! `blake3` (a measured, deliberate exception to the "never hash strings
+//! in-circuit" house rule), truncate the digest to the low 31 bytes big-endian
+//! (mirroring `sparq_zk::field::field_from_hash_bytes`), and assert
 //! `h2(2, digest_field) == operand_enc`.
 //!
-//! `operand_enc` is PUBLIC: it is the hidden column's disclosed term
-//! encoding in the manifest's binding table, which the scan proof binds to a
-//! committed triple slot. Composition: scan proof ties `operand_enc` to the
-//! commitment; this proof ties `operand_enc` to the numeric value and the
-//! verdict. The verifier checks the same `operand_enc` appears in both
-//! public-input vectors (the `binding_consistency` edge of the modular
-//! architecture, realised as a plain public-input equality).
-//!
-//! The digit count `D` is a circuit-family parameter (the token has a length
-//! known at compile time). The verifier accepts any `D` member -- the
-//! token binding makes a wrong-D proof unsatisfiable -- at the documented
-//! cost of leaking ceil(log10(value)) of the hidden operand.
-//!
-//! v1 limits: canonical non-negative `xsd:integer` only (no sign, no leading
-//! zeros, D <= 17, so that the token fits one block of BLAKE3; the result
-//! programs use the blackbox and D <= 20 with checked u64 accumulation). Negative integers and
-//! xsd:decimal/double operands are deferred (README).
+//! The digit count `D` is known at compile time, so the program names how many
+//! digits the operand has. Canonical non-negative `xsd:integer` only: no sign, no
+//! leading zeros, D <= 20 with checked u64 accumulation. `blake3_literal` opens
+//! integers of a hidden length and with a sign.
 
 use crate::hashes::{h2, TYPE_CODE_LITERAL};
-use crate::short_literal::number_encoding;
 
 /// Comparison operator selector (public input).
 pub global OP_LT: u32 = 0;
@@ -47,37 +31,8 @@ pub global OP_NE: u32 = 5;
 pub(crate) global INTEGER_SUFFIX: [u8; 44] =
     "^^<http://www.w3.org/2001/XMLSchema#integer>".as_bytes();
 
-/// The relation of each `filter_int_d{D}` member.
-pub fn filter_int_check<let D: u32>(
-    operand_enc: Field,
-    op: u32,
-    bound: u64,
-    expected: bool,
-    digits: [u8; D],
-) {
-    check(
-        operand_enc,
-        op,
-        bound,
-        expected,
-        digits,
-        |digits| number_encoding(0, digits, INTEGER_SUFFIX),
-    );
-}
-
-/// The same relation with the blackbox `blake3`, for `result.nr`, whose compiled programs are
-/// pinned.
-pub(crate) fn filter_int_check_blackbox<let D: u32>(
-    operand_enc: Field,
-    op: u32,
-    bound: u64,
-    expected: bool,
-    digits: [u8; D],
-) {
-    check(operand_enc, op, bound, expected, digits, blackbox_encoding);
-}
-
-fn blackbox_encoding<let D: u32>(digits: [u8; D]) -> Field {
+/// The encoding of the integer with the given digits.
+fn encoding<let D: u32>(digits: [u8; D]) -> Field {
     let mut token: [u8; D + 46] = [0; D + 46];
     token[0] = 34; // '"'
     for i in 0..D {
@@ -98,15 +53,14 @@ fn blackbox_encoding<let D: u32>(digits: [u8; D]) -> Field {
     h2(TYPE_CODE_LITERAL, hs)
 }
 
-/// The generic relation, for one way to compute the encoding of the integer with the given
-/// digits.
-fn check<let D: u32, Env>(
+/// `digits` are those of the committed integer `operand_enc`, and `expected` is the verdict of
+/// `integer <op> bound`. Compiled programs that are pinned contain this relation.
+pub fn filter_int_check<let D: u32>(
     operand_enc: Field,
     op: u32,
     bound: u64,
     expected: bool,
     digits: [u8; D],
-    encoding: fn[Env]([u8; D]) -> Field,
 ) {
     std::static_assert(D >= 1, "at least one digit");
     // [GPT-6] Twenty digits cover u64::MAX; checked accumulation rejects overflow.

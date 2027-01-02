@@ -81,15 +81,10 @@
 //! literal to its host derivation here. `compose_core::dual_leaf_v2_leaf` imports
 //! those constants and its `recompute_term` asserts, at each witnessed component
 //! site, that a slot declaring a value handle carries one inside the band and that
-//! a slot declaring none carries exactly `VALUE_NONE_V2` — reached by the
-//! component-witnessed `scan_v2dl_k1_n16_r4` / `join_eq_v2dl_na16_nb16` members.
-//!
-//! Dedicated `CircuitId` variants now select those two compiled members only
-//! for `DualLeafV2` commitments. Opaque scan/join ids are refused for that method.
-//! Value-lane FILTER members have no explicit band assertion: out-of-band values
-//! are refused only through u64 decomposition (plus `{0, 1}` for boolean).
-//! Flat verification accepts these members only through the query-derived value
-//! obligations. Extended verification refuses them.
+//! a slot declaring none carries exactly `VALUE_NONE_V2`. No program in this
+//! repository uses that function. The circuits that did (`scan_v2dl_*` and
+//! `join_eq_v2dl_*`), and the FILTER circuits named below (`filter_value_dl_*`),
+//! are in <https://github.com/sparq-org/sparq-zk-compose-archive>.
 //!
 //! The §14.1 **`LANG_NONE` separation** is enforced on the HOST side, not by
 //! construction: the no-language slot still folds the V1
@@ -101,9 +96,7 @@
 //! ([`checked_lang_const`]). The in-circuit mirror §14.1 also names has shipped:
 //! `compose_core::dual_leaf_v2_leaf::recompute_term` asserts that a slot declaring
 //! a language tag carries `LANG_CONST != LANG_NONE` and that a language-free slot
-//! carries exactly `LANG_NONE`, at the witnessed component sites of the
-//! `scan_v2dl_k1_n16_r4` / `join_eq_v2dl_na16_nb16` members selected by the
-//! dedicated V2 ids. This leaves the INV-VL downgrade unchanged.
+//! carries exactly `LANG_NONE`. This leaves the INV-VL downgrade unchanged.
 //!
 //! ## 3. The bit-domain boolean lane
 //!
@@ -339,9 +332,8 @@ pub fn is_in_handle_band(f: &Fr) -> bool {
 /// module's tests) rather than an argument about where a hash output lands. V1's
 /// `crate::dual_leaf::VALUE_NONE` retains the in-band value. The in-circuit
 /// MIRROR of this constant is `zk/dual-leaf-v2/src/lib.nr`'s `VALUE_NONE_V2`
-/// global, pinned to this function by `tests/dual_leaf_v2_noir_pin.rs`; its
-/// ENFORCEMENT remains open, because no member imports that library (see the
-/// module docs).
+/// global, pinned to this function by `tests/dual_leaf_v2_noir_pin.rs`; no
+/// program in this repository enforces it (see the module docs).
 ///
 /// A re-derivation is expected never to be needed (the band is a vanishing
 /// fraction of the field); the counter exists so the construction is TOTAL rather

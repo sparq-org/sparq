@@ -9,8 +9,8 @@ use oxrdf::{vocab::rdf, BlankNode, NamedNode, Term, Triple};
 use sparq_zk::commit::{commit_triples, GraphCommitment};
 use sparq_zk::field::Fr;
 use sparq_zk::sig::{commitment_message, sign_deterministic, signature_to_hex, SecretKey};
-use sparq_zk_compose::manifest::StatusListSnapshot;
-use sparq_zk_compose::verifier::InMemorySeenNonces;
+use sparq_zk_compose::types::StatusListSnapshot;
+use sparq_zk_compose::nonce::InMemorySeenNonces;
 use sparq_zk_inference::answer::{
     admit, challenge_for, Answer, Basis, Place, Policy, Refusal, SignedGraph, SignedRules,
 };
@@ -300,7 +300,7 @@ fn the_conclusion_is_the_one_that_was_proved() {
 
 #[test]
 fn only_the_circuits_of_this_crate_count() {
-    let why = refused(|_, answer| answer.program = "scan_k1_n16_r4".into());
+    let why = refused(|_, answer| answer.program = "holder_set_once_d4".into());
     assert_eq!(why, Refusal::Answer);
     // The proof is asked about the circuit that the answer names.
     let why = refused(|_, answer| answer.program = PROGRAMS[2].name.into());

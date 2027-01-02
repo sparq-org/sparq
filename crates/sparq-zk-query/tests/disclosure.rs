@@ -24,8 +24,16 @@ const B: Bounds = Bounds {
 fn release(query: &str, rdf: &str) -> (Plan, Answer) {
     let plan = lower(query, B).unwrap();
     let (data, terms) = fixture::dataset(rdf);
-    let trace = evaluate(&plan, &data, &SuiteEncoder).unwrap();
-    fixture::assert_engine(query, rdf, &trace.result);
+    let trace = sparq_zk_query::interp::evaluate_with_vocabulary(
+        &plan,
+        &data,
+        &SuiteEncoder,
+        terms.clone(),
+    )
+    .unwrap();
+    // REDUCED removes every duplicate.
+    let expected = query.replace("REDUCED", "DISTINCT");
+    fixture::assert_engine(&expected, rdf, &trace.result);
     let answer = Answer::release(&trace.result, &plan, &terms, &SuiteEncoder).unwrap();
     let ResultValue::Select { variables, rows } = answer.encode_for_plan(&plan).unwrap() else {
         panic!()
@@ -44,6 +52,21 @@ fn rows(answer: &mut Answer) -> &mut Vec<Vec<Option<Term>>> {
         panic!()
     };
     rows
+}
+
+#[test]
+fn released_ordering_uses_the_proved_lexical_value() {
+    let query = "SELECT ?x (?x > 0 AS ?positive) WHERE { ?s <urn:p> ?x }";
+    let rdf =
+        r#"<urn:a> <urn:p> "0.0000000000000000001"^^<http://www.w3.org/2001/XMLSchema#decimal> ."#;
+    let (plan, mut answer) = release(query, rdf);
+    assert_eq!(plan.result_schema().variables.len(), 1);
+    assert_eq!(rows(&mut answer)[0][1], Some(Literal::from(true).into()));
+    rows(&mut answer)[0][1] = Some(Literal::from(false).into());
+    assert_eq!(
+        answer.encode_for_plan(&plan),
+        Err(Error::Invalid("released expression".into()))
+    );
 }
 
 #[test]
@@ -106,9 +129,9 @@ fn order_is_total_on_released_rows_and_the_statement_is_a_bag() {
 
 #[test]
 fn set_semantics_apply_only_at_release() {
-    for keyword in ["DISTINCT", "REDUCED"] {
-        let query = format!("SELECT {keyword} ?x WHERE {{ VALUES ?x {{ 2 1 }} }}");
-        let (plan, mut answer) = release(&query, "");
+    {
+        let query = "SELECT DISTINCT ?x WHERE { VALUES ?x { 2 1 } }";
+        let (plan, mut answer) = release(query, "");
         assert!(plan.released_set());
         let table = rows(&mut answer);
         table.push(table[1].clone());
@@ -116,8 +139,9 @@ fn set_semantics_apply_only_at_release() {
             answer.encode_for_plan(&plan),
             Err(Error::Invalid("duplicate released binding".into()))
         );
+        // The circuit proves DISTINCT below a slice. The release still says so.
         let sliced = lower(&format!("{query} LIMIT 1"), B).unwrap();
-        assert!(!sliced.released_set());
+        assert!(!sliced.released_set() && sliced.released_distinct());
     }
     let (plan, mut answer) = release(
         "SELECT DISTINCT ?s (?s AS ?again) WHERE { ?s <urn:p> ?o }",
@@ -135,8 +159,9 @@ fn private_consumers_and_windows_are_barriers() {
         "SELECT ?y WHERE {?s ?p ?x BIND(?x >= 18 AS ?y)}",
         "SELECT ?x ?y WHERE {?s ?p ?x BIND(?x >= 18 AS ?y) FILTER(?y)}",
         "SELECT ?x ?y WHERE {?s ?p ?x BIND(?x >= 18 AS ?y) ?s <urn:q> ?y}",
-        "SELECT ?x ?y WHERE {?s ?p ?x BIND(?x >= 18 AS ?y)} LIMIT 1",
         "SELECT ?x ?y WHERE {?s ?p ?x BIND(?x >= 18 AS ?y)} ORDER BY ?y",
+        "SELECT ?x ?y WHERE {?s ?p ?x BIND(?x >= 18 AS ?y)} ORDER BY ?y LIMIT 1",
+        "SELECT ?y WHERE {?s ?p ?x BIND(?x >= 18 AS ?y)} ORDER BY ?x LIMIT 1",
         "SELECT ?x ?y WHERE {?s ?p ?x BIND(EXISTS {?s <urn:q> ?x} AS ?y)}",
         "ASK {?s ?p ?x BIND(?x >= 18 AS ?y)}",
     ] {
@@ -153,9 +178,11 @@ fn private_consumers_and_windows_are_barriers() {
         "SELECT ?x WHERE {?s ?p ?x} ORDER BY ?s",
         "SELECT ?x WHERE {?s ?p ?x} ORDER BY ?x OFFSET 1",
     ] {
-        assert!(
-            matches!(lower(q,B),Err(Error::Unsupported(reason)) if reason.contains("ORDER BY"))
-        );
+        let plan = lower(q, B).unwrap();
+        assert!(matches!(
+            plan.nodes().last().unwrap().operator,
+            Operator::Ordered { .. }
+        ));
     }
     for q in [
         "SELECT ?x WHERE { VALUES ?x {17 18 UNDEF} FILTER((?x >= 18 && true) || false) }",
@@ -213,11 +240,24 @@ fn hashes_commit_to_residuals_even_when_the_proved_columns_match() {
     }
     assert!(a
         .canonical_bytes()
-        .starts_with(b"sparq.noir-query.plan\0\x07"));
+        .starts_with(b"sparq.noir-query.plan\0\x12\0\0\0\0"));
     let untouched = lower("SELECT ?s WHERE {?s ?p ?x FILTER(?x>3)}", B).unwrap();
     assert!(untouched
         .canonical_bytes()
-        .starts_with(b"sparq.noir-query.plan\0\x06"));
+        .starts_with(b"sparq.noir-query.plan\0\x12\0\0\0\0"));
+}
+
+#[test]
+fn hidden_numeric_keys_bind_the_private_comparator() {
+    let direct = lower("SELECT ?s {?s <urn:p> ?v} ORDER BY ?v", B).unwrap();
+    let absolute = lower("SELECT ?s {?s <urn:p> ?v} ORDER BY ABS(?v)", B).unwrap();
+    let inline = lower("SELECT ?s {VALUES (?s ?v) {(1 2) (2 1)}} ORDER BY ?v", B).unwrap();
+    for plan in [&direct, &absolute, &inline] {
+        assert!(plan
+            .canonical_bytes()
+            .starts_with(b"sparq.noir-query.plan\0\x12"));
+    }
+    assert_ne!(direct.canonical_bytes(), absolute.canonical_bytes());
 }
 
 #[test]
@@ -268,18 +308,186 @@ fn check_release() {
         renamed.encode_for_plan(&plan),
         Err(Error::Invalid("result variables".into()))
     );
-    let (data, _) = fixture::dataset(
-        "<urn:a> <urn:p> <urn:x> .\n<urn:b> <urn:p> <urn:x> .\n<urn:c> <urn:p> <urn:x> .\n<urn:d> <urn:p> <urn:x> .\n<urn:e> <urn:p> <urn:x> .",
-    );
-    let plan = lower(
-        "SELECT DISTINCT ?x (?x AS ?copy) WHERE { ?s <urn:p> ?x }",
-        B,
-    )
-    .unwrap();
+    // Five private matches fit the scan. Only distinct released bindings
+    // count against the four-row result bound.
+    let facts = |objects: &str| {
+        objects
+            .chars()
+            .enumerate()
+            .map(|(i, o)| format!("<urn:{i}> <urn:p> <urn:{o}> .\n"))
+            .collect::<String>()
+    };
+    let query = "SELECT DISTINCT ?x (?x AS ?copy) WHERE { ?s <urn:p> ?x }";
+    let (plan, mut answer) = release(query, &facts("xxxxx"));
+    let x = Some(fixture::iri("urn:x"));
+    assert_eq!(*rows(&mut answer), vec![vec![x.clone(), x]]);
+    let (data, _) = fixture::dataset(&facts("abcde"));
     assert!(matches!(
         evaluate(&plan, &data, &SuiteEncoder),
         Err(Error::Capacity(_))
     ));
+}
+
+#[test]
+fn hidden_columns_do_not_break_ties_or_order_concat_members() {
+    for query in [
+        "SELECT ?x { ?hidden <urn:p> ?x } ORDER BY ('a'@fr)",
+        "SELECT ?x { ?hidden <urn:p> ?x } ORDER BY ('a'@fr) LIMIT 1 OFFSET 1",
+        "SELECT DISTINCT ?x { ?hidden <urn:p> ?x } ORDER BY ('a'@fr) LIMIT 1",
+        "CONSTRUCT { <urn:s> <urn:q> ?x } WHERE { ?hidden <urn:p> ?x } ORDER BY ('a'@fr) LIMIT 1",
+        "SELECT (GROUP_CONCAT(?x) AS ?v) { ?hidden <urn:p> ?x }",
+    ] {
+        let plan = lower(query, B).unwrap();
+        let answers = [["a", "b"], ["b", "a"]].map(|[a, b]| {
+            let rdf = format!("<urn:{a}> <urn:p> \"z\" .\n<urn:{b}> <urn:p> \"a\" .\n");
+            let (data, terms) = fixture::dataset(&rdf);
+            let mut trace = evaluate(&plan, &data, &SuiteEncoder).unwrap();
+            trace.release(&plan, &terms, &SuiteEncoder).unwrap()
+        });
+        assert_eq!(answers[0], answers[1], "{query}");
+        if query.contains("GROUP_CONCAT") {
+            assert_eq!(
+                rows(&mut answers[0].clone())[0][0],
+                Some(Literal::new_simple_literal("a z").into())
+            );
+        }
+    }
+}
+
+#[test]
+fn a_window_or_a_sort_keeps_the_computed_columns_in_the_circuit() {
+    let rdf = [("a", 19), ("b", 17), ("c", 19), ("d", 3)]
+        .map(|(s, n)| {
+            format!("<urn:{s}> <urn:p> \"{n}\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n")
+        })
+        .concat();
+    let columns = "?ok ?x ?again";
+    let body = "{ ?s <urn:p> ?x BIND(?x >= 18 AS ?ok) BIND(?x AS ?again) }";
+    for (query, distinct, sequence) in [
+        (format!("SELECT {columns} {body} LIMIT 4"), false, false),
+        (
+            format!("SELECT DISTINCT {columns} {body} LIMIT 4"),
+            true,
+            false,
+        ),
+        (
+            format!("SELECT REDUCED {columns} {body} LIMIT 4"),
+            true,
+            false,
+        ),
+        (
+            format!("SELECT {columns} {body} ORDER BY ?x LIMIT 3"),
+            false,
+            true,
+        ),
+        (format!("SELECT {columns} {body} ORDER BY ?s"), false, true),
+        (
+            format!("SELECT {columns} {body} ORDER BY ?s OFFSET 1"),
+            false,
+            true,
+        ),
+        (
+            format!("SELECT DISTINCT {columns} {body} ORDER BY DESC(?x) LIMIT 2"),
+            true,
+            true,
+        ),
+        (
+            format!("SELECT DISTINCT {columns} {body} ORDER BY DESC(?x) OFFSET 1"),
+            true,
+            true,
+        ),
+    ] {
+        let expected = query.replace("REDUCED", "DISTINCT");
+        let (plan, mut answer) = release(&query, &rdf);
+        assert_eq!(plan.released_distinct(), distinct, "{query}");
+        assert_eq!(plan.result_schema().variables.len(), 3, "{query}");
+        assert!(plan.nodes().iter().any(|n| matches!(
+            n.operator,
+            Operator::Closed(ClosedOperator::BindBoolean { .. })
+        )));
+        if sequence {
+            fixture::assert_engine_sequence(&expected, &rdf, &answer);
+        }
+        generate(&plan).unwrap();
+        let table = rows(&mut answer);
+        table[1] = table[0].clone();
+        assert_eq!(
+            answer.encode_for_plan(&plan).err(),
+            distinct.then(|| Error::Invalid("duplicate released binding".into())),
+            "{query}"
+        );
+    }
+    // A blank node keeps its label in a released alias.
+    let (_, mut answer) = release(
+        "SELECT ?copy ?o ?s { ?s <urn:p> ?o BIND(?s AS ?copy) } ORDER BY ?o LIMIT 2",
+        "_:a <urn:p> <urn:2> .\n_:b <urn:p> <urn:1> .\n_:b <urn:p> <urn:3> .\n",
+    );
+    assert!(rows(&mut answer).iter().all(|row| row[0] == row[2]));
+}
+
+#[test]
+fn private_scan_size_is_independent_of_the_released_window() {
+    let query = "SELECT ?s WHERE { ?s <urn:p> ?k } ORDER BY ?k LIMIT 2 OFFSET 2";
+    let rdf = (0..6)
+        .map(|i| format!("<urn:s{i}> <urn:p> <urn:key{}> .\n", 5 - i))
+        .collect::<String>();
+    let (plan, answer) = release(query, &rdf);
+    fixture::assert_engine_sequence(query, &rdf, &answer);
+    let explicit = sparq_zk_query::plan_closed::with_row_bounds(
+        plan.clone(),
+        B,
+        &vec![B.rows_per_table; plan.nodes().len()],
+    )
+    .unwrap();
+    // The policy already covers the released window. It cannot shrink
+    // the hidden scan or choose a different program from the same shape.
+    assert_eq!(plan.hash(), explicit.hash());
+    assert_eq!(generate(&plan).unwrap(), generate(&explicit).unwrap());
+}
+
+#[test]
+fn explicit_buckets_preserve_private_reduction_inputs() {
+    let rdf = (0..6)
+        .map(|i| format!("<urn:s{i}> <urn:p> \"k\" .\n"))
+        .collect::<String>();
+    let (data, _) = fixture::dataset(&rdf);
+    for query in [
+        "SELECT ?s { ?s <urn:p> ?k } ORDER BY ?k LIMIT 1",
+        "SELECT (GROUP_CONCAT(?k) AS ?out) { ?s <urn:p> ?k }",
+        "ASK { _:blank <urn:p> ?k }",
+        "ASK { <urn:s0> <urn:p>+ ?o }",
+    ] {
+        for ceiling in [4, 16] {
+            let bounds = Bounds {
+                rows_per_table: ceiling,
+                ..B
+            };
+            let plan = lower(query, bounds).unwrap();
+            let buckets = vec![2; plan.nodes().len()];
+            let explicit =
+                sparq_zk_query::plan_closed::with_row_bounds(plan, bounds, &buckets).unwrap();
+            let trace = evaluate(&explicit, &data, &SuiteEncoder).unwrap();
+            assert_eq!(trace.tables[0].rows.len(), 6, "{query}");
+            assert_eq!(explicit.nodes()[0].output.capacity, 8);
+            if matches!(trace.result, ResultValue::Select { .. }) {
+                assert_eq!(explicit.result_schema().capacity, 2);
+            }
+        }
+    }
+}
+
+#[test]
+fn disclosed_order_compares_the_full_lexical_value() {
+    let common = "é".repeat(128);
+    let query =
+        format!("SELECT ?k {{ VALUES ?k {{ '{common}c' '{common}b' '{common}a' }} }} ORDER BY ?k");
+    let (plan, mut answer) = release(&query, "");
+    fixture::assert_engine_sequence(&query, "", &answer);
+    rows(&mut answer).swap(1, 2);
+    assert_eq!(
+        answer.encode_for_plan(&plan),
+        Err(Error::Invalid("result order".into()))
+    );
 }
 
 #[test]
@@ -419,34 +627,33 @@ fn closed_filter_folds_only_successful_public_arithmetic() {
     assert_eq!(three.hash(), four.hash());
     assert_eq!(generate(&three).unwrap(), generate(&four).unwrap());
     assert_ne!(three.parameters(), four.parameters());
-    let overflow = lower(
-        "SELECT ?x WHERE { VALUES ?x { 1 3 UNDEF } FILTER(?x + 0 < 9000000000000000 + 2) }",
-        B,
-    )
-    .unwrap();
+    let (wide, _, n) = filter("?x + 0 < 9000000000000000 + 2");
+    assert_eq!(n, 2);
+    assert_eq!(three.hash(), wide.hash());
+    assert_ne!(three.parameters(), wide.parameters());
+    // This larger decimal exceeds the scaled arithmetic range even with
+    // the expanded integer profile. The public fallback binds its results.
+    let (overflow, mut answer) = release(
+        "SELECT ?x WHERE { VALUES ?x { 1 3 UNDEF } FILTER(?x + 0 < 90000000000000000000.0 + 2) }",
+        "",
+    );
     assert_ne!(three.hash(), overflow.hash());
-    assert!(matches!(
-        evaluate(&overflow, &[], &SuiteEncoder),
-        Err(Error::Capacity(_))
-    ));
+    assert_eq!(rows(&mut answer).len(), 2);
     let (_, predicate, n) = filter("!(1 + 2 = 3 && 4 - 1 = 2)");
     assert_eq!(n, 3);
     assert!(matches!(
         predicate,
         Predicate::Expression(Expr::Term(Slot::Parameter(_)))
     ));
-    for expr in [
-        "9000000000000000 + 1 = 0",
-        "?x + 0 < 0.000000000000000001 * 0.1",
-        "?x * 5000000000000000 < 1 + 2",
-        "1 + 2 = 3 || ?x * 5000000000000000 < 3",
+    for (expr, count) in [
+        ("9000000000000000 + 1 = 0", 0),
+        ("?x + 0 < 0.000000000000000001 * 0.1", 0),
+        ("?x * 5000000000000000 < 1 + 2", 0),
+        ("1 + 2 = 3 || ?x * 5000000000000000 < 3", 1),
     ] {
         let q = format!("SELECT ?x WHERE {{ VALUES ?x {{ 3 }} FILTER({expr}) }}");
-        let plan = lower(&q, B).unwrap();
-        assert!(
-            matches!(evaluate(&plan, &[], &SuiteEncoder), Err(Error::Capacity(_))),
-            "{q}"
-        );
+        let (_, mut answer) = release(&q, "");
+        assert_eq!(rows(&mut answer).len(), count, "{q}");
     }
 }
 
@@ -471,16 +678,136 @@ fn closed_folding_covers_graph_and_bind_but_preserves_table_reads() {
 }
 
 #[test]
-fn released_comparisons_refuse_unavailable_keys() {
+fn released_order_of_language_tagged_strings_has_no_value() {
     let query = "SELECT ?k WHERE { VALUES ?k { 'opaque'^^<urn:type> } } ORDER BY ?k";
     let plan = lower(query, B).unwrap();
     let trace = evaluate(&plan, &[], &SuiteEncoder).unwrap();
-    assert!(
-        matches!(Answer::release(&trace.result, &plan, &[], &SuiteEncoder),
-        Err(Error::Unsupported(reason)) if reason.contains("ORDER BY"))
+    let answer = Answer::release(&trace.result, &plan, &[], &SuiteEncoder).unwrap();
+    assert_eq!(answer.encode_for_plan(&plan).unwrap(), trace.result);
+    for later in ["'a'@en", "'c'@en", "'a'@fr", "'a'"] {
+        let query =
+            format!("SELECT ?k (?k > {later} AS ?later) WHERE {{ VALUES ?k {{ 'b'@en }} }}");
+        let plan = lower(&query, B).unwrap();
+        let trace = evaluate(&plan, &[], &SuiteEncoder).unwrap();
+        let mut answer = Answer::release(&trace.result, &plan, &[], &SuiteEncoder).unwrap();
+        // The operator table orders no such pair. The engine compares the text.
+        assert_eq!(rows(&mut answer)[0][1], None, "{query}");
+        rows(&mut answer)[0][1] = Some(Literal::from(true).into());
+        assert_eq!(
+            answer.encode_for_plan(&plan),
+            Err(Error::Invalid("released expression".into()))
+        );
+    }
+}
+
+#[test]
+fn disclosed_temporal_order_rechecks_offsets_and_complete_fractions() {
+    let query = r#"PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+        SELECT ?v { VALUES ?v {
+            "2000-01-01T00:00:00.0010000000000000001Z"^^xsd:dateTime
+            "1999-12-31T20:30:00.001-03:30"^^xsd:dateTimeStamp
+            "2000-01-01T00:00:00.001"^^xsd:dateTime
+            "1999-12-31T24:00:00Z"^^xsd:dateTime
+        } } ORDER BY ?v"#;
+    let (plan, mut answer) = release(query, "");
+    // The engine compares a dateTimeStamp by its instant. Here it follows the
+    // dateTimes, and a dateTime without a zone is read in UTC.
+    let order: Vec<_> = rows(&mut answer)
+        .iter()
+        .map(|row| match &row[0] {
+            Some(Term::Literal(l)) => l.value().to_owned(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        order,
+        [
+            "1999-12-31T24:00:00Z",
+            "2000-01-01T00:00:00.001",
+            "2000-01-01T00:00:00.0010000000000000001Z",
+            "1999-12-31T20:30:00.001-03:30",
+        ]
     );
-    let query = "SELECT ?k (?k > 'a'@en AS ?later) WHERE { VALUES ?k { 'b'@en } }";
-    let plan = lower(query, B).unwrap();
-    assert!(matches!(evaluate(&plan, &[], &SuiteEncoder),
-        Err(Error::Unsupported(reason)) if reason.contains("language-tagged")));
+    for i in 0..3 {
+        rows(&mut answer).swap(i, i + 1);
+        assert_eq!(
+            answer.encode_for_plan(&plan),
+            Err(Error::Invalid("result order".into()))
+        );
+        rows(&mut answer).swap(i, i + 1);
+    }
+}
+
+/// The labels are b0, b1, ... by first appearance in the presented rows,
+/// whatever order the private table has.
+#[test]
+fn released_blank_nodes_are_numbered_as_presented() {
+    let rdf = "<urn:d> <urn:p> _:n .\n<urn:c> <urn:p> _:m .\n<urn:b> <urn:p> _:n .\n\
+               <urn:a> <urn:p> _:k .\n_:k <urn:q> _:m .\n";
+    let label = |term: &Option<Term>| match term {
+        Some(Term::BlankNode(b)) => b.as_str().to_owned(),
+        other => panic!("{other:?}"),
+    };
+    for (query, column, expected) in [
+        (
+            "SELECT ?s ?o { ?s <urn:p> ?o }",
+            1,
+            vec!["b0", "b1", "b2", "b1"],
+        ),
+        (
+            "SELECT ?s ?o { ?s <urn:p> ?o } ORDER BY DESC(?s)",
+            1,
+            vec!["b0", "b1", "b0", "b2"],
+        ),
+        (
+            "SELECT DISTINCT ?o { ?s <urn:p> ?o }",
+            0,
+            vec!["b0", "b1", "b2"],
+        ),
+        (
+            "SELECT ?o ?s { ?s <urn:p> ?o } ORDER BY ?s LIMIT 2",
+            0,
+            vec!["b0", "b1"],
+        ),
+        (
+            "SELECT ?s ?o (isBlank(?o) AS ?b) { ?s <urn:p> ?o }",
+            1,
+            vec!["b0", "b1", "b2", "b1"],
+        ),
+    ] {
+        let plan = lower(query, B).unwrap();
+        let (data, terms) = fixture::dataset(rdf);
+        let mut trace = evaluate(&plan, &data, &SuiteEncoder).unwrap();
+        let mut answer = trace.release(&plan, &terms, &SuiteEncoder).unwrap();
+        fixture::assert_engine(query, rdf, &trace.result);
+        assert_eq!(
+            trace.witness_result(&plan),
+            answer.encode_for_plan(&plan),
+            "{query}"
+        );
+        let labels: Vec<_> = rows(&mut answer)
+            .iter()
+            .map(|row| label(&row[column]))
+            .collect();
+        assert_eq!(labels, expected, "{query}");
+        // Any other numbering of the same rows is refused.
+        for rename in [["b1", "b0"], ["b0", "b3"]] {
+            let mut altered = answer.clone();
+            for term in rows(&mut altered).iter_mut().flatten() {
+                if let Some(Term::BlankNode(b)) = term {
+                    let name = match b.as_str() {
+                        "b0" => rename[0],
+                        "b1" => rename[1],
+                        other => other,
+                    };
+                    *b = oxrdf::BlankNode::new_unchecked(name);
+                }
+            }
+            assert_eq!(
+                altered.encode_for_plan(&plan),
+                Err(Error::Invalid("result blank-node label".into())),
+                "{query}"
+            );
+        }
+    }
 }

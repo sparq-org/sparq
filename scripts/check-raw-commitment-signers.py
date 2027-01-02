@@ -31,6 +31,8 @@ ALLOWED = (
      "& certification_message ( & cert )", 1, "certification; not a graph commitment"),
     ("sparq-trust/examples/admission_cost.rs", "sign_commitment",
      "& certification_message ( & cert )", 2, "certification; not a graph commitment"),
+    ("sparq-zk-compose/examples/hidden_issuer_inputs.rs", "sign_commitment",
+     "& commitment", 1, "test input with a made-up commitment; no graph is issued"),
 )
 
 

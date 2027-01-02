@@ -51,6 +51,13 @@ pub(super) fn cancel_at<T>(
     result
 }
 
+/// How often `run` reads its limits on this thread.
+pub(super) fn count_polls(run: impl FnOnce(&crate::QueryBudget)) -> usize {
+    CANCEL_AT.replace(Some(CancelAt { range: 0..usize::MAX, skip: usize::MAX, flag: Arc::default() }));
+    run(&crate::QueryBudget::cancelled_by(Arc::default()));
+    usize::MAX - CANCEL_AT.take().unwrap().skip
+}
+
 pub(super) fn observe_sort() {
     OBSERVED.with_borrow_mut(|state| state.0 += 1);
 }

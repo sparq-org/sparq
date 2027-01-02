@@ -158,7 +158,7 @@ fn sanitize_name(name: &str) -> String {
 }
 
 /// The declared IRI's local name as a variable-name base ([`sanitize_name`]).
-fn local_name(iri: &str) -> String {
+pub(super) fn local_name(iri: &str) -> String {
     sanitize_name(iri.rsplit(['#', '/']).next().unwrap_or(iri))
 }
 
@@ -1190,7 +1190,8 @@ fn same_terms(want: &[Term], got: &[Term]) -> Result<(), NotRepresentable> {
                 .into(),
         ));
     }
-    let k = (0..want.len().min(got.len())).find(|&k| normalized[k] != got[k]).unwrap_or(0);
+    let both = want.len().min(got.len());
+    let k = (0..both).find(|&k| normalized[k] != got[k]).unwrap_or(both);
     Err(NotRepresentable::Reparse(match (normalized.get(k), got.get(k)) {
         (Some(w), Some(g)) => format!(
             "the term {} re-parses as {} (the N3 parser normalizes it, or reads it under another scope)",
@@ -2050,8 +2051,8 @@ mod tests {
 
     #[test]
     fn quotes_escapes() {
-        let t = Term::Lit("a\"b\\c\nd".into(), XSD_STRING.into(), None);
-        assert_eq!(rendered(&t), "\"a\\\"b\\\\c\\nd\"");
+        let t = Term::Lit("a\"b\\c\nd\re\tf".into(), XSD_STRING.into(), None);
+        assert_eq!(rendered(&t), "\"a\\\"b\\\\c\\nd\\re\\tf\"");
     }
 
     #[test]
@@ -2186,6 +2187,187 @@ mod tests {
         // … and scoped to it: each formula pairs its own blanks.
         let a1 = f(vec![[b("a"), k.clone(), k.clone()]]);
         assert!(same_terms(&[a1.clone(), a1.clone()], &[f(vec![[b("x"), k.clone(), k.clone()]]), f(vec![[b("y"), k.clone(), k.clone()]])]).is_ok());
+    }
+
+    /// Triple terms and lists are compared like formulae: by the pairing, not by name.
+    #[test]
+    fn the_reparse_check_pairs_names_inside_lists_and_triple_terms() {
+        let k = Term::Iri("http://ex/k".into());
+        let list = |a: &Term, b: &Term| Term::List(vec![a.clone(), k.clone(), b.clone()]);
+        let triple = |a: &Term, b: &Term| Term::Triple(Box::new([a.clone(), k.clone(), b.clone()]));
+        type Named = fn(&str) -> Term;
+        for name in [(|s| Term::Var(s.into())) as Named, |s| Term::Blank(s.into())] {
+            let (a, b, c, d) = (name("a"), name("b"), name("c"), name("d"));
+            for of in [&list as &dyn Fn(&Term, &Term) -> Term, &triple] {
+                assert!(same_terms(&[of(&a, &b)], &[of(&c, &d)]).is_ok());
+                assert!(same_terms(&[of(&a, &a)], &[of(&c, &c)]).is_ok());
+                assert!(same_terms(&[of(&a, &b)], &[of(&c, &c)]).is_err());
+                assert!(same_terms(&[of(&a, &a)], &[of(&c, &d)]).is_err());
+                assert!(same_terms(&[of(&a, &b), a.clone()], &[of(&c, &d), d.clone()]).is_err());
+            }
+            assert!(same_terms(&[list(&a, &b)], &[triple(&a, &b)]).is_err());
+        }
+    }
+
+    /// A refusal names the term that reads back as another one, with its parts where the
+    /// two look the same in N3.
+    #[test]
+    fn a_refusal_names_the_term_that_changes() {
+        let k = Term::Iri("http://ex/k".into());
+        let lit = |v: &str, dt: &str, tag: Option<&str>| Term::Lit(v.into(), dt.into(), tag.map(Into::into));
+        let refusal = |want: Term, got: Term| {
+            same_terms(&[k.clone(), want, k.clone()], &[k.clone(), got, k.clone()]).unwrap_err().to_string()
+        };
+        let why = refusal(lit("a", XSD_STRING, None), lit("b", XSD_STRING, None));
+        assert!(why.contains("the term `\"a\"` re-parses as `\"b\"` ("), "{why}");
+        let why = refusal(lit("a", XSD_STRING, Some("en")), lit("a", LANG_STRING, Some("en")));
+        assert!(why.contains("the term `\"a\"@en` (Lit("), "{why}");
+        assert!(why.contains("re-parses as `\"a\"@en` (Lit("), "{why}");
+        let why = same_terms(std::slice::from_ref(&k), &[k.clone(), k.clone()]).unwrap_err();
+        let why = why.to_string();
+        assert!(why.contains("re-parses as 2 terms, not 1"), "{why}");
+    }
+
+    #[test]
+    fn only_a_short_decimal_distance_names_a_formula_universal() {
+        for (name, parts) in [
+            ("__uf.0.http://ex/u", Some((0, "http://ex/u"))),
+            ("__uf.7.u.v", Some((7, "u.v"))),
+            ("__uf.120.u", Some((120, "u"))),
+            ("__uf.123456789.u", Some((123_456_789, "u"))),
+            ("__uf.1234567890.u", None),
+            ("__uf..u", None),
+            ("__uf.1a.u", None),
+            ("__uf.+1.u", None),
+            ("__uf.1", None),
+            ("__up.1.u", None),
+        ] {
+            assert_eq!(formula_universal(name), parts, "{name}");
+        }
+    }
+
+    /// A formula declares the universals that are mentioned at its own distance, whatever
+    /// holds the mention.
+    #[test]
+    fn a_formula_declares_what_its_lists_triple_terms_and_formulae_mention() {
+        let u = |n: usize, name: &str| Term::Var(format!("__uf.{n}.http://ex/{name}"));
+        let k = Term::Iri("http://ex/k".into());
+        let row = |o: Term| [k.clone(), k.clone(), o];
+        let rows = vec![
+            row(Term::List(vec![k.clone(), u(0, "l"), u(1, "outside")])),
+            row(Term::Triple(Box::new(row(u(0, "t"))))),
+            row(Term::Formula(vec![row(u(1, "f")), row(u(0, "inner"))])),
+        ];
+        let own: Vec<&str> = own_formula_universals(&rows).into_iter().collect();
+        assert_eq!(own, ["http://ex/f", "http://ex/l", "http://ex/t"]);
+        // Each comes back from the text as the same universal.
+        let fact = row(Term::Formula(vec![rows[1].clone(), rows[2].clone()]));
+        let doc = serialize_facts(std::iter::once(&fact)).expect("exact");
+        let back = super::super::parser::parse(&doc).expect("re-parses");
+        assert_eq!(back.facts, [fact], "{doc}");
+    }
+
+    /// Every mention is checked against the declarations it would be read under.
+    #[test]
+    fn a_mention_that_would_change_its_scope_is_a_problem() {
+        let v = |s: &str| Term::Var(format!("{s}http://ex/u"));
+        let (own, outer, document) = (v("__uf.0."), v("__uf.1."), v("__ua."));
+        let (u, k) = (Term::Iri("http://ex/u".into()), Term::Iri("http://ex/k".into()));
+        let row = |o: &Term| [k.clone(), k.clone(), o.clone()];
+        let f = |os: &[&Term]| Term::Formula(os.iter().map(|o| row(o)).collect());
+        let problem = |t: &Term| formula_scope_problem(t, &mut Vec::new());
+        type Holder<'a> = &'a dyn Fn(&Term) -> Term;
+        let holders: [Holder; 4] = [
+            &|t| t.clone(),
+            &|t| Term::List(vec![k.clone(), t.clone()]),
+            &|t| Term::Triple(Box::new(row(t))),
+            &|t| Term::Triple(Box::new(row(&Term::List(vec![t.clone()])))),
+        ];
+        for hold in holders {
+            for (t, why) in [
+                (f(&[&own, &hold(&u)]), "would capture a plain mention of <http://ex/u>"),
+                (f(&[&own, &hold(&document)]), "would be shadowed by a formula's own"),
+                (f(&[&own, &f(&[&own, &hold(&outer)])]), "would be shadowed by an inner formula's own"),
+                (hold(&own), "belongs to a formula that is not part of this output"),
+                (f(&[&hold(&outer)]), "belongs to a formula that is not part of this output"),
+            ] {
+                let found = problem(&t).unwrap_or_else(|| panic!("no problem in {t:?}"));
+                assert!(found.contains(why), "{t:?}: {found}");
+            }
+            for t in [
+                f(&[&own, &hold(&own)]),
+                f(&[&own, &f(&[&hold(&outer)])]),
+                f(&[&hold(&document), &f(&[&hold(&document)])]),
+                f(&[&hold(&u)]),
+                hold(&document),
+            ] {
+                assert_eq!(problem(&t), None, "{t:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn each_universal_without_a_place_is_listed_once() {
+        let v = |s: &str| Term::Var(s.into());
+        let (x, y) = ("__ua.http://ex/x", "__ua.http://ex/y");
+        let list = Term::List(vec![v(x), v("__bw3.__ua.http://ex/x"), v(y), v("plain")]);
+        let listed = |outer: &[&str], terms: &[&Term]| -> Vec<(String, bool)> {
+            let outer = outer.iter().map(|s| s.to_string()).collect();
+            let unplaced = Unit::unplaced(terms, &outer);
+            unplaced.into_iter().map(|u| (u.1, matches!(u.2, Unplaced::Captured))).collect()
+        };
+        let named = |s: &str, captured| (format!("http://ex/{s}"), captured);
+        assert_eq!(listed(&[], &[&list]), [named("x", false), named("y", false)]);
+        assert_eq!(listed(&[x], &[&list]), [named("y", false)]);
+        let plain = Term::Iri("http://ex/x".into());
+        assert_eq!(listed(&[x, y], &[&list, &plain]), [named("x", true)]);
+        assert_eq!(display_lossy(&list), "( ?x ?x ?y ?plain )");
+    }
+
+    /// A document declares a universal after the last plain mention of its IRI. Two
+    /// statements that each need to come first have no order.
+    #[test]
+    fn statements_that_each_need_to_come_first_are_refused() {
+        let u = |s: &str| Term::Var(format!("__ua.http://ex/{s}"));
+        let i = |s: &str| Term::Iri(format!("http://ex/{s}"));
+        let x_then_y = [u("y"), i("k"), i("x")];
+        let y_then_x = [u("x"), i("k"), i("y")];
+        let other = [i("a"), i("b"), i("c")];
+        let write = |facts: &[&[Term; 3]]| {
+            let (run, mut doc) = (super::super::Truncation::top_level(), String::new());
+            write_document(facts, &[], RuleVars::N3, &run, &mut doc).map(|()| doc)
+        };
+        let error = write(&[&other, &x_then_y, &y_then_x]).unwrap_err().to_string();
+        assert!(error.contains("form a cycle across units"), "{error}");
+        assert!(error.contains("<http://ex/k>"), "names a statement of the cycle: {error}");
+        let doc = write(&[&x_then_y, &other, &[i("a"), i("k"), i("y")]]).expect("exact");
+        let last = doc.lines().last().unwrap();
+        assert_eq!(last, "<http://ex/y> <http://ex/k> <http://ex/x> .", "{doc}");
+    }
+
+    /// Grounding a rule's variables gives each its own `var:` IRI, also inside a list.
+    #[test]
+    fn var_iris_ground_lists_without_merging_names() {
+        let v = |s: &str| Term::Var(s.into());
+        let k = Term::Iri("http://ex/k".into());
+        let list = Term::List(vec![v("x"), v("__ua.http://ex/x"), v("x_2"), k.clone()]);
+        for holder in [
+            list.clone(),
+            Term::Triple(Box::new([k.clone(), k.clone(), list.clone()])),
+            Term::Formula(vec![[k.clone(), k.clone(), list.clone()]]),
+        ] {
+            let rule = Rule {
+                premise: vec![[k.clone(), k.clone(), holder]],
+                conclusion: vec![[k.clone(), k.clone(), v("__ua.http://ex/x")]],
+            };
+            let names = ground_names(&rule);
+            assert_eq!(names.into_iter().collect::<Vec<_>>(), [("__ua.http://ex/x".into(), "x_3".into())]);
+            let mut out = String::new();
+            write_rule(&rule, RuleKind::Forward, RuleVars::VarIris, &mut out).expect("exact");
+            assert!(!out.contains('?'), "{out}");
+            let ground = format!("( <{VAR_NS}x> <{VAR_NS}x_3> <{VAR_NS}x_2> <http://ex/k> )");
+            assert!(out.contains(&ground), "{out}");
+        }
     }
 
     /// The one character the parser can decode into an IRI but not read raw is `\`.

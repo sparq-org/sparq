@@ -5,17 +5,12 @@
 // WHY THIS IS THE #1 RISK (research/website-redesign.md §3 COLLAPSE; the adversarial
 // review's must_fix). /capabilities consolidates 8 interactive demos that used to live on
 // 8 separate /surface/* routes onto ONE route. If those demo components were imported
-// statically, the route's first-load bundle would carry ALL of them at once — including the
-// in-browser ZK prover (@noir-lang/noir_js + @aztec/bb.js, ~MB) and the geo/vector
-// demos — making the "lighter" gallery HEAVIER than the 14 pages it replaces.
+// statically, the route's first-load bundle would carry ALL of them at once, making the "lighter" gallery HEAVIER than the 14 pages it replaces.
 //
 // THE FIX. Every demo is wrapped in `next/dynamic(..., { ssr: false })`, and the dynamic
 // component is only RENDERED once its row is expanded (`mounted` flips true on first open).
 // `next/dynamic` does not start the network fetch for a chunk until the component is actually
-// rendered, so each demo chunk downloads ONLY on first expand — never on route entry. This
-// preserves exactly the route-scoping `sidebar-nav.tsx` enforced for the ZK prover: the
-// bb.js / noir_js chunks stay out of the /capabilities first-load bundle and arrive only if
-// a visitor opens the ZK row. The e2e test (e2e/capabilities-lazy.spec.ts) and a build-time
+// rendered, so each demo chunk downloads ONLY on first expand — never on route entry. The e2e test (e2e/capabilities-lazy.spec.ts) and a build-time
 // bundle check (scripts/check-bundle.mjs, run as `npm run check:bundle` / the build's `postbuild`;
 // [FABLE-5] sq-vw3ax.9) both assert no demo chunk loads on route entry.
 
@@ -50,8 +45,7 @@ function DemoSkeleton({ label }: { label: string }) {
 // can code-split them at build time — a computed `import(variable)` would defeat that.
 //
 // IMPORTANT: keep these as separate `dynamic()` calls (not a generic factory over a string),
-// because Next/webpack needs the literal import specifier to emit one chunk per demo and to
-// keep the heavy bb.js / noir_js graph isolated to the ZK chunk alone.
+// because Next/webpack needs the literal import specifier to emit one chunk per demo.
 const DEMOS = {
   geosparql: dynamic(
     () => import("@/components/geosparql-demo").then((m) => m.GeosparqlDemo),
@@ -88,10 +82,6 @@ const DEMOS = {
   python: dynamic(
     () => import("@/components/terminal-walkthrough").then((m) => m.PythonWalkthrough),
     { ssr: false, loading: () => <DemoSkeleton label="Python" /> },
-  ),
-  zk: dynamic(
-    () => import("@/components/zk-car-hire").then((m) => m.ZkCarHire),
-    { ssr: false, loading: () => <DemoSkeleton label="ZK query proofs" /> },
   ),
   mpc: dynamic(
     () => import("@/components/mpc-demo").then((m) => m.MpcDemo),

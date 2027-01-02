@@ -5,7 +5,8 @@
  * hand-written parser (src/n3/parser.rs) also reads: @forAll, @forSome,
  * the triple terms << s p o >> and <<( s p o )>>, the explicit words
  * @a @is @of @has @true @false, the label "_:", variables such as ?1,
- * casts on a variable (?v@de, ?v^^dt), and [ id <iri> ] without a verb.
+ * casts on a variable (?v@de, ?v^^dt), [ id <iri> ] without a verb, and
+ * the base direction of RDF 1.2 after a language ("x"@ar--rtl).
  *
  * One token of lookahead decides every choice.
  *
@@ -62,7 +63,7 @@ token QUICK_VAR : string
   => labelPart(body)
   unparse v = '?' v ;
 token LANGTAG : string
-  ::= '@' [a-zA-Z]+ ('-' [a-zA-Z0-9]+)*
+  ::= '@' [a-zA-Z]+ ('-' [a-zA-Z0-9]+)* ('--' ('ltr' | 'rtl'))?
   => langCanon(body)
   unparse l = '@' l ;
 

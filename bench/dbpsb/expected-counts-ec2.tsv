@@ -1,0 +1,3 @@
+# Full mappingbased-objects reference counts are unknown.
+# Supply one tab-separated query name and count per line.
+# h01 and h02 use the COUNT value. h03 uses the distinct row count.

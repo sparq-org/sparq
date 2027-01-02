@@ -42,21 +42,13 @@ fn pair<let L: u32>(a: BoundedVec<u8, L>, i: u32) -> (u32, bool) {
         }, ok,
     )
 }
-// Input validity is checked independently of the key's representability. This
-// permits component extraction from fractional seconds finer than milliseconds.
-pub fn read_date<T, let L: u32, let D: u32, let G: u32>(
-    input: (Lane<T>, bool),
-) -> (Lane<TemporalValue>, bool)
-where
-    T: CheckedLexicalOpening<L, D, G>,
-{
-    let (a, upstream_error, upstream_capacity) = read_input(input);
+pub(crate) fn trim<let L: u32>(raw: BoundedVec<u8, L>) -> BoundedVec<u8, L> {
     let mut start: u32 = 0;
-    let mut end = a.lexical.len();
+    let mut end = raw.len();
     let mut leading = true;
     for i in 0..L {
-        if i < a.lexical.len() {
-            let b = a.lexical.get_unchecked(i);
+        if i < raw.len() {
+            let b = raw.get_unchecked(i);
             let ws = (b == 32) | (b == 9) | (b == 10) | (b == 13);
             if leading & ws {
                 start = i + 1;
@@ -68,8 +60,8 @@ where
     let mut trailing = true;
     for j in 0..L {
         let i = L - 1 - j;
-        if (i >= start) & (i < a.lexical.len()) {
-            let b = a.lexical.get_unchecked(i);
+        if (i >= start) & (i < raw.len()) {
+            let b = raw.get_unchecked(i);
             let ws = (b == 32) | (b == 9) | (b == 10) | (b == 13);
             if trailing & ws {
                 end = i;
@@ -78,12 +70,58 @@ where
             }
         }
     }
-    let mut text: BoundedVec<u8, L> = BoundedVec::new();
-    for i in 0..L {
-        if (i >= start) & (i < end) {
-            text.push(a.lexical.get_unchecked(i));
+    // Move the text by each bit of the leading count. A bit whose step
+    // exceeds the capacity is zero, because start is at most L.
+    std::static_assert(L < 16384, "trimmed text capacity");
+    let moved = (start as Field).to_le_bits::<14>();
+    let mut bytes = raw.storage();
+    for k in 0..14 {
+        let step: u32 = 1 << k;
+        for i in 0..L {
+            if (step <= L) & moved[k] {
+                bytes[i] = if i + step < L { bytes[i + step] } else { 0 };
+            }
         }
     }
+    let len = end - start;
+    for i in 0..L {
+        if i >= len { bytes[i] = 0; }
+    }
+    BoundedVec::from_parts_unchecked(bytes, len)
+}
+
+#[test]
+fn trim_moves_every_leading_count_and_clears_the_tail() {
+    for start in 0..9 {
+        for end in start..9 {
+            let mut bytes: [u8; 9] = [32; 9];
+            for i in start..end { bytes[i] = 97 + i as u8; }
+            // An interior space is part of the text.
+            if end > start + 2 { bytes[start + 1] = 32; }
+            let text = trim(BoundedVec::from_parts_unchecked(bytes, 9));
+            assert(text.len() == end - start);
+            for i in 0..9 {
+                assert(text.get_unchecked(i) == if i < end - start { bytes[start + i] } else { 0 });
+            }
+        }
+    }
+    // Bytes past the length are not text, whatever a caller leaves there.
+    let short = trim(BoundedVec::<u8, 4>::from_parts_unchecked([9, 55, 56, 57], 2));
+    assert(short.len() == 1);
+    assert(short.storage() == [55, 0, 0, 0]);
+    assert(trim(BoundedVec::<u8, 4>::new()).len() == 0);
+}
+
+// Input validity is checked independently of the key's representability. This
+// permits component extraction from fractional seconds finer than milliseconds.
+pub fn read_date<T, let L: u32, let D: u32, let G: u32>(
+    input: (Lane<T>, bool),
+) -> (Lane<TemporalValue>, bool)
+where
+    T: CheckedLexicalOpening<L, D, G>,
+{
+    let (a, upstream_error, upstream_capacity) = read_input(input);
+    let text = trim(a.lexical);
     let is_date = a.cell.datatype() == DT_DATE;
     let type_ok = (a.cell.datatype() == DT_DATE) | (a.cell.datatype() == DT_DATETIME);
     let negative = at(text, 0) == 45;

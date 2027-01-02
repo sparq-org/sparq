@@ -80,31 +80,6 @@ pub fn holds<let N: u32>(leaves: [Field; N], used: [Field; N], leaf: Field) -> b
     product == 0
 }
 
-/// A place in a list of `N` entries, for reading one that the prover chose. `N` is a power of
-/// two up to 128. The program needs no other check that the place is in the list.
-pub fn place<let N: u32>(index: Field) -> u32 {
-    std::as_witness(index);
-    if N == 1 {
-        assert(index == 0, "a list of one has one place");
-    } else if N == 2 {
-        index.assert_max_bit_size::<1>();
-    } else if N == 4 {
-        index.assert_max_bit_size::<2>();
-    } else if N == 8 {
-        index.assert_max_bit_size::<3>();
-    } else if N == 16 {
-        index.assert_max_bit_size::<4>();
-    } else if N == 32 {
-        index.assert_max_bit_size::<5>();
-    } else if N == 64 {
-        index.assert_max_bit_size::<6>();
-    } else {
-        std::static_assert(N == 128, "no power of two up to 128");
-        index.assert_max_bit_size::<7>();
-    }
-    index as u32
-}
-
 use crate::hashes::commit_fold;
 
 fn first_places<let N: u32>() {
@@ -186,56 +161,4 @@ fn leaves_in_use_are_held() {
     assert(!holds(leaves, used, 9));
     assert(!holds(leaves, places_in_use::<4>(0), 5));
     assert(holds([5, 5], [1, 1], 5));
-}
-
-#[test]
-fn the_last_place_of_each_size() {
-    assert(place::<1>(0) == 0);
-    assert(place::<2>(1) == 1);
-    assert(place::<4>(3) == 3);
-    assert(place::<8>(7) == 7);
-    assert(place::<16>(15) == 15);
-    assert(place::<32>(31) == 31);
-    assert(place::<64>(63) == 63);
-    assert(place::<128>(127) == 127);
-}
-
-#[test(should_fail_with = "a list of one has one place")]
-fn a_place_behind_one_entry_is_refused() {
-    let _ = place::<1>(1);
-}
-
-#[test(should_fail_with = "call to assert_max_bit_size")]
-fn a_place_behind_two_entries_is_refused() {
-    let _ = place::<2>(2);
-}
-
-#[test(should_fail_with = "call to assert_max_bit_size")]
-fn a_place_behind_four_entries_is_refused() {
-    let _ = place::<4>(4);
-}
-
-#[test(should_fail_with = "call to assert_max_bit_size")]
-fn a_place_behind_eight_entries_is_refused() {
-    let _ = place::<8>(8);
-}
-
-#[test(should_fail_with = "call to assert_max_bit_size")]
-fn a_place_behind_sixteen_entries_is_refused() {
-    let _ = place::<16>(16);
-}
-
-#[test(should_fail_with = "call to assert_max_bit_size")]
-fn a_place_behind_thirty_two_entries_is_refused() {
-    let _ = place::<32>(32);
-}
-
-#[test(should_fail_with = "call to assert_max_bit_size")]
-fn a_place_behind_sixty_four_entries_is_refused() {
-    let _ = place::<64>(64);
-}
-
-#[test(should_fail_with = "call to assert_max_bit_size")]
-fn a_place_behind_all_entries_is_refused() {
-    let _ = place::<128>(128);
 }

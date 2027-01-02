@@ -48,7 +48,7 @@ All method names below have prefix `urn:sparq:vcq:method:`.
 | IRI suffix | Rust adapter | Cryptosuites | Mode and evidence |
 |---|---|---|---|
 | `exact-g16:v2` | `ExactG16` | `schnorr-poseidon2-columns-v3` | Experimental hidden compact credentials, local setup |
-| `noir-query:v1` | `Circuit::prepare`, `Circuit::prepare_ecdsa` | `schnorr-poseidon2-merkle-2026`, `ecdsa-rdfc-2019` (P-256) | Hidden or revealed, pinned query key and plan |
+| `noir-query:v2` | `Circuit::prepare`, `Circuit::prepare_ecdsa` | `schnorr-poseidon2-merkle-2026`, `ecdsa-rdfc-2019` (P-256) | Hidden or revealed, pinned query key and plan |
 | `noir-query-pos:v1` (provisional) | `Circuit::prepare_with_profile` with `OpeningProfile::Indexed` | `schnorr-poseidon2-merkle-pos-2026` | Hidden or revealed, `Wallet::indexed` credentials and `Key::IndexedSchnorr` |
 | `risc0-authenticated-rdf:v6` | `ZkVm::new` | All seven shared V5 suites, executor-checked | Hidden, credential graphs and issuer graph. No receipt produced for this comparison |
 | `full-disclosure:v4` | `FullDisclosure`, `FullDisclosureMlDsa44`, `FullDisclosureEcdsa`, `FullDisclosureMerkle`, `FullDisclosureVcJwt`, `FullDisclosureEcdsaSd`, `FullDisclosureBbs` | Same as the V5 receipt method | Hidden for `bbs-2023`, revealed otherwise. All available statements |
@@ -202,7 +202,7 @@ before compiling a key.
 
 ### SELECT answers
 
-Full disclosure, disclosed re-evaluation, TEE and zkVM use the same
+Full disclosure, disclosed re-evaluation, the circuit, TEE and zkVM use the same
 [canonical results](../../skills/zk-query-proofs/references/authenticated-rdf-model.md#select-results).
 A missing time zone means UTC. Compare cells in projection order, with
 unbound first, then blank nodes, IRIs and literals. Compare N-Triples text
@@ -220,8 +220,7 @@ term spelling, language tag case, first-use label or checkable row order.
 Compact zkRDF matches sort the proved rows into this order for the answer. The
 ordered and typed matches show the sequence of their proofs. The exact method
 follows the canonical order too, but declares its own sequence for `ORDER BY`
-queries, which its verifier checks. The circuit keeps its own check. It
-numbers blank nodes before the public sort, so `_:b1` can appear before `_:b0`.
+queries, which its verifier checks. The circuit proves the canonical form.
 
 ### Full and selective disclosure
 

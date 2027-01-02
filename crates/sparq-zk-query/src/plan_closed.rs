@@ -25,13 +25,24 @@ pub enum Predicate {
     Or(Box<Predicate>, Box<Predicate>),
 }
 
-/// Aggregates read a variable column; expression operands belong to lane D.
+/// An aggregate reads a variable or a checked expression result column.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GroupAggregate {
     pub variable: Var,
     pub kind: crate::interp_closed_group::AggregateKind,
     pub operand: Option<Var>,
+    /// Open RDF terms for totals and extrema beyond the comparison key.
+    pub lexical: bool,
     pub distinct: bool,
+    /// The operand is a computed column, not a variable of the query.
+    pub evaluated: bool,
+}
+
+impl GroupAggregate {
+    pub(crate) fn total(&self) -> bool {
+        use crate::interp_closed_group::AggregateKind as K;
+        matches!(self.kind, K::Sum | K::Avg)
+    }
 }
 
 /// Set-valued property path repetition.
@@ -45,15 +56,13 @@ pub enum PathQuantifier {
 /// New closed operators extend this enum without changing core dispatch again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClosedOperator {
-    /// Exact bag join with a private inverse map over canonical output rows.
-    Join {
-        left: NodeId,
-        right: NodeId,
-    },
     /// Complete directed relation over a bounded table of single-step pairs.
     PathReach {
         edges: NodeId,
         seed: Option<ParameterId>,
+        /// A sequence prefix table and its midpoint column. Restricts
+        /// variable origins without treating them as fixed RDF terms.
+        origins: Option<(NodeId, u32)>,
         quantifier: PathQuantifier,
         /// Named graph seed table and graph slot, including the reserved issuer slot.
         /// The default graph uses `None`.
@@ -100,6 +109,11 @@ pub enum ClosedOperator {
     Union {
         left: NodeId,
         right: NodeId,
+    },
+    /// Independently computed columns over one input, preserving multiplicity.
+    Compute {
+        input: NodeId,
+        bindings: Vec<(Var, Expr)>,
     },
     Extend {
         input: NodeId,
@@ -156,8 +170,14 @@ impl ClosedOperator {
         match self {
             Self::GraphScan { context, .. } => context.iter().copied().collect(),
             Self::CredentialProfile { .. } | Self::DatasetScan { .. } => vec![],
-            Self::PathReach { edges, scope, .. } => {
+            Self::PathReach {
+                edges,
+                origins,
+                scope,
+                ..
+            } => {
                 let mut ids = vec![*edges];
+                ids.extend(origins.map(|(input, _)| input));
                 ids.extend(scope.map(|(context, _)| context));
                 ids
             }
@@ -173,9 +193,8 @@ impl ClosedOperator {
                 ids.extend(context);
                 ids
             }
-            Self::Join { left, right }
-            | Self::Minus { left, right }
-            | Self::Union { left, right } => vec![*left, *right],
+            Self::Minus { left, right } | Self::Union { left, right } => vec![*left, *right],
+            Self::Compute { input, .. } => vec![*input],
             Self::Extend { input, context, .. } => {
                 let mut ids = vec![*input];
                 ids.extend(context);
@@ -210,23 +229,35 @@ impl ClosedOperator {
         }
     }
 
+    pub(crate) fn orders_operand(&self, v: Var) -> bool {
+        matches!(self, Self::Group { aggregates, .. } if aggregates.iter().any(|a| {
+            a.operand == Some(v) && a.lexical && !a.total()
+        }))
+    }
+
+    pub(crate) fn numeric_group(&self) -> bool {
+        matches!(self, Self::Group { aggregates, .. } if aggregates.iter().any(|a| a.lexical))
+    }
+
     /// A tagged, length-prefixed encoding; constants remain public parameter slots, and an
     /// expression occurrence also encodes the constant's class (see `Plan::canonical_bytes`).
     pub(crate) fn canonical_bytes(&self, parameters: &[crate::plan::Parameter]) -> Vec<u8> {
         let mut w = Writer(vec![], parameters);
         match self {
-            Self::Join { left, right } => {
-                w.byte(16);
-                w.id(*left);
-                w.id(*right);
-            }
             Self::PathReach {
                 edges,
                 seed,
+                origins,
                 quantifier,
                 scope,
             } => {
-                w.byte(17);
+                if let Some((input, column)) = origins {
+                    w.byte(21);
+                    w.id(*input);
+                    w.id(*column);
+                } else {
+                    w.byte(17);
+                }
                 w.id(*edges);
                 w.optional(*seed);
                 w.byte(match quantifier {
@@ -306,8 +337,16 @@ impl ClosedOperator {
                 w.id(aggregates.len() as u32);
                 for a in aggregates {
                     w.id(a.variable);
-                    w.byte(a.kind as u8);
+                    // Scalar plans encode the expression-error policy in
+                    // the high bit. Earlier variable-only plans retain their tag.
+                    assert!((a.kind as u8) < 64, "aggregate kind overlaps flags");
+                    w.byte(
+                        (a.kind as u8) | (u8::from(a.lexical) << 6) | (u8::from(a.evaluated) << 7),
+                    );
                     w.optional(a.operand);
+                    if a.evaluated {
+                        w.byte(0);
+                    }
                     w.byte(u8::from(a.distinct));
                 }
             }
@@ -323,7 +362,7 @@ impl ClosedOperator {
                 w.optional(*context);
                 w.byte(u8::from(condition.is_some()));
                 if let Some(e) = condition {
-                    w.expr(e);
+                    w.expr(e, &[]);
                 }
             }
             Self::Minus { left, right } => {
@@ -335,6 +374,15 @@ impl ClosedOperator {
                 w.byte(2);
                 w.id(*left);
                 w.id(*right);
+            }
+            Self::Compute { input, bindings } => {
+                w.byte(20);
+                w.id(*input);
+                w.id(bindings.len() as u32);
+                for (target, expr) in bindings {
+                    w.id(*target);
+                    w.expr(expr, &[]);
+                }
             }
             Self::Extend {
                 input,
@@ -457,7 +505,7 @@ impl Predicate {
         }
     }
 }
-struct Writer<'a>(Vec<u8>, &'a [crate::plan::Parameter]);
+use crate::plan::Encoding as Writer;
 impl Writer<'_> {
     fn byte(&mut self, n: u8) {
         self.0.push(n);
@@ -477,69 +525,6 @@ impl Writer<'_> {
             self.id(credential);
         }
     }
-    fn slot(&mut self, s: &Slot) {
-        match s {
-            Slot::Variable(v) => {
-                self.byte(0);
-                self.id(*v);
-            }
-            Slot::Parameter(p) => {
-                self.byte(1);
-                self.id(*p);
-            }
-        }
-    }
-    fn expr(&mut self, e: &Expr) {
-        use crate::plan::Compare;
-        match e {
-            Expr::Term(s) => {
-                self.byte(0);
-                self.slot(s);
-                if let Slot::Parameter(p) = s {
-                    self.byte(crate::plan::class_byte(self.1, *p));
-                }
-            }
-            Expr::Compare(op, a, b) => {
-                self.byte(1);
-                self.byte(match op {
-                    Compare::Equal => 0,
-                    Compare::Less => 1,
-                    Compare::LessOrEqual => 2,
-                    Compare::Greater => 3,
-                    Compare::GreaterOrEqual => 4,
-                });
-                self.expr(a);
-                self.expr(b);
-            }
-            Expr::And(a, b) | Expr::Or(a, b) => {
-                self.byte(if matches!(e, Expr::And(..)) { 2 } else { 3 });
-                self.expr(a);
-                self.expr(b);
-            }
-            Expr::Not(a) => {
-                self.byte(4);
-                self.expr(a);
-            }
-            Expr::InList {
-                value,
-                start,
-                count,
-            } => {
-                self.byte(6);
-                self.expr(value);
-                self.id(*start);
-                self.id(*count);
-            }
-            Expr::In(a, bs) => {
-                self.byte(5);
-                self.expr(a);
-                self.id(bs.len() as u32);
-                for b in bs {
-                    self.expr(b);
-                }
-            }
-        }
-    }
     fn predicate(&mut self, p: &Predicate, with_context: bool, combined: bool) {
         match p {
             Predicate::Arithmetic(e) => {
@@ -556,7 +541,7 @@ impl Writer<'_> {
             Predicate::Expression(e) => {
                 // Contextual predicates evaluate a row-aligned overlay of checked tables.
                 self.byte(if with_context { 9 } else { 0 });
-                self.expr(e);
+                self.expr(e, &[]);
             }
             Predicate::Exists(ids) => {
                 self.byte(1);
@@ -640,10 +625,9 @@ pub fn exists_row_bounds(plan: &crate::plan::Plan, outer: u32, body: u32) -> Vec
     rows
 }
 
-/// Apply verifier-selected row limits to a closed plan. Both evaluators check
-/// every node against its own limit, so an overflow refuses. Every node has one
-/// limit; private row counts never choose a capacity. The resulting schema
-/// capacities already belong to the canonical plan encoding.
+/// Apply verifier-selected row buckets. Private reduction inputs always
+/// reserve their complete public dataset domains, including when a bucket
+/// is smaller. The final capacities belong to the canonical plan encoding.
 pub fn with_row_bounds(
     mut plan: crate::plan::Plan,
     bounds: crate::capacity::Bounds,
@@ -659,7 +643,9 @@ pub fn with_row_bounds(
     }
     let capacity = bounds.capacity()?;
     // An OPTIONAL with an existence condition has one fallback branch per
-    // original left slot. Resizing that input requires lowering it again.
+    // original left slot. Compare its effective width after restoring
+    // private inputs that exceed the requested bucket.
+    let mut captures = Vec::new();
     for node in &plan.nodes {
         let Operator::Closed(ClosedOperator::LeftJoin { left, .. }) = node.operator else {
             continue;
@@ -669,11 +655,27 @@ pub fn with_row_bounds(
         else {
             continue;
         };
-        if rows[input as usize] != plan.nodes[input as usize].output.capacity {
-            return Err(Error::Capacity(
-                "OPTIONAL row bucket requires matching capture skeleton".into(),
-            ));
-        }
+        captures.push((input as usize, plan.nodes[input as usize].output.capacity));
+    }
+    // Undo the reservations made for other buckets, so that only the final
+    // ones decide which tables grow.
+    let reserved = std::mem::take(&mut plan.member_domains);
+    for (&index, &(_, bucket)) in &reserved {
+        plan.nodes[index].output.capacity = bucket;
+    }
+    if bounds == plan.bounds
+        && plan
+            .nodes
+            .iter()
+            .map(|n| n.output.capacity)
+            .eq(rows.iter().copied())
+    {
+        // These are the buckets of the plan without row bounds.
+        plan.member_domains = reserved;
+        plan.size_member_scans()?;
+        plan.read_capacities()?;
+        plan.check_graph_capacity()?;
+        return Ok(plan);
     }
     for (node, &r) in plan.nodes.iter_mut().zip(rows) {
         let rounded = Bounds {
@@ -688,6 +690,34 @@ pub fn with_row_bounds(
         }
         node.output.capacity = rounded;
     }
+    // Reserve complete private inputs before checking capture cardinalities.
+    plan.bounds = bounds;
+    plan.row_buckets = true;
+    for &index in reserved.keys() {
+        plan.reserve_members(index as NodeId);
+    }
+    plan.size_member_scans()?;
+    if captures
+        .iter()
+        .any(|&(input, width)| plan.nodes[input].output.capacity != width)
+    {
+        return Err(Error::Capacity(
+            "OPTIONAL row bucket requires matching capture skeleton".into(),
+        ));
+    }
+    // The shared public result ABI uses this bucket. Other tables carry their
+    // own capacities above; the request ceiling remains in plan.bounds.
+    plan.capacity = crate::capacity::Capacity {
+        rows_per_table: plan.result_schema().capacity,
+        ..capacity
+    };
+    plan.read_capacities()?;
+    plan.check_graph_capacity()?;
+    Ok(plan)
+}
+
+pub(crate) fn check_capture_rows(plan: &crate::plan::Plan) -> Result<(), crate::Error> {
+    use crate::Error;
     fn predicate(p: &Predicate, bound: u32, nodes: &[crate::plan::Node]) -> Result<(), Error> {
         match p {
             Predicate::Exists(rights) => {
@@ -727,30 +757,7 @@ pub fn with_row_bounds(
             predicate(p, plan.nodes[*input as usize].output.capacity, &plan.nodes)?;
         }
     }
-    for i in 0..plan.nodes.len() {
-        if let crate::plan::Operator::Join(left, right) = plan.nodes[i].operator {
-            if [
-                plan.nodes[left as usize].output.capacity,
-                plan.nodes[right as usize].output.capacity,
-                plan.nodes[i].output.capacity,
-            ]
-            .into_iter()
-            .any(|r| r > 4)
-            {
-                plan.nodes[i].operator =
-                    crate::plan::Operator::Closed(ClosedOperator::Join { left, right });
-            }
-        }
-    }
-    plan.bounds = bounds;
-    // The shared public result ABI uses this bucket. Other tables carry their
-    // own capacities above; the request ceiling remains in plan.bounds.
-    plan.capacity = crate::capacity::Capacity {
-        rows_per_table: plan.result_schema().capacity,
-        ..capacity
-    };
-    plan.check_graph_capacity()?;
-    Ok(plan)
+    Ok(())
 }
 
 pub(crate) fn check_row_bound(node: &crate::plan::Node, len: usize) -> Result<(), crate::Error> {

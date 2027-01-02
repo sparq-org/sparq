@@ -3,7 +3,7 @@
 //! them red), and the DIFFERENTIAL harness against the independent naive oracle
 //! (`super::oracle`) on fixed programs × seed-randomised graphs.
 
-use super::{eval, oracle, parse_program, souffle, stratify};
+use super::{eval, oracle, parse_program, souffle, stratify, DTerm};
 use rustc_hash::FxHashSet;
 use sparq_core::dict::{Dict, Id};
 use sparq_core::Graph;
@@ -55,6 +55,45 @@ fn parse_basics_and_a_sugar() {
     let ty = d.intern_iri("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
     assert_eq!(p.rules[0].head[0].pred, Some(ty));
     assert_eq!(p.rules[0].positive[0].pred, Some(ty));
+}
+
+#[test]
+fn parse_constants() {
+    let mut d = Dict::new();
+    let prefixes = format!(
+        "{P}@prefix a: <http://a/> .\n@prefix an: <http://an/> .\n@prefix a_b: <http://ab/> .\n\
+         @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n"
+    );
+    let ty = d.intern_iri("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+    let (seven, dashed) = (int(&mut d, 7), iri(&mut d, "one-two.three"));
+    let [a, an, a_b] = ["http://a/x", "http://an/x", "http://ab/x"].map(|x| d.intern_iri(x));
+    for (term, expected) in [
+        ("a", ty),
+        ("a:x", a),
+        ("an:x", an),
+        ("a_b:x", a_b),
+        ("ex:one-two.three", dashed),
+        ("7", seven),
+        ("\"7\"^^xsd:integer", seven),
+        ("\"7\"^^<http://www.w3.org/2001/XMLSchema#integer>", seven),
+    ] {
+        let src = format!("{prefixes}[?x, ex:p, {term}] :- [?x, ex:q, ?x] .");
+        let p = parse_program(&mut d, &src).unwrap_or_else(|e| panic!("{term}: {e}"));
+        assert_eq!(p.rules[0].head[0].t[2], DTerm::Const(expected), "{term}");
+    }
+    // A name does not end in a dot, and nothing after the dot joins it.
+    let dotted = format!("{P}[?x, ex:p, ex:o.]] :- [?x, ex:q, ?x] .");
+    assert!(parse_program(&mut d, &dotted).is_err());
+}
+
+#[test]
+fn a_parse_error_names_its_line() {
+    let mut d = Dict::new();
+    let first = parse_program(&mut d, "oops").unwrap_err();
+    assert!(first.contains("(line 1)"), "{first}");
+    let src = format!("{P}[?x, ex:p, ?y] :- [?x, ex:q, ?y] .\n# comment\n[?x, ex:p ?y] .\n\n");
+    let fourth = parse_program(&mut d, &src).unwrap_err();
+    assert!(fourth.contains("(line 4)"), "{fourth}");
 }
 
 #[test]
@@ -311,6 +350,19 @@ fn stratify_co_head_predicates_share_a_stratum() {
     .unwrap();
     let s = stratify(&d, &p).unwrap();
     assert_eq!(s.rule_stratum, vec![1, 0]);
+    // A rule that raises one head raises the other: `u` reads q through a NOT and so needs a
+    // stratum above p's, although nothing but the shared rule links q to p.
+    let p = parse_program(
+        &mut d,
+        &format!(
+            "{P}[?x, ex:p, \"y\"], [?x, ex:q, \"y\"] :- [?x, a, ex:N] .\n\
+             [?x, ex:p, \"y\"] :- [?x, a, ex:M], NOT [?x, ex:r, \"y\"] .\n\
+             [?x, ex:r, \"y\"] :- [?x, ex:base, \"y\"] .\n\
+             [?x, ex:u, \"y\"] :- [?x, a, ex:N], NOT [?x, ex:q, \"y\"] ."
+        ),
+    )
+    .unwrap();
+    assert_eq!(stratify(&d, &p).unwrap().rule_stratum, vec![1, 1, 0, 2]);
 }
 
 #[test]
@@ -1683,7 +1735,9 @@ fn incr_naf_flips_under_insert_and_delete() {
     let mut m = MaterializedProgram::new(&mut d, &[[a, ty, node]], program).unwrap();
     assert!(m.contains(&[a, orphan, y]), "a starts orphaned");
     // Insert a child edge: the NAF derivation must RETRACT.
-    m.insert(&mut d, &[[p, child, a]]);
+    let mut stats = UpdateStats::default();
+    m.update_with_stats(&mut d, &[[p, child, a]], &[], &mut stats);
+    assert_eq!(stats.recomputed_strata, 1);
     assert!(
         !m.contains(&[a, orphan, y]),
         "insert must retract the NAF fact"
@@ -1882,6 +1936,30 @@ fn incr_skips_unaffected_strata() {
     m.update_with_stats(&mut d, &[], &[[a, p, b]], &mut stats);
     assert_eq!(stats.recomputed_strata, 0);
     assert_eq!(mat_set(&m), scratch_set(&mut d, &[[a, ty, node]], &src));
+}
+
+/// A fact that is asserted and derived stays when either support goes, and nothing above it
+/// has to run again.
+#[test]
+fn incr_a_fact_that_changes_its_support_is_no_change() {
+    let mut d = Dict::new();
+    let src = format!(
+        "{P}[?x, ex:q, ?y] :- [?x, ex:p, ?y] .\n\
+         [?x, ex:t, \"y\"] :- [?x, a, ex:Node], NOT [?x, ex:q, ?z] ."
+    );
+    let ty = d.intern_iri("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+    let (node, p, q) = (iri(&mut d, "Node"), iri(&mut d, "p"), iri(&mut d, "q"));
+    let (a, b) = (iri(&mut d, "a"), iri(&mut d, "b"));
+    let (derived, asserted) = ([a, p, b], [a, q, b]);
+    let program = parse_program(&mut d, &src).unwrap();
+    let mut m = MaterializedProgram::new(&mut d, &[[a, ty, node], derived], program).unwrap();
+    let before = mat_set(&m);
+    for (ins, del) in [(vec![asserted], vec![]), (vec![], vec![asserted])] {
+        let mut stats = UpdateStats::default();
+        let changed = m.update_with_stats(&mut d, &ins, &del, &mut stats);
+        assert_eq!((changed, stats.recomputed_strata), ((0, 0), 0), "{ins:?} {del:?}");
+        assert_eq!(mat_set(&m), before);
+    }
 }
 
 /// The point of the phase, deterministically: on a 30-node chain transitive

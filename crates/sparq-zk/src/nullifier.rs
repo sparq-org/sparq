@@ -9,7 +9,7 @@
 //!
 //! The verifier computes the epoch itself, compares it with the public input, checks the
 //! proof, and records the number. A number that was recorded before is refused. The store is
-//! the caller's: `sparq_zk_compose::verifier::SeenNonces` keeps such numbers.
+//! the caller's: `sparq_zk_compose::nonce::SeenNonces` keeps such numbers.
 //!
 //! # Limits
 //! - One use per *key*. The number says nothing about a credential: two credentials for one

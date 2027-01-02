@@ -143,13 +143,11 @@ mod tests {
                 ty: LaneType::Integer
             }]
         );
-        assert!(
-            output
-                .dag
-                .nodes
-                .iter()
-                .any(|n| n.gadget == Gadget::BooleanInput(2))
-        );
+        assert!(output
+            .dag
+            .nodes
+            .iter()
+            .any(|n| n.gadget == Gadget::BooleanInput(2)));
         assert_eq!(output.dag.nodes[output.dag.root].gadget, Gadget::ToTerm);
         assert_eq!(
             lower(

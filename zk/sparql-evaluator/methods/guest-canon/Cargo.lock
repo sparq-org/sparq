@@ -1271,7 +1271,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-canon"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base16ct",
  "digest",
@@ -1297,7 +1297,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "hashbrown 0.17.1",
  "oxrdf 0.3.3",
@@ -1308,7 +1308,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-jsonld"
-version = "0.2.1"
+version = "0.2.2"
 
 [[package]]
 name = "spin"

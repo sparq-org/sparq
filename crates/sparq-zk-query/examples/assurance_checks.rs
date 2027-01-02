@@ -15,10 +15,10 @@ use sparq_zk_query::{
     lower::lower,
     plan::{Expr, GenerationMode, Operator, Parameter, Plan, Slot},
     plan_closed::{ClosedOperator as C, Predicate},
-    statement::{binding, hex},
+    statement::hex,
     witness::{prover_toml, prover_toml_enveloped, EnvelopeInput, EnvelopeWitness},
 };
-use std::{env, fs, io, path::Path};
+use std::{env, fs, path::Path};
 
 fn slot(s: &Slot) -> Value {
     match s {
@@ -91,11 +91,6 @@ fn export(plan: &Plan, auth: bool) -> Value {
 
 fn main() {
     let dest = env::args().nth(1).unwrap();
-    if dest == "bind" {
-        let words: Vec<[u8; 32]> = serde_json::from_reader(io::stdin()).unwrap();
-        println!("{}", hex(binding(&words).unwrap()));
-        return;
-    }
     let cases = fixture::n0_cases();
     let by_id = |id| cases.iter().find(|c| c.name == id).unwrap();
     let ask = by_id("ask-true");

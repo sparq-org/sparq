@@ -1,5 +1,9 @@
 # ZK verification and costs
 
+> **Partly archived code.** The manifest verifier and its circuits, which this document builds on,
+> left sparq on 2 January 2027. They are not sound and must not be used for real proofs. The code is in
+> [sparq-zk-compose-archive](https://github.com/sparq-org/sparq-zk-compose-archive).
+
 What the sparq ZK circuit family actually verifies, and where the proving time and
 gates go. This is a plain-language companion to the circuit relations in
 `zk/compose/compose_core/src/*.nr`, the orchestration crate
