@@ -40,25 +40,21 @@
    "rules": "b7ba30b841b8dfccbfe33a718e33c7e1c180f5bb5342e6cd3f3c606e6af2f772",
    "sha": "1bc93d27cb3836d8ac78272d6446fdb473f48922"
   },
-  "8062": {
-   "cargo": true,
-   "failed": {
-    "at": "2027-01-02T09:15:25.640787+00:00",
-    "note": "docs-quality ended as failure, it needs an audit record in supply-chain/, which a thread has to add"
-   },
-   "message": "This updates smallvec.\n",
-   "note": "docs-quality ended as failure, it needs an audit record in supply-chain/, which a thread has to add",
-   "reason": "",
-   "rules": "b7ba30b841b8dfccbfe33a718e33c7e1c180f5bb5342e6cd3f3c606e6af2f772",
-   "sha": "cc91abc0fbc008311a1bd960d69d2c951b0c78bc"
-  },
   "8063": {
    "cargo": false,
    "message": "",
    "note": "held for .github/actions/zk-exact-setup/ (a job of the release train uses this action); held for bench.yml#bench (a job that publishes, signs or can change something uses this pin)",
    "reason": "held for .github/actions/zk-exact-setup/ (a job of the release train uses this action); held for bench.yml#bench (a job that publishes, signs or can change something uses this pin)",
    "rules": "b7ba30b841b8dfccbfe33a718e33c7e1c180f5bb5342e6cd3f3c606e6af2f772",
-   "sha": "f0b871d0c70a0a94fe04f1a6cce5d820a66652cd"
+   "sha": "1c5796eb0d95acef41c62cef698017cd1ad75a5b"
+  },
+  "8505": {
+   "cargo": false,
+   "message": "This updates readable-stream and types/readable-stream.\n",
+   "note": "",
+   "reason": "",
+   "rules": "b7ba30b841b8dfccbfe33a718e33c7e1c180f5bb5342e6cd3f3c606e6af2f772",
+   "sha": "06a510e6f85f01f5294765046b0e5736967bda38"
   }
  },
  "left": {}
