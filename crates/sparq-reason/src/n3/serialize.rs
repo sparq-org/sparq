@@ -158,7 +158,7 @@ fn sanitize_name(name: &str) -> String {
 }
 
 /// The declared IRI's local name as a variable-name base ([`sanitize_name`]).
-fn local_name(iri: &str) -> String {
+pub(super) fn local_name(iri: &str) -> String {
     sanitize_name(iri.rsplit(['#', '/']).next().unwrap_or(iri))
 }
 

@@ -10,6 +10,7 @@
 //! Term shape; each error path asserts `is_err()` (the parser must REPORT, never panic).
 
 use sparq_reason::n3::parser::{parse, parse_turtle_with_base, parse_with_base};
+use sparq_reason::n3::serialize::serialize_facts;
 use sparq_reason::n3::Term;
 
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
@@ -753,5 +754,126 @@ fn a_number_keeps_its_dot() {
     ] {
         let p = parse(src).unwrap_or_else(|e| panic!("{src}: {e}"));
         assert_eq!(p.facts.last().unwrap()[position], half, "{src}");
+    }
+}
+
+// ---------- line ends, unclosed brackets, escapes ----------
+
+#[test]
+fn a_comment_ends_at_either_line_break() {
+    for end in ["\n", "\r", "\r\n"] {
+        same(true, &format!("# one{end}:s :p :o .# two{end}:s :p :q ."), ":s :p :o . :s :p :q .");
+    }
+}
+
+#[test]
+fn a_property_list_has_to_be_closed() {
+    for src in ["[ :p :o .", ":s :p [ :q :o .", ":s :p [ :q :o . :x :y :z .", "[ id :s :p :o ."] {
+        refused(src);
+        assert!(parse_turtle_with_base(&format!("{PREFIXES}{src}"), "").is_err(), "{src}");
+    }
+}
+
+#[test]
+fn a_short_string_ends_on_its_line() {
+    for line in ["\n", "\r"] {
+        for quote in ["\"", "'"] {
+            let src = format!(":s :p {quote}a{line}b{quote} .");
+            refused(&src);
+            assert!(parse_turtle_with_base(&format!("{PREFIXES}{src}"), "").is_err(), "{src}");
+            same(
+                true,
+                &format!(":s :p {0}a{line}b{0} .", quote.repeat(3)),
+                &format!(":s :p {quote}a{}b{quote} .", if line == "\n" { "\\n" } else { "\\r" }),
+            );
+        }
+    }
+}
+
+#[test]
+fn a_unicode_escape_has_digits_only() {
+    for escape in ["\\u+123", "\\U+0000123", "\\u12 3", "\\u-001"] {
+        refused(&format!(":s :p \"{escape}\" ."));
+        refused(&format!(":s :p <{escape}> ."));
+    }
+}
+
+#[test]
+fn a_variable_and_a_blank_node_need_their_marks() {
+    refused("{ ? :p :o } => { :s :p :o } .");
+    refused("_a:b :p :o .");
+    refused("_ :p :o .");
+}
+
+// ---------- the parser's own blank nodes ----------
+
+/// The labels of the blank nodes in `facts`, in the order of the text.
+fn labels(src: &str) -> Vec<String> {
+    let p = parse(&format!("{PREFIXES}{src}")).unwrap_or_else(|e| panic!("{src}: {e}"));
+    let blanks = p.facts.into_iter().flatten().filter_map(|t| match t {
+        Term::Blank(label) => Some(label),
+        _ => None,
+    });
+    blanks.collect()
+}
+
+#[test]
+fn a_generated_blank_node_is_never_one_the_document_names() {
+    // Before and after the written label, and past several of them.
+    assert_eq!(labels("_:_b1 :p 1 . [] :p 2 ."), ["_b1", "_b2"]);
+    assert_eq!(labels("[] :p 2 . _:_b1 :p 1 ."), ["_b2", "_b1"]);
+    assert_eq!(
+        labels("[] :p 1 . _:_b2 :p _:_b3 . [] :p 2 . [ :p _:_b1.x ] :p 3 ."),
+        ["_b1", "_b2", "_b3", "_b4", "_b5", "_b1.x", "_b5"]
+    );
+    assert_eq!(
+        labels(":a!:b :p 1 . _:__path1 :p 2 . :a^:b :p 3 ."),
+        ["__path2", "__path2", "__path1", "__path3", "__path3"]
+    );
+    assert_eq!(labels("@forSome :x . :x :p 1 . _:__ex_x :p 2 ."), ["__ex_x.2", "__ex_x"]);
+    assert_eq!(
+        labels("@forSome :x . _:__ex_x.2 :p _:__ex_x . :x :p 1 ."),
+        ["__ex_x.2", "__ex_x", "__ex_x.3"]
+    );
+    // Without such labels the names are the short ones.
+    assert_eq!(labels("[] :p 1 . [] :p 2 . _:b1 :p _:x_b3 ."), ["_b1", "_b2", "b1", "x_b3"]);
+}
+
+#[test]
+fn for_some_declares_a_node_of_its_own() {
+    // Two IRIs with the same local name.
+    assert_eq!(
+        labels("@forSome <http://a/x> , <http://b/x> . <http://a/x> :p <http://b/x> , <http://a/x> ."),
+        ["__ex_x", "__ex_x.2", "__ex_x", "__ex_x"]
+    );
+    // Declared twice in one scope, it stays the same.
+    assert_eq!(
+        labels("@forSome :x . :x :p 1 . @forSome :x . :x :p 2 ."),
+        ["__ex_x", "__ex_x"]
+    );
+    // In two formulas these are two nodes, so a rule does not carry one to the other.
+    let src = "{ @forSome :x . :x :p :o } => { @forSome :x . :x :q :o } .";
+    let p = parse(&format!("{PREFIXES}{src}")).unwrap();
+    assert!(matches!(&p.rules[0].premise[0][0], Term::Var(_)));
+    assert!(matches!(&p.rules[0].conclusion[0][0], Term::Blank(_)), "{:?}", p.rules[0].conclusion);
+}
+
+#[test]
+fn for_some_gives_a_label_that_can_be_written() {
+    for iri in ["http://ex/a?b=c", "http://ex/a%20b", "http://ex/x.", "http://ex/", "http://ex/é"] {
+        let p = parse(&format!("@forSome <{iri}> . <{iri}> <http://ex/p> 1 .")).unwrap();
+        let text = serialize_facts(p.facts.iter()).unwrap_or_else(|e| panic!("{iri}: {e}"));
+        assert_eq!(parse(&text).unwrap().facts, p.facts, "{iri}");
+    }
+}
+
+#[test]
+fn only_the_boolean_true_is_an_empty_formula() {
+    let rules = |src: &str| parse(&format!("{PREFIXES}{src}")).unwrap().rules.len();
+    for yes in ["true", "{}", "\"true\"^^xsd:boolean"] {
+        assert_eq!(rules(&format!("{yes} => {{ :s :p :o }} .")), 1, "{yes}");
+    }
+    for no in ["\"true\"", "\"true\"@en", "\"true\"^^xsd:string"] {
+        assert_eq!(rules(&format!("{no} => {{ :s :p :o }} .")), 0, "{no}");
     }
 }

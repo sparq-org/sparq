@@ -142,7 +142,7 @@ impl Writer {
                 1 => self.put(&["?x@de"]),
                 _ => self.put(&["?x", "?y1", "?1", "?é"]),
             },
-            7 => self.put(&["_:b", "_:c.d", "_:", "_:0", "_:e-"]),
+            7 => self.put(&["_:b", "_:c.d", "_:", "_:0", "_:e-", "_:_b1", "_:__path1", "_:__ex_a"]),
             8 => self.put(&[
                 "1", "-2", "+3", "007", "1.5", "+.5", "-.5", ".5", "1e3", "1.e3", "2.5E-1", "-.5e1",
             ]),
@@ -287,7 +287,7 @@ fn document(rng: &mut Rng, depth: usize, apart: usize) -> String {
         src.push_str(token);
         let word = token.starts_with('@') || token.chars().all(char::is_alphanumeric);
         if word || w.rng.below(100) < apart {
-            src.push_str(w.rng.of(&[" ", " ", "\n", "\t", " # c\n"]));
+            src.push_str(w.rng.of(&[" ", " ", "\n", "\t", " # c\n", " # c\r"]));
         }
     }
     src
