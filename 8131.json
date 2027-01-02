@@ -1,0 +1,14 @@
+{
+ "pr": 8131,
+ "sha": "0d8a2fa53adf0c623807f0cd1426feeec2282ad5",
+ "title": "fix(shacl): use the annotation of every kind of constraint",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGDWXy84nzXfA8ZxeTGZSmG8",
+ "joined": "2027-01-02T10:14:45.182938+00:00",
+ "hold_from": "2027-01-02T10:14:45.182938+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
