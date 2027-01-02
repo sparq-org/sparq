@@ -17,24 +17,36 @@ export function equalKeys(wasm, native) { assert.deepEqual(Buffer.from(wasm), Bu
 
 // The optional cache holds completed evidence only. A stale or damaged entry
 // falls through to the same checks as a cold run.
-export function agreementCache(directory, inputs, expectedStatus) {
+export function agreementCache(directory, inputs, expectedStatus, imports = []) {
   if (!directory) return;
   const keyFor = sourceHash => hash('sha256', JSON.stringify([sourceHash, ...inputs]));
   const resultDigest = (key, result) => hash('sha256', JSON.stringify([key, result]));
   const valid = result => Number.isSafeInteger(result?.circuitSize) && result.circuitSize > 0
     && result.status === expectedStatus(result.circuitSize);
+  function readAt(path, sourceHash) {
+    const key = keyFor(sourceHash);
+    try {
+      const entry = JSON.parse(readFileSync(join(path, key + '.json')));
+      if (entry?.key === key && entry.result?.sourceHash === sourceHash && valid(entry.result)
+        && entry.resultDigest === resultDigest(key, entry.result)) {
+        const { status, circuitSize } = entry.result;
+        return { status, sourceHash, circuitSize, cached: true };
+      }
+    } catch (error) {
+      if (!(error instanceof SyntaxError) && error.code !== 'ENOENT') throw error;
+    }
+  }
   return {
     read(sourceHash) {
-      const key = keyFor(sourceHash);
-      try {
-        const entry = JSON.parse(readFileSync(join(directory, key + '.json')));
-        if (entry?.key === key && entry.result?.sourceHash === sourceHash && valid(entry.result)
-          && entry.resultDigest === resultDigest(key, entry.result)) {
-          const { status, circuitSize } = entry.result;
-          return { status, sourceHash, circuitSize, cached: true };
+      const local = readAt(directory, sourceHash);
+      if (local) return local;
+      for (const path of imports) {
+        const hit = readAt(path, sourceHash);
+        if (hit) {
+          const { status, circuitSize } = hit;
+          this.write({ status, circuitSize, sourceHash });
+          return { ...hit, imported: true };
         }
-      } catch (error) {
-        if (!(error instanceof SyntaxError) && error.code !== 'ENOENT') throw error;
       }
     },
     write(result) {
@@ -56,11 +68,11 @@ export function agreementCacheInputs(nargo, bb, crsPins) {
   const versions = [nargo, bb].map(tool => execFileSync(tool, ['--version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim());
   assert(versions.every(Boolean), 'native tool version is missing');
   const files = ['./compiler-agreement.mjs', './compiler-agreement-case.mjs', '../package-lock.json', '../assets/toolchain.pins.json', '../internal/runtime.mjs', '../wasm-prover.mjs'];
-  return [process.platform, process.arch, ...versions, hash('sha256', crsPins),
+  return [process.platform, process.arch, process.version, ...versions, hash('sha256', crsPins),
     ...files.map(name => hash('sha256', readFileSync(new URL(name, import.meta.url))))];
 }
 
-export async function checkPrograms(claims, { directory, prepare, check, cache, jobs = 1 }) {
+export async function checkPrograms(claims, { directory, prepare, check, cache, jobs = 1, localFirst = false }) {
   const programs = new Map(), outcomes = [];
   for (const claim of claims) {
     let generated;
@@ -107,7 +119,7 @@ export async function checkPrograms(claims, { directory, prepare, check, cache, 
       if (!cached) await step('write agreement cache', () => cache?.write(result));
       if (process.env.SPARQ_QUERY_TIMINGS) {
         appendFileSync(process.env.SPARQ_QUERY_TIMINGS, JSON.stringify({
-          program: generated.name, cached: Boolean(cached), ms: performance.now() - start,
+          program: generated.name, status: result.status, cached: Boolean(cached), imported: Boolean(cached?.imported), ms: performance.now() - start,
         }) + '\n');
       }
       return result;
@@ -116,7 +128,12 @@ export async function checkPrograms(claims, { directory, prepare, check, cache, 
     }
   };
   // Programs are independent of each other: each has its own directory and processes.
-  const queue = programs.values();
+  // Only change execution order, never the inventory or result order. Start
+  // with our own share, then work backwards from the end of the helpers'
+  // queues to minimize duplication if an artifact is late.
+  const all = [...programs.values()];
+  const [left, right, own] = localFirst ? schedulePrograms(all, item => item.generated.name) : [[], [], all];
+  const queue = [...own, ...left.reverse(), ...right.reverse()].values();
   await Promise.all(Array.from({ length: jobs }, async () => {
     for (const program of queue) {
       try { program.result = await run(program); } catch (error) { program.failure = error.message; }
@@ -143,7 +160,7 @@ export function serialStage() {
   };
 }
 
-export async function agreement({ root, directory, nargo, bb, jobs }) {
+async function context({ root, directory, nargo, bb, jobs }) {
   const pipeline = process.env.SPARQ_QUERY_PIPELINE === '1' && jobs === 1;
   const direct = work => work();
   const native = pipeline ? serialStage() : direct;
@@ -172,7 +189,9 @@ export async function agreement({ root, directory, nargo, bb, jobs }) {
     return wasmProverFits(dyadicSize) ? 'agreement' : 'bytecode-agreement-native-key';
   };
   const cacheDir = process.env.SPARQ_QUERY_AGREEMENT_CACHE;
-  const cache = cacheDir ? agreementCache(cacheDir, agreementCacheInputs(nargo, bb, crsPins), expectedStatus) : undefined;
+  const incoming = process.env.SPARQ_QUERY_IMPORT_DIR;
+  const imports = incoming ? ['0', '1'].map(id => join(incoming, id)) : [];
+  const cache = cacheDir ? agreementCache(cacheDir, agreementCacheInputs(nargo, bb, crsPins), expectedStatus, imports) : undefined;
   const check = async (work, generated, sourceHash, step) => {
     await step('stage sources', () => {
       for (const [name, text] of Object.entries(generated.files)) {
@@ -213,7 +232,7 @@ export async function agreement({ root, directory, nargo, bb, jobs }) {
     return result(status);
   };
   const claims = manifest.cases.filter(c => c.status === 'passing');
-  const results = await checkPrograms(claims, {
+  const options = {
     directory,
     prepare(claim) {
       const fixture = corpus.cases.find(c => c.id === claim.id); assert(fixture, 'manifest fixture absent');
@@ -223,7 +242,72 @@ export async function agreement({ root, directory, nargo, bb, jobs }) {
     check,
     cache,
     jobs: pipeline ? 2 : jobs,
-  });
+    localFirst: Boolean(incoming),
+  };
+  return { claims, options, summaryPath, table, crsPoints };
+}
+
+// Scheduling estimates only, never used as evidence or to select cache hits.
+// Job 164779917063: the eight slowest plans, seconds including queueing;
+// the other 69 averaged 77 seconds. Two slots overlap, so the coordinator's
+// 38 minutes of build + proofs give each helper about 4560 slot-seconds.
+const estimates = new Map([
+  ['query_7434756280a6f4c6b9c14d6c2912a89e9bfd2bc17871381ae35911d724291f16', 1800],
+  ['query_03bc47154cae90f2635973fc584079e3e19b6eb6fe921055d1f4622533c0dc52', 1442],
+  ['query_46436d20b1524003e3938c428923f883d3a090c395abc42d16000afa05e73436', 1199],
+  ['query_560599cb4c1ca8b0ae2e46985dec5148d2af9138b4c26c568678ce007fc5b224', 1138],
+  ['query_530ddb94a07f1142fa8c098862508b16ddf2b5733788e241bf1db9367a78e75b', 1103],
+  ['query_5ebb86264e8ff951345bdef61044435a98c40caaf5e5af5a99b2587a3c280bda', 903],
+  ['query_dfa57f9e3baa0830f40c5e311a679b1e7f4cab53d7ee3b3594126eab47b73566', 613],
+  ['query_cf37e1822937a3a4389ac8b78f4b844db27b37f9c12678ec19b7548de68a85cf', 593],
+]);
+
+export function schedulePrograms(items, nameOf) {
+  const buckets = [[], [], []], load = [0, 0, 4560];
+  const cost = item => estimates.get(nameOf(item)) ?? 77;
+  for (const item of [...items].sort((a, b) => cost(b) - cost(a))) {
+    const index = load.indexOf(Math.min(...load));
+    buckets[index].push(item);
+    load[index] += cost(item);
+  }
+  return buckets;
+}
+
+export function stripePrograms(claims, prepare, stripe) {
+  assert(stripe === 0 || stripe === 1, 'invalid compiler stripe');
+  const unique = new Map();
+  for (const claim of claims) {
+    const { name } = prepare(claim);
+    if (!unique.has(name)) unique.set(name, claim);
+  }
+  return schedulePrograms([...unique.keys()], name => name)[stripe].map(name => unique.get(name));
+}
+
+// A helper has no ledger and never writes the suite summary. Stop assigning
+// work at the deadline, but finish and propagate every started comparison.
+export async function precompute(inputs, stripe, deadline) {
+  assert(Number.isSafeInteger(deadline), 'missing compiler deadline');
+  const { claims, options } = await context(inputs);
+  assert(options.cache, 'precomputation needs a cache');
+  const selected = stripePrograms(claims, options.prepare, stripe);
+  const queue = selected.values();
+  let checked = 0;
+  const workers = await Promise.allSettled(Array.from({ length: options.jobs }, async () => {
+    while (Date.now() < deadline) {
+      const next = queue.next();
+      if (next.done) return;
+      const [result] = await checkPrograms([next.value], { ...options, jobs: 1 });
+      if (!result.cached) checked++;
+    }
+  }));
+  const failures = workers.filter(result => result.status === 'rejected');
+  if (failures.length) throw new AggregateError(failures.map(result => result.reason), 'compiler helper failed');
+  console.log(`Compiler stripe ${stripe}: ${checked} new comparisons across ${selected.length} plans`);
+}
+
+export async function agreement(inputs) {
+  const { claims, options, summaryPath, table, crsPoints } = await context(inputs);
+  const results = await checkPrograms(claims, options);
   assert.equal(results.length, claims.length);
   const count = status => new Set(results.filter(r => r.status === status).map(r => r.sourceHash)).size;
   const summary = { programs: { agreement: count('agreement'), bytecodeAgreementNativeKey: count('bytecode-agreement-native-key'), nativeKeyWasmCompilerTrap: count('native-key-wasm-compiler-trap'), exceedsPackageCrs: count('exceeds-package-crs') }, keyAgreementBound: 'dyadic circuit size at most the WebAssembly prover bound (2^21)', agreementBound: `dyadic circuit size at most the bundled CRS (${crsPoints} points)` };

@@ -267,3 +267,65 @@ test('pipeline overlaps native and portable work but serializes each stage after
   await second;
   assert.deepEqual(events, ['native start', 'portable', 'native fail', 'next native']);
 });
+
+test('helper stripes partition unique plans and keep aliases together', async () => {
+  const { stripePrograms } = await import('../scripts/compiler-agreement.mjs');
+  const plans = ['a','b','c','a','d','e','d','f','g'];
+  const prepare = name => ({ name });
+  assert.deepEqual(stripePrograms(plans, prepare, 0), ['a','c','e','g']);
+  assert.deepEqual(stripePrograms(plans, prepare, 1), ['b','d','f']);
+  assert.throws(() => stripePrograms(plans, prepare, 2), /invalid compiler stripe/);
+});
+
+test('only matching, validated helper evidence enters the coordinator cache', t => {
+  const root = scratch(t);
+  const helpers = [join(root, '0'), join(root, '1')];
+  const local = join(root, 'local');
+  const coordinator = agreementCache(local, ['current'], expectedStatus, helpers);
+  const other = agreementCache(helpers[0], ['other'], expectedStatus);
+  const current = agreementCache(helpers[1], ['current'], expectedStatus);
+  const result = completed('program');
+  other.write(result);
+  assert.equal(coordinator.read('program'), undefined);
+  assert.equal(existsSync(local), false);
+  current.write(result);
+  const path = join(helpers[1], readdirSync(helpers[1])[0]);
+  const entry = JSON.parse(readFileSync(path));
+  entry.result.circuitSize++;
+  writeFileSync(path, JSON.stringify(entry));
+  assert.equal(coordinator.read('program'), undefined);
+  assert.equal(existsSync(local), false);
+  current.write(result);
+  assert.deepEqual(coordinator.read('program'), { ...result, cached: true, imported: true });
+  assert.deepEqual(agreementCache(local, ['current'], expectedStatus).read('program'), { ...result, cached: true });
+  assert.equal(coordinator.read('different'), undefined);
+});
+
+test('coordinator runs all claims in the absence of helpers and preserves their order', async t => {
+  const directory = scratch(t);
+  const claims = Array.from({ length: 10 }, (_, i) => ({ id: String(i) }));
+  const seen = [];
+  const results = await checkPrograms(claims, {
+    directory, localFirst: true,
+    prepare: claim => ({ name: 'plan' + claim.id, files: { plan: claim.id } }),
+    check: async (_, plan, sourceHash) => {
+      seen.push(plan.files.plan);
+      return completed(sourceHash);
+    },
+  });
+  assert.deepEqual(seen, ['8', '6', '4', '2', '0', '9', '7', '5', '3', '1']);
+  assert.deepEqual(results.map(item => item.case), claims.map(item => item.id));
+});
+
+test('weighted work starts expensive plans early and covers every program once', async () => {
+  const { schedulePrograms } = await import('../scripts/compiler-agreement.mjs');
+  const names = Array.from({ length: 130 }, (_, n) => String(n));
+  const long = 'query_7434756280a6f4c6b9c14d6c2912a89e9bfd2bc17871381ae35911d724291f16';
+  const second = 'query_03bc47154cae90f2635973fc584079e3e19b6eb6fe921055d1f4622533c0dc52';
+  names.push(long, second);
+  const [left, right, own] = schedulePrograms(names, name => name);
+  assert.equal(left[0], long);
+  assert.equal(right[0], second);
+  assert.ok(own.length > 0);
+  assert.deepEqual([...left, ...right, ...own].sort(), [...names].sort());
+});

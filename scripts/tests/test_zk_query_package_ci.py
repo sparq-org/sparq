@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 import re
+from unittest.mock import patch
 
 from _workflow_trigger_paths import suite_paths
 from _yaml_seam import yaml_or_local_skip
@@ -110,6 +111,30 @@ class PackageExecution(unittest.TestCase):
         self.assertIn("toolchain.pins.json", steps["Cache native query catalogue compilations"]["with"]["restore-keys"])
         self.assertEqual(gate.check_query_workflow(ROOT, self.doc), [])
 
+    def test_collect_only_the_current_run_and_attempt(self):
+        spec = importlib.util.spec_from_file_location("collector", ROOT / "js/zk-query/scripts/ci-collect.py")
+        collector = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(collector)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def download(argv, **_):
+                self.assertEqual(argv[:4], ["gh", "run", "download", "101"])
+                stage = Path(argv[-1])
+                stage.mkdir()
+                (stage / "entry.json").write_text(argv[5])
+
+            with (patch.object(collector.time, "sleep"),
+                  patch.object(collector.subprocess, "check_output", side_effect=[
+                      '["query-programs-other-2-0","query-programs-abc-1-1","query-programs-abc-2-0"]',
+                      '["query-programs-abc-2-1"]',
+                  ]) as listing, patch.object(collector.subprocess, "run", side_effect=download)):
+                collector.collect(root, "101", "2", "abc")
+            self.assertEqual(listing.call_count, 2)
+            for stripe in ("0", "1"):
+                self.assertEqual((root / "query-incoming" / stripe / "entry.json").read_text(),
+                                 f"query-programs-abc-2-{stripe}")
+
     def test_agreement_cache_saves_completed_entries_after_live_failure(self):
         steps = self.doc["jobs"]["query-package"]["steps"]
         cache = next(s for s in steps if s.get("name") == "Cache native query catalogue compilations")
@@ -118,7 +143,16 @@ class PackageExecution(unittest.TestCase):
         live = next(s for s in steps if s.get("name") == "Build and exercise the split query prover package offline")
         entries = next(s for s in steps if s.get("id") == "query-agreement-entries")
         save = next(s for s in steps if s.get("uses") == f"actions/cache/save@{pin}")
-        self.assertEqual(steps[-5:], [restore, live, entries, save, steps[-1]])
+        plan = next(s for s in steps if s.get("id") == "plan")
+        receiver = next(s for s in steps if "ci-collect.py" in s.get("run", ""))
+        self.assertEqual(steps[-7:], [restore, plan, receiver, live, entries, save, steps[-1]])
+        helpers = self.doc["jobs"]["query-precompute"]
+        self.assertIn("workflow_dispatch", helpers["if"])
+        self.assertEqual(helpers["strategy"]["max-parallel"], 2)
+        self.assertEqual([row["stripe"] for row in helpers["strategy"]["matrix"]["include"]], [0, 1])
+        self.assertIn(restore, helpers["steps"])
+        self.assertNotIn(gate.LEDGER_ENV, helpers["env"])
+        self.assertNotIn("GH_TOKEN", live["run"])
         self.assertEqual(steps[-1]["name"], "Verify query package ledger")
         self.assertNotIn("continue-on-error", live)
         self.assertEqual(entries.get("if"), "${{ !cancelled() }}")

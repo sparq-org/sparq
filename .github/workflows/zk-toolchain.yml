@@ -132,6 +132,9 @@ env:
 
 jobs:
   query-package:
+    permissions:
+      contents: read
+      actions: read
     name: Noir query Node package contracts
     # Post-merge only: the package contracts rebuild the whole catalogue (hours), and a
     # regression in them cannot accept a forged proof. forge-suite is the pre-merge leg.
@@ -188,6 +191,15 @@ jobs:
           key: query-agreement-${{ env.QUERY_CACHE_SCOPE }}-${{ runner.os }}-${{ hashFiles('js/zk-query/scripts/compiler-agreement.mjs', 'js/zk-query/scripts/compiler-agreement-case.mjs', 'js/zk-query/package-lock.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             query-agreement-${{ env.QUERY_CACHE_SCOPE }}-${{ runner.os }}-${{ hashFiles('js/zk-query/scripts/compiler-agreement.mjs', 'js/zk-query/scripts/compiler-agreement-case.mjs', 'js/zk-query/package-lock.json') }}-
+      - name: Check compiler work estimate
+        id: plan
+        run: bash js/zk-query/scripts/ci-plan.sh
+      - name: Collect completed entries from this run while proofs execute
+        if: steps.plan.outputs.warm == 'false' && !inputs.full_query_proofs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 js/zk-query/scripts/ci-collect.py > "$RUNNER_TEMP/query-import.log" 2>&1 < /dev/null &
       - name: Build and exercise the split query prover package offline
         run: |
           set -euo pipefail
@@ -204,10 +216,15 @@ jobs:
           echo "Building issuance reference at $(date -u +%T)"
           cargo build --locked -p sparq-zk-query-wasm --example issuance_reference
           export SPARQ_ISSUANCE_REFERENCE="$GITHUB_WORKSPACE/target/debug/examples/issuance_reference"
+          export SPARQ_QUERY_IMPORT_DIR="$RUNNER_TEMP/query-incoming"
           export SPARQ_QUERY_TIMINGS="$RUNNER_TEMP/query-timings.jsonl"
           export NODE_OPTIONS="--test-reporter=spec --test-reporter-destination=stdout --test-reporter=$GITHUB_WORKSPACE/js/zk-query/scripts/ci-timings.mjs --test-reporter-destination=stderr"
           trap 'if [[ -f "$SPARQ_QUERY_TIMINGS" ]]; then cat "$SPARQ_QUERY_TIMINGS"; fi' EXIT
           python3 js/zk-query/scripts/offline.py cargo test --locked -p sparq-zk-query-wasm --test live -- --test-threads=1
+          if [[ -f "$RUNNER_TEMP/query-import.log" ]]; then cat "$RUNNER_TEMP/query-import.log"; fi
+          if [[ -d "$SPARQ_QUERY_AGREEMENT_CACHE" ]]; then
+            touch "$SPARQ_QUERY_AGREEMENT_CACHE/plan-$QUERY_PLAN_ID"
+          fi
       - name: Find completed query compiler agreement entries
         id: query-agreement-entries
         if: ${{ !cancelled() }}
@@ -223,6 +240,76 @@ jobs:
           key: ${{ steps.query-agreement-restore.outputs.cache-primary-key }}
       - name: Verify query package ledger
         run: python3 scripts/check-zk-toolchain-gate.py --verify-ledger "${{ github.workspace }}/.zk-query-package-${{ github.run_id }}-${{ github.run_attempt }}.txt" --profile query-package
+
+  # Optional cache producers. One runner per shared lane, never during the
+  # extra full-query sweep. No catalogue, live proof or ledger runs here.
+  query-precompute:
+    if: github.event_name == 'workflow_dispatch' && !inputs.full_query_proofs
+    name: Prepare query compiler entries (${{ matrix.stripe }})
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - {stripe: 0, lane: post-merge-lane-5}
+          - {stripe: 1, lane: post-merge-lane-8}
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && matrix.lane || format('{0}-query-precompute-{1}', github.run_id, strategy.job-index) }}
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: "3"
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      SPARQ_QUERY_PIPELINE: "1"
+      QUERY_CACHE_SCOPE: ${{ inputs.query_cache_trial && github.sha || 'shared' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Restore query compiler agreement
+        id: query-agreement-restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/query-package-agreement
+          key: query-agreement-${{ env.QUERY_CACHE_SCOPE }}-${{ runner.os }}-${{ hashFiles('js/zk-query/scripts/compiler-agreement.mjs', 'js/zk-query/scripts/compiler-agreement-case.mjs', 'js/zk-query/package-lock.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            query-agreement-${{ env.QUERY_CACHE_SCOPE }}-${{ runner.os }}-${{ hashFiles('js/zk-query/scripts/compiler-agreement.mjs', 'js/zk-query/scripts/compiler-agreement-case.mjs', 'js/zk-query/package-lock.json') }}-
+      - name: Check compiler work estimate
+        id: plan
+        run: bash js/zk-query/scripts/ci-plan.sh
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        if: steps.plan.outputs.warm == 'false'
+        with:
+          node-version: '24'
+      - uses: ./.github/actions/noir-toolchain
+        if: steps.plan.outputs.warm == 'false'
+      - uses: ./.github/actions/wasm-bindgen
+        if: steps.plan.outputs.warm == 'false'
+      - name: Prepare missing compiler entries offline
+        if: steps.plan.outputs.warm == 'false'
+        env:
+          STRIPE: ${{ matrix.stripe }}
+        run: |
+          set -euo pipefail
+          export SPARQ_QUERY_DEADLINE=$(( ($(date +%s) + 43 * 60) * 1000 ))
+          export SPARQ_NARGO="$(command -v nargo)"
+          export SPARQ_BB="$(command -v bb)"
+          export SPARQ_QUERY_TEST_DIR="$RUNNER_TEMP/stripe-evidence"
+          export SPARQ_QUERY_AGREEMENT_CACHE="$RUNNER_TEMP/query-package-agreement"
+          rustup target add wasm32-unknown-unknown
+          npm ci --prefix js/zk-query --ignore-scripts
+          node js/zk-query/scripts/build.mjs
+          node js/zk-query/scripts/ci-precompute.mjs snapshot
+          python3 js/zk-query/scripts/offline.py node js/zk-query/scripts/ci-precompute.mjs "$STRIPE"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: steps.plan.outputs.warm == 'false'
+        with:
+          name: query-programs-${{ github.sha }}-${{ github.run_attempt }}-${{ matrix.stripe }}
+          path: ${{ runner.temp }}/query-package-agreement/*.json
+          retention-days: 1
+          if-no-files-found: warn
 
   query-hosted:
     name: Noir query hosted contracts
