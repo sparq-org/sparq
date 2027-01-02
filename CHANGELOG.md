@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **sparq-hdt:** loading an HDT file is faster, because each term goes into the graph's
+  dictionary once instead of twice. The ids stay the same. `StageTimings`, which only
+  benchmarks use, no longer has `dict_merge`. (#3517)
+
+- **sparq-hdt:** `save` (feature `write`) is many times faster. It no longer searches the
+  finished dictionary for every triple, nor builds an index that the file does not contain.
+  The same graph now always gives the same bytes; two properties used to change places at
+  random. The feature adds no dependency any more.
+
+### Fixed
+
+- **HDT files that other programs can read.** hdt-java refused every file that
+  `sparq_hdt::save` and `sparq-cli` wrote, and hdt-cpp refused those with an empty section in
+  the dictionary, for example without a term that is both a subject and an object. Two lengths
+  in the file were wrong. Dictionary and triples are now written the way hdt-java writes them.
+  sparq still reads the older files; to use one with another program, load it and save it again.
+
 ## [0.2.2] - 2027-01-01
 
 ### Added

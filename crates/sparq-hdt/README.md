@@ -49,9 +49,10 @@ export direction over `save` (sq-8ju74).
   the `hdt` crate — `FourSectionDictionary` (PFC) + `BitmapTriples`, SPO order. Exotic
   layouts from the W3C member submission that no mainstream tool emits (triples lists,
   alternate dictionary implementations) are rejected with an error by the direct decoder.
-- **Dictionary translation**: each section decodes once into a partial dictionary.
-  The decoder merges these dictionaries and remaps the per-section id tables.
-  Subjects and objects use the same table for shared terms.
+- **Single-pass translation.** The decoder interns terms directly into one sparq dictionary,
+  processing shared terms, subjects, objects and predicates in that order. It decodes each
+  HDT dictionary entry once and records its sparq ID in a flat table for that section.
+  Subjects and objects reuse the same ID for a shared term.
 - HDT covers IRIs, blank nodes, plain and typed literals, and language-tagged literals (tags lowercased as in other loaders).
   Stores saved from HDT by earlier versions keep `rdf:langString` for literals with a base direction. Convert the HDT file again if it contains such literals.
 - **Compressed containers** (`.hdt.gz` / `.hdt.zst` / `.hdt.bz2`): detected by magic bytes
@@ -72,10 +73,10 @@ export direction over `save` (sq-8ju74).
 - **Writing** (opt-in `write` feature): `save(&graph, path)` serialises a `Graph` to a
   standard-layout `.hdt` (or `.hdt.gz`/`.hdt.zst`/`.hdt.bz2`, chosen by the output
   extension), encoding the HDT sections **directly** from sparq's in-memory dictionary +
-  triple ids (`src/encode.rs`) — no temporary N-Triples file, no text re-parse. The bytes
-  are interoperable standard HDT v1.0; the PFC dictionary and the BitmapTriples payload are
-  byte-for-byte identical to the upstream builder's output (proven in
-  `tests/write_roundtrip.rs`). HDT carries a single default graph, so named graphs are
+  triple ids (`src/encode.rs`) — no temporary N-Triples file, no text re-parse. hdt-java
+  and hdt-cpp can read the files (hdt-cpp can't read an empty graph, whoever wrote it). Of
+  the files saved by sparq 0.2.0 or older hdt-java refuses all and hdt-cpp some: load such a
+  file with sparq and save it again. HDT carries a single default graph, so named graphs are
   ignored. HDT can't hold a triple term or the character U+0000: `save` then returns
   `Error::Term` and leaves an existing file as it was.
 
@@ -88,9 +89,9 @@ its N-Triples rendering loaded through sparq's own parser; and a term-zoo N-Trip
 literals) round-tripped through a generated HDT archive must match sparq's direct N-Triples
 load. `tests/write_roundtrip.rs` (the `write` feature): a saved-then-reloaded `Graph` must
 equal the original term set over the term zoo, a multi-block graph, the empty graph, all
-three compression containers, and the upstream-oracle load path — and one test asserts the
-encoder's FourSectDict PFC bytes and BitmapTriples payload for the term zoo match the
-upstream builder's output (`Hdt::read_nt` + `Hdt::write`).
+three compression containers, and the upstream-oracle load path. The dictionary and triples
+that `save` writes must match the bytes of `books-hdt-java.hdt` from hdt-java 3.0.10.
+The upstream builder comparison excludes its incorrectly padded predicate bitmap.
 
 ## Load throughput
 

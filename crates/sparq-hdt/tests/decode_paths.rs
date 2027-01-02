@@ -6,10 +6,8 @@
 //!    format, and a non-SPO triple order — each a distinct `Err` the decoder returns and
 //!    none previously exercised (the round-trip fixtures only ever carry a well-formed
 //!    SPO BitmapTriples control info);
-//!  * the SINGLE-THREADED dictionary-decode fast path (`decode_dict`'s
-//!    `rayon::current_num_threads() <= 1` arm), reached by decoding inside a 1-thread
-//!    rayon pool — the default test pool has many threads, so the straight-line arm was
-//!    never measured.
+//!  * loading inside a 1-thread rayon pool, where the graph build has no other thread to
+//!    use — the default test pool has many threads.
 //!
 //! Each test crafts its input by SPLICING a re-serialised triples `ControlInfo` into an
 //! otherwise-valid archive (the `hdt` crate's `ControlInfo` is a public type with public
@@ -193,13 +191,9 @@ fn missing_order_property_is_rejected() {
     );
 }
 
-/// sq-cafc: the SINGLE-THREADED dictionary-decode fast path. `decode_dict`
-/// takes a straight-line (no `rayon::join`) arm when `rayon::current_num_threads() <= 1`;
-/// the default test pool is multi-threaded, so that arm was never measured. Decoding the
-/// SAME archive inside a 1-thread rayon pool (via `ThreadPool::install`, which makes
-/// `current_num_threads()` report 1 for work run on it) must yield the IDENTICAL triple
-/// set as the default many-threaded decode — proving the two arms are behaviourally
-/// equivalent (the whole point of keeping the fast path).
+/// sq-cafc: loading the SAME archive inside a 1-thread rayon pool (via
+/// `ThreadPool::install`, which makes `current_num_threads()` report 1 for work run on it)
+/// must yield the IDENTICAL triple set as the default many-threaded load.
 #[test]
 fn single_threaded_pool_decode_matches_default() {
     let bytes = valid_hdt_bytes();
@@ -232,7 +226,7 @@ fn single_threaded_pool_decode_matches_default() {
     assert_eq!(
         triples(&single),
         triples(&default),
-        "the single-threaded dict-decode fast path must produce the identical triple set"
+        "loading on one thread must produce the identical triple set"
     );
     assert_eq!(
         single.dict().len(),

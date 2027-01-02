@@ -25,8 +25,7 @@ pub use decode::graph_from_reader;
 pub use decode::{graph_from_reader_timed, StageTimings};
 
 // sq-2te / sq-ashy: HDT write support (sparq `Graph` -> `.hdt`). Opt-in
-// via the `write` feature (it pulls the wrapped crate's `sophia` feature for the
-// section builders/writers). `save` (write.rs) encodes the FourSectDict PFC +
+// via the `write` feature. `save` (write.rs) encodes the FourSectDict PFC +
 // BitmapTriples sections DIRECTLY from sparq's in-memory dict + triples via
 // `encode::Archive` (the inverse of `decode`) — skipping the previous temporary
 // N-Triples round-trip entirely.
