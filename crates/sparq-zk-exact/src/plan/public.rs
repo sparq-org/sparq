@@ -10,6 +10,8 @@ pub(crate) use classify::ExactQuery;
 pub use classify::{ClosedSelectPreview, SelectClassification};
 mod order;
 mod pattern;
+mod released;
+pub use released::ReleasedOperation;
 mod tail;
 use budget::Budget;
 pub(super) use classify::{

@@ -20,8 +20,8 @@ pub use admission::{Checks, Issuer, IssuerKey, Plan, Request, StatusPolicy, Trus
 pub use artifacts::{Approved, HolderCache, Setup, VerifierKey};
 pub use conditions::{Condition, ConditionSet};
 pub use plan::{
-    ClosedSelectPreview, Construct, Intermediate, ResourceReport, Select, SelectClassification,
-    Width, WidthEncoding,
+    ClosedSelectPreview, Construct, Intermediate, ReleasedOperation, ResourceReport, Select,
+    SelectClassification, Width, WidthEncoding,
 };
 pub use prover::PROVER;
 pub use pseudonym::{ChooseUse, Pseudonym};

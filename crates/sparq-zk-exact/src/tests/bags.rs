@@ -1472,3 +1472,42 @@ fn reject_reversed_pair(r: &Request, p: &Relation) {
     let wrong = repack(p, select);
     assert!(!valid(&t, wrong), "{}", r.query);
 }
+
+#[test]
+fn public_values_group_join() {
+    let doc = payments(1, 7);
+    let graph = sparq_core::Graph::load_str(&doc.document, "ntriples").unwrap();
+    let numbers = |start: usize| {
+        (start..start + 92)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    for (a, b) in [
+        (
+            format!("VALUES ?x {{ {} }}", numbers(0)),
+            format!("VALUES ?x {{ {} }}", numbers(90)),
+        ),
+        (
+            "VALUES (?x ?y) { (1 2) (1 2) (2 UNDEF) }".into(),
+            "VALUES (?y ?x ?z) { (2 1 3) (4 2 5) }".into(),
+        ),
+    ] {
+        let query = |body: &str| {
+            req(
+                &format!("SELECT ?x (COUNT(*) AS ?n) WHERE {{ {body} ?s :amount ?v }} GROUP BY ?x"),
+                1,
+            )
+        };
+        let original = query(&format!("{a} {b}"));
+        let rewritten = query(&Plan::join_public_values(&a, &b).unwrap());
+        if a.len() > 100 {
+            assert!(matches!(
+                original.admit(original.verification_key),
+                Err(Error::Capacity)
+            ));
+        }
+        let relation = check_expressions(&rewritten, &doc);
+        compare(&original, &graph, &relation);
+    }
+}

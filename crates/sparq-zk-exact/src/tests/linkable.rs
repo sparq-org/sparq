@@ -420,3 +420,64 @@ fn linkability_and_conditions_require_separate_permissions() {
         .unwrap();
     v.verify(r, &evidence).unwrap();
 }
+
+#[test]
+fn fixed_five_linkable_slots() {
+    check_five_slots(SigningKey::ed25519([7; 32]));
+}
+
+#[test]
+fn fixed_five_linkable_slots_ml_dsa44() {
+    check_five_slots(SigningKey::ml_dsa44([7; 32]));
+}
+
+fn check_five_slots(key: SigningKey) {
+    let mut r = template(&key);
+    r.min_credentials = 5;
+    r.max_credentials = 5;
+    r.max_bytes = 1 << 20;
+    assert!(matches!(
+        Plan::bounded(&r.query, 5, 1),
+        Err(Error::Capacity)
+    ));
+    if !cfg!(feature = "five-linkable-slots") {
+        assert!(matches!(r.admit(r.verification_key), Err(Error::Capacity)));
+        return;
+    }
+    let setup = Setup::generate_for(&r).unwrap();
+    let verifier = setup.verifier().unwrap();
+    r.verification_key = verifier.digest();
+    let approved = HolderCache::default()
+        .prefetch(verifier.digest(), &setup.encode())
+        .unwrap();
+    let wallet = [1, 2, 3, 4, 5].map(|salt| {
+        Imported::import_linkable(&native(&key, salt, &[&format!("200{salt}-05-23")])).unwrap()
+    });
+    let mut selection = wallet.each_ref();
+    selection.sort_unstable_by_key(|c| c.message);
+    let agreement = Agreement::create(&selection).unwrap();
+    r.input_commitment = Some(agreement.commitment);
+    let inputs = Inputs {
+        allow_linkable: true,
+        agreement: Some(&agreement),
+        ..Default::default()
+    };
+    let stored = StoredRequest::create(r, &verifier, [7; 32]).unwrap();
+    let r = stored.request();
+    let p = r.admit(r.verification_key).unwrap();
+    let relation = Relation::select(r, &p, &selection, &inputs).unwrap();
+    assert_eq!(relation.statement.revealed.len(), 5);
+    assert!(checks::valid(&local(r.shape().unwrap()), relation));
+    let evidence = approved
+        .prove_many(
+            r,
+            &r.domain,
+            &wallet,
+            &inputs,
+            |_| Some(vec![4, 3, 2, 1, 0]),
+            |_, _| true,
+        )
+        .unwrap();
+    assert_eq!(evidence.commitment, agreement.commitment);
+    verifier.verify(r, &evidence).unwrap();
+}

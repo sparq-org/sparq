@@ -398,7 +398,7 @@ fn open_keys<const N: usize>(
 }
 // Scopes. A blank node takes its credential number, from one to four.
 const IRI_SCOPE: u64 = 64;
-const _: () = assert!((crate::admission::MAX_SLOTS as u64) < IRI_SCOPE);
+const _: () = assert!((crate::admission::slot_limit(true) as u64) < IRI_SCOPE);
 // The scope of a blank node minted by a CONSTRUCT template.
 const FRESH_SCOPE: u64 = 65;
 // The scope of the names of the credential graphs.
