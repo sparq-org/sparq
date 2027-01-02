@@ -467,7 +467,10 @@ fn render_below_binds(
     out: &mut String,
     d: usize,
 ) -> Result<bool, String> {
-    let Some(below) = exec::spatial_join::below_binds(expr, inner) else {
+    let Some(index) = exec::spatial::active() else {
+        return Ok(false);
+    };
+    let Some(below) = exec::spatial_join::below_binds(expr, inner, index.as_ref()) else {
         return Ok(false);
     };
     let depth = d + usize::from(!below.rest.is_empty()) + below.binds.len();

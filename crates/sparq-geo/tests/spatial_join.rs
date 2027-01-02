@@ -150,6 +150,10 @@ impl SpatialProvider for Observed {
         self.inner.indexed_ids(ptr)
     }
 
+    fn can_skip_geof(&self, iri: &str, function: &sparq_engine::ExtFn) -> bool {
+        self.inner.can_skip_geof(iri, function)
+    }
+
     fn join_candidates(
         &self,
         q: &SpatialJoinQuery<'_>,

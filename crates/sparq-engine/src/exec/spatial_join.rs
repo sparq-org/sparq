@@ -8,10 +8,9 @@
 //! As with constant windows, the provider must agree with the deterministic
 //! geof functions it serves. Check every other conjunct for calls that could
 //! abort or observe how often they run, including calls with size limits.
-//! Leave captured bindings, checked
-//! operands and proof traces to the ordinary plan. Under these conditions
-//! skipping a non-match and moving a local filter cannot change an answer or
-//! hide a query error. A conjunction passes only when every operand is
+//! Leave captured bindings, checked operands and proof traces to the ordinary
+//! plan. Default memory limits apply to terms the chosen plan computes.
+//! A conjunction passes only when every operand is
 //! true, so the same guards let each conjunct run as its inputs arrive.
 
 use super::*;
@@ -84,16 +83,15 @@ fn accepts(
         .is_some_and(|v| v.is_empty())
 }
 
-/// A provider that serves a join vouches for all registered `geof:` functions, so
-/// the other conjuncts may call them too. The edge itself relies on the same.
-fn can_skip(call: &Function, args: &[Expression]) -> bool {
+/// Check the implementation of each additional call, including nested arguments.
+fn can_skip(index: &dyn SpatialProvider, call: &Function, args: &[Expression]) -> bool {
     match call {
         Function::Custom(iri) => {
             let iri = iri.as_str();
             // A registered function can return a term exceeding a byte budget.
             budget::max_bytes().is_none()
                 && iri.starts_with(GEOF_NS)
-                && functions::lookup(iri).is_some()
+                && functions::lookup(iri).is_some_and(|f| index.can_skip_geof(iri, &f))
         }
         // A box miss can discard a whole pair before BIND or FILTER runs.
         // Like eval_function_inner, exempt only a literal REGEX pattern
@@ -148,7 +146,7 @@ pub(crate) fn plan<'a>(
     for conjunct in filters.iter().flat_map(top_conjuncts) {
         if let Some(e) = edge(conjunct) {
             edges.push(e);
-        } else if !can_skip_expression_if(conjunct, can_skip) {
+        } else if !can_skip_expression_if(conjunct, |f, args| can_skip(index, f, args)) {
             return None;
         }
     }
@@ -756,7 +754,13 @@ pub(crate) struct BelowBinds<'a> {
 pub(crate) fn below_binds<'a>(
     expr: &'a Expression,
     inner: &'a GraphPattern,
+    index: &dyn SpatialProvider,
 ) -> Option<BelowBinds<'a>> {
+    // Even a small BIND result can exhaust the vocabulary's retained-byte
+    // allowance. The ordinary plan charges the bindings before filtering.
+    if budget::max_bytes().is_some() {
+        return None;
+    }
     let mut binds = Vec::new();
     let mut base = inner;
     while let GraphPattern::Extend {
@@ -780,7 +784,9 @@ pub(crate) fn below_binds<'a>(
         .into_iter()
         .partition(|c| filter_scope_ok(c, &vars));
     let mut above = binds.iter().map(|(_, e)| *e).chain(rest.iter().copied());
-    if first.is_empty() || !above.all(|e| can_skip_expression_if(e, can_skip)) {
+    if first.is_empty()
+        || !above.all(|e| can_skip_expression_if(e, |f, args| can_skip(index, f, args)))
+    {
         return None;
     }
     let (mut patterns, mut filters) = (Vec::new(), Vec::new());
@@ -801,7 +807,7 @@ pub(super) fn try_below_binds(
     expr: &Expression,
     index: &dyn SpatialProvider,
 ) -> Result<Option<Bindings>, String> {
-    let Some(below) = below_binds(expr, inner) else {
+    let Some(below) = below_binds(expr, inner, index) else {
         return Ok(None);
     };
     let Some(mut b) = try_join(graph, local, &below.patterns, &below.filters, index, None)? else {

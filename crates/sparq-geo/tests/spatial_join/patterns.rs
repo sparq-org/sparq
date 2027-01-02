@@ -75,6 +75,43 @@ fn literal_regex_keeps_the_spatial_join() {
 }
 
 #[test]
+fn replacement_and_unknown_geof_functions_are_not_assumed_skippable() {
+    let g = layers(&[("POINT(0 0)", true)], &[("POINT(8 8)", true)]);
+    let index = Observed::on(&g);
+    for name in ["envelope", "other"] {
+        let mut registry = geof_registry();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        registry.register(format!("{}{name}", vocab::GEOF_NS), move |_| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            Ok(Term::Literal(Literal::new_simple_literal("value")))
+        });
+        let q = format!(
+            "{PREFIX} SELECT * WHERE {{ {PATTERNS} BIND(geof:{name}(?a) AS ?v) FILTER({INTERSECTS}) }}"
+        );
+        with_functions(&registry, || {
+            let rows = with_spatial_index(index.clone(), || query(&g, &q)).unwrap();
+            assert!(rows.rows.is_empty());
+            assert_eq!(calls.load(Ordering::Relaxed), 1, "{name}");
+            assert!(index.batches().is_empty());
+        });
+    }
+}
+
+#[test]
+fn the_road_segments_shape_still_uses_the_index() {
+    let g = layers(&[("POINT(0 0)", true)], &[("POINT(0 0)", true)]);
+    let index = Observed::on(&g);
+    let q = format!(
+        r#"{PREFIX} SELECT * WHERE {{ {PATTERNS}
+            FILTER({INTERSECTS})
+            FILTER(geof:sfIntersects(?a, "POINT(0 0)"^^geo:wktLiteral))
+            BIND(geof:difference(?a, ?b) AS ?diff) }}"#
+    );
+    assert_eq!(compare(&g, &index, &q, true).len(), 1);
+}
+
+#[test]
 fn a_registered_function_can_exceed_the_byte_budget() {
     let g = layers(&[("POINT(0 0)", true)], &[("POINT(8 8)", true)]);
     let index = Observed::on(&g);
@@ -86,10 +123,30 @@ fn a_registered_function_can_exceed_the_byte_budget() {
     registry.register(format!("{}large", vocab::GEOF_NS), |_| {
         Ok(Term::Literal(Literal::new_simple_literal("x".repeat(1025))))
     });
-    let q = format!(
-        "{PREFIX} SELECT * WHERE {{ {PATTERNS} BIND(geof:large(?a) AS ?m) FILTER({INTERSECTS}) }}"
-    );
+    let q = select(&format!("STRLEN(geof:large(?a)) > 1 && {INTERSECTS}"));
     with_functions(&registry, || {
+        let run = || bag(query_with_budget(&g, &q, &budget));
+        let expected = run().unwrap_err();
+        assert!(expected.contains("max-bytes"), "{expected}");
+        assert_eq!(with_spatial_index(index.clone(), run), Err(expected));
+        assert!(index.batches().is_empty());
+    });
+}
+
+#[test]
+fn a_binding_can_exhaust_the_vocabulary_even_if_one_term_fits() {
+    let g = layers(&[("POINT(0 0)", true)], &[("POINT(8 8)", true)]);
+    let index = Observed::on(&g);
+    let budget = QueryBudget {
+        max_bytes: Some(1024),
+        ..QueryBudget::unlimited()
+    };
+    // Interning retains two copies, each charged for the bytes beyond 128.
+    let text = "x".repeat(800);
+    let q = format!(
+        "{PREFIX} SELECT * WHERE {{ {PATTERNS} BIND(STRLANG('{text}', 'en') AS ?m) FILTER({INTERSECTS}) }}"
+    );
+    with_functions(&geof_registry(), || {
         let run = || bag(query_with_budget(&g, &q, &budget));
         let expected = run().unwrap_err();
         assert!(expected.contains("max-bytes"), "{expected}");
@@ -118,6 +175,9 @@ fn disjoint_boxes_do_not_hide_a_string_that_exceeds_the_byte_budget() {
         let q = format!(
             "{PREFIX} SELECT * WHERE {{ {PATTERNS} BIND({call} AS ?m) FILTER({INTERSECTS}) }}"
         );
+        // Independently of explicit budgets, these operations can exceed
+        // the default per-string bound. Check planning with no byte budget.
+        assert!(compare(&g, &index, &q, false).is_empty());
         with_functions(&geof_registry(), || {
             let run = || bag(query_with_budget(&g, &q, &budget));
             let expected = run().unwrap_err();

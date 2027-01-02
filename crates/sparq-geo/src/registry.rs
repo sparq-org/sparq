@@ -496,6 +496,17 @@ type GeomSetOp = fn(&GeoGeometry, &GeoGeometry) -> Result<GeoGeometry, GeoError>
 /// relate structures per row. Results are byte-identical to the unprepared
 /// functions (see the module docs).
 pub fn geof_registry() -> FunctionRegistry {
+    stock_registry().clone()
+}
+
+// Each caller can still replace functions in its own map. Sharing the original
+// closures lets the provider distinguish them from replacements at the same IRI.
+pub(crate) fn stock_registry() -> &'static FunctionRegistry {
+    static REGISTRY: std::sync::OnceLock<FunctionRegistry> = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(build_registry)
+}
+
+fn build_registry() -> FunctionRegistry {
     let mut reg = FunctionRegistry::new();
 
     // geof:distance(?g1, ?g2, ?unitIri) -> xsd:double.

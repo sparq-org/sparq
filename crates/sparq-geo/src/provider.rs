@@ -143,6 +143,12 @@ impl SpatialProvider for GeoIndexProvider {
         self.index.indexed_ids_for(dict_ptr).map(|_| Arc::clone(&self.indexed_ids))
     }
 
+    fn can_skip_geof(&self, iri: &str, function: &sparq_engine::ExtFn) -> bool {
+        crate::registry::stock_registry()
+            .get(iri)
+            .is_some_and(|stock| Arc::ptr_eq(stock, function))
+    }
+
     fn join_candidates(
         &self,
         query: &SpatialJoinQuery<'_>,
