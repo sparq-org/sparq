@@ -34,9 +34,8 @@
 //! this crate does not ship — it stays an explicit [`GeoError::Unsupported`].
 //!
 //! CRS84 / EPSG:4326 inputs pass through unchanged (parsing already
-//! normalised them to long/lat). Anything else is a
-//! [`GeoError::Unsupported`] naming the missing EPSG code — extend the table
-//! as needed; correctness of a new entry is one worked example away.
+//! normalised them to long/lat) and are tagged CRS84. Unsupported source
+//! CRSs give [`GeoError::Unsupported`].
 //!
 //! # Full EPSG registry (`epsg_full` feature, sq-248)
 //!
@@ -130,12 +129,11 @@ pub enum AxisOrder {
     LongLat,
 }
 
-/// The wktLiteral axis order of a curated GEOGRAPHIC (degree-valued) EPSG CRS.
+/// The wktLiteral axis order of a recognised geographic EPSG CRS.
 ///
 /// `Some(order)` marks the code as geographic — [`to_crs84`] converts its
 /// coordinates from `order` degrees into long/lat radians before the proj4
-/// transform. `None` means "not a curated geographic CRS" (projected codes
-/// like 27700 land here: their metre coordinates are fed to proj4 verbatim).
+/// transform. `None` means the code is unknown or not geographic.
 ///
 /// Hand-maintained alongside [`proj4_definition`]; every geographic entry
 /// there must appear here (that pairing is unit-tested). Under the `epsg_full`
@@ -312,11 +310,11 @@ pub fn epsg_code(crs: &Crs) -> Option<u32> {
 /// CRS84 / EPSG:4326 inputs are returned as-is (re-tagged CRS84 —
 /// coordinates were already normalised to long/lat on parse). Anything else
 /// must be an EPSG CRS the [`proj4_definition`] lookup knows (the curated
-/// table, plus the embedded full EPSG registry under the `epsg_full` feature)
-/// — projected codes are transformed from their metre coordinates; GEOGRAPHIC
-/// codes are first axis-normalised from the registry's lat/long order
-/// ([`geographic_axis_order`]) and then datum-shifted. Anything else is
-/// [`GeoError::Unsupported`].
+/// table, plus the embedded full EPSG registry under the `epsg_full` feature).
+/// Projected coordinates pass directly to the transform. Geographic coordinates
+/// are first normalised using [`geographic_axis_order`]. Unsupported CRSs and
+/// failed transformations give [`GeoError::Unsupported`]. Invalid projection
+/// definitions or out-of-range results give [`GeoError::Parse`].
 pub fn to_crs84(g: &GeoGeometry) -> Result<GeoGeometry, GeoError> {
     project(g, false)
 }

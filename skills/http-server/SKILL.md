@@ -685,6 +685,9 @@ curl -G http://127.0.0.1:3030/sparql \
 > exact fallback comparisons and pairs rejected by filters. If they exceed a cap, eligible
 > queries retry once with the original plan. ANALYZE honors the cap under a deadline alone. A count marked `stopped at cap` has no q-error.
 
+The default feature `sep-0002` lets queries calculate with dates, times and durations
+([rules](../sparql-query/SKILL.md)).
+
 **2. EXPLAIN a query plan (no execution) or analyze (execute + per-operator trace).**
 `text/plain` response. Use `explain` / `explain=plan` (or `Accept: text/x-sparq-explain`)
 for the dry run, `explain=analyze` to run + trace (SELECT/ASK only):
@@ -2212,6 +2215,7 @@ identities and resource IRIs by design (see the privacy-boundary note above).
   endpoint for in-process SERVICE federation without re-opening the whole host. (This TIGHTENS
   earlier behaviour: a `host:port` entry used to have its port stripped and widen to every
   port; it now means EXACTLY that port. A port-LESS entry is unchanged — still every port.)
+  An entry that is not a host or `host:port`, such as a URL, stops the start with an error.
   Unlike the engine's standalone default (which lets
   public IPs through and only blocks private ones), the server is **strict**: even a public
   host must be on the allowlist. The allowlist applies uniformly to queries, ASK,

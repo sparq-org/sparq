@@ -2,11 +2,8 @@
 //! shaped works batch into normalised, DOI-keyed [`SourceStub`]s. NO network — the input
 //! is a committed JSON string ([`super::FIXTURE_OPENALEX_BATCH`]).
 //!
-//! sq-2489d.5. The live connector (a real OpenAlex/S2 HTTP client) is the
-//! gated Phase-6 work; this adapter reads the *same record shape* off a fixture so the
-//! downstream pipeline is exercised identically whether the records came from a tape or a
-//! live pull. The DOI is the content-addressed join key (§4.2): the same paper from two
-//! sources stitches to one `pkg:Source` IRI.
+//! The CORE connector also produces these stubs. Equal normalised DOIs give the
+//! same source IRI, even when several records have that DOI.
 
 use serde_json::Value;
 
@@ -26,8 +23,8 @@ pub struct SourceStub {
     pub abstract_text: String,
     /// The publication year, when present.
     pub year: Option<i64>,
-    /// The source's redistribution licence, captured verbatim from the record when it
-    /// carries one (e.g. `cc-by`, `cc-by-nc`), else `None` for an UNKNOWN/absent licence.
+    /// The source's redistribution licence with surrounding whitespace removed,
+    /// or `None` for a missing or blank value.
     ///
     /// This field drives the downstream dump tiering and is **fail-closed**: `None`
     /// (unknown) is treated as NON-REDISTRIBUTABLE by the tier partition (`sq-tzars.7`),
@@ -40,8 +37,7 @@ pub struct SourceStub {
 }
 
 impl SourceStub {
-    /// The content-addressed `pkg:Source` IRI for this stub: the DOI, percent-safe, under
-    /// the project `doi:` resolver namespace. Same DOI ⇒ same IRI ⇒ one node (§4.2 dedup).
+    /// Append the DOI to `https://doi.org/` verbatim, without validation or percent encoding.
     pub fn source_iri(&self) -> String {
         use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
         const PATH: &AsciiSet = &NON_ALPHANUMERIC
@@ -51,9 +47,8 @@ impl SourceStub {
     }
 }
 
-/// Normalise the `https://doi.org/` (or `doi:`/`DOI:`) prefix off a raw DOI string,
-/// lower-casing the DOI (DOIs are case-insensitive). Returns `None` for an empty/whitespace
-/// DOI — a record with no DOI cannot be content-addressed, so the adapter skips it.
+/// Trim whitespace, strip one `https://doi.org/`, `http://doi.org/`, `doi:` or `DOI:`
+/// prefix, trim again and lowercase ASCII letters. Returns `None` for an empty remainder.
 pub fn normalise_doi(raw: &str) -> Option<String> {
     let t = raw.trim().to_ascii_lowercase();
     let decoded;
@@ -77,7 +72,11 @@ pub fn normalise_doi(raw: &str) -> Option<String> {
 /// no title are skipped (they cannot be content-addressed / catalogued); the count of
 /// skipped records is returned alongside so the caller can report it (never silently lost).
 ///
-/// Pure + deterministic; reads the committed JSON string only — NO network.
+/// Keeps input order and duplicate DOIs.
+///
+/// # Errors
+///
+/// Returns an error for invalid JSON or a missing or non-array `results` field.
 pub fn parse_openalex_batch(json: &str) -> Result<(Vec<SourceStub>, usize), String> {
     let root: Value = serde_json::from_str(json).map_err(|e| format!("connector JSON: {}", e))?;
     let results = root

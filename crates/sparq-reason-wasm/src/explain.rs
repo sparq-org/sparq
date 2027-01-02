@@ -119,7 +119,8 @@ fn why_impl(
 impl Reasoner {
     /// sq-6qw3: returns ONE derivation of the triple `(s, p, o)` from the asserted
     /// base of `data` under `profile`, as a proof-tree JSON document — or the JSON literal
-    /// `null` if the triple is not entailed (not in the closure). `s`/`p`/`o` are N-Triples
+    /// `null` if no proof is found, including when the queried triple fails to parse or
+    /// the proof exceeds depth 128 or 65,536 nodes. `s`/`p`/`o` are N-Triples
     /// term strings (e.g. `"<http://ex/Socrates>"`, `"<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>"`,
     /// `"<http://ex/Mortal>"`), matching the form [`Reasoner::materialize`](crate::Reasoner::materialize)
     /// emits, so a UI can let the user click an entailed triple and ask "why?".
@@ -148,7 +149,8 @@ impl Reasoner {
     /// sq-ixc3.20: returns ONE derivation of the triple `(s, p, o)` under the N3
     /// RULES + facts document `n3` (the same combined `rules + base facts` document
     /// [`Reasoner::reason_n3`](crate::Reasoner::reason_n3) consumes), as a proof-tree JSON
-    /// document — or the JSON literal `null` if the triple is not in the N3 closure.
+    /// document. Returns the JSON literal `null` if there is no matching proof, the
+    /// proof exceeds the default limits, or evaluation fails after parsing.
     /// `s`/`p`/`o` are N-Triples term strings, matching the derived-triple lines `reasonN3`
     /// emits, so a UI can let the user click a derived triple and ask "why?".
     ///

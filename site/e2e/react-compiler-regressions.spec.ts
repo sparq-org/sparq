@@ -254,7 +254,7 @@ test.describe("hydrated site navigation", () => {
       "/sparq/showcase/zk-car-hire/",
     ]);
     // A click anywhere on the card opens the demo, not only one on its title.
-    await page.locator("main [data-slot=card]").filter({ hasText: "One query, one Pod" }).click();
+    await page.locator("main [data-slot=card]").filter({ hasText: "Solid (user, app)-pair result sets" }).click();
     await expect(page).toHaveURL(/\/sparq\/showcase\/solid-pairs\/$/);
     await gotoAppReady(page, "examples/");
     await page.getByRole("link", { name: "Live SPARQL workbench", exact: true }).click();

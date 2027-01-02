@@ -25,11 +25,9 @@
 //! A cheap model translating NL → SPARQL can guess a *plausible-but-wrong* query and
 //! return a confident answer the data never supported. So the tool must **never
 //! silently answer from a guessed query**: every answer is returned together with the
-//! `NlToolResult` envelope — the **executed SPARQL**, the **resolved IRIs** the query
-//! actually relied on, the **row count**, and a **grounding confidence** — so the
-//! caller can verify the answer was computed, not fabricated. The rows are computed by
-//! sparq's own engine over the ingested graph; within the store the model cannot invent
-//! a fact the data does not contain, and an empty result is the honest "none" answer.
+//! `NlToolResult` envelope. It includes the executed SPARQL, vocabulary collected
+//! by `resolved_iris`, the row count and grounding confidence. A query can
+//! supply its own values, so inspect the SPARQL before attributing a result to the graph.
 //!
 //! `Confidence` is a **query-grounding** signal (was the query canned / fully
 //! dictionary-grounded / partially ungrounded), explicitly *not* an answer-correctness
@@ -63,8 +61,8 @@ pub enum Confidence {
     /// The query is one of the curated, verified-expressible `canned::` templates
     /// (introspect → ground → ask). Highest structural confidence.
     Canned,
-    /// A raw query whose every predicate / `rdf:type` class IRI is present in the live
-    /// PKG dictionary, so each vocabulary term it relies on actually exists in the data.
+    /// A raw query whose collected vocabulary IRIs all occur in the dictionary.
+    /// This includes queries for which [`resolved_iris`] collects no IRIs.
     Grounded,
     /// A raw query that parses but uses one or more predicate / class IRIs **absent**
     /// from the dictionary — it matched no triples for those terms, so the answer may be
@@ -84,26 +82,19 @@ impl Confidence {
     }
 }
 
-/// The verifiable result envelope the NL tool returns — the soundness guardrail. Carries
-/// everything the caller needs to confirm the answer was *computed* from the data, not
-/// guessed: the executed SPARQL, the IRIs the query relied on (and which of them were
-/// ungrounded), the row count, and the grounding confidence. Serialisable to JSON for
-/// the `pkg-query --json` output mode the agent-flavor sub-agent consumes.
+/// Query summary, executed SPARQL, collected vocabulary IRIs, row count and grounding
+/// confidence. The `pkg-query --json` mode serialises this envelope to JSON.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NlToolResult {
-    /// A concise, **deterministic** NL summary of the answer (header + a few sample
-    /// rows, computed by the engine). The cheap-model sub-agent may rephrase this into
-    /// fluent prose, but even with no model the envelope already carries a sound answer.
+    /// A summary of the result with up to five sample rows in result order.
     pub answer: String,
     /// The SPARQL that was executed (post-substitution for a canned query). Always
     /// present — the caller can re-run it to verify.
     pub executed_sparql: String,
-    /// Every predicate / `rdf:type` class IRI the query relied on, de-duplicated, in
-    /// first-appearance order — the schema vocabulary the answer depends on.
+    /// Vocabulary IRIs in first-visit order, without duplicates. See [`resolved_iris`].
     pub resolved_iris: Vec<String>,
-    /// The subset of `resolved_iris` that is **absent from the live dictionary** (so it
-    /// matched no triples). Empty for a fully grounded query; non-empty downgrades the
-    /// confidence to [`Confidence::Ungrounded`].
+    /// Collected IRIs absent from the dictionary. A non-empty list downgrades raw
+    /// queries to [`Confidence::Ungrounded`]. Canned queries keep [`Confidence::Canned`].
     pub ungrounded_iris: Vec<String>,
     /// **Advisory** same-namespace repair hints for each ungrounded IRI (empty when the
     /// query is fully grounded) — so the agent-flavor sub-agent can re-ground its next
@@ -141,9 +132,11 @@ pub fn run_canned(graph: &Graph, name: &str, arg: Option<&str>) -> Result<NlTool
 
 /// Run a **raw** SPARQL string as a natural-language tool call, returning the verifiable
 /// [`NlToolResult`] envelope. Confidence is derived from the query's grounding against
-/// the live dictionary: [`Confidence::Grounded`] when every predicate / class IRI exists
-/// in the data, else [`Confidence::Ungrounded`] (with the offending IRIs surfaced in
-/// `ungrounded_iris`).
+/// the live dictionary. Only the IRIs collected by [`resolved_iris`] affect confidence.
+///
+/// # Errors
+///
+/// Returns an error for unsupported query forms or if parsing or evaluation fails.
 pub fn run_raw(graph: &Graph, sparql: &str) -> Result<NlToolResult, String> {
     // Parse once to drive both grounding and (re-)execution; the engine re-parses but
     // the algebra walk needs the parsed form for exact IRI provenance.
@@ -273,14 +266,12 @@ fn cell(c: &Option<Term>) -> String {
 // Resolved-IRI provenance (algebra walk) + dictionary grounding
 // ---------------------------------------------------------------------------
 
-/// Collect every predicate / `rdf:type` class IRI the parsed `query` relies on,
-/// de-duplicated in first-appearance order — the schema vocabulary the answer depends
-/// on. This is the *resolved IRIs* half of the soundness envelope: the caller can see
-/// exactly which terms the answer was computed over.
+/// Collect named predicates, property path IRIs and named classes in `rdf:type`
+/// triples. Keep each IRI once, in algebra traversal order. For CONSTRUCT the
+/// template follows the query pattern.
 ///
-/// Scope mirrors `sparq_nlq::constrain` (predicate + class position): those are the
-/// vocabulary terms a grounded query must get right. Specific entity IRIs in
-/// subject/object data position are left out (they are values, not schema).
+/// The walk skips SERVICE, VALUES, graph names, ordering and aggregate expressions.
+/// It visits EXISTS patterns in filters, left join conditions and extensions.
 pub fn resolved_iris(query: &Query) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -467,8 +458,8 @@ const MAX_HINTS: usize = 4;
 /// `iri` — an **advisory** repair hint surfaced alongside an ungrounded term so the
 /// agent-flavor sub-agent can re-ground its next query without a full re-introspection.
 /// Advisory only: it is NOT part of the soundness guarantee (the guarantee is the
-/// executed SPARQL + the grounding flag). Ranked by edit distance so the closest
-/// candidates lead, capped at `MAX_HINTS`.
+/// executed SPARQL + the grounding flag). Returns up to four distinct alternatives,
+/// breaking ties by IRI. Without a `#` or `/` namespace separator the result is empty.
 pub fn nearest_known(graph: &Graph, iri: &str) -> Vec<String> {
     let Some(split) = iri.rfind(['#', '/']) else {
         return Vec::new();

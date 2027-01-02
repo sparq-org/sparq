@@ -158,6 +158,20 @@ mod tests {
         assert_eq!(all[0].param("p"), Some("x,y;z"));
         assert_eq!(all[1].essence, "c/d");
         assert_eq!(all[1].param("p"), Some(r#""q",r"#));
+        // One escaped quote alone doesn't end the value, and only it is escaped.
+        let all: Vec<_> = media_ranges(r#"a/b;p="x\",y", c/d;p="z""#).collect();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].param("p"), Some(r#"x",y"#));
+        assert_eq!((&*all[1].essence, all[1].param("p")), ("c/d", Some("z")));
+    }
+
+    #[test]
+    fn a_backslash_outside_quotes_escapes_nothing() {
+        assert_eq!(
+            ranges(r"a/b\,text/csv"),
+            [(r"a/b\".into(), 1.0), ("text/csv".into(), 1.0)]
+        );
+        assert_eq!(ranges(r"a/b\;q=0.5"), [(r"a/b\".into(), 0.5)]);
     }
 
     #[test]

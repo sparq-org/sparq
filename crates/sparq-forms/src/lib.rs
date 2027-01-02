@@ -63,9 +63,9 @@ pub struct FormOptions {
     /// Opaque role echoed into the description.
     pub role: Option<String>,
     /// Explicit node-shape choice: derive against THIS shape (it need not
-    /// target the focus node) instead of the first applicable one.
+    /// target the focus node). An unknown shape leaves the form without a selected shape.
     pub shape: Option<Term>,
-    /// Maximum `sh:node` sub-form nesting depth (default 3); deeper values
+    /// Maximum nesting depth for `sh:node` and annotation forms (default 3). Deeper values
     /// render without a nested form (the renderer can derive on demand).
     pub max_depth: usize,
     /// How blank nodes are labelled in the description.
@@ -103,9 +103,9 @@ impl Default for FormOptions {
 /// amortise shape parsing (and/or supply a custom [`WidgetRegistry`]) across
 /// many focus nodes.
 ///
-/// Deriving a form is limited in time and size. A form that hits a limit is incomplete
-/// and says so in its [`FormDescription::validation`], as a violation with the source
-/// component `urn:sparq:forms:QueryBudget`.
+/// Query limits are 100,000 rows and 64 MiB, with a two-second deadline outside wasm32.
+/// A stopped derivation reports `urn:sparq:forms:QueryBudget` in [`FormDescription::validation`].
+/// The separate sub-form limit sets [`FormDescription::sub_forms_cut`].
 pub fn derive_form(
     data: &Graph,
     shapes: &Graph,
@@ -191,14 +191,14 @@ fn derive_raw(
 }
 
 #[cfg(feature = "review")]
-/// Derives a form and attaches live SHACL results, with suggested repairs,
+/// Derives a form and attaches live SHACL results, with suggested repairs in edit mode,
 /// without mutating `data`.
 ///
 /// Validation is additive and opt-in: [`derive_form`] and
 /// [`derive_form_with_model`] only report a form that hit a limit.
 /// `focus` is checked against every shape that targets it and against the form's
 /// selected shape, and each nested sub-form's node against that sub-form's shape.
-/// A result is attached to the declared, editable field with the same node and
+/// A result is attached to the first declared, editable field with the same node and
 /// rendered SHACL path ([`FormField::path`]); any other result about a node of
 /// the form goes to its [`FormDescription::validation`].
 pub fn derive_form_validated(
@@ -215,17 +215,14 @@ pub fn derive_form_validated(
     })
 }
 
-/// The node shapes applicable to `focus` — the renderer's shape switcher,
+/// Active node shapes applicable to `focus`, with ties sorted by shape identifier,
 /// strongest rationale first: `sh:targetNode`, `sh:targetClass` / implicit
 /// class targets (matched against the focus node's `rdf:type`s with
 /// `rdfs:subClassOf` closure in the data graph), `dash:applicableToClass`,
 /// then the predicate targets `sh:targetSubjectsOf` / `sh:targetObjectsOf`
 /// (the focus node is a subject, resp. object, of the named predicate).
 ///
-/// SHACL 1.2 `sh:targetWhere` and SPARQL-valued targets still do NOT drive
-/// applicability: both need evaluation machinery (single-node conformance
-/// against an inline shape; running a node expression) that `sparq-shacl` keeps
-/// crate-private. sq-vfcxv
+/// `sh:targetWhere` and SPARQL-valued targets do not drive applicability.
 pub fn applicable_shapes(
     data: &Graph,
     shapes: &Graph,

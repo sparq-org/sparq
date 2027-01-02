@@ -15,6 +15,9 @@ pub struct MlDsa44SigningKey(ml_dsa::SigningKey<MlDsa44>);
 
 impl MlDsa44SigningKey {
     /// Generate a fresh key from the operating system CSPRNG.
+    ///
+    /// # Panics
+    /// Panics if the operating system cannot supply random bytes.
     pub fn generate() -> Self {
         let mut seed = [0; 32];
         rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut seed);
@@ -39,6 +42,7 @@ impl MlDsa44SigningKey {
 
 /// Decode the `u`-prefixed, unpadded base64url [`DataIntegrityProof::proof_value`]
 /// of an `mldsa44-rdfc-2024` proof into raw ML-DSA-44 signature bytes.
+/// Returns [`VcError::BadProofValue`] for an invalid prefix, encoding or length.
 pub fn decode_mldsa44_proof_value(value: &str) -> Result<Vec<u8>, VcError> {
     let bad = || VcError::BadProofValue("expected a base64url ML-DSA-44 signature".into());
     let mut bytes = vec![0; SIGNATURE_BYTES];
@@ -62,7 +66,7 @@ pub fn sign_mldsa44(
     sign_checked(triples, key, &check_for_issuance(config)?)
 }
 
-/// Issue a proof over a store graph after checking the proof options.
+/// Check the proof options and sign only the store's default graph.
 pub fn sign_mldsa44_graph(
     graph: &sparq_core::Graph,
     key: &MlDsa44SigningKey,
@@ -100,7 +104,7 @@ pub fn verify_mldsa44(
     verify_checked(triples, proof, resolver, &check_proof(proof, SUITE)?)
 }
 
-/// Verify an ML-DSA-44 proof over a store graph.
+/// Verify an ML-DSA-44 proof against only the store's default graph.
 pub fn verify_mldsa44_graph(
     graph: &sparq_core::Graph,
     proof: &DataIntegrityProof,
