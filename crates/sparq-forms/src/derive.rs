@@ -1180,8 +1180,10 @@ fn sort_fields(fields: &mut Vec<FormField>) {
     });
 }
 
+/// What follows the last `#` or `/`, or the whole IRI when it ends in one.
 pub(crate) fn local_name(iri: &str) -> &str {
-    iri.rsplit(['#', '/']).next().unwrap_or(iri)
+    let name = iri.rsplit(['#', '/']).next();
+    name.filter(|name| !name.is_empty()).unwrap_or(iri)
 }
 
 fn term_of_ref(r: &TermRef) -> Term {

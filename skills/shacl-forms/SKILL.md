@@ -127,6 +127,7 @@ as RDF 1.2 triple terms (`<g#added-0> a wc:Addition ;
 rdf:reifies <<( s p o )>>`, `wc:` = `urn:sparq:working-copy#`), so a drafted value
 is not asserted in any graph: no query finds it as a fact, not even one over the
 union of all graphs. Such a query does see the bookkeeping triples themselves.
+A graph name with a fragment gives `<g-added-0>` instead.
 
 ### Without the data graph
 
@@ -274,6 +275,7 @@ form edits lack per-resource permission checks. See [agent tools](../agent-tools
 _(status: Verified against sparq-forms 0.1.10. Caveats: (1) widget scores follow datashapes.org/forms
 with documented (sparq) auto-selection extensions where DASH is manual-only —
 InstancesSelect on sh:class, SubClass on dash:rootClass, Details on sh:node.
+EnumSelect on sh:in scores 21, ahead of automatic multiline, instance, date and boolean editors.
 (2) SHACL 1.2 sh:targetWhere and SPARQL-valued targets do not drive form
 applicability (sh:targetSubjectsOf/ObjectsOf now do, ranked below
 dash:applicableToClass — sq-vfcxv). (3) SHACL 1.2 counts

@@ -112,6 +112,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `-` or `+`, a relative IRI, and an `AGGREGATE` output that is also an `ON` variable are now
   errors. Before, such a rule loaded and matched nothing, or joined on the computed value.
 
+- **sparq-forms:** an empty `xsd:date` or `xsd:dateTime` field gets its picker instead of a text
+  field, and a field with `sh:in` gets the list also when it has `sh:class`, a date or a language.
+  Plain text can be given a language where the shape allows both. A field that takes no literal
+  gets no text editor. A property whose IRI ends in `/` or `#` has the IRI as its label, not an
+  empty one. A working copy whose name has a fragment can be saved. (#2874)
+
 - **sparq-terse:** a `V("phrase")` that is the label of two entities, or a part of two labels,
   is an error that names both. It used to take one of them.
 

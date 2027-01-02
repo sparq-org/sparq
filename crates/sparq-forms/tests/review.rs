@@ -631,6 +631,37 @@ fn a_working_copy_survives_a_round_trip_without_asserting_anything() {
 }
 
 #[test]
+fn a_working_copy_can_have_a_fragment_in_its_name() {
+    let (data, shapes) = (graph(ALICE), graph(SHAPES));
+    let mut edited = form(&data, &shapes);
+    set(&mut edited, "Name", &[text("Draft name")]);
+    let edit = FormEdit {
+        edited: Some(edited),
+        ..FormEdit::default()
+    };
+    let named = |load| ReviewOptions {
+        working_copy: Some("http://example.org/drafts#1".into()),
+        ..draft_options(load)
+    };
+    let review = |data: &Graph, edit: &FormEdit, load| {
+        review(
+            data,
+            &shapes,
+            &node("alice"),
+            &options(),
+            edit,
+            &named(load),
+        )
+        .unwrap()
+    };
+    let saving = review(&data, &edit, false);
+    assert!(saving.refusals.is_empty(), "{:?}", saving.refusals);
+    let saved = apply(&data, &saving.working_copy.unwrap().save);
+    let opened = review(&saved, &FormEdit::default(), true);
+    assert_eq!(opened.changes, saving.changes);
+}
+
+#[test]
 fn a_result_about_the_resource_itself_is_shown_on_the_form() {
     let shapes = graph(&format!(
         "{SHAPES} ex:PersonShape sh:or ( [ sh:property [ sh:path ex:email ; sh:minCount 1 ] ]
