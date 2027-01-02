@@ -241,7 +241,14 @@ class PullRequestQueue(unittest.TestCase):
                          ["tools"])
 
     def test_core_mutation_advice_is_one_bounded_pr_sample(self):
-        doc = documents()["mutants-diff.yml"]
+        docs = documents()
+        needs = _side_checks.needs_of("python3 scripts/tests/test_mutants_diff.py",
+                                       docs["docs-quality.yml"])
+        self.assertEqual(set(needs), {
+            "scripts/tests/test_mutants_diff.py", "scripts/mutants_diff.py",
+            "scripts/ci_fast_scope.py", "scripts/ci_select.py", ".github/workflows/mutants-diff.yml",
+        })
+        doc = docs["mutants-diff.yml"]
         self.assertEqual(triggers(doc), {"pull_request": {"paths": [
             "crates/sparq-core/src/**/*.rs", "crates/sparq-engine/src/**/*.rs"]}})
         self.assertEqual(doc["permissions"], {"contents": "read"})
@@ -253,10 +260,10 @@ class PullRequestQueue(unittest.TestCase):
         steps = job["steps"]
         self.assertEqual(steps[0]["with"]["fetch-depth"], 2)
         self.assertEqual(steps[1]["id"], "plan")
-        self.assertIn("python3 scripts/mutants_diff.py --plan", steps[1]["run"])
+        self.assertEqual(steps[1]["run"], "python3 scripts/mutants_diff.py --plan")
         for step in steps[2:4]:
             self.assertEqual(step["if"], "steps.plan.outputs.eligible == 'true'")
-        sweep = documents()["mutants.yml"]["jobs"]["mutants-nightly-advisory"]
+        sweep = docs["mutants.yml"]["jobs"]["mutants-nightly-advisory"]
         install = next(s for s in sweep["steps"] if s.get("name") == "Install cargo-mutants")
         self.assertEqual(steps[2]["with"], install["with"])
         self.assertEqual(steps[3]["run"], "python3 scripts/mutants_diff.py --run")

@@ -32,9 +32,7 @@ jobs:
           persist-credentials: false
       - name: Verify the test merge and select core source lines
         id: plan
-        run: |
-          python3 scripts/tests/test_mutants_diff.py
-          python3 scripts/mutants_diff.py --plan
+        run: python3 scripts/mutants_diff.py --plan
       - name: Install cargo-mutants
         if: steps.plan.outputs.eligible == 'true'
         uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
