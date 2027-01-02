@@ -74,7 +74,7 @@
 //!
 //! With no DATA_FILE the server starts with an empty default graph (still answers queries —
 //! they just return no rows). The format defaults to `turtle`; pass `--format ntriples |
-//! nquads | trig | jsonld | rdfxml` to match the file.
+//! nquads | trig | jsonld | rdfxml` to match the file. Its named graphs stay named graphs.
 //!
 //! Hardening flags (T15 + sq-ebii) — defaults in brackets; each flag overrides the matching
 //! `SPARQ_*` environment variable (see crates/sparq-server/README.md and the four-limit
@@ -610,8 +610,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--solid-authz" => config.solid_authz = true,
             // (sq-kqofk, gh-906): OPT-IN durable CDC change-stream at DIR. Records each
             // published group-commit generation on the writer thread to the segmented, fsync'd log
-            // and serves the Neptune-GetRecords-shaped GET /streams endpoint. Resumes gaplessly
-            // when DIR already holds segments. Off by default (env SPARQ_CHANGE_STREAM=DIR).
+            // and serves the Neptune-GetRecords-shaped GET /streams endpoint. A log that DIR
+            // already holds goes on, after a gap record. Off by default (env SPARQ_CHANGE_STREAM=DIR).
             #[cfg(feature = "change-stream")]
             "--change-stream" => {
                 let dir = args.next().ok_or("--change-stream requires a directory path")?;
@@ -807,8 +807,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                      Neptune-GetRecords-shaped poll endpoint GET /streams over it \
                      (?iteratorType=TRIM_HORIZON|AT_SEQUENCE_NUMBER|AFTER_SEQUENCE_NUMBER|LATEST, \
                      ?at=N / ?after=N, ?limit=N) returning the records + a nextSequenceNumber \
-                     continuation token. Resumes the same stream gaplessly across a restart. Off by \
-                     default; reading is gated by the read auth.\n  \
+                     continuation token. A restart continues the log after a gap record \
+                     (\"op\": \"REBASE\"): read the whole data again from there. Off by default; \
+                     reading is gated by the read auth.\n  \
                      HTTP/2 (the `http2` build feature): the TCP listener accepts h1 and h2c. \
                      Supply both --tls-cert and --tls-key PEM files to enable TLS with ALPN \
                      h2/http/1.1; omitting both keeps cleartext compatibility. WebSocket \
@@ -944,7 +945,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         (Some(path), false) => {
             eprintln!("loading {path} ({format}) ...");
-            Graph::load_file(path, &format).map_err(|e| format!("failed to load {path}: {e}"))?
+            load_data_file(path, &format).map_err(|e| format!("failed to load {path}: {e}"))?
         }
         (None, false) => {
             eprintln!("no data file given — starting with an empty default graph");
@@ -1051,7 +1052,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             graph
         }
     };
-    eprintln!("loaded {} triples", graph.len());
+    let named: usize = graph.named().iter().map(|(_, g)| g.len()).sum();
+    match graph.named().len() {
+        0 => eprintln!("loaded {} triples", graph.len()),
+        graphs => eprintln!(
+            "loaded {} triples, {named} of them in {graphs} named graph(s)",
+            graph.len() + named
+        ),
+    }
     eprintln!(
         "guards: query-timeout={} update-where-timeout={} header-read-timeout={} body-read-timeout={} max-body-bytes={} max-concurrent={} max-stale-streams={} stale-stream-timeout={} max-results={} \
          max-query-rows={} max-query-bytes={} max-decompress-ratio={}x max-subscriptions={} \
@@ -1375,6 +1383,23 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     }
     Ok(())
+}
+
+/// Reads the data file. A format that can name graphs keeps them.
+fn load_data_file(path: &str, format: &str) -> std::io::Result<Graph> {
+    match format {
+        "nquads"
+        | "n-quads"
+        | "nq"
+        | "application/n-quads"
+        | "trig"
+        | "application/trig"
+        | "jsonld"
+        | "json-ld"
+        | "application/ld+json" => Graph::load_dataset(&std::fs::read_to_string(path)?, format)
+            .map_err(std::io::Error::other),
+        _ => Graph::load_file(path, format),
+    }
 }
 
 /// sq-oprna.6: load the TCP listener's TLS-1.3 certificate and key and advertise both

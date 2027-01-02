@@ -818,9 +818,9 @@ pub struct ServerConfig {
     /// `GET /streams` over that log (`iteratorType` / `at` / `after` / `limit`, returning the
     /// ordered records + a continuation token). A group-committed generation may contain several
     /// concurrent SPARQL Updates. `None` (the default) leaves both off: `/streams` is `404` and
-    /// nothing is recorded — byte-identical to before. The log resumes after a restart
-    /// (`ChangeLog::open` re-reads the segments), so pointing the server at an existing dir
-    /// continues the same stream gaplessly.
+    /// nothing is recorded — byte-identical to before. A server that starts on an existing log
+    /// continues it with a gap record (`"op": "REBASE"`): what happened to the store between the
+    /// last record and the start is not in the log.
     ///
     /// This field exists only with the `change-stream` cargo feature (like the `Self::tpf`
     /// field under `tpf`); a build without that feature compiles no change-stream code and pays zero
@@ -2664,70 +2664,149 @@ pub(crate) struct ServingCore {
     writer: Arc<Writer<WriteOp, Graph>>,
 }
 
-/// (sq-kqofk) The opt-in server adapter around the writer-thread CDC hook. The
-/// append-capable `ChangeLog` is consumed by `into_commit_hook`; the separate handle is read-only
-/// by convention and may safely `poll` concurrently because polling never mutates the log. The
-/// hook mutex is writer-thread-side only: it keeps the single log writer safe across an online
-/// backup restore's briefly-overlapping old/new writer threads, and is never held by submitters.
+/// The durable change log as the server uses it: one handle that appends, on the writer thread,
+/// and one that only reads, so that a poll never waits for a write.
 #[cfg(feature = "change-stream")]
 struct ChangeStreamState {
     reader: sparq_serve::ChangeLog,
-    hook: Arc<std::sync::Mutex<Box<ChangeStreamHook>>>,
+    recorder: Arc<std::sync::Mutex<ChangeRecorder>>,
+    /// The sequence number of the next record, for `LATEST`.
     next_seq: Arc<std::sync::atomic::AtomicU64>,
-    /// (gh-2436) Operator control over the LIVE append log the hook consumed —
-    /// the `POST /admin/change-stream/rebase` path. Serialized with the recording hook on
-    /// the log's own mutex (see `sparq_serve::ChangeStreamControl`).
-    control: sparq_serve::ChangeStreamControl,
 }
 
-/// (sq-kqofk) Named to keep the optional state's writer-thread callback readable.
+/// Appends the commits of the server to the change log, with a gap record wherever a reader of the
+/// log alone would miss a change.
 #[cfg(feature = "change-stream")]
-type ChangeStreamHook = dyn FnMut(&Generation<Graph>, &Generation<Graph>) + Send + 'static;
+struct ChangeRecorder {
+    log: sparq_serve::ChangeLog,
+    /// The generation whose data the log leads to, or `None` if it misses a change.
+    at: Option<u64>,
+    /// Counts the restores that made the generations start again at 0. A writer that such a
+    /// restore replaced may still commit, and those commits are not part of the served data.
+    lineage: u64,
+    #[cfg(all(test, feature = "backup"))]
+    after_gap: Option<Box<dyn FnOnce() + Send>>,
+}
+
+#[cfg(feature = "change-stream")]
+impl ChangeRecorder {
+    fn record(&mut self, from: &Generation<Graph>, to: &Generation<Graph>) {
+        if self.at != Some(from.number()) && self.gap(from.number()).is_err() {
+            return;
+        }
+        self.at = None;
+        match self.log.record_commit(from, to) {
+            Ok(_) => self.at = Some(to.number()),
+            Err(e) => {
+                tracing::warn!(target: "sparq_server", detail = %e, "change-stream record append failed (update committed; a gap record follows with the next commit)");
+            }
+        }
+    }
+
+    /// Says in the log that it misses what led to `generation`.
+    fn gap(
+        &mut self,
+        generation: u64,
+    ) -> Result<sparq_serve::ChangeRecord, sparq_serve::BackupError> {
+        self.at = None;
+        let gap = self.log.rebase_to_new_lineage(generation);
+        #[cfg(all(test, feature = "backup"))]
+        if let Some(pause) = self.after_gap.take() {
+            pause();
+        }
+        match &gap {
+            Ok(_) => self.at = Some(generation),
+            Err(e) => {
+                tracing::warn!(target: "sparq_server", detail = %e, "change-stream gap record append failed (tried again with the next commit)");
+            }
+        }
+        gap
+    }
+}
 
 #[cfg(feature = "change-stream")]
 impl ChangeStreamState {
-    /// (sq-kqofk) Opens separate writer/read handles before the writer thread starts,
-    /// then consumes the append handle into the production `ChangeLog` commit hook. The tracked
-    /// tail advances only after a successful durable append, so `LATEST` remains an O(1) lookup.
-    fn open(dir: &std::path::Path) -> Result<Self, sparq_serve::BackupError> {
-        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-
-        let writer_log = sparq_serve::ChangeLog::open(dir)?;
+    /// Opens the log in `dir` for a server that starts with `graph`. Generations count from 0 in
+    /// every run, and the last commit before a crash may be in the store but not in the log, so
+    /// the log continues with a gap record. Only a new log over an empty store needs none.
+    fn open(dir: &std::path::Path, graph: &Graph) -> Result<Self, sparq_serve::BackupError> {
+        let log = sparq_serve::ChangeLog::open(dir)?;
         let reader = sparq_serve::ChangeLog::open(dir)?;
-        let next_seq = Arc::new(AtomicU64::new(writer_log.next_seq()));
-        let append_failed = Arc::new(AtomicBool::new(false));
-
-        let failed_on_error = append_failed.clone();
-        let (mut record, control) = writer_log.into_commit_hook_with_control(move |e| {
-            failed_on_error.store(true, Ordering::Relaxed);
-            tracing::warn!(target: "sparq_server", detail = %e, "change-stream record append failed (update committed; record dropped)");
-        });
-        let failed_for_hook = append_failed;
-        let next_for_hook = next_seq.clone();
-        let tracked_hook = move |from: &Generation<Graph>, to: &Generation<Graph>| {
-            failed_for_hook.store(false, Ordering::Relaxed);
-            record(from, to);
-            if !failed_for_hook.load(Ordering::Relaxed) {
-                next_for_hook.fetch_add(1, Ordering::Release);
-            }
+        let complete =
+            log.last_generation().is_none() && graph.is_empty() && graph.named().is_empty();
+        let mut recorder = ChangeRecorder {
+            log,
+            at: Some(0),
+            lineage: 0,
+            #[cfg(all(test, feature = "backup"))]
+            after_gap: None,
         };
-
+        if !complete {
+            recorder.gap(0)?;
+        }
         Ok(Self {
             reader,
-            hook: Arc::new(std::sync::Mutex::new(Box::new(tracked_hook))),
-            next_seq,
-            control,
+            next_seq: Arc::new(recorder.log.next_seq().into()),
+            recorder: Arc::new(std::sync::Mutex::new(recorder)),
         })
     }
 
-    /// (sq-kqofk) Gives each sequenced writer a lightweight adapter to the one durable
-    /// hook. Normal serving has one writer; online restore may briefly retain the old one too.
-    fn commit_hook(&self) -> impl FnMut(&Generation<Graph>, &Generation<Graph>) + Send + 'static {
-        let hook = self.hook.clone();
+    /// Runs `f` on the recorder, then updates [`next_seq`](Self::next_seq).
+    fn with_recorder<T>(
+        recorder: &std::sync::Mutex<ChangeRecorder>,
+        next_seq: &std::sync::atomic::AtomicU64,
+        f: impl FnOnce(&mut ChangeRecorder) -> T,
+    ) -> T {
+        let mut recorder = recorder
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let result = f(&mut recorder);
+        next_seq.store(
+            recorder.log.next_seq(),
+            std::sync::atomic::Ordering::Release,
+        );
+        result
+    }
+
+    /// The commit hook for a writer that serves from now on.
+    fn commit_hook(
+        &self,
+        lineage: u64,
+    ) -> impl FnMut(&Generation<Graph>, &Generation<Graph>) + Send + 'static {
+        let (recorder, next_seq) = (self.recorder.clone(), self.next_seq.clone());
         move |from, to| {
-            let mut hook = hook.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            hook(from, to);
+            Self::with_recorder(&recorder, &next_seq, |r| {
+                if r.lineage == lineage {
+                    r.record(from, to);
+                }
+            });
         }
+    }
+
+    /// Publish the new core before readers can see its gap. Both writers' hooks
+    /// take this same lock, so neither can append between the swap and the gap.
+    /// Return the old core to drop outside the lock: its writer may be joining.
+    #[cfg(any(test, feature = "backup"))]
+    fn start_again<T>(&self, install: impl FnOnce(u64) -> T) -> T {
+        Self::with_recorder(&self.recorder, &self.next_seq, |r| {
+            let lineage = r.lineage + 1;
+            let old = install(lineage);
+            r.lineage = lineage;
+            // A failure is logged, and the next commit tries again.
+            let _ = r.gap(0);
+            old
+        })
+    }
+
+    /// After a restore through the writer, which published `generation` without a commit.
+    #[cfg(feature = "backup")]
+    fn restored(&self, generation: u64) {
+        Self::with_recorder(&self.recorder, &self.next_seq, |r| {
+            // A commit after the restore may have been faster and written the gap itself.
+            if r.at.is_none_or(|at| at < generation) {
+                let _ = r.gap(generation);
+            }
+        });
     }
 
     fn poll(&self, from_seq: u64) -> Result<Vec<sparq_serve::ChangeRecord>, String> {
@@ -2744,31 +2823,21 @@ impl ChangeStreamState {
         self.reader.first_seq()
     }
 
-    /// (gh-2436) Operator resync of the LIVE tracked log — the state-level body of
-    /// `POST /admin/change-stream/rebase`. Holds the outer hook mutex for the whole
-    /// append + tail update, so no commit hook interleaves between the gap-record append
-    /// and the tracked `next_seq` advance (lock order outer-hook → inner-log, the same
-    /// order every hook invocation takes). `new_lineage` selects the post-restore variant
-    /// (the restored ring restarts at generation 0, so the same-lineage forward-only check
-    /// would reject it — see `sparq_serve::ChangeLog::rebase_to_new_lineage`).
+    /// `POST /admin/change-stream/rebase`: a gap record at `generation`. `new_lineage` drops the
+    /// check that the generations move forward.
     fn rebase(
         &self,
         generation: u64,
         new_lineage: bool,
     ) -> Result<sparq_serve::ChangeRecord, sparq_serve::BackupError> {
-        let _hook = self
-            .hook
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let record = if new_lineage {
-            self.control.rebase_to_new_lineage(generation)?
-        } else {
-            self.control.rebase_to(generation)?
-        };
-        // Safe under the outer hook lock: no hook `fetch_add` can race this store.
-        self.next_seq
-            .store(record.seq + 1, std::sync::atomic::Ordering::Release);
-        Ok(record)
+        Self::with_recorder(&self.recorder, &self.next_seq, |r| {
+            if new_lineage {
+                return r.gap(generation);
+            }
+            let gap = r.log.rebase_to(generation)?;
+            r.at = Some(generation);
+            Ok(gap)
+        })
     }
 }
 
@@ -2801,15 +2870,15 @@ fn spawn_server_writer(
     ring: Arc<GenerationRing<Graph>>,
     applier: ServerApplier,
     config: WriterConfig,
-    #[cfg(feature = "change-stream")] change_stream: Option<&ChangeStreamState>,
+    #[cfg(feature = "change-stream")] change_stream: Option<(&ChangeStreamState, u64)>,
 ) -> Arc<Writer<WriteOp, Graph>> {
     #[cfg(feature = "change-stream")]
-    if let Some(change_stream) = change_stream {
+    if let Some((change_stream, lineage)) = change_stream {
         return Arc::new(Writer::spawn_with_commit_hook(
             ring,
             applier,
             config,
-            change_stream.commit_hook(),
+            change_stream.commit_hook(lineage),
         ));
     }
 
@@ -3294,7 +3363,8 @@ impl AppState {
         #[cfg(feature = "change-stream")]
         let change_stream = match &config.change_stream_dir {
             Some(dir) => {
-                Some(Arc::new(ChangeStreamState::open(dir).map_err(|e| {
+                let opened = ChangeStreamState::open(dir, ring.current().snapshot());
+                Some(Arc::new(opened.map_err(|e| {
                     format!("change-stream log open failed: {e}")
                 })?))
             }
@@ -3305,7 +3375,7 @@ impl AppState {
             applier,
             writer_config(&config),
             #[cfg(feature = "change-stream")]
-            change_stream.as_deref(),
+            change_stream.as_deref().map(|stream| (stream, 0)),
         );
         // sq-gos8: open the structured access-audit sink if one is configured. A
         // failure to open (e.g. an unwritable audit-file path) is surfaced as a clean startup
@@ -3533,11 +3603,8 @@ impl AppState {
             .map(|stream| stream.trim_horizon())
     }
 
-    /// (gh-2436) Re-baselines the RUNNING tracked change log — the operator resync
-    /// behind `POST /admin/change-stream/rebase` (`ChangeLog::rebase_to` /
-    /// `rebase_to_new_lineage` routed through the live commit-hook state, serialized with
-    /// the writer thread's recording). `None` when the change-stream is not configured (the
-    /// caller answers `404`).
+    /// (gh-2436) The gap record behind `POST /admin/change-stream/rebase`. `None` when the
+    /// change-stream is not configured (the caller answers `404`).
     #[cfg(feature = "change-stream")]
     pub(crate) fn rebase_change_stream(
         &self,
@@ -3872,23 +3939,19 @@ impl AppState {
         #[cfg(feature = "query-registry")]
         let applier = applier.with_registry(Arc::clone(&self.running_queries));
         let applier = applier.with_slow_queries(self.slow_queries.clone());
-        // (sq-kqofk) A restored writer retains the same single CDC hook. The hook's
-        // same-lineage guard reports the documented restore discontinuity instead of diffing it.
-        let writer = spawn_server_writer(
-            ring.clone(),
-            applier,
-            writer_config(&self.config),
-            #[cfg(feature = "change-stream")]
-            self.change_stream.as_deref(),
-        );
-        // Atomic swap: subsequent loads see the new ring+writer; the old core's writer thread
-        // joins once its last in-flight reader/Arc drops (Writer's Drop drains + joins).
-        {
-            // Serialize the lineage swap with auth-view installation. A pre-restore build
-            // holding this lock either installs before the swap or observes the new core.
+        let install = |#[cfg(feature = "change-stream")] stream| {
+            let writer = spawn_server_writer(
+                ring.clone(),
+                applier,
+                writer_config(&self.config),
+                #[cfg(feature = "change-stream")]
+                stream,
+            );
+            // Serialize the swap with view installation, then release the cache
+            // lock before the recorder writes the gap.
             #[cfg(feature = "solid-authz")]
             let mut cache = self.authz_view.write().unwrap_or_else(|e| e.into_inner());
-            self.core.store(Arc::new(ServingCore { ring, writer }));
+            let previous = self.core.swap(Arc::new(ServingCore { ring, writer }));
             #[cfg(feature = "solid-authz")]
             {
                 #[cfg(test)]
@@ -3902,7 +3965,16 @@ impl AppState {
                     *cache = None;
                 }
             }
-        }
+            previous
+        };
+        #[cfg(feature = "change-stream")]
+        let previous = match self.change_stream.as_deref() {
+            Some(stream) => stream.start_again(|lineage| install(Some((stream, lineage)))),
+            None => install(None),
+        };
+        #[cfg(not(feature = "change-stream"))]
+        let previous = install();
+        drop(previous);
         // Release the replaced graph's index without waiting for another request.
         #[cfg(feature = "complete")]
         self.completions.clear();
@@ -3983,8 +4055,12 @@ impl AppState {
         // Route the crash-safe durable swap through the existing writer thread (sequenced with
         // updates; no concurrent durable mutation possible). It publishes the restored snapshot.
         match self.writer().restore(graph) {
-            Ok(Ok(_)) => {
+            Ok(Ok(_number)) => {
                 self.announce_commit();
+                #[cfg(feature = "change-stream")]
+                if let Some(changes) = &self.change_stream {
+                    changes.restored(_number);
+                }
                 Ok(meta.generation)
             }
             // A durable-swap failure: rolled back (the old store intact, the writer appending to
@@ -5098,9 +5174,9 @@ fn shacl_report_to_json(report: &sparq_shacl::ValidationReport) -> String {
 ///
 /// It returns the ordered change records (each commit's quad-level changes flattened to one stream
 /// record per `(op, quad)`, with a `{ commitNum, opNum }` event id) plus a continuation token
-/// (`nextSequenceNumber`) the consumer persists to resume — gaplessly, across a process restart
-/// (the on-disk log is the source of truth). A poll is a READ over the durable log, so the endpoint
-/// is gated by the read auth like any GET.
+/// (`nextSequenceNumber`) the consumer persists to resume, also after a restart of the server,
+/// which the log shows as a gap (`"op": "REBASE"`). A poll is a READ over the durable log, so the
+/// endpoint is gated by the read auth like any GET.
 ///
 /// (sq-iz7ag) **Retention-aware.** `TRIM_HORIZON` starts at the log's trim horizon
 /// (`AppState::change_stream_trim_horizon`), so a retention-trimmed log still replays instead of
@@ -5188,26 +5264,20 @@ async fn streams_endpoint(
     )
 }
 
-/// (gh-2436) `POST /admin/change-stream/rebase` — OPERATOR RESYNC of the running
-/// server's tracked change log (`ChangeLog::rebase_to` / `rebase_to_new_lineage`, sq-r2cu1,
-/// routed through the live commit-hook state so the recorder never stops). A BROKEN stream —
-/// a dropped record after a recording I/O failure, or an `/admin/restore` (which replaces
-/// the lineage and deliberately never fires the commit hook) — fail-closes every later
-/// record; this appends the honest **gap record** (`rebase = true`, no changes; rendered by
-/// `GET /streams` as one `"op": "REBASE"` marker) and re-arms recording from the target
-/// generation. The log is never wiped.
+/// (gh-2436) `POST /admin/change-stream/rebase` — an operator's own **gap record** in the
+/// running server's change log (`rebase = true`, no changes; rendered by `GET /streams` as one
+/// `"op": "REBASE"` marker), which tells every consumer to read the whole data again. Where the
+/// server knows of a gap it writes the record itself: when it starts, after `/admin/restore`, and
+/// with the next commit after a record that could not be written. The log is never wiped.
 ///
 /// **Request.** Optional JSON body; an empty body re-baselines to the writer's CURRENT
-/// generation on the same lineage (the dropped-record resync). Fields (unknown keys are a
-/// fail-closed `400`, never a silently-defaulted typo):
+/// generation. Fields (unknown keys are a fail-closed `400`, never a silently-defaulted typo):
 ///   * `generation` — the explicit target generation (default: the current one);
-///   * `newLineage` — `true` AFTER an `/admin/restore`: the restored ring RESTARTS at
-///     generation 0, so the same-lineage forward-only check would reject the new baseline
-///     forever; the operator asserts the lineage (and its numbering) was replaced.
+///   * `newLineage` — `true` accepts a target that the log has reached or passed already.
 ///
 /// **Responses.** `200` with the appended gap record (`seq` / `generation` / `rebase` +
-/// `nextSequenceNumber`); `409` when the target does not move a same-lineage stream forward
-/// (pass `newLineage` only if the lineage really was replaced); `404` unless the
+/// `nextSequenceNumber`); `409` when the log has reached the target already, unless `newLineage`
+/// is `true`; `404` unless the
 /// change-stream is configured (the `/streams` double-opt-in). A rebase APPENDS to the
 /// durable log, so it is gated by the WRITE auth token (the existing admin gate); POST-only.
 #[cfg(feature = "change-stream")]
@@ -14256,7 +14326,7 @@ mod slow_update_tests {
 mod change_stream_commit_hook_tests {
     use super::{spawn_server_writer, ChangeStreamState, ServerApplier, ServerConfig, WriteOp};
     use sparq_core::Graph;
-    use sparq_serve::{GenerationRing, PodId, WriterConfig};
+    use sparq_serve::{GenerationRing, PodId, Writer, WriterConfig};
     use std::sync::{Arc, Barrier};
     use std::time::Duration;
 
@@ -14270,7 +14340,8 @@ mod change_stream_commit_hook_tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
 
-        let stream = Arc::new(ChangeStreamState::open(&dir).expect("open change stream"));
+        let stream =
+            Arc::new(ChangeStreamState::open(&dir, &Graph::default()).expect("open change stream"));
         let config = Arc::new(ServerConfig::default());
         let ring = Arc::new(GenerationRing::new(Graph::default()));
         let writer = spawn_server_writer(
@@ -14281,7 +14352,7 @@ mod change_stream_commit_hook_tests {
                 adaptive_commit: false,
                 ..WriterConfig::default()
             },
-            Some(stream.as_ref()),
+            Some((stream.as_ref(), 0)),
         );
 
         let barrier = Arc::new(Barrier::new(N + 1));
@@ -14327,14 +14398,58 @@ mod change_stream_commit_hook_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// (gh-2436) THE operator-resync invariant on a RUNNING server: a lineage
-    /// swap (the restore shape — a fresh ring restarting at generation 0, writer respawned
-    /// with the SAME hook state) breaks the stream fail-closed; `ChangeStreamState::rebase`
-    /// with `new_lineage` appends the honest gap record THROUGH the live hook state (the
-    /// recorder never stops, no directory re-open) and advances the tracked LATEST tail;
-    /// recording then resumes gapless from the restarted numbering.
+    #[cfg(feature = "backup")]
     #[test]
-    fn rebase_resyncs_the_live_tracked_log_after_a_lineage_swap() {
+    fn restore_gap_is_visible_only_after_the_new_core() {
+        use std::sync::mpsc::channel;
+
+        let dir = std::env::temp_dir().join(format!(
+            "sparq-restore-gap-{}-{:?}-{}",
+            std::process::id(),
+            std::thread::current().id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let state = super::AppState::with_config(
+            Graph::default(),
+            ServerConfig {
+                change_stream_dir: Some(dir),
+                ..ServerConfig::default()
+            },
+        );
+        let graph = Graph::load_str("<urn:new> <urn:p> <urn:o> .", "ntriples").unwrap();
+        let mut artifact = Vec::new();
+        sparq_serve::backup_export(&GenerationRing::new(graph).current(), &mut artifact).unwrap();
+        let mut commits = state.subscribe_commits();
+        let (published, ready) = channel();
+        let (resume, paused) = channel();
+        let stream = state.change_stream.as_ref().unwrap();
+        stream.recorder.lock().unwrap().after_gap = Some(Box::new(move || {
+            published.send(()).unwrap();
+            paused.recv_timeout(Duration::from_secs(10)).unwrap();
+        }));
+        std::thread::scope(|scope| {
+            let restore = scope.spawn(|| state.restore_from(&artifact[..], false));
+            ready.recv_timeout(Duration::from_secs(10)).unwrap();
+            // Poll through the independent log reader while the restore is still in progress.
+            let records = state.poll_change_stream(0).unwrap().unwrap();
+            let visible = state.current().snapshot().len();
+            resume.send(()).unwrap();
+            restore.join().unwrap().unwrap();
+            assert_eq!(records.len(), 1);
+            assert!(records[0].rebase);
+            assert_eq!(visible, 1, "REBASE exposed the old empty dataset");
+        });
+        assert!(commits.has_changed().unwrap());
+        assert_eq!(*commits.borrow_and_update(), 0);
+    }
+
+    /// What a restore does: a new ring and a new writer on the same log, while the old writer may
+    /// still commit.
+    #[test]
+    fn a_new_writer_starts_with_a_gap_and_the_old_one_records_nothing_more() {
         let dir = std::env::temp_dir().join(format!(
             "sparq-server-cdc-rebase-{}-{:?}",
             std::process::id(),
@@ -14342,79 +14457,56 @@ mod change_stream_commit_hook_tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
 
-        let stream = Arc::new(ChangeStreamState::open(&dir).expect("open change stream"));
-        let config = Arc::new(ServerConfig::default());
-        let writer_cfg = || WriterConfig {
-            window: Duration::from_millis(1),
-            adaptive_commit: false,
-            ..WriterConfig::default()
+        let stream = ChangeStreamState::open(&dir, &Graph::default()).expect("open change stream");
+        let spawn = |lineage| {
+            spawn_server_writer(
+                Arc::new(GenerationRing::new(Graph::default())),
+                ServerApplier::new(Arc::new(ServerConfig::default())),
+                WriterConfig {
+                    window: Duration::from_millis(1),
+                    adaptive_commit: false,
+                    ..WriterConfig::default()
+                },
+                Some((&stream, lineage)),
+            )
         };
-        let ring = Arc::new(GenerationRing::new(Graph::default()));
-        let writer = spawn_server_writer(
-            ring,
-            ServerApplier::new(config.clone()),
-            writer_cfg(),
-            Some(stream.as_ref()),
-        );
-        writer
-            .submit(
-                WriteOp::Sparql(
-                    "INSERT DATA { <http://ex/s1> <http://ex/p> <http://ex/o1> }".to_string(),
-                ),
-                [PodId::new("http://ex/g")],
-            )
-            .expect("first update commits");
-        assert_eq!(stream.next_seq(), 1, "the pre-swap commit is recorded");
-        drop(writer);
+        let insert = |writer: &Writer<WriteOp, Graph>, name: &str| {
+            let update = format!("INSERT DATA {{ <http://ex/{name}> <http://ex/p> 1 }}");
+            writer
+                .submit(WriteOp::Sparql(update), [PodId::new("http://ex/g")])
+                .expect("commits")
+        };
+        let old = spawn(0);
+        insert(&old, "a");
+        let new = stream.start_again(spawn);
+        assert_eq!(insert(&old, "lost"), 2);
+        assert_eq!(insert(&new, "b"), 1);
 
-        // The restore shape: a FRESH ring (restarts at generation 0), a writer respawned
-        // with the SAME change-stream hook state (`install_restored_graph` does exactly
-        // this). The first post-swap commit is dropped fail-closed (lineage discontinuity).
-        let restored_ring = Arc::new(GenerationRing::new(Graph::default()));
-        let writer = spawn_server_writer(
-            restored_ring.clone(),
-            ServerApplier::new(config),
-            writer_cfg(),
-            Some(stream.as_ref()),
-        );
-        writer
-            .submit(
-                WriteOp::Sparql(
-                    "INSERT DATA { <http://ex/s2> <http://ex/p> <http://ex/o2> }".to_string(),
-                ),
-                [PodId::new("http://ex/g")],
-            )
-            .expect("the update itself commits; only the record is dropped");
-        assert_eq!(stream.next_seq(), 1, "the broken stream records nothing");
-
-        // Same-lineage rebase is (correctly) refused: generation 1 does not move the
-        // recorded generation 1 forward. The explicit new-lineage rebase resyncs.
-        let current = restored_ring.current().number();
-        assert!(stream.rebase(current, false).is_err());
-        let gap = stream.rebase(current, true).expect("new-lineage rebase");
-        assert_eq!((gap.seq, gap.generation, gap.rebase), (1, 1, true));
-        assert_eq!(stream.next_seq(), 2, "the gap record advances the tracked tail");
-
-        // Recording resumes gapless from the restarted baseline — the recorder never stopped.
-        writer
-            .submit(
-                WriteOp::Sparql(
-                    "INSERT DATA { <http://ex/s3> <http://ex/p> <http://ex/o3> }".to_string(),
-                ),
-                [PodId::new("http://ex/g")],
-            )
-            .expect("post-rebase update commits");
-        let records = stream.poll(0).expect("poll the resynced stream");
+        let records: Vec<_> = stream
+            .poll(0)
+            .expect("poll")
+            .iter()
+            .map(|r| (r.seq, r.generation, r.rebase, r.insert_count()))
+            .collect();
         assert_eq!(
-            records
-                .iter()
-                .map(|r| (r.seq, r.generation, r.rebase))
-                .collect::<Vec<_>>(),
-            vec![(0, 1, false), (1, 1, true), (2, 2, false)]
+            records,
+            [(0, 1, false, 1), (1, 0, true, 0), (2, 1, false, 1)]
         );
         assert_eq!(stream.next_seq(), 3);
 
-        drop(writer);
+        // A target that the server is not at is a gap of its own: the next commit adds the right one.
+        assert!(stream.rebase(1, false).is_err());
+        assert_eq!(stream.rebase(9, false).expect("forward").seq, 3);
+        insert(&new, "c");
+        let records: Vec<_> = stream
+            .poll(4)
+            .expect("poll")
+            .iter()
+            .map(|r| (r.generation, r.rebase))
+            .collect();
+        assert_eq!(records, [(1, true), (2, false)]);
+
+        drop((old, new));
         drop(stream);
         let _ = std::fs::remove_dir_all(&dir);
     }

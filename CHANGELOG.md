@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **sparq-server:** the data file of the command line keeps its named graphs (N-Quads, TriG,
+  JSON-LD). They were merged into the default graph, so `GRAPH` found nothing. A query that
+  relied on the merged graph now needs `GRAPH ?g { … }`.
+
+- **sparq-server:** the change log (`--change-stream`) says where it misses changes. After a restart
+  or a restore the first commits were left out, as many as the log had seen before, and nothing said
+  so. A start, a restore and a record that could not be written now leave an entry with
+  `"op": "REBASE"`, and every commit after it is recorded.
+
 ## [0.2.2] - 2027-01-01
 
 ### Added
