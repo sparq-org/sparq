@@ -33,9 +33,10 @@ const { baseTriples, closureTriples, entailed } =
   JSON.parse(Reasoner.materializeStats(turtle, "turtle", "rdfs"));
 // Notation3 rule reasoning ({ … } => { … }) — the full ground closure:
 const derived = Reasoner.reasonN3(n3);
-// eye-js-compat: the newly-derived triples only (EYE --pass-only-new), and the
-// query filter (EYE --query, a CONSTRUCT over the closure). See @sparq-org/eyereasoner-compat.
+// Only the triples that the rules add:
 const onlyNew = Reasoner.reasonN3New(n3);
+// The answers of eye-js, as N-Triples or, with formulas or rules in them, as N3:
+const answer = Reasoner.reasonN3Text(n3, "deductive_closure_plus_rules");
 const selected = Reasoner.reasonN3Query(dataN3, queryN3);
 ```
 
@@ -47,11 +48,13 @@ const selected = Reasoner.reasonN3Query(dataN3, queryN3);
   default graph). Output is canonical N-Triples (a valid Turtle subset), serialised
   through the engine's tested CONSTRUCT path — this bundle owns no
   term-serialisation code of its own.
-- **eye-js migration entry points.** `Reasoner.reasonN3New(n3)` returns only the
-  newly-derived ground triples (the EYE `--pass-only-new` delta); `Reasoner.reasonN3Query(data,
-  query)` materialises the closure of `data` then evaluates the N3 query rule(s) as a SPARQL
-  `CONSTRUCT` over it (the EYE `--query` filter), failing closed on query builtins/formulae/
-  lists/quoted-triple terms. These back the `@sparq-org/eyereasoner-compat` npm package (the drop-in eye-js API).
+- **eye-js migration entry points.** `Reasoner.reasonN3Text(n3, output)` answers as EYE does with
+  `--pass-only-new` (`"derivations"`), `--pass` (`"deductive_closure"`) or `--pass-all`
+  (`"deductive_closure_plus_rules"`); `Reasoner.reasonN3Query(data, query)` materialises the closure
+  of `data` and evaluates the N3 query rule(s) over it with the reasoner's own matcher (the EYE
+  `--query` filter). Both return canonical N-Triples, or N3 when a fact has a formula or a literal
+  as its subject. They back the `@sparq-org/eyereasoner-compat` npm package (the drop-in eye-js API).
+  `Reasoner.reasonN3New(n3)` returns the derived facts as N-Triples only, and fails on a formula.
 - **`why()` proof trees — opt-in `explain` feature.** Built with `--features explain`,
   the bundle also exposes the derivation **proof tree** for a single entailed triple
   via `Reasoner.why(...)` (RDFS / OWL 2 RL) and `Reasoner.whyN3(...)` (N3 rules,

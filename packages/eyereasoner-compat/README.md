@@ -77,19 +77,27 @@ This build is browser-only; in Node, use the ESM entry (`import { n3reasoner } f
 
 - **`n3reasoner` — the eye-js drop-in.** Same overloads: `string`/`[string,…]` → `string`,
   `Quad[]` → `Quad[]` (RDF/JS), overridable with `options.outputType: 'string' | 'quads'`.
-  String output is canonical **N-Triples** (a valid Turtle/N3 subset).
+  String output is canonical **N-Triples** (a valid Turtle/N3 subset), and N3 with full IRIs where
+  the answer has a rule, a formula or a literal as its subject.
+- **Rules as quads.** Data and query can hold rules, `{ … }` formulas, variables and lists in the
+  form that [N3.js](https://github.com/rdfjs/N3.js) parses N3 to: a blank node stands for a formula
+  and is the graph of the statements inside it. Answers come back in the same form. As in eye-js, a
+  quad in any other named graph is left out, because N3 has only the default graph.
+- **Several documents.** With `[string, …]` each document has its own blank nodes: `_:b` in two of
+  them are two nodes.
 - **Output modes** (`options.output`, query-less calls):
 
   | mode | eye-js flag | sparq backing | status |
   | --- | --- | --- | --- |
   | `derivations` *(default)* | `--pass-only-new` | newly-derived triples only | ✅ |
-  | `deductive_closure` | `--pass` | full ground closure | ✅ |
+  | `deductive_closure` | `--pass` | those and the facts of the data | ✅ |
   | `none` | — | empty result | ✅ |
-  | `deductive_closure_plus_rules` | `--pass-all` | — | ❌ throws (deferred) |
-  | `grounded_deductive_closure_plus_rules` | `--pass-all-ground` | — | ❌ throws (deferred) |
+  | `deductive_closure_plus_rules` | `--pass-all` | the closure and the rules | ✅ |
+  | `grounded_deductive_closure_plus_rules` | `--pass-all-ground` | — | ❌ throws |
 
-  The `…_plus_rules` modes echo the *rules* into the output; sparq's chainer consumes rules and
-  emits only ground triples, so they fail loudly rather than return a different result set.
+  EYE's `--pass-all-ground` makes constants of the variables in the rules before it reasons, so its
+  answer has the rules but no derived facts. The mode fails loudly rather than return a different
+  result set.
 - **Query filter.** A query `{ premise } => { conclusion }` is evaluated over the deductive
   closure of the data (EYE `--query` semantics): every instantiated conclusion is an answer,
   including one already present in the closure. The premise runs through the reasoner's own

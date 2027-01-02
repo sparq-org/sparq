@@ -20,6 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   counts, lengths, ranges, patterns, lists, comparisons, `sh:closed`, queries and custom
   components ignored its severity, its messages and `sh:deactivated true`.
 
+- **@sparq-org/eyereasoner-compat:** `n3reasoner` takes rules, formulas and lists as RDF/JS quads,
+  as N3.js parses them. Before, a rule with variables was an error, and what a rule without
+  variables says counted as a fact. The answers also come with formulas, rules
+  (`deductive_closure_plus_rules`), literal subjects and the members of derived lists. Documents in
+  an array no longer share blank nodes, and named graphs are left out, as in eye-js. (#2874)
+
 ## [0.2.2] - 2027-01-01
 
 ### Added

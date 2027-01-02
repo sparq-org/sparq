@@ -22,6 +22,8 @@
 #![forbid(unsafe_code)] // sq-6qw3: crate has zero `unsafe`
 
 use sparq_core::Graph;
+use sparq_reason::n3::serialize::{serialize_facts, write_rule};
+use sparq_reason::n3::{intern_facts, Rule, RuleKind, RuleVars, Term};
 use sparq_reason::{materialize, Profile};
 use wasm_bindgen::prelude::*;
 
@@ -31,6 +33,8 @@ mod explain;
 /// A CONSTRUCT that copies the whole default graph, used to serialise a closure to
 /// N-Triples via the engine's tested CONSTRUCT path (no hand-rolled term serialiser here).
 const ECHO_CONSTRUCT: &str = "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }";
+
+const LOG_IMPLIES: &str = "http://www.w3.org/2000/10/swap/log#implies";
 
 /// Parses `profile` (`"rdfs"` | `"owl"` / `"owl-rl"`; with the `d-entail` feature also `"d"`)
 /// or returns a JS error naming the accepted values — the single place the JS-facing profile
@@ -55,37 +59,78 @@ fn graph_to_ntriples(graph: &Graph) -> Result<String, JsError> {
     sparq_engine::construct_ntriples(graph, ECHO_CONSTRUCT).map_err(|e| JsError::new(&e))
 }
 
-/// sq-ohnj1 — the eye-js `--pass-only-new` (DERIVATIONS) delta for an N3 document:
-/// the NEWLY-DERIVED ground triples only (closure minus the asserted base). This is exactly the
-/// set of `reason_n3_proof` step conclusions: the semi-naive chainer records a derivation step
-/// ONLY for a fact it produces that was not already present, so an asserted-and-re-derivable
-/// fact is never a step (and is correctly excluded, matching EYE `--pass-only-new`). Native —
-/// returns a `String` error — so it is exercised by the crate's native unit tests; the
-/// `#[wasm_bindgen]` wrapper below is a trivial error-mapping shim.
-fn n3_new_ntriples(n3: &str) -> Result<String, String> {
+/// `facts` as canonical N-Triples, each list with its `rdf:first` / `rdf:rest` triples. A fact
+/// with a formula or a variable is an error.
+fn facts_ntriples(facts: &[[Term; 3]]) -> Result<String, String> {
     let mut dict = sparq_core::dict::Dict::default();
-    let (_closure, steps) = sparq_reason::reason_n3_proof(&mut dict, n3)?;
-    let mut seen = std::collections::HashSet::new();
-    let derived: Vec<[sparq_core::dict::Id; 3]> =
-        steps.into_iter().map(|s| s.conclusion).filter(|c| seen.insert(*c)).collect();
-    let graph = Graph::from_parts(dict, derived);
-    sparq_engine::construct_ntriples(&graph, ECHO_CONSTRUCT)
+    let triples = intern_facts(&mut dict, facts)?;
+    sparq_engine::construct_ntriples(&Graph::from_parts(dict, triples), ECHO_CONSTRUCT)
+}
+
+/// `facts` as canonical N-Triples when every one is an RDF triple. Otherwise all of them as N3,
+/// the only syntax for a formula, a variable, or a literal in the subject position.
+fn facts_text(facts: &[[Term; 3]]) -> Result<String, String> {
+    fn is_node(t: &Term) -> bool {
+        matches!(t, Term::Iri(_) | Term::Blank(_))
+    }
+    fn is_object(t: &Term) -> bool {
+        match t {
+            Term::Iri(_) | Term::Blank(_) | Term::Lit(..) => true,
+            Term::List(members) => members.iter().all(is_object),
+            Term::Triple(t) => is_node(&t[0]) && matches!(t[1], Term::Iri(_)) && is_object(&t[2]),
+            Term::Var(_) | Term::Formula(_) => false,
+        }
+    }
+    let is_rdf = |[s, p, o]: &[Term; 3]| {
+        (is_node(s) || matches!(s, Term::List(_)) && is_object(s))
+            && matches!(p, Term::Iri(_))
+            && is_object(o)
+    };
+    if facts.iter().all(is_rdf) {
+        return facts_ntriples(facts);
+    }
+    // A rule that a rule derived is a fact here, but N3 text has only one way to write it.
+    let mut text = String::new();
+    let mut statements = Vec::new();
+    for fact in facts {
+        match fact {
+            [Term::Formula(premise), Term::Iri(p), Term::Formula(conclusion)] if p == LOG_IMPLIES => {
+                let rule = Rule { premise: premise.clone(), conclusion: conclusion.clone() };
+                write_rule(&rule, RuleKind::Forward, RuleVars::N3, &mut text)
+                    .map_err(|e| e.to_string())?;
+            }
+            _ => statements.push(fact),
+        }
+    }
+    text.push_str(&serialize_facts(statements.into_iter()).map_err(|e| e.to_string())?);
+    Ok(text)
+}
+
+/// The answer of eye-js's `n3reasoner(n3, undefined, { output })`. Native (returns a `String`
+/// error) so the native unit tests drive it end to end, as [`n3_query_text`].
+fn n3_text(n3: &str, output: &str) -> Result<String, String> {
+    match output {
+        "derivations" => facts_text(&sparq_reason::reason_n3_terms(n3, None)?.derived),
+        "deductive_closure" => facts_text(&sparq_reason::reason_n3_terms(n3, None)?.facts),
+        "deductive_closure_plus_rules" => sparq_reason::reason_n3_pass_all(n3, RuleVars::N3),
+        other => Err(format!("unknown output {other:?}")),
+    }
 }
 
 /// sq-ohnj1, sq-xqchl.1 — the eye-js `--query` filter: materialise the
 /// deductive closure of `data`, then return every instantiated conclusion of the N3 query
-/// rule(s) over that closure as N-Triples.
+/// rule(s) over that closure.
 ///
-/// Delegates to `sparq_reason::reason_n3_query`, which evaluates the query premise with the
+/// Delegates to `sparq_reason::reason_n3_query_terms`, which evaluates the query premise with the
 /// reasoner's OWN matcher, so the full premise language — builtins, quoted `{ … }` formulae,
-/// first-class `( … )` lists — is available (GH #3144). The previous compat path translated the
-/// premise into a SPARQL `CONSTRUCT` BGP and rejected all three fail-closed. Native (returns a
-/// `String` error) so the native unit tests drive it end to end.
-fn n3_query_ntriples(data: &str, query: &str) -> Result<String, String> {
-    let mut dict = sparq_core::dict::Dict::default();
-    let answers = sparq_reason::reason_n3_query(&mut dict, data, query)?;
-    let graph = Graph::from_parts(dict, answers);
-    sparq_engine::construct_ntriples(&graph, ECHO_CONSTRUCT)
+/// first-class `( … )` lists — is available (GH #3144).
+fn n3_query_text(data: &str, query: &str) -> Result<String, String> {
+    facts_text(&sparq_reason::reason_n3_query_terms(data, query)?)
+}
+
+/// The facts that the rules of an N3 document add to it, as N-Triples.
+fn n3_new_ntriples(n3: &str) -> Result<String, String> {
+    facts_ntriples(&sparq_reason::reason_n3_terms(n3, None)?.derived)
 }
 
 /// The minimal in-tab reasoning entry point: forward-chaining materialization of an RDF
@@ -176,25 +221,36 @@ impl Reasoner {
         graph_to_ntriples(&graph)
     }
 
-    /// sq-ohnj1 — the eye-js `--pass-only-new` **derivations** delta: the
-    /// NEWLY-DERIVED ground triples only (closure minus the asserted base), as N-Triples. This
-    /// backs `n3reasoner`'s DEFAULT `output` mode (`undefined` / `'derivations'`) in the
-    /// `@sparq-org/eyereasoner-compat` package. A thin shim over `n3_new_ntriples`.
+    /// The triples that the rules of an **N3** document add to it, as N-Triples. Errors if the N3
+    /// fails to parse, or if a rule derives a formula, which N-Triples cannot hold. A derived fact
+    /// with a literal as its subject is left out.
     #[wasm_bindgen(js_name = reasonN3New)]
     pub fn reason_n3_new(n3: &str) -> Result<String, JsError> {
         n3_new_ntriples(n3).map_err(|e| JsError::new(&e))
     }
 
+    /// The answer of eye-js's `n3reasoner(n3, undefined, { output })`, for the
+    /// `@sparq-org/eyereasoner-compat` package. `output` is `"derivations"` (EYE
+    /// `--pass-only-new`: what the rules add), `"deductive_closure"` (`--pass`: that and the facts
+    /// of the document) or `"deductive_closure_plus_rules"` (`--pass-all`: the rules, too).
+    ///
+    /// Canonical N-Triples when every fact is an RDF triple. N3 when one is not, because it has a
+    /// formula or a literal as its subject, and always with the rules.
+    #[wasm_bindgen(js_name = reasonN3Text)]
+    pub fn reason_n3_text(n3: &str, output: &str) -> Result<String, JsError> {
+        n3_text(n3, output).map_err(|e| JsError::new(&e))
+    }
+
     /// sq-ohnj1, sq-xqchl.1 — the eye-js `--query` filter: materialise the
     /// closure of `data`, then return every instantiated conclusion of the N3 query rule(s) over
-    /// that closure as N-Triples. Backs `n3reasoner(data, query)` in the
-    /// `@sparq-org/eyereasoner-compat` package. The query premise is evaluated by the reasoner's
-    /// own matcher, so builtins / quoted `{ … }` formulae / first-class `( … )` lists all work
-    /// (GH #3144); an UNIMPLEMENTED builtin simply does not fire, exactly as in a document rule.
-    /// A thin shim over `n3_query_ntriples`.
+    /// that closure, as text of the same two forms as [`reason_n3_text`](Self::reason_n3_text).
+    /// Backs `n3reasoner(data, query)` in the `@sparq-org/eyereasoner-compat` package. The query
+    /// premise is evaluated by the reasoner's own matcher, so builtins / quoted `{ … }` formulae /
+    /// first-class `( … )` lists all work (GH #3144); an UNIMPLEMENTED builtin simply does not
+    /// fire, exactly as in a document rule.
     #[wasm_bindgen(js_name = reasonN3Query)]
     pub fn reason_n3_query(data: &str, query: &str) -> Result<String, JsError> {
-        n3_query_ntriples(data, query).map_err(|e| JsError::new(&e))
+        n3_query_text(data, query).map_err(|e| JsError::new(&e))
     }
 }
 
@@ -352,7 +408,7 @@ mod tests {
     /// `Mortal` (a SELECT over the closure, not a "new facts" delta).
     #[test]
     fn n3_query_selects_over_closure() {
-        let nt = n3_query_ntriples(SOCRATES_N3_DATA, SOCRATES_N3_QUERY).expect("query filter");
+        let nt = n3_query_text(SOCRATES_N3_DATA, SOCRATES_N3_QUERY).expect("query filter");
         assert!(nt.contains(SOC_MORTAL), "entailed Mortal typing selected: {nt}");
         assert!(nt.contains(SOC_HUMAN), "asserted Human typing selected: {nt}");
         // The subClassOf axiom does NOT match the query pattern `:Socrates a ?WHAT`.
@@ -368,7 +424,7 @@ mod tests {
         let query = r#"@prefix math: <http://www.w3.org/2000/10/swap/math#>.
 @prefix : <http://ex/>.
 { ?x :age ?n. ?n math:greaterThan 18 } => { ?x a :Adult }."#;
-        let nt = n3_query_ntriples(data, query).expect("builtin query filter");
+        let nt = n3_query_text(data, query).expect("builtin query filter");
         assert!(nt.contains("<http://ex/a> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://ex/Adult> ."), "{nt}");
         assert!(!nt.contains("<http://ex/b>"), ":b is 12 — the builtin must filter it out: {nt}");
     }
@@ -381,9 +437,76 @@ mod tests {
         let query = r#"@prefix list: <http://www.w3.org/2000/10/swap/list#>.
 @prefix : <http://ex/>.
 { ?p :children ?l. ?l list:member ?c } => { ?c :parent ?p }."#;
-        let nt = n3_query_ntriples(data, query).expect("list query filter");
+        let nt = n3_query_text(data, query).expect("list query filter");
         assert!(nt.contains("<http://ex/bob> <http://ex/parent> <http://ex/alice> ."), "{nt}");
         assert!(nt.contains("<http://ex/carol> <http://ex/parent> <http://ex/alice> ."), "{nt}");
+    }
+
+    /// The answers of EYE for the same documents, in the text form of this crate.
+    #[test]
+    fn n3_text_answers_as_eye_does() {
+        const P: &str = "@prefix : <http://ex/>. @prefix math: <http://www.w3.org/2000/10/swap/math#>.\n";
+        let ex = |s: &str| {
+            s.replace("rdf:", "http://www.w3.org/1999/02/22-rdf-syntax-ns#").replace("<:", "<http://ex/")
+        };
+        let lines = |data: &str, output: &str| {
+            let text = n3_text(&format!("{P}{data}"), output).expect(data);
+            let mut lines: Vec<String> = text.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
+            lines.sort();
+            lines
+        };
+        let check = |data: &str, output: &str, want: &[&str]| {
+            let mut want: Vec<String> = want.iter().map(|s| ex(s)).collect();
+            want.sort();
+            assert_eq!(lines(data, output), want, "{output} of {data}");
+        };
+        // A derived list comes with its members, a derived fact without the asserted ones.
+        check(
+            ":s :p 1. { ?x :p ?y } => { ?x :l (?x) }.",
+            "derivations",
+            &["<:s> <:l> _:_l0_1 .", "_:_l0_1 <rdf:first> <:s> .", "_:_l0_1 <rdf:rest> <rdf:nil> ."],
+        );
+        // A formula among the facts doesn't stop the reasoning.
+        let formula = ":a :says { :b :c :d }. { ?x :says ?f } => { ?x :spoke true }.";
+        check(formula, "derivations", &["<:a> <:spoke> \"true\"^^<http://www.w3.org/2001/XMLSchema#boolean> ."]);
+        check(
+            formula,
+            "deductive_closure",
+            &[
+                "<:a> <:says> { <:b> <:c> <:d> . } .",
+                "<:a> <:spoke> \"true\"^^<http://www.w3.org/2001/XMLSchema#boolean> .",
+            ],
+        );
+        // N3 allows a literal as the subject, N-Triples doesn't.
+        check(":s :p \"x\". { ?x :p ?y } => { ?y :q ?x }.", "derivations", &["\"x\" <:q> <:s> ."]);
+        // A rule derives a rule.
+        check(
+            ":s a :A. { ?x a :A } => { { ?y a :B } => { ?y a ?x } }.",
+            "derivations",
+            &["{ ?y <rdf:type> <:B> . } => { ?y <rdf:type> <:s> . } ."],
+        );
+        check(
+            ":s a :A. { ?x a :A } => { ?x a :B }.",
+            "deductive_closure_plus_rules",
+            &[
+                "<:s> <rdf:type> <:A> .",
+                "<:s> <rdf:type> <:B> .",
+                "{ ?x <rdf:type> <:A> . } => { ?x <rdf:type> <:B> . } .",
+            ],
+        );
+        assert!(n3_text(P, "grounded").is_err());
+    }
+
+    /// The site shows `reasonN3New` as a table of triples, so a formula is an error there.
+    #[test]
+    fn n3_new_refuses_a_derived_formula() {
+        let data = "@prefix : <http://ex/>. :a :says { :b :c :d }. { ?x :says ?f } => { ?x :told ?f }.";
+        assert!(n3_new_ntriples(data).unwrap_err().contains("non-ground"));
+        let query = "@prefix : <http://ex/>. { ?x :says ?f } => { ?x :told ?f }.";
+        assert_eq!(
+            n3_query_text(data, query).unwrap(),
+            "<http://ex/a> <http://ex/told> { <http://ex/b> <http://ex/c> <http://ex/d> . } .\n"
+        );
     }
 
     /// A query document with no forward rule still fails LOUDLY (an empty answer would read
@@ -391,6 +514,6 @@ mod tests {
     #[test]
     fn n3_query_without_a_forward_rule_is_an_error() {
         let doc = "@prefix : <http://ex/>. :a :p :b .";
-        assert!(n3_query_ntriples(doc, doc).is_err());
+        assert!(n3_query_text(doc, doc).is_err());
     }
 }

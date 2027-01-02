@@ -55,11 +55,16 @@ test('combining an explicit output with a query throws (eye-js parity)', async (
     /Cannot use explicit output with explicit query/);
 });
 
-test('the _plus_rules output modes fail loudly (deferred, not silently wrong)', async () => {
-  await assert.rejects(() => n3reasoner(RULE_DATA, undefined, { output: 'deductive_closure_plus_rules' }),
-    /not yet supported/);
+test('output:deductive_closure_plus_rules echoes the rules; the grounded form fails loudly', async () => {
+  const r = await n3reasoner(RULE_DATA, undefined, { output: 'deductive_closure_plus_rules' });
+  assert.deepEqual(r.trim().split('\n'), [
+    `<${S}Socrates> <${RDF_TYPE}> <${S}Human> .`,
+    `<${S}Socrates> <${RDF_TYPE}> <${S}Mortal> .`,
+    `{ ?x <${RDF_TYPE}> <${S}Human> . } => { ?x <${RDF_TYPE}> <${S}Mortal> . } .`,
+  ]);
   await assert.rejects(() => n3reasoner(RULE_DATA, undefined, { output: 'grounded_deductive_closure_plus_rules' }),
-    /not yet supported/);
+    /not supported/);
+  await assert.rejects(() => n3reasoner(RULE_DATA, undefined, { output: 'nope' }), /Unknown output option/);
 });
 
 test('a query premise EVALUATES a builtin (sq-xqchl.1) rather than failing closed', async () => {

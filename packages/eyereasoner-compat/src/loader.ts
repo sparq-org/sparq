@@ -29,8 +29,10 @@ export function configureWasm(input: WasmInput): void {
   override = input;
 }
 
+// A `window` doesn't make Node a browser: test set-ups such as jsdom define one. The pages of
+// Electron can have Node's `process`, but they load modules as a browser does.
 const isNode = typeof process !== 'undefined' && !!process.versions?.node
-  && typeof (globalThis as { window?: unknown }).window === 'undefined';
+  && (process as { type?: string }).type !== 'renderer';
 
 async function load(): Promise<typeof Reasoner> {
   if (override !== undefined) {
