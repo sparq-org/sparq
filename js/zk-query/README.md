@@ -10,7 +10,7 @@ reveal more through their answers. Queries, capacities and released results are 
 Pass the stored request, presentation and nonce store to `verify`.
 For eligible catalogue plans it recomputes projected bindings, checks
 unsliced order on disclosed keys and checks terminal DISTINCT uniqueness.
-REDUCED retains duplicates.
+The query prover treats REDUCED as DISTINCT and removes duplicate rows.
 Ordering on private blank-node keys can reveal the relative order of
 credential labels. A blank member makes GROUP_CONCAT unbound for its group.
 The `released-bindings` example combines these checks. Its constant filter
