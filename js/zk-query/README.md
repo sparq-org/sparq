@@ -321,6 +321,20 @@ shared support for the sibling package. Run the fast suite with
 `python3 js/zk-query/scripts/offline.py node --test --test-concurrency=1 js/zk-query/test/*.test.js`.
 The offline wrapper also works before a build, directly from a source checkout.
 
+To supply the two CRS files locally, run
+`SPARQ_QUERY_CRS_DIR=/path/to/crs node js/zk-query/scripts/build.mjs`.
+The directory must contain the exact files in [crs.pins.json](assets/crs.pins.json).
+
+| File | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `bn254_g1.dat` | 268435520 | `3ef417367184adaf0dcdebfccc440b5bb72f9a228b278f17d1411b1340f2daa5` |
+| `bn254_g2.dat` | 128 | `01797bfc4de5a96f0e516a9ea4537d18786dc30cb991aca4274c95822b69c32f` |
+
+With the variable unset the build downloads the pinned ranges as usual. An explicit
+directory replaces only the download step. Missing or mismatched files stop the build
+without a download fallback or a partial installation. Other dependencies may still
+require network access.
+
 `build-circuits.mjs` regenerates missing catalogue artifacts and checks their pins.
 Its `--cache` directory retains completed native compilations; `--cases` accepts
 query/bounds profiles and `--write-pins` explicitly updates maintainer pins.

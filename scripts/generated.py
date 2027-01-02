@@ -147,7 +147,7 @@ def targets():
                                "scripts/catalogue_inputs.mjs", "js/zk-shared/*.mjs", "js/zk-shared/package-pins.json",
                                "js/zk-result/package*.json", f"{QUERY}/native.mjs",
                                f"{QUERY}/package*.json", *(f"{QUERY}/scripts/{script}.mjs" for script in (
-                                   "build", "build-circuits", "sources", "cache", "artifact",
+                                   "build", "build-circuits", "crs-input", "sources", "cache", "artifact",
                                    "catalogue-lock", "catalogue-example")), f"{ASSETS}/*.pins.json",
                                *noir_sources()),
                  (CATALOGUE, f"{ASSETS}/*.vk.hex"),

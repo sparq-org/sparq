@@ -4,6 +4,7 @@ import { readFileSync, writeFileSync, mkdtempSync, renameSync, rmSync, mkdirSync
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { syncShared } from '../../zk-shared/sync.mjs';
+import { localCrsSource } from './crs-input.mjs';
 import { installPinnedCrs } from '../../zk-shared/crs.mjs';
 const directory = fileURLToPath(new URL('../', import.meta.url));
 const root = fileURLToPath(new URL('../../../', import.meta.url));
@@ -19,7 +20,7 @@ try {
   execFileSync('wasm-bindgen', [join(target, 'wasm32-unknown-unknown/release/sparq_zk_query_wasm.wasm'), '--target', 'nodejs', '--out-dir', built, '--out-name', 'sparq_zk_query_wasm'], { cwd: root, stdio: 'inherit' });
   renameSync(join(built, 'sparq_zk_query_wasm.js'), join(built, 'sparq_zk_query_wasm.cjs'));
   const pins = JSON.parse(readFileSync(join(directory, 'assets/crs.pins.json')));
-  installPinnedCrs(pins, join(staging, 'crs'));
+  installPinnedCrs(pins, join(staging, 'crs'), localCrsSource(process.env.SPARQ_QUERY_CRS_DIR));
   const metadata = { sourceCommit: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim(), uncommittedSourceChanges: Boolean(execFileSync('git', ['status', '--porcelain'], { cwd: root, encoding: 'utf8' }).trim()), wasmBindgen: version };
   writeFileSync(join(built, 'provenance.json'), JSON.stringify(metadata, null, 2) + '\n');
   rmSync(join(directory, 'wasm'), { recursive: true, force: true });

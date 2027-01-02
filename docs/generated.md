@@ -37,7 +37,10 @@ For a full rebuild install PyYAML and rdflib, Node and npm, the repository Rust 
 with the wasm32-unknown-unknown target, wasm-pack as pinned in the wasm-bundle action,
 and wasm-bindgen matching Cargo.lock. Use the default Cargo target directory for the web build.
 Set `SPARQ_NARGO` and `SPARQ_BB` to the [pinned native tools](../js/zk-query/README.md).
-The native build needs network access for dependencies and CRS material. The parser generator
+The native build normally downloads dependencies and pinned CRS material. To supply
+the [two exact CRS files](../js/zk-query/README.md#maintainer-checks) locally, run
+`SPARQ_QUERY_CRS_DIR=/path/to/crs python3 scripts/generated.py write`. Missing or
+mismatched files stop the build. This option does not enable offline mode. The parser generator
 clones rdf-shuttle. Its default uses the recorded revision and applies the previous-token
 diagnostic change only to SHACL. An explicit upstream checkout still selects its own revision.
 

@@ -5,6 +5,6 @@
     "node js/zk-query/scripts/build-circuits.mjs --write-pins",
     "node scripts/catalogue_inputs.mjs"
   ],
-  "inputs": "cdc72c19d2e8313e2891164abc4694d629d88b34d90da2b0e98e00e96024fc00",
+  "inputs": "79ffe651eed0db1a00af6592b7584e3b650cbeda66b8512dd3de4f9e843924e6",
   "outputs": "655e69144ccd018935c413ce4401aed77495399363c2ac6c37d9e0c49186d4a1"
 }
