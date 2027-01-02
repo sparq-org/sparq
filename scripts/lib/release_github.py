@@ -17,6 +17,7 @@ from lib.release_branch import APP, BRANCH, SHA, Foreign, ancestor, title
 
 REPO = "sparq-org/sparq"
 LABEL = "release:landing"
+RUNNING = "running"
 ISSUE = "[release] Release train needs attention"
 
 
@@ -158,8 +159,7 @@ def vetoed(rows, maintainer):
     return latest is not None and latest.state == "CHANGES_REQUESTED"
 
 
-def ci_fast(number, head):
-    """Check the real required job of the newest PR run on this exact head."""
+def newest_ci_fast(number, head):
     runs = listing(f"actions/workflows/ci-fast.yml/runs?event=pull_request&head_sha={head}", "workflow_runs")
     relevant = [
         r
@@ -170,10 +170,13 @@ def ci_fast(number, head):
         and r["head_repository"]["full_name"] == REPO
         and any(p["number"] == number for p in r["pull_requests"])
     ]
-    if not relevant:
-        return False
-    run = max(relevant, key=lambda r: r["id"])
-    if run["status"] != "completed" or run["conclusion"] != "success":
+    return max(relevant, key=lambda r: r["id"], default=None)
+
+
+def ci_fast(number, head):
+    """Check the real required job of the newest PR run on this exact head."""
+    run = newest_ci_fast(number, head)
+    if not run or run["status"] != "completed" or run["conclusion"] != "success":
         return False
     jobs = listing(f"actions/runs/{run['id']}/jobs", "jobs")
     checks = [j for j in jobs if j["name"] == "ci-fast"]
@@ -183,6 +186,12 @@ def ci_fast(number, head):
         and checks[0]["status"] == "completed"
         and checks[0]["conclusion"] == "success"
     )
+
+
+def ci_fast_failed(number, head):
+    """Did the newest PR run on this exact head end without a pass? A new run has to replace it."""
+    run = newest_ci_fast(number, head)
+    return bool(run and run["status"] == "completed" and run["conclusion"] in main_health.RED_CONCLUSIONS)
 
 
 def build_evidence(repo, info, tree):
@@ -203,7 +212,11 @@ def build_evidence(repo, info, tree):
 
 
 def health(commit=None):
-    """Use main_health's newest verdict for every suite, without swallowing read failures."""
+    """Use main_health's newest verdict for every suite, without swallowing read failures.
+
+    RUNNING means: nothing is red, and each suite without a verdict is running again after a pass.
+    Only main as a whole can have that state. For one commit it is unknown.
+    """
 
     def verdict(workflow):
         runs = main_health.suite_runs(workflow, head_sha=commit)
@@ -216,11 +229,19 @@ def health(commit=None):
         )
         if run["conclusion"] in {"cancelled", "failure"}:
             require(main_health.job_summary(run)["readable"], "unreadable jobs or annotations")
-        return workflow, main_health.run_state(run), run["conclusion"] or run["status"]
+        state = main_health.run_state(run)
+        if commit is None and run["status"] != "completed":
+            last = (main_health.run_state(r) for r in runs[1 : main_health.LOOK_BACK + 1])
+            if next((s for s in last if s != main_health.UNKNOWN), None) == main_health.PASSED:
+                state = RUNNING
+        return workflow, state, run["conclusion"] or run["status"]
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(verdict, main_health.SUITES))
-    state = main_health.worst(v for _, v, _ in results)
+    states = {v for _, v, _ in results}
+    state = main_health.worst(states - {RUNNING})
+    if state == main_health.PASSED and RUNNING in states:
+        state = RUNNING
     details = ", ".join(f"{w} ({note})" for w, v, note in results if v != main_health.PASSED)
     return state, details
 
@@ -260,8 +281,8 @@ def retry_tag():
 def body(version):
     return (
         f"Automated release train proposal for v{version}.\n\n"
-        "The train squash-merges this PR once 24 hours have passed since the last tag "
-        "and all checks pass. No review is required. Do not approve or merge it by hand.\n\n"
+        "The train opened this PR because 24 hours have passed since the last tag and main is green. "
+        "It squash-merges the PR once all checks pass. No review is required. Do not approve or merge it by hand.\n\n"
         "To hold this PR, the release maintainer can request changes. "
         'To pause scheduled releases, set `state = "paused"` in `ci/release-train.toml` '
         "or set `RELEASE_TRAIN` to `paused`."
