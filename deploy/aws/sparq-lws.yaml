@@ -1,9 +1,7 @@
 # [SONNET-4.6] sq-17rgw — AWS CloudFormation template: sparq-lws-core (Solid server) on ECS Fargate.
 #
-# STATUS: activates once sq-lmz40 ships (the native sparq-lws-core container image).
-# The image referenced below (ghcr.io/sparq-org/sparq-lws-core) is NOT yet published.
-# This template is structurally complete and cfn-lint/yaml-valid; deploy it once sq-lmz40
-# lands and the image is available on GHCR.
+# DURABILITY LIMIT: the template mounts no persistent volume, so the server keeps its pods in
+# memory and loses them when the task is replaced. See deploy/aws/README.md.
 #
 # DESIGN NOTE (sq-17rgw):
 # The LWS server is fail-closed by design (opposite posture to sparq-server):
@@ -20,9 +18,8 @@
 # a trusted IdP. The /readyz probe is the seam that keeps a mis-configured instance
 # from serving traffic behind the ALB.
 #
-# [GPT-5.6] SINGLE-REPLICA NOTE: the canonical image contract builds default features,
-# which do not include the opt-in redis-replay feature. DesiredCount is therefore pinned
-# to one so cross-instance DPoP replay protection cannot silently fail or abort at boot.
+# SINGLE-REPLICA NOTE: DesiredCount is pinned to one because every task has its own pods. A
+# shared Redis (SOLID_SERVER_REPLAY_REDIS_URL) shares only the check for replayed DPoP proofs.
 #
 # DECISION LOG (sq-17rgw):
 #   - ECS Fargate + ALB + ACM: same architecture as sparq-server.yaml (R3).
@@ -37,7 +34,7 @@ AWSTemplateFormatVersion: "2010-09-09"
 Description: >
   sparq-lws-core (Solid/LWS server) on ECS Fargate with ALB (HTTPS/TLS via ACM).
   Fail-closed by design; auth + DPoP enforced at the image layer.
-  Activates once sq-lmz40 publishes the ghcr.io/sparq-org/sparq-lws-core image.
+  Keeps its pods in memory: for evaluation, not for lasting data.
   [SONNET-4.6] sq-17rgw
 
 # ---------------------------------------------------------------------------
@@ -79,7 +76,7 @@ Parameters:
     Default: "ghcr.io/sparq-org/sparq-lws-core:latest"
     Description: >
       Full image reference for sparq-lws-core. Defaults to the canonical GHCR image.
-      This image does not exist until sq-lmz40 ships. Pin to a specific tag in production.
+      Pin to a specific tag in production.
     AllowedPattern: "^[a-z0-9._/-]+:[a-zA-Z0-9._-]+$"
 
   SolidAudience:
@@ -115,8 +112,7 @@ Parameters:
     MinValue: 1
     MaxValue: 1
     Description: >
-      [GPT-5.6] Number of running tasks, fixed at one because the canonical image does not
-      include the opt-in redis-replay feature required for safe horizontal scaling.
+      Number of running tasks, fixed at one because every task has its own pods.
 
 # ---------------------------------------------------------------------------
 # Conditions

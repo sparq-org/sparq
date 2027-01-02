@@ -423,6 +423,19 @@ embedded-sparq = ["dep:sparq-core", "dep:sparq-engine", "dep:spargebra", "dep:fs
 
 # Native Solid replicas share one object backend and one DPoP replay store.
 log-shipping = ["embedded-sparq", "sparq-core/log-shipping", "blob-object", "redis-replay", "crypt"]
+# What the published container image is built with (`Dockerfile`): every option that `deploy/`
+# and the storage guides offer, so that nobody has to build an image to use one. Each stays off
+# until a setting selects it. The transport and policy features that change a server by being
+# compiled in stay out. `tests/suite/image_features.rs` keeps the list complete.
+deploy = [
+    "crdt-sync",
+    "log-shipping",
+    "crypt-aws-kms",
+    "crypt-azure-kv",
+    "sparq-lws-blob-object/aws",
+    "sparq-lws-blob-object/azure",
+    "sparq-lws-blob-object/gcp",
+]
 # sq-r1ei8: default-on full-tier query surface. The route, handler,
 # protocol parser, and engine dependencies are all compiled out together; this
 # is independent of `embedded-sparq`, which remains an internal LDP store backend.

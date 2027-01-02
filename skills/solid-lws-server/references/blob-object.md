@@ -46,7 +46,8 @@ SOLID_SERVER_BLOB_URL=file:///tmp/lws-object-bytes/ \
 cargo run -p sparq-lws-core --features blob-object
 ```
 
-For a cloud provider, enable its feature too, for example
+The published container image has all three cloud providers. For a native build,
+enable the feature of the provider too, for example
 `--features blob-object,sparq-lws-blob-object/aws` (or `/azure`, `/gcp`).
 
 ```rust,no_run

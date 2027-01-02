@@ -305,7 +305,7 @@ resource "azurerm_container_app" "sparq" {
     }
     precondition {
       condition     = var.server != "lws" || (var.min_replicas == 1 && var.max_replicas == 1)
-      error_message = "lws must use exactly one replica unless shared Redis replay protection is wired."
+      error_message = "lws must use exactly one replica: every instance has its own pods."
     }
     # [GPT-5.6] Replicas would hold divergent process-local datasets.
     precondition {

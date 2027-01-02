@@ -1,9 +1,8 @@
 # [SONNET-4.6] sq-dwame — Railway config for sparq-lws-core (Solid/LWS server).
 # [GPT-5.6] Post-hoc hardening: real Dockerfile source and one-replica deployment.
 #
-# DEPENDENCY NOTE: the sparq-lws-core image is built by bead sq-lmz40 and will be
-# published to ghcr.io/sparq-org/sparq-lws-core. This config references the canonical
-# image ref; it activates once sq-lmz40 ships.
+# DURABILITY LIMIT: without a volume the server keeps its pods in memory and loses them on a
+# restart. See deploy/paas/README.md.
 #
 # SECURE-DEFAULTS NOTICE (R9):
 # The sparq-lws-core image is fail-closed by design — anonymous mutation is rejected,
@@ -22,7 +21,7 @@
   dockerfilePath = "Dockerfile"
 
 [deploy]
-  numReplicas = 1                  # in-memory DPoP replay requires one replica
+  numReplicas = 1                  # every replica has its own pods
   healthcheckPath = "/readyz"    # R7: readiness health-check for sparq-lws-core
   healthcheckTimeout = 30
   restartPolicyType = "ON_FAILURE"
@@ -37,7 +36,6 @@
 #
 # Optional:
 #   SOLID_SERVER_AUDIENCE         = "https://…"    # defaults to BASE_URL
-#   SOLID_SERVER_REPLAY_REDIS_URL = "redis://…"    # required for >1 replica
 #
 # DEV-ONLY escape hatches (NEVER set in production — R2):
 #   SOLID_SERVER_ALLOW_LOOPBACK       = "1"

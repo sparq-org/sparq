@@ -25,6 +25,7 @@ mod http3_ldp;
 mod http_sparq_client;
 mod identity_conneg;
 mod identity_http;
+mod image_features;
 mod ldp_conneg;
 mod ldp_http;
 mod ldp_range_multipart;

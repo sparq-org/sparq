@@ -23,6 +23,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   also allows other hosts with public addresses. Both modes use the address checks of
   `SERVICE` and limit download size and time (#8083).
 
+- **Solid server image:** the published image `sparq-lws-core` is built with the new `deploy`
+  feature: encryption keys from a file, AWS KMS or Azure Key Vault, documents in S3, Google Cloud
+  or Azure storage, a shared replay check in Redis, and read replicas. Each stays off until a
+  setting selects it. Before, these settings stopped the start. The deployment guides and the
+  errors of the templates now say that every instance has its own pods.
+
 - **sparq-server, sparq-cli:** the feature `terse-vectors` resolves `V("phrase")` in a terse
   query to the entity with that label. If no label matches, it takes the entity nearest to a
   vector that the client sends, from the store in `--terse-vectors` (#3231).

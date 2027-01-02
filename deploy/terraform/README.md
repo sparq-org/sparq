@@ -50,7 +50,7 @@ state access.
 
 ## Structure
 
-```
+```text
 deploy/terraform/
   main.tf          Root module — delegates to ./modules/<target>
   variables.tf     All root variables
@@ -104,9 +104,10 @@ ACM cert ARN for AWS HTTPS, replica counts, etc.).
 ## LWS notes
 
 LWS requires an external OIDC provider — it cannot self-issue. Set
-`solid_server_base_url` and `solid_server_trusted_issuer`. For multi-replica
-LWS deployments a shared Redis replay store is needed. This root module does not
-wire Redis, so it forces exactly one LWS replica/instance on every provider.
+`solid_server_base_url` and `solid_server_trusted_issuer`. The module mounts no
+persistent volume, so the server keeps its pods in memory, and every instance
+would have pods of its own. It therefore forces exactly one LWS replica/instance
+on every provider. A shared Redis replay store would not change that.
 
 ## AWS networking
 

@@ -1,10 +1,8 @@
 // [SONNET-4.6] sq-zcou4 — Azure Container Apps: sparq-lws-core (Solid server)
 // [GPT-5.6] Security/correctness review: deployable base URL, single-replica replay safety, valid ACA schema.
 //
-// STATUS: Activates once sq-lmz40 ships.
-// The ghcr.io/sparq-org/sparq-lws-core image is not yet published (sq-lmz40 OPEN).
-// This template is structurally complete and valid but the referenced image will not
-// resolve until sq-lmz40 merges and the lws-container.yml release workflow runs.
+// DURABILITY LIMIT: the template mounts no persistent volume, so the server keeps its pods in
+// memory and loses them when the replica is replaced. See deploy/azure/README.md.
 //
 // SECURE-DEFAULTS NOTICE (R2/R9):
 // The sibling sparq-server image is open-by-default; its Azure template gates it with a Key Vault
@@ -18,8 +16,8 @@
 // DECISION LOG (sq-zcou4 / lws):
 //   - Container Apps avoids Kubernetes management overhead and supplies managed TLS (R3).
 //   - No SOLID_SERVER_TLS_CERT/KEY: Container Apps terminates TLS; no in-container TLS needed (R3).
-//   - maxReplicas is hard-pinned to 1 because the canonical image contract does not promise the
-//     opt-in redis-replay feature. A Redis URL against a default build makes the binary fail closed.
+//   - maxReplicas is hard-pinned to 1 because every replica has its own pods. A shared Redis
+//     shares only the check for replayed DPoP proofs.
 //   - /livez = liveness, /readyz = readiness. Health path asymmetry from sparq-server (R7).
 //   - No Azure identity or role is created: this template has no runtime cloud API/secret access,
 //     so least privilege is no principal rather than a silently unused managed identity (R5).
@@ -38,7 +36,7 @@ param containerAppName string = 'sparq-lws'
 @description('Azure region.')
 param location string = resourceGroup().location
 
-@description('Full image reference. Activates once sq-lmz40 ships.')
+@description('Full image reference. Pin a release tag in production.')
 param imageRef string = 'ghcr.io/sparq-org/sparq-lws-core:latest'
 
 @description('Optional public HTTPS base URL override (without a trailing slash) for a configured custom domain. Empty derives the managed URL.')
@@ -222,7 +220,7 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
       ]
       scale: {
         minReplicas: minReplicas
-        // [GPT-5.6] Hard safety boundary: canonical image uses per-instance replay protection.
+        // Hard safety boundary: every replica has its own pods.
         maxReplicas: 1
       }
     }

@@ -21,7 +21,8 @@ WORKDIR /build
 COPY . .
 
 # cargo-auditable's own lockfile pins its install; the workspace build separately
-# uses the committed Cargo.lock and the crate's default feature set.
+# uses the committed Cargo.lock and the crate's `deploy` features: every storage, key and
+# replication option of the deployment guides, each off until a setting selects it.
 # An optional build_ca secret supplies a trusted CA bundle for proxied builds:
 # docker build --secret id=build_ca,src=/path/to/ca-bundle.crt ...
 # The certificate is mounted only for these commands and never enters an image layer.
@@ -36,7 +37,7 @@ RUN --mount=type=secret,id=build_ca \
       export SSL_CERT_FILE=/run/secrets/build_ca CURL_CA_BUNDLE=/run/secrets/build_ca \
         CARGO_HTTP_CAINFO=/run/secrets/build_ca GIT_SSL_CAINFO=/run/secrets/build_ca RUSTUP_USE_CURL=1; \
     fi; \
-    cargo auditable build --release --locked ${BUILD_JOBS:+--jobs "$BUILD_JOBS"} -p sparq-lws-core --features crdt-sync ${CARGO_FLAGS}
+    cargo auditable build --release --locked ${BUILD_JOBS:+--jobs "$BUILD_JOBS"} -p sparq-lws-core --features deploy ${CARGO_FLAGS}
 
 # Distroless has no mkdir; copy an empty mount point with the runtime ownership.
 RUN mkdir /data

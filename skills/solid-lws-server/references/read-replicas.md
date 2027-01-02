@@ -2,10 +2,12 @@
 
 ## Publish the writer's journal
 
-Build the native binary with `cargo build -p sparq-lws-core --features log-shipping`.
+The published container image can be a writer and a replica, with every
+[object provider](blob-object.md). For a native binary, build with
+`cargo build -p sparq-lws-core --features log-shipping`.
 This opt-in feature includes the embedded index, the object backend, Redis replay
 support and envelope encryption support. It leaves encryption off by default.
-For cloud storage, enable the [object provider](blob-object.md) on both sides.
+For cloud storage, enable the object provider on both sides.
 For example, an S3 build uses
 `cargo build --release -p sparq-lws-core --features log-shipping,sparq-lws-blob-object/aws`.
 Use `sparq-lws-blob-object/azure` or `sparq-lws-blob-object/gcp` for the other providers.

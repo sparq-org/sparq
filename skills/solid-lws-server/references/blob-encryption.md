@@ -1,6 +1,7 @@
 # Native blob encryption integration
 
-Build with `cargo build -p sparq-lws-core --features crypt` and set
+The published container image has every provider below. A native build needs
+`cargo build -p sparq-lws-core --features crypt`. Set
 `SOLID_SERVER_CRYPT_PROVIDER=local`. The native runtime wraps the selected blob
 backend in one shared decorator per exclusive index. The default provider `none`
 preserves plaintext writes and needs no encryption build feature. Both ephemeral
