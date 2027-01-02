@@ -174,6 +174,25 @@ fn graphs_with_one_name_count_as_one() {
 }
 
 #[test]
+fn deleting_an_earlier_graph_shifts_duplicate_positions() {
+    let mut newer = Graph::new();
+    newer.add_named(iri("empty"), Graph::new()).unwrap();
+    for object in ["1", "2"] {
+        let part = load(&format!("<urn:a> <urn:p> <urn:{object}> .\n"));
+        newer.add_named(iri("g"), part).unwrap();
+    }
+    let older = newer.fork();
+    newer.remove_named(&iri("empty")).unwrap();
+    assert!(newer.changes_since(&older).unwrap().is_empty());
+
+    // Only the second occurrence of the name changes after both slots move.
+    newer.apply_delta_to_named(1, &[triple(4)], &[]).unwrap();
+    check(&newer, &older);
+    let expected = GraphChanges { name: Some(iri("g")), inserts: vec![triple(4)], deletes: vec![] };
+    assert_eq!(newer.changes_since(&older).unwrap(), [expected]);
+}
+
+#[test]
 fn a_number_without_a_term_stops_nothing() {
     let whole = load("<urn:a> <urn:p> <urn:b> .\n");
     let mut damaged = whole.fork();
