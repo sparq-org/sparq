@@ -214,6 +214,11 @@ jobs:
           # needs: bench/wasm-compare/** bench/sp2b/** bench/watdiv/**
           node --test bench/wasm-compare/series.test.mjs bench/wasm-compare/browser/*.test.mjs
 
+          # Gate the selector tests without invoking cargo-mutants.
+          # needs: scripts/tests/test_mutants_diff.py scripts/mutants_diff.py
+          # needs: scripts/ci_fast_scope.py scripts/ci_select.py .github/workflows/mutants-diff.yml
+          python3 scripts/tests/test_mutants_diff.py
+
           # needs: tools crates/*/Cargo.toml
           python3 scripts/tests/test_mutation_sweep.py
 

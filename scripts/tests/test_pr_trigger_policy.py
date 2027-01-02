@@ -53,6 +53,8 @@ WORKFLOWS = ROOT / ".github" / "workflows"
 
 # Every workflow that may start on a pull request, and why.
 ALLOWED_ON_PULL_REQUEST = {
+    "mutants-diff.yml": "before review only: sample changed core lines for missing assertions, "
+                        "one advisory job capped at ten minutes",
     "ci-fast.yml": "the one required check; docs/branch-protection.md",
     "docs-quality.yml": "the one side job: every check that needs no compiler, each only when "
                         "the change has a path it reads; the merge queue waits for it",
@@ -237,6 +239,35 @@ class PullRequestQueue(unittest.TestCase):
         self.assertNotIn("continue-on-error", {*links, *same})
         self.assertEqual(_side_checks.needs_of("python3 scripts/tests/test_check_issue_links.py", side),
                          ["tools"])
+
+    def test_core_mutation_advice_is_one_bounded_pr_sample(self):
+        docs = documents()
+        needs = _side_checks.needs_of("python3 scripts/tests/test_mutants_diff.py",
+                                       docs["docs-quality.yml"])
+        self.assertEqual(set(needs), {
+            "scripts/tests/test_mutants_diff.py", "scripts/mutants_diff.py",
+            "scripts/ci_fast_scope.py", "scripts/ci_select.py", ".github/workflows/mutants-diff.yml",
+        })
+        doc = docs["mutants-diff.yml"]
+        self.assertEqual(triggers(doc), {"pull_request": {"paths": [
+            "crates/sparq-core/src/**/*.rs", "crates/sparq-engine/src/**/*.rs"]}})
+        self.assertEqual(doc["permissions"], {"contents": "read"})
+        self.assertEqual(list(doc["jobs"]), ["core-lines"])
+        job = doc["jobs"]["core-lines"]
+        self.assertNotIn("strategy", job)
+        self.assertIs(job["continue-on-error"], True)
+        self.assertLessEqual(job["timeout-minutes"], 10)
+        steps = job["steps"]
+        self.assertEqual(steps[0]["with"]["fetch-depth"], 2)
+        self.assertEqual(steps[1]["id"], "plan")
+        self.assertEqual(steps[1]["run"], "python3 scripts/mutants_diff.py --plan")
+        for step in steps[2:4]:
+            self.assertEqual(step["if"], "steps.plan.outputs.eligible == 'true'")
+        sweep = docs["mutants.yml"]["jobs"]["mutants-nightly-advisory"]
+        install = next(s for s in sweep["steps"] if s.get("name") == "Install cargo-mutants")
+        self.assertEqual(steps[2]["with"], install["with"])
+        self.assertEqual(steps[3]["run"], "python3 scripts/mutants_diff.py --run")
+        self.assertEqual(len(steps), 5)
 
     def test_only_the_allowed_workflows_start_on_a_pull_request(self):
         on_pr = {name for name, doc in documents().items()

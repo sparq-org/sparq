@@ -1,6 +1,13 @@
 {
  "_doc": "Advisory-job registry: the declared list of jobs that are intentionally NON-BLOCKING (their name carries an advisory/informational token). The only required PR check is ci-fast (docs/branch-protection.md); this file keeps job names honest. Every entry needs {owner_bead, promotion_criteria, registered, workflow, job_id}: workflow+job_id is the STABLE IDENTITY the declaration binds to, and check-advisory-registry.py C4 fails if that job's current YAML name is not exactly the key or the job no longer exists. A job that intentionally runs a gate-classified command (python/shell/node/npm, C3) must also carry gate_script_waiver. C2 requires that any job whose NAME carries an advisory/informational token be declared here or lose the token. Maintained by scripts/check-advisory-registry.py. PROMOTING a lane = deleting its entry and dropping the token.",
  "jobs": {
+  "Core changed lines (mutation advisory)": {
+   "workflow": "mutants-diff.yml",
+   "job_id": "core-lines",
+   "owner_bead": "sq-qcnn.30",
+   "promotion_criteria": "Review 30 eligible PRs for completion within ten minutes and establish an equivalent-mutant policy before considering enforcement",
+   "registered": "2027-01-02"
+  },
   "secret-literal grep (advisory)": {
    "workflow": "deploy-terraform-lint.yml",
    "job_id": "secret-grep-advisory",
