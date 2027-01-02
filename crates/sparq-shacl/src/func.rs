@@ -2,11 +2,12 @@
 //! SPARQL scalar semantics come from the engine; custom argument scopes remain
 //! local to the expression call.
 
-use super::{Argument, EvalScope, NodeExpr};
+use super::{Argument, EvalScope, NodeExpr, SPARQL};
 use crate::model::{sh, ShapesModel};
 use crate::parameters::local_name;
 use crate::report::SeverityPolicy;
 use crate::view::{dedup, GraphView};
+use oxrdf::vocab::xsd;
 use oxrdf::{Literal, NamedNode, Term};
 use sparq_substrate::numeric::{ArithOp, Dec, Num};
 
@@ -58,7 +59,7 @@ enum Op {
     },
     /// `instancesOf C` — the SHACL instances of class `C` (subclass closure).
     InstancesOf(Box<NodeExpr>),
-    /// `nodesMatching S` — every node in the graph that conforms to shape `S`.
+    /// `nodesMatching S` — every node of the graph that conforms to shape `S`.
     NodesMatching(usize),
     /// `nodes N ; flatMap E` — for each `n` in `Eval(N)`, `Eval(E)` with the
     /// focus rebound to `n`; concatenated (NO dedup).
@@ -217,7 +218,10 @@ pub(super) fn parse(g: &GraphView, model: &ShapesModel, node: &Term) -> Option<F
     if has_op(g, node, "orderBy") {
         let nodes = nodes_input(g, model, node)?;
         let key = op_object(g, node, "orderBy")?;
-        let desc = bool_op(g, node, "desc");
+        let desc = match op_object(g, node, "desc") {
+            Some(desc) => parse_bool(&desc)?,
+            None => false,
+        };
         return mk(Op::OrderBy {
             nodes: Box::new(nodes),
             key: boxed(g, model, &key)?,
@@ -226,10 +230,14 @@ pub(super) fn parse(g: &GraphView, model: &ShapesModel, node: &Term) -> Option<F
     }
     if has_op(g, node, "limit") || has_op(g, node, "offset") {
         let nodes = nodes_input(g, model, node)?;
-        let limit = int_op(g, node, "limit").map(|n| n.max(0) as usize);
-        let offset = int_op(g, node, "offset")
-            .map(|n| n.max(0) as usize)
-            .unwrap_or(0);
+        let limit = match op_object(g, node, "limit") {
+            Some(limit) => Some(parse_count(&limit)?),
+            None => None,
+        };
+        let offset = match op_object(g, node, "offset") {
+            Some(offset) => parse_count(&offset)?,
+            None => 0,
+        };
         return mk(Op::Slice {
             nodes: Box::new(nodes),
             limit,
@@ -264,7 +272,7 @@ pub(super) fn parse(g: &GraphView, model: &ShapesModel, node: &Term) -> Option<F
 
     for (pred, object) in g.predicate_objects(node) {
         if let Term::NamedNode(iri) = &pred {
-            if let Some(name) = iri.as_str().strip_prefix("http://www.w3.org/ns/sparql#") {
+            if let Some(name) = iri.as_str().strip_prefix(SPARQL) {
                 let args = arguments(g, model, &object)?;
                 let expression = builtin_expression(name, args.len())?;
                 let query = crate::sparql::PreparedSelectExpr::build_expr("", &expression)?;
@@ -297,7 +305,7 @@ pub(super) fn parse(g: &GraphView, model: &ShapesModel, node: &Term) -> Option<F
         g.instances_of(&NamedNode::new_unchecked(sh("NamedParameterExpressionFunction")).into())
     {
         let params = g.objects(&function, &sh("parameter"));
-        let key_matches = params.iter().any(|p| bool_op(g, p, "keyParameter")
+        let key_matches = params.iter().any(|p| is_key(g, p)
             && matches!(g.object(p, &sh("path")), Some(Term::NamedNode(n)) if g.object(node, n.as_str()).is_some()));
         if key_matches {
             let body = g.object(&function, &sh("bodyExpression"))?;
@@ -407,15 +415,90 @@ fn inline_or_named_shape(model: &ShapesModel, shape_term: &Term) -> Option<usize
     model.by_node(shape_term)
 }
 
-fn bool_op(g: &GraphView, node: &Term, local: &str) -> bool {
-    matches!(op_object(g, node, local), Some(Term::Literal(l)) if is_true_lexical(l.value()))
-}
-
-fn int_op(g: &GraphView, node: &Term, local: &str) -> Option<i64> {
-    match op_object(g, node, local) {
-        Some(Term::Literal(l)) => l.value().trim().parse::<i64>().ok(),
+/// The value of an `xsd:boolean` literal.
+fn parse_bool(term: &Term) -> Option<bool> {
+    match term {
+        Term::Literal(l) if l.datatype() == xsd::BOOLEAN => match l.value().trim() {
+            "true" | "1" => Some(true),
+            "false" | "0" => Some(false),
+            _ => None,
+        },
         _ => None,
     }
+}
+
+/// Validate the integer subtype before comparing with the size of a list.
+/// Any count larger than usize::MAX covers every possible input list.
+fn parse_count(term: &Term) -> Option<usize> {
+    let Term::Literal(l) = term else { return None };
+    let datatype = l.datatype();
+    let text = l.value();
+    if !sparq_core::is_integer_datatype(datatype.as_str())
+        || !sparq_core::numeric_literal_valid(text, datatype.as_str())
+    {
+        return None;
+    }
+    if let Some(digits) = text.strip_prefix('-') {
+        return digits.bytes().all(|d| d == b'0').then_some(0);
+    }
+    Some(text.parse().unwrap_or(usize::MAX))
+}
+
+fn is_key(g: &GraphView, parameter: &Term) -> bool {
+    op_object(g, parameter, "keyParameter")
+        .as_ref()
+        .and_then(parse_bool)
+        == Some(true)
+}
+
+/// Even one predicate can identify multiple functions. Find named function
+/// declarations through the parameter path index so an ordinary built-in
+/// call need not scan the declarations in the shapes graph.
+pub(super) fn conflicting_calls(
+    g: &GraphView,
+    properties: &rustc_hash::FxHashMap<&Term, usize>,
+    mut has_call: bool,
+) -> bool {
+    let list_class = NamedNode::new_unchecked(sh("ListParameterExpressionFunction")).into();
+    let named_class = NamedNode::new_unchecked(sh("NamedParameterExpressionFunction")).into();
+    let mut named = None;
+    for (&predicate, &count) in properties {
+        for matches in [
+            g.has_type(predicate, &sh("SPARQLFunction")),
+            g.is_instance_of(predicate, &list_class),
+        ] {
+            if matches {
+                if has_call || count > 1 {
+                    return true;
+                }
+                has_call = true;
+            }
+        }
+        for param in g.subjects(&sh("path"), predicate) {
+            if !is_key(g, &param) {
+                continue;
+            }
+            for function in g.subjects(&sh("parameter"), &param) {
+                // Multiple distinct key parameters may name the same function.
+                if named.as_ref() == Some(&function) || !g.is_instance_of(&function, &named_class) {
+                    continue;
+                }
+                if has_call {
+                    return true;
+                }
+                has_call = true;
+                named = Some(function);
+            }
+        }
+    }
+    // Check the non-key parameters of the selected function for duplicates too.
+    named.is_some_and(|function| {
+        g.objects(&function, &sh("parameter")).iter().any(|param| {
+            g.object(param, &sh("path"))
+                .and_then(|path| properties.get(&path))
+                .is_some_and(|&count| count > 1)
+        })
+    })
 }
 
 /// Parses a custom `sh:SPARQLFunction` application `[ <funcIRI> ( args… ) ]`.
@@ -485,7 +568,7 @@ impl Func {
         Ok(match &self.op {
             Op::NodesMatching(shape) => {
                 let mut out = Vec::new();
-                for n in candidate_nodes(view) {
+                for n in view.nodes() {
                     if super::conforms(graph, model, *shape, &n, severity)? {
                         out.push(n);
                     }
@@ -538,12 +621,18 @@ impl Func {
                 out
             }
             Op::Count(arg) => vec![int_literal(eval(arg)?.len() as i128)],
-            Op::Sum(arg) => sum_literal(&eval(arg)?).into_iter().collect(),
+            Op::Sum(arg) => {
+                vec![sum_literal(&eval(arg)?).ok_or("The sum of the nodes is an error")?]
+            }
             Op::MinMax { arg, max } => min_max(&eval(arg)?, *max).into_iter().collect(),
             Op::Distinct(arg) => dedup(eval(arg)?),
             Op::Exists(arg) => vec![bool_literal(!eval(arg)?.is_empty())],
             Op::If { cond, then, els } => {
-                let branch = if is_true_set(&eval(cond)?) { then } else { els };
+                let branch = if super::is_true_result(&eval(cond)?) {
+                    then
+                } else {
+                    els
+                };
                 match branch {
                     Some(e) => eval(e)?,
                     None => Vec::new(),
@@ -725,13 +814,11 @@ impl Func {
                         _ => error = true,
                     }
                 }
-                if !handles_unbound {
-                    if error {
-                        return Err("SPARQL argument evaluation failed".into());
-                    }
-                    if empty {
-                        return Ok(Vec::new());
-                    }
+                if error && (!handles_unbound || name == "bound") {
+                    return Err("SPARQL argument evaluation failed".into());
+                }
+                if empty && !handles_unbound {
+                    return Ok(Vec::new());
                 }
                 let bindings: Vec<_> = owned.iter().map(|(n, v)| (n.as_str(), v)).collect();
                 let result = crate::sparql::expression_bindings(query, graph, &bindings)?;
@@ -768,39 +855,9 @@ impl Func {
     }
 }
 
-/// The candidate node set of a graph for `nodesMatching`: every subject and every
-/// object that is not a literal (shapes apply to IRIs / blank nodes), deduplicated.
-fn candidate_nodes(view: &GraphView) -> Vec<Term> {
-    let mut out = Vec::new();
-    for [s, _, o] in view.triples(None, None, None) {
-        if !matches!(s, Term::Literal(_)) {
-            out.push(s);
-        }
-        if !matches!(o, Term::Literal(_)) {
-            out.push(o);
-        }
-    }
-    dedup(out)
-}
-
-/// A set is "true" iff it is exactly `{ xsd:boolean true }`.
-fn is_true_set(set: &[Term]) -> bool {
-    set.len() == 1 && is_true(&set[0])
-}
-
-fn is_true(t: &Term) -> bool {
-    matches!(t, Term::Literal(l)
-        if l.datatype().as_str() == format!("{XSD}boolean") && is_true_lexical(l.value()))
-}
-
-fn is_true_lexical(v: &str) -> bool {
-    matches!(v.trim(), "true" | "1")
-}
-
-/// Whether a term is a well-formed XSD numeric, independent of arithmetic capacity.
-fn is_numeric(t: &Term) -> bool {
-    matches!(t, Term::Literal(l) if l.language().is_none()
-        && sparq_core::numeric_literal_valid(l.value(), l.datatype().as_str()))
+/// Whether a literal is a well-formed XSD numeric, independent of arithmetic capacity.
+fn is_numeric(l: &Literal) -> bool {
+    l.language().is_none() && sparq_core::numeric_literal_valid(l.value(), l.datatype().as_str())
 }
 
 fn int_literal(n: i128) -> Term {
@@ -817,14 +874,17 @@ fn bool_literal(b: bool) -> Term {
     ))
 }
 
-/// Sum numeric members with exact decimal addition and XPath floating promotion.
-/// Non-numeric members are ignored (empty ⇒ integer zero). A valid operand beyond
-/// the arithmetic tower produces no result, like an engine arithmetic type error.
+/// Sum numeric members with exact decimal addition and XPath floating promotion
+/// (empty ⇒ integer zero). `None` if a member is not numeric or beyond the arithmetic
+/// tower, both errors of the SPARQL aggregate.
 fn sum_literal(vals: &[Term]) -> Option<Term> {
     let mut total = Num::Dec(Dec { mant: 0, scale: 0 });
     let mut all_int = true;
-    for v in vals.iter().filter(|v| is_numeric(v)) {
-        let Term::Literal(l) = v else { unreachable!() };
+    for v in vals {
+        let Term::Literal(l) = v else { return None };
+        if !is_numeric(l) {
+            return None;
+        }
         all_int &= sparq_core::is_integer_datatype(l.datatype().as_str());
         total = total.binop(Num::of_literal(l)?, ArithOp::Add)?;
     }

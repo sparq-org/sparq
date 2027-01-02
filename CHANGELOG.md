@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **sparq-shacl:** node expressions follow the text of SHACL 1.2 in more cases. `shnex:sum` of
+  anything but numbers is an error, as in SPARQL, and no longer the sum of the rest.
+  `shnex:nodesMatching` finds literals too. `shnex:if` takes only the term `true` for true. An
+  expression with two functions, such as `shnex:orderBy` with `shnex:limit`, or with a `limit`,
+  `offset` or `desc` of the wrong type is refused; before, a part of it was ignored.
+
 - **sparq-shacl:** an annotation on one constraint, such as
   `sh:minCount 1 {| sh:severity sh:Info |}`, now works for every kind of constraint. Before,
   counts, lengths, ranges, patterns, lists, comparisons, `sh:closed`, queries and custom

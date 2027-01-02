@@ -696,8 +696,8 @@ and rule sets, including unselected and deactivated nodes and included sets.
   `xsd:decimal`. Adding zero or cancelling opposite-signed operands stays exact when
   the sum fits at the greater operand scale. Floating operands promote as in engine
   arithmetic. Exact addition that exceeds mantissa capacity falls back to double.
-  A valid operand beyond the arithmetic tower yields no sum result. `sum` ignores
-  non-numeric and ill-typed members. Empty input sums to integer zero.
+  Empty input sums to integer zero. As in SPARQL, the sum is an error if a member is no
+  valid number or lies beyond the arithmetic tower.
 
 ## See also
 

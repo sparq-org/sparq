@@ -877,19 +877,9 @@ impl<'a> Validator<'a> {
     /// definition ("all nodes from the data graph that conform to the given
     /// shape"); a node that appears only as a predicate is not a focus candidate.
     fn target_where_nodes(&mut self, inner: usize) -> Vec<Term> {
-        let mut candidates: Vec<Term> = Vec::new();
-        let mut seen: rustc_hash::FxHashSet<Term> = rustc_hash::FxHashSet::default();
-        for [s, _, o] in self.data.triples(None, None, None) {
-            for n in [s, o] {
-                if seen.insert(n.clone()) {
-                    candidates.push(n);
-                }
-            }
-        }
-        candidates
-            .into_iter()
-            .filter(|n| self.conforms(n, inner) == Conformance::Conforms)
-            .collect()
+        let mut nodes = self.data.nodes();
+        nodes.retain(|n| self.conforms(n, inner) == Conformance::Conforms);
+        nodes
     }
 
     /// (sq-rnkdh) SHACL 1.2 `sh:shape` data-graph targets: for every

@@ -9,6 +9,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::Graph;
 #[cfg(feature = "query-budget")]
 use sparq_engine::QueryBudget;
+const SPARQL: &str = "http://www.w3.org/ns/sparql#";
 const SHNEX: &str = "http://www.w3.org/ns/shacl-node-expr#";
 #[path = "func.rs"]
 mod func;
@@ -269,8 +270,12 @@ fn parse_blank_node_expr(g: &GraphView, model: &ShapesModel, node: &Term) -> Opt
         return Some(NodeExpr::List(members));
     }
     // An empty blank node `[]` (no predicates) is the EMPTY node expression.
-    if g.predicate_objects(node).is_empty() {
+    let properties = g.predicate_objects(node);
+    if properties.is_empty() {
         return Some(NodeExpr::List(Vec::new()));
+    }
+    if is_ambiguous(g, &properties) {
+        return None;
     }
     // Intersection / union: a SHACL list of member node expressions
     // (`shnex:`/`sh:` spelling, sq-mue75).
@@ -315,6 +320,80 @@ fn parse_blank_node_expr(g: &GraphView, model: &ShapesModel, node: &Term) -> Opt
     // built-in, or a custom `sh:SPARQLFunction` IRI) applied to its operands. An
     // unregistered function IRI / ill-formed operand list yields `None` (dropped).
     func::parse(g, model, node).map(|f| NodeExpr::Func(Box::new(f)))
+}
+
+/// The parameters of the named functions of this module and [`func`].
+/// The first ones each name their function.
+const KEYS: [&str; 24] = [
+    "arg",
+    "concat",
+    "conformsToShape",
+    "count",
+    "distinct",
+    "exists",
+    "filterShape",
+    "findFirst",
+    "flatMap",
+    "if",
+    "instancesOf",
+    "intersection",
+    "limit",
+    "matchAll",
+    "max",
+    "min",
+    "nodesMatching",
+    "offset",
+    "orderBy",
+    "pathValues",
+    "remove",
+    "sum",
+    "union",
+    "var",
+];
+const OTHER_PARAMETERS: [&str; 5] = ["desc", "else", "focusNode", "nodes", "then"];
+
+/// Whether an expression names two functions or gives a parameter two values, so that its
+/// meaning would depend on which one is read first. `limit` and `offset` go together.
+fn is_ambiguous(g: &GraphView, properties: &[(Term, Term)]) -> bool {
+    let mut seen = FxHashSet::default();
+    let mut counts = FxHashMap::default();
+    let mut calls = 0usize;
+    for (predicate, _) in properties {
+        let Term::NamedNode(p) = predicate else {
+            continue;
+        };
+        // A declared key may collide with a built-in predicate too.
+        *counts.entry(predicate).or_default() += 1;
+        let iri = p.as_str();
+        let legacy = iri.strip_prefix(crate::model::SH);
+        if iri.starts_with(SPARQL) || matches!(legacy, Some("select" | "sparqlExpr")) {
+            calls += 1;
+            continue;
+        }
+        let name = match legacy {
+            Some("path") => "pathValues",
+            _ => iri.strip_prefix(SHNEX).or(legacy).unwrap_or_default(),
+        };
+        if KEYS.contains(&name) || OTHER_PARAMETERS.contains(&name) {
+            if !seen.insert(name) {
+                return true;
+            }
+            if KEYS.contains(&name) {
+                calls += 1;
+            }
+        }
+    }
+    if seen.contains("limit") && seen.contains("offset") {
+        calls -= 1;
+    }
+    // parse_nodes_input accepts these two spellings for the same input.
+    if (seen.contains("pathValues") || seen.contains("filterShape"))
+        && seen.contains("nodes")
+        && seen.contains("focusNode")
+    {
+        return true;
+    }
+    calls > 1 || func::conflicting_calls(g, &counts, calls == 1)
 }
 
 /// The input/start node expression of a path / filter expression, defaulting to
@@ -443,9 +522,8 @@ pub(crate) fn eval_parsed_expr(
     expr.eval(graph, &view, model, value, &Scope::default(), severity)
 }
 
-/// True iff a node-expression result set is exactly `{ xsd:boolean "true" }` — the
-/// SHACL-AF `sh:expression` "satisfied" condition.
-#[cfg(feature = "shacl-af")]
+/// Whether the output nodes are exactly `true`, as `sh:expression` and `shnex:if` ask.
+/// Nodes are compared as terms, so `"1"^^xsd:boolean` is not `true`.
 pub(crate) fn is_true_result(set: &[Term]) -> bool {
     set.len() == 1
         && matches!(&set[0], Term::Literal(l)
