@@ -45,7 +45,7 @@
 //!   (LEXICAL comparison, exactly like the text engine).
 //!
 //! Everything else is a **loud [`compile`] error**, never a silent divergence: backward
-//! (`<=`) rules, boolean implications, conclusion existentials (blank nodes), `log:supports`,
+//! (`<=`) rules, inference fuses, conclusion existentials (blank nodes), `log:supports`,
 //! list builtins/generators, `math:`/`time:` builtins, the remaining `string:` builtins,
 //! formula- or list-valued facts, and rules whose builtin inputs no premise can bind.
 //! Triple terms containing variables are rejected in `log:notIncludes` bodies,
@@ -159,7 +159,7 @@ pub struct BoundRuleSet<'a> {
 /// # Errors
 ///
 /// Returns `Err` on a parse failure or on any unsupported construct (backward rules,
-/// boolean implications, unsupported builtins, conclusion existentials, unresolvable builtin inputs,
+/// inference fuses, unsupported builtins, conclusion existentials, unresolvable builtin inputs,
 /// formula-/list-valued facts, unbound conclusion variables, or an `@forAll` in a rule
 /// premise or scoped body pattern that no engine matches soundly). Ground ids cannot
 /// prove a premise's own `@forAll`. A single quantified implication with a ground
@@ -256,8 +256,8 @@ fn store_scope_subject(subject: &Term, rule: &super::model::Rule) -> bool {
     }
 }
 
-// The parser stores implications with a boolean side among the facts.
-// Only the text engine evaluates them as rules, including inference fuses.
+// The parser has already lowered unconditional forward rules such as true => { … }.
+// Only the text engine handles the boolean implications left among the facts.
 fn reject_boolean_implications(facts: &[[Term; 3]]) -> Result<(), String> {
     if facts.iter().any(|f| super::parser::boolean_rule(f).is_some()) {
         return Err("compiled-rules: use the text engine for a boolean implication".into());

@@ -1970,7 +1970,7 @@ pub struct ProofStep {
 ///
 /// A rule `{ … } => false` says what must not hold. When its premise holds in the closure,
 /// the run fails with an error that starts with `n3: inference fuse` and shows the premise
-/// with its values. The compiled subset rejects boolean implications at compile time.
+/// with its values. The compiled subset rejects inference fuses at compile time.
 /// The text engine ignores rules inside quoted formulae and rules derived by other rules.
 pub fn reason_n3(dict: &mut Dict, src: &str) -> Result<Vec<[Id; 3]>, String> {
     reason_n3_in(dict, src, NegationCycles::Reject, &Truncation::top_level())

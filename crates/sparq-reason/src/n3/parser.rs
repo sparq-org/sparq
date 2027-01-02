@@ -392,7 +392,7 @@ pub(super) fn own_universals_to(stmts: &mut [[Term; 3]], prefix: &str) {
 /// A statement whose sides are formulae or booleans, at least one of them a boolean, such as
 /// `{ … } => false`: the sides as (premise, conclusion). It is a rule too, but [`Parsed`]
 /// keeps it with the facts, because only the statement can say what it concludes.
-pub(super) fn boolean_rule([s, p, o]: &[Term; 3]) -> Option<[&Term; 2]> {
+pub(crate) fn boolean_rule([s, p, o]: &[Term; 3]) -> Option<[&Term; 2]> {
     let Term::Iri(p) = p else { return None };
     let sides = match p.as_str() {
         LOG_IMPLIES => [s, o],

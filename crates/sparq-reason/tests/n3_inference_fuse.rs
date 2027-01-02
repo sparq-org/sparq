@@ -229,14 +229,26 @@ fn an_incremental_graph_recovers() {
     let bad = [iri("a"), iri("p"), iri("b")];
     let mut g = MaterializedN3Graph::new(&rules, std::slice::from_ref(&good)).expect("no fuse fires");
     assert_eq!(g.mode(), N3Mode::Fallback);
-    assert!(g.contains(&[iri("d"), iri("q"), iri("c")]));
+    let inferred = [iri("d"), iri("q"), iri("c")];
+    let visible = |graph: &MaterializedN3Graph, expected: &[[Term; 3]]| {
+        let facts = graph.closure();
+        assert_eq!(facts.len(), expected.len(), "{facts:?}");
+        assert!(expected.iter().all(|t| facts.contains(t)));
+    };
+    visible(&g, &[good.clone(), inferred.clone()]);
+    assert_eq!(g.base_len(), 1);
     assert_eq!(g.stratification_warning(), None);
     g.insert(std::slice::from_ref(&bad));
     assert!(g.stratification_warning().is_some_and(|w| w.starts_with(FUSE)));
-    assert!(!g.contains(&[iri("d"), iri("q"), iri("c")]), "nothing is derived");
+    visible(&g, &[good.clone(), bad.clone()]);
+    assert_eq!(g.base_len(), 2);
+    assert!(!g.contains(&inferred), "nothing is derived");
     g.delete(std::slice::from_ref(&bad));
     assert_eq!(g.stratification_warning(), None);
-    assert!(g.contains(&[iri("d"), iri("q"), iri("c")]));
+    visible(&g, &[good, inferred]);
+    assert_eq!(g.base_len(), 1);
+    g.insert(std::slice::from_ref(&bad));
+    assert!(g.stratification_warning().is_some_and(|w| w.starts_with(FUSE)));
 }
 
 /// A run that passes its limits says so, also when it has a fuse.
@@ -300,7 +312,7 @@ fn random_documents_agree_with_an_ordinary_rule() {
 /// The compiled subset must not turn a boolean rule into an ordinary fact.
 #[cfg(feature = "compiled-rules")]
 #[test]
-fn compiled_rules_refuse_boolean_implications() {
+fn compiled_rules_refuse_boolean_implications_stored_as_facts() {
     use sparq_reason::n3::compiled::{compile, intern_facts};
 
     for doc in ["true => false.", "false <= true.", "{ :a :p :b } => false.", "false => true."] {
@@ -312,6 +324,10 @@ fn compiled_rules_refuse_boolean_implications() {
         let error = intern_facts(&mut Dict::new(), &src).unwrap_err();
         assert!(error.contains("boolean implication"), "{doc}: {error}");
     }
+    // The parser lowers an unconditional forward rule before it collects the facts.
+    let unconditional = format!("{PREFIXES}true => {{ :a :p :b }}.");
+    assert_eq!(compile(&unconditional).unwrap().n_rules(), 1);
+    assert!(intern_facts(&mut Dict::new(), &unconditional).is_err());
     let fact = format!("{PREFIXES}:a :p false.");
     assert!(compile(&fact).is_ok());
     assert_eq!(intern_facts(&mut Dict::new(), &fact).unwrap().len(), 1);

@@ -2963,7 +2963,7 @@ impl MaterializedN3Graph {
             // derivation at all.
             Err(e) => {
                 self.strat_warning = Some(e);
-                self.fallback_closure = self.base.iter().cloned().collect();
+                self.fallback_closure = self.base_facts().cloned().collect();
             }
         }
     }
@@ -3380,9 +3380,19 @@ impl MaterializedN3Graph {
         self.len() == 0
     }
 
-    /// Number of asserted (base) facts.
+    // The batch engine needs the original boolean implications on every rebuild.
+    // Keep them in the input, but never expose them as facts after a failed run.
+    fn base_facts(&self) -> impl Iterator<Item = &[N3Term; 3]> {
+        self.base.iter().filter(|t| n3p::boolean_rule(t).is_none())
+    }
+
+    /// Number of asserted facts, excluding boolean implications such as inference fuses.
     pub fn base_len(&self) -> usize {
-        self.base.len()
+        if self.data_rule_fallback.is_some() {
+            self.base_facts().count()
+        } else {
+            self.base.len()
+        }
     }
 
     /// The active maintenance regime.

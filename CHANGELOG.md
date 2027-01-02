@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   list, and `list:memberAt` and `list:remove` are new. (#2874)
 - **N3 rules that conclude `false`**, such as `{ ?x a :Cat, :Dog } => false.` The text engine
   stops when the premise holds and names its values, as EYE's inference fuse does.
-  The compiled subset rejects implications with a boolean side. (#2874)
+  The compiled subset rejects inference fuses. (#2874)
 
 ### Changed
 

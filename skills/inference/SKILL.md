@@ -371,9 +371,10 @@ store. A formula scope, `{}`, or a subject that can bind elsewhere causes a comp
 error. Positive containment exports bindings. Negative containment keeps them local
 and uses the same stratification as `reason_n3`. Supported builtins include `log:uri`,
 `log:(not)equalTo` and `string:` concatenation, encodeForUri, scrape and notGreaterThan.
-The compiler rejects invalid regular expressions and implications with a boolean
-side, including `true => false`. The fact loader `intern_facts` rejects these rules too.
-Use the text engine for inference fuses. See
+The compiler rejects invalid regular expressions. An unconditional forward rule such
+as `true => { :a :p :b }.` compiles with an empty premise. The compiler and the fact
+loader `intern_facts` reject boolean implications left among the parsed facts, including
+`true => false.`. Use the text engine for inference fuses. See
 `crates/sparq-reason/tests/compiled_equivalence.rs` for the closure comparison.
 
 **Compiled-rules limits (GH #6855).** `eval` runs under the text engine's `ClosureLimits` (`eval_with_limits` takes them; `eval` uses the default) and returns the text engine's `Err("n3: forward closure limit exceeded …")`, never a truncated closure. Each term a builtin builds is sized before it is built, with the text engine's helpers: the `( … )` argument list `string:concatenation` / `string:scrape` would substitute, then the result (concatenation, including its numeric pieces, `string:encodeForUri`, `string:scrape`, `log:uri` both ways). Conclusions copy ids the premise bound and build no new term. Both engines are bounded by the same limits and refuse with the same error, but their fixpoint schedules differ (the text engine's closing naive check round and transitivity fast path, and its quoted-triple substitution checkpoints, which have no compiled counterpart), so under equal `ClosureLimits` they can accept or refuse differently near a boundary. `compiled_equivalence.rs` checks that they agree at the limits it sweeps (`max_term_bytes`, `max_rounds`, `max_facts`) on its fixtures, and `n3_join_work_limits.rs` at every `max_join_rows` it sweeps.
@@ -1411,7 +1412,8 @@ the profile.
   these is a fact: the closure leaves them out, `?s ?p ?o` doesn't match them, and
   `?p log:implies false` does. `reason_n3_pass_all` writes them. A `MaterializedN3Graph`
   uses its fallback for them. `new` fails while one applies, and after an `insert` the
-  graph holds only its base, with the error in `stratification_warning()`. A fuse inside
+  graph holds only its base facts, with the error in `stratification_warning()`. The fuse
+  stays active for future updates and is excluded from `base_len()` and the closure. A fuse inside
   a quoted formula, or one that another rule derives, is not read.
 - **N3 built-ins that bind their inputs.** `log:equalTo` gives the variables of one side
   their values from the other: `( ?x 2 ) log:equalTo ( 1 2 )`. It binds nothing where both
