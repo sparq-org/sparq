@@ -1,12 +1,18 @@
 # Changed-package lint checks
 
 The docs-quality quick gates check pull request merges and merge groups against their tested base.
-On a refresh the first parent of the refreshed merge is the base. Both ends of a move count.
+On a refresh the first parent of the refreshed merge is the base. Both selection and
+execution verify the group base locally. A shallow checkout fetches that exact commit at
+depth one without tags when it is missing. Both ends of a move count.
 The existing Clippy and package lint jobs, including the Next.js configs, still apply separately.
 
 Run from the checkout root. Use the pinned Rust toolchain, Python 3.11 or later and Node 22.
 For Linux x86-64 the following installs the same tools outside the checkout.
-Use the cargo-machete 0.10.1 binary on PATH as in docs-quality.yml.
+Use the prebuilt cargo-machete binary on PATH. The quick gates pin the install action
+and request cargo-machete 0.10.1. The local x86-64 Linux run used the
+[0.10.1 musl binary](https://github.com/bnjbvr/cargo-machete/releases/tag/v0.10.1). The Rust check
+builds its token reader with pinned crates in a temporary Cargo project. The first run
+needs registry access or a populated Cargo cache.
 
 ```sh
 tools=$(mktemp -d)
@@ -26,8 +32,11 @@ Use `--all` for a complete pass, including newly staged files.
 
 - Cargo metadata checks inheritance across the resolved workspace. Standalone manifests also
   participate in cargo-machete. Crate directories and additional readers from the ownership
-  map both count. Cargo accepts only whole-table inheritance, so a source check guards the
-  private cfg names in the shared table. This textual check cannot expand macros.
+  map both count. Cargo accepts only whole-table inheritance. The compiler checks the
+  shared names and values. A Rust token reader restricts the additional names to their
+  declaring crates. It checks cfg predicates, cfg! calls and nested cfg_attr, including
+  literal attributes inside macro bodies. It ignores comments and strings outside
+  predicates. It cannot see predicates synthesized by expansion or generated sources.
 - Ruff checks Python projects and tool directories, including their tests. Root Python files
   form their own group. Shared config changes also check descendant packages.
 - ESLint checks the nearest package for each JS or TS source, including JSX, TSX and declaration

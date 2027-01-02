@@ -1,6 +1,8 @@
 """Package selection, diagnostic identity and tool contracts."""
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -47,9 +49,43 @@ class Packages(unittest.TestCase):
         base, head = "a" * 40, "b" * 40
         with patch.dict(lint.os.environ, GITHUB_EVENT_NAME="merge_group",
                         GROUP_BASE=base, GITHUB_SHA=head), patch.object(
-                            lint.side_checks, "git", side_effect=[head, "old.py\0new.py\0"]) as git:
+                            lint.side_checks, "git", side_effect=[head, "", "old.py\0new.py\0"]) as git:
             self.assertEqual(lint.changes(), {"old.py", "new.py"})
             self.assertIn(base, git.call_args.args)
+
+    def test_shallow_group_fetches_only_missing_base_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp, "fixture")
+            clone = Path(tmp, "checkout")
+
+            def git(*args, cwd=source):
+                return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
+
+            git("init", "-q", str(source), cwd=tmp)
+            for i in range(4):
+                (source / f"{i}.py").write_text("pass\n")
+                git("add", f"{i}.py")
+                git("-c", "user.name=fixture", "-c", "user.email=fixture@example.org",
+                    "commit", "-qm", "fixture")
+            base, head = git("rev-parse", "HEAD~2"), git("rev-parse", "HEAD")
+            git("clone", "-q", "--depth=2", source.as_uri(), str(clone))
+            self.assertEqual(git("rev-list", "--count", "--all", cwd=clone), "2")
+            original = lint.side_checks.git
+            with patch.dict(lint.os.environ, GITHUB_EVENT_NAME="merge_group",
+                            GROUP_BASE=base, GITHUB_SHA=head), patch.object(
+                                lint.side_checks, "git", side_effect=lambda *a: original(*a, root=clone)) as calls:
+                for _ in range(2):  # selection and execution
+                    self.assertEqual(lint.changes(), {"2.py", "3.py"})
+                self.assertEqual([c.args for c in calls.call_args_list if c.args[0] == "fetch"],
+                                 [("fetch", "--no-tags", "--depth=1", "origin", base)])
+                self.assertEqual(git("rev-list", "--count", base, cwd=clone), "1")
+
+    def test_group_bad_sha_never_fetched(self):
+        with patch.dict(lint.os.environ, GITHUB_EVENT_NAME="merge_group",
+                        GROUP_BASE="main", GITHUB_SHA="a" * 40), patch.object(lint.side_checks, "git") as git:
+            with self.assertRaises(ValueError):
+                lint.changes()
+            git.assert_not_called()
 
     def test_counted_location(self):
         old = ["x", "F401", 1, 1, "unused x"]

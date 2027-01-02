@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import tomllib
 
 import ci_fast_scope
@@ -15,7 +16,7 @@ import ci_select
 import side_checks
 
 BASELINE = Path("ci/package-lints.json")
-TOOLS = {"scripts/package_lints.py", "scripts/package_eslint.cjs", str(BASELINE),
+TOOLS = {"scripts/private_cfg.rs", "scripts/package_lints.py", "scripts/package_eslint.cjs", str(BASELINE),
          "scripts/tests/test_package_lints.py", ".github/workflows/docs-quality.yml",
          ".github/requirements/package-lints.txt", "ci/path-ownership.toml",
          "scripts/ci_select.py", "scripts/ci_fast_scope.py", "scripts/side_checks.py"}
@@ -44,6 +45,13 @@ def changes():
         base = os.environ["GROUP_BASE"]
         if not re.fullmatch("[0-9a-f]{40}", base) or side_checks.git("rev-parse", "HEAD").strip() != os.environ["GITHUB_SHA"]:
             raise ValueError("cannot identify tested merge group")
+        # Both --plan and execution take this path. Depth two may not
+        # reach the first commit of a multi-PR group. Never fetch a ref.
+        try:
+            side_checks.git("cat-file", "-e", f"{base}^{{commit}}")
+        except side_checks.Unreadable:
+            side_checks.git("fetch", "--no-tags", "--depth=1", "origin", base)
+            side_checks.git("cat-file", "-e", f"{base}^{{commit}}")
     else:
         raise ValueError("use --all or --base locally")
     return diff(base)
@@ -120,6 +128,38 @@ def select(files, changed, ownership):
     return result
 
 
+def check_private_cfg(inputs):
+    """Use a tool-only Cargo project, outside the product workspace."""
+    if not inputs:
+        return
+    with tempfile.TemporaryDirectory(prefix="private-cfg-") as tmp:
+        manifest = Path(tmp, "Cargo.toml")
+        manifest.write_text("""
+[workspace]
+[package]
+name = "check-private-cfg"
+edition = "2021"
+[[bin]]
+name = "check-private-cfg"
+path = "main.rs"
+[dependencies]
+proc-macro2 = { version = "=1.0.106", features = ["span-locations"] }
+syn = { version = "=2.0.117", default-features = false, features = ["parsing"] }
+unicode-ident = "=1.0.24"
+""")
+        Path(tmp, "main.rs").write_bytes(Path(__file__).with_name("private_cfg.rs").read_bytes())
+        flags = ["--quiet", "--manifest-path", str(manifest)]
+        subprocess.run(["cargo", "test", *flags], check=True)
+        output = subprocess.check_output(["cargo", "run", "--locked", *flags],
+                                         input="\0".join(inputs), text=True)
+    paths = list(inputs)
+    for row in output.splitlines():
+        index, line, name = row.split()
+        path = paths[int(index)]
+        if name not in inputs[path]:
+            raise ValueError(f"{path}:{line}: private cfg {name} outside its declaring crate")
+
+
 def check_members(paths, files):
     meta = json.loads(subprocess.check_output(
         ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"]))
@@ -138,6 +178,7 @@ def check_members(paths, files):
     kani = {"sparq-core", "sparq-engine", "sparq-solid", "sparq-substrate",
             "sparq-vectors", "sparq-wac-oracle"}
     selected = {str(Path(p).parent) for p in paths}
+    inputs = {}
     for f in files:
         if not f.endswith(".rs"):
             continue
@@ -145,16 +186,15 @@ def check_members(paths, files):
         if d not in dirs or d not in selected:
             continue
         name, features = dirs[d]
-        source = Path(f).read_text()
-        for match in re.finditer(r"\bcfg(?:_attr|!)?\s*\(([^;{}]*?)\]\s*|\bcfg!\s*\(([^;{}]*)\)", source):
-            expr = match[1] or match[2]
-            if ((name not in kani and re.search(r"\bkani\b", expr))
-                    or (name != "sparq-core" and re.search(r"\bsparq_backing\b", expr))
-                    or (name != "sparq-canon" and any(
-                        feature not in features for feature in
-                        re.findall(r'feature\s*=\s*"(log|earl-reporting)"', expr)))):
-                raise ValueError(f"{f}:{source.count(chr(10), 0, match.start()) + 1}: "
-                                 "private cfg outside its declaring crate")
+        allowed = set(features) & {"log", "earl-reporting"}
+        if name in kani:
+            allowed.add("kani")
+        if name == "sparq-core":
+            allowed.add("sparq_backing")
+        if name == "sparq-canon":
+            allowed.update({"log", "earl-reporting"})
+        inputs[f] = allowed
+    check_private_cfg(inputs)
 
 
 def command(argv):

@@ -82,18 +82,18 @@ jobs:
           GROUP_BASE: ${{ github.event.merge_group.base_sha }}
         run: python3 scripts/package_lints.py --ci --plan
       - name: Install cargo-machete
-        if: steps.lint_packages.outputs.rust == 'true'
+        if: github.event_name != 'workflow_dispatch' && steps.lint_packages.outputs.rust != 'false'
         uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: cargo-machete@0.10.1
       - name: Install Ruff
-        if: steps.lint_packages.outputs.py == 'true'
+        if: github.event_name != 'workflow_dispatch' && steps.lint_packages.outputs.py != 'false'
         run: |
           python3 -m pip install --target "$RUNNER_TEMP/lint-python" --require-hashes \
             -r .github/requirements/package-lints.txt
           echo "$RUNNER_TEMP/lint-python/bin" >> "$GITHUB_PATH"
       - name: Install ESLint tools outside the checkout
-        if: steps.lint_packages.outputs.js == 'true'
+        if: github.event_name != 'workflow_dispatch' && steps.lint_packages.outputs.js != 'false'
         run: |
           npm install --prefix "$RUNNER_TEMP/lint-js" --ignore-scripts --no-audit --no-fund \
             eslint@9.39.2 @eslint/js@9.39.2 @typescript-eslint/parser@8.50.0 \
