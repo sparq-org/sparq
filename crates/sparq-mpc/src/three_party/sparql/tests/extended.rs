@@ -20,6 +20,15 @@ fn limits(query: &SumQuery, n: usize) -> Limits {
 /// Local labels are shared within a holder and disjoint across holders in the oracle.
 fn compare(text: &str, data: &[String], seed: u8) -> Result<Answer, MpcError> {
     let query = SumQuery::parse(text).unwrap_or_else(|e| panic!("{e} in {text}"));
+    compare_query(query, text, data, seed)
+}
+
+fn compare_query(
+    query: SumQuery,
+    text: &str,
+    data: &[String],
+    seed: u8,
+) -> Result<Answer, MpcError> {
     let limits = limits(&query, data.len());
     let plan = query.plan(&limits, [seed; 32]).unwrap();
     let holders = data
@@ -685,4 +694,146 @@ fn random_queries_match_the_merged_dataset() {
     );
     assert_eq!(refused, 12);
     assert!(ran.iter().all(|&n| n >= 18) && combined >= 10 && answers.len() > 20);
+}
+
+#[test]
+fn extended_aggregates_and_presence_match_the_dataset() {
+    for (i, select) in [
+        format!("DISTINCT (SUM(?v) AS ?s) WHERE {{ {FACT} FILTER EXISTS {{ ?p :stop :yes }} }}"),
+        format!("(SUM(?v) = 0 AS ?ok) WHERE {{ {FACT} FILTER(?v > 10 && EXISTS {{ ?p :stop :yes }}) }}"),
+        format!("(0 != COUNT(*) AS ?ok) WHERE {{ {FACT} FILTER EXISTS {{ ?p :stop :yes }} }}"),
+        format!("(SUM(?v) AS ?s) WHERE {{ {FACT} FILTER(EXISTS {{ ?p :stop :yes }} = false) }}"),
+        format!("(SUM(?v) AS ?s) WHERE {{ {FACT} FILTER(true != NOT EXISTS {{ GRAPH ?b {{ ?p :stop :yes }} }}) }}"),
+        "DISTINCT ?g WHERE { GRAPH ?a { ?p :pay ?v BIND(:g0 AS ?g) } FILTER EXISTS { ?p :stop :yes } } GROUP BY ?g HAVING(COUNT(*) != 0)".to_owned(),
+    ].iter().enumerate() {
+        let text = format!("{PREFIX}SELECT {select}");
+        assert!(SumQuery::parse(&text).is_err(), "{text}");
+        let query = SumQuery::parse_extended(&text).unwrap();
+        compare_query(query, &text, &data(), i as u8).unwrap();
+    }
+}
+
+#[test]
+fn extended_preserves_legacy_plan_bytes() {
+    for body in [
+        format!("{FACT} FILTER EXISTS {{ ?p :stop :yes }}"),
+        format!("{FACT} FILTER NOT EXISTS {{ ?p :stop :yes }}"),
+        format!("{FACT} {REGISTER}"),
+    ] {
+        let text = sum(&body);
+        let legacy = SumQuery::parse(&text).unwrap();
+        let extended = SumQuery::parse_extended(&text).unwrap();
+        let limits = limits(&legacy, 2);
+        let a = legacy.plan(&limits, [77; 32]).unwrap();
+        let b = extended.plan(&limits, [77; 32]).unwrap();
+        for (a, b) in [
+            (a.clone(), b.clone()),
+            (a.with_checks().unwrap(), b.with_checks().unwrap()),
+        ] {
+            assert_eq!(a.to_text(), b.to_text());
+            assert_eq!(a.digest(), b.digest());
+        }
+    }
+}
+
+#[test]
+fn extended_presence_truth_table_matches_the_dataset() {
+    let mut seed = 40;
+    for prefix in ["", "NOT "] {
+        for op in ["=", "!="] {
+            for flag in [true, false] {
+                let test = format!("{prefix}EXISTS {{ ?p :stop :yes }}");
+                for expr in [format!("{test} {op} {flag}"), format!("{flag} {op} {test}")] {
+                    let text = sum(&format!("{FACT} FILTER(?v > 0 && ({expr}))"));
+                    let query = SumQuery::parse_extended(&text).unwrap();
+                    compare_query(query, &text, &data(), seed).unwrap();
+                    seed += 1;
+                }
+            }
+        }
+    }
+}
+
+fn compare_typed_literal(template: &str, literal: &str, canonical: &str) {
+    let text = template.replace("LITERAL", literal);
+    let dataset = load(&with_merge(&data().concat()));
+    let expected = sparq_engine::query(&dataset, &template.replace("LITERAL", canonical)).unwrap();
+    let actual = sparq_engine::query(&dataset, &text).unwrap();
+    assert_eq!(sorted(&actual), sorted(&expected), "{text}");
+    assert!(SumQuery::parse(&text).is_err(), "{text}");
+    let query = SumQuery::parse_extended(&text).unwrap_or_else(|e| panic!("{text}: {e}"));
+    assert_eq!(query.text, text);
+    compare_query(query, &text, &data(), 61).unwrap();
+}
+
+#[test]
+fn extended_typed_boolean_one() {
+    compare_typed_literal(
+        &sum(&format!(
+            "{FACT} FILTER(EXISTS {{ ?p :stop :yes }} = LITERAL)"
+        )),
+        r#""1"^^<http://www.w3.org/2001/XMLSchema#boolean>"#,
+        "true",
+    );
+}
+
+#[test]
+fn extended_typed_boolean_zero() {
+    compare_typed_literal(
+        &sum(&format!(
+            "{FACT} FILTER(LITERAL = EXISTS {{ ?p :stop :yes }})"
+        )),
+        r#""0"^^<http://www.w3.org/2001/XMLSchema#boolean>"#,
+        "false",
+    );
+}
+
+#[test]
+fn extended_typed_integer_zero() {
+    for digits in ["-0", "-00", "-000", "+00", "000"] {
+        let literal = format!(r#""{digits}"^^<{INTEGER}>"#);
+        for op in ["=", "!="] {
+            for expr in [
+                format!("SUM(?v) {op} LITERAL"),
+                format!("LITERAL {op} SUM(?v)"),
+            ] {
+                let template = format!(
+                    "{PREFIX}SELECT ({expr} AS ?ok) WHERE {{ {FACT} FILTER(?v > 10 && EXISTS {{ ?p :stop :yes }}) }}"
+                );
+                compare_typed_literal(&template, &literal, "0");
+            }
+        }
+    }
+}
+
+#[test]
+fn extended_typed_comparisons_require_the_right_datatype_and_value() {
+    for literal in [
+        r#""1""#,
+        "1",
+        r#""2"^^<http://www.w3.org/2001/XMLSchema#boolean>"#,
+    ] {
+        let text = sum(&format!(
+            "{FACT} FILTER(EXISTS {{ ?p :stop :yes }} = {literal})"
+        ));
+        assert!(SumQuery::parse_extended(&text).is_err(), "{text}");
+    }
+    for literal in [
+        r#""-0""#.to_owned(),
+        r#""-0"^^<http://www.w3.org/2001/XMLSchema#decimal>"#.to_owned(),
+        format!(r#""-1"^^<{INTEGER}>"#),
+        format!(r#""-"^^<{INTEGER}>"#),
+        format!(r#""+"^^<{INTEGER}>"#),
+        format!(r#"""^^<{INTEGER}>"#),
+        format!(r#""--0"^^<{INTEGER}>"#),
+        format!(r#""++0"^^<{INTEGER}>"#),
+        format!(r#""+-0"^^<{INTEGER}>"#),
+        format!(r#""-+0"^^<{INTEGER}>"#),
+        format!(r#""٠"^^<{INTEGER}>"#),
+    ] {
+        let text = format!(
+            "{PREFIX}SELECT (SUM(?v) = {literal} AS ?ok) WHERE {{ {FACT} FILTER EXISTS {{ ?p :stop :yes }} }}"
+        );
+        assert!(SumQuery::parse_extended(&text).is_err(), "{text}");
+    }
 }

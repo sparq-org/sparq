@@ -312,6 +312,17 @@ fn intercept_with(
     setup: &(impl Fn(usize) + Sync),
     change: &(impl Fn((usize, usize), usize, &mut Vec<u64>) + Sync),
 ) -> Vec<Result<Outcome, MpcError>> {
+    scheduled(plan, holders, fixed, setup, change, [false; 3])
+}
+
+pub(super) fn scheduled(
+    plan: &Plan,
+    holders: &[HolderRows],
+    fixed: bool,
+    setup: &(impl Fn(usize) + Sync),
+    change: &(impl Fn((usize, usize), usize, &mut Vec<u64>) + Sync),
+    parallel: [bool; 3],
+) -> Vec<Result<Outcome, MpcError>> {
     std::thread::scope(|scope| {
         let link = |a: usize, b: usize| {
             let (end_a, mut at_a) = Link::pair();
@@ -354,6 +365,9 @@ fn intercept_with(
                     SEED.set(fixed.then_some(1 + id as u64));
                     setup(id);
                     let mut party = Party::connect(id, next, previous, plan.digest())?;
+                    if parallel[id] {
+                        party = party.with_parallel_columns();
+                    }
                     run(&mut party, plan, &mut links)
                 })
             })

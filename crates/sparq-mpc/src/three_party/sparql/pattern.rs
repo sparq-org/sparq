@@ -27,12 +27,12 @@ pub(super) struct Pattern {
 }
 
 impl Pattern {
-    pub(super) fn read(body: &G, projected: &[Variable]) -> Result<Self, MpcError> {
+    pub(super) fn read(body: &G, projected: &[Variable], extended: bool) -> Result<Self, MpcError> {
         let mut result = Self::default();
         if let G::Filter { expr, inner } = body {
             result.split(inner, true)?;
             // A FILTER applies to the whole group, so its registers follow all others.
-            result.conjunct(expr)?;
+            result.conjunct(expr, extended)?;
         } else {
             result.split(body, true)?;
         }
@@ -64,12 +64,17 @@ impl Pattern {
         }
     }
 
-    fn conjunct(&mut self, expr: &Expression) -> Result<(), MpcError> {
+    fn conjunct(&mut self, expr: &Expression, extended: bool) -> Result<(), MpcError> {
         use Expression as E;
+        if extended {
+            if let Some((pattern, weight)) = presence_comparison(expr) {
+                return self.block(pattern, Role::Exists(weight));
+            }
+        }
         match expr {
             E::And(a, b) => {
-                self.conjunct(a)?;
-                return self.conjunct(b);
+                self.conjunct(a, extended)?;
+                return self.conjunct(b, extended);
             }
             E::Exists(p) => return self.block(p, Role::Exists(Weight::Once)),
             E::Not(e) => {
@@ -529,4 +534,42 @@ fn inspect(
         }
         E::FunctionCall(_, list) => list.iter().try_for_each(visit),
     }
+}
+
+// EXISTS is Boolean. Fold only a comparison with a Boolean constant so
+// the ordinary correlated block still checks every shared key and scope.
+fn presence_comparison(expr: &Expression) -> Option<(&G, Weight)> {
+    use Expression as E;
+    let (equal, unequal) = match expr {
+        E::Not(inner) => (&**inner, true),
+        other => (other, false),
+    };
+    let E::Equal(a, b) = equal else { return None };
+    let (test, literal) = match (&**a, &**b) {
+        (test, E::Literal(l)) | (E::Literal(l), test) => (test, l),
+        _ => return None,
+    };
+    if literal.datatype() != oxrdf::vocab::xsd::BOOLEAN {
+        return None;
+    }
+    let positive = match literal.value() {
+        "true" | "1" => true,
+        "false" | "0" => false,
+        _ => return None,
+    };
+    let (test, inverted) = match test {
+        E::Not(inner) => (&**inner, true),
+        other => (other, false),
+    };
+    let E::Exists(pattern) = test else {
+        return None;
+    };
+    Some((
+        pattern,
+        if positive ^ unequal ^ inverted {
+            Weight::Once
+        } else {
+            Weight::Absent
+        },
+    ))
 }

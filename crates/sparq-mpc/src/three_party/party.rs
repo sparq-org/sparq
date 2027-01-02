@@ -127,6 +127,7 @@ impl Seeds {
 
 /// One computing party.
 pub struct Party {
+    pub(super) parallel_columns: bool,
     pub(crate) id: usize,
     seeds: Seeds,
     next: Link,
@@ -186,6 +187,7 @@ impl Party {
             ));
         }
         Ok(Party {
+            parallel_columns: false,
             id,
             seeds,
             greeting: next.sent_bytes() + previous.sent_bytes(),
@@ -197,6 +199,14 @@ impl Party {
             rounds: 0,
             input_bytes: 0,
         })
+    }
+
+    /// Opt into scheduling independent checked columns together on Rayon.
+    /// This local option is experimental and externally unaudited. It does
+    /// not enter the plan or require the other parties to choose it.
+    pub fn with_parallel_columns(mut self) -> Self {
+        self.parallel_columns = true;
+        self
     }
 
     /// A secret seed that no other party knows.

@@ -140,6 +140,22 @@ use pattern::Pattern;
 impl SumQuery {
     /// Reads a query. Refuses one that the engine cannot answer.
     pub fn parse(text: &str) -> Result<SumQuery, MpcError> {
+        Self::read(text, false)
+    }
+
+    /// Experimental, externally unaudited extensions to [Self::parse].
+    /// Accept outer DISTINCT, equality and inequality with integer zero on totals,
+    /// and equality or inequality with Boolean literals on EXISTS and NOT EXISTS.
+    /// Integer zero may have one optional sign and one or more zero digits
+    /// (for example, `"-00"^^xsd:integer`). Boolean literals include `"1"^^xsd:boolean`
+    /// and `"0"^^xsd:boolean`. Untyped strings are not accepted in these comparisons.
+    /// The usual HAVING restriction and all input and join checks still apply.
+    /// Use this entry point on every holder. The source binds the original text.
+    pub fn parse_extended(text: &str) -> Result<SumQuery, MpcError> {
+        Self::read(text, true)
+    }
+
+    fn read(text: &str, extended: bool) -> Result<SumQuery, MpcError> {
         let whole = SparqlParser::new()
             .parse_query(text)
             .map_err(|e| MpcError::Protocol(format!("the query is not valid: {e}")))?;
@@ -155,6 +171,12 @@ impl SumQuery {
         } = whole.clone()
         else {
             return refuse("the query is not a SELECT query on the whole dataset");
+        };
+        // A global aggregate has one row. Each grouped projection below must
+        // retain its group key, so DISTINCT cannot remove a solution.
+        let pattern = match pattern {
+            GraphPattern::Distinct { inner } if extended => *inner,
+            other => other,
         };
         let GraphPattern::Project {
             mut inner,
@@ -205,8 +227,8 @@ impl SumQuery {
         }
         let (output, negated) = match (&assigned, &having, &group) {
             (Some((_, Expression::Variable(v))), None, _) if v == total => (Output::Total, false),
-            (Some((_, comparison)), None, None) => compared(comparison, total)?,
-            (None, Some(comparison), Some(_)) => match compared(comparison, total)? {
+            (Some((_, comparison)), None, None) => compared(comparison, total, extended)?,
+            (None, Some(comparison), Some(_)) => match compared(comparison, total, extended)? {
                 (output, false) => (output, false),
                 _ => return refuse("HAVING would show which groups have no rows"),
             },
@@ -217,7 +239,7 @@ impl SumQuery {
             }
         };
 
-        let pattern = Pattern::read(&body, &projected)?;
+        let pattern = Pattern::read(&body, &projected, extended)?;
         let (at, fact, registers) = pattern.tables(&whole, group.iter().chain(&value))?;
         Ok(SumQuery {
             text: text.to_owned(),
@@ -480,10 +502,40 @@ fn summed(aggregate: &AggregateExpression) -> Result<(Option<Variable>, bool), M
     }
 }
 
+fn is_integer_zero(literal: &Literal) -> bool {
+    if literal.datatype().as_str() != INTEGER {
+        return false;
+    }
+    let value = literal.value();
+    let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
+    !digits.is_empty() && digits.bytes().all(|b| b == b'0')
+}
+
 /// Reads a comparison of the total with a number. Returns the threshold, and whether the comparison
 /// holds when the total is not above it.
-fn compared(comparison: &Expression, total: &Variable) -> Result<(Output, bool), MpcError> {
+fn compared(
+    comparison: &Expression,
+    total: &Variable,
+    extended: bool,
+) -> Result<(Output, bool), MpcError> {
     let is_total = |e: &Expression| matches!(e, Expression::Variable(v) if v == total);
+    // The input contract admits only nonnegative integers. Equality with
+    // zero complements the existing positive-total bit, without opening a sum.
+    if extended {
+        let (expr, negated) = match comparison {
+            Expression::Not(e) => (&**e, true),
+            other => (other, false),
+        };
+        if let Expression::Equal(a, b) = expr {
+            for (arg, constant) in [(a, b), (b, a)] {
+                if is_total(arg)
+                    && matches!(&**constant, Expression::Literal(l) if is_integer_zero(l))
+                {
+                    return Ok((Output::Above(0), !negated));
+                }
+            }
+        }
+    }
     // Whether `total` is on the larger side, and whether equality counts.
     let (left, right, larger, equal) = match comparison {
         Expression::Greater(l, r) => (l, r, true, false),

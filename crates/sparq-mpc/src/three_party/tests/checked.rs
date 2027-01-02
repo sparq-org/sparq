@@ -224,3 +224,30 @@ fn map_roles_keep_each_use_two_sided() {
 mod closing;
 mod deviation;
 pub(in crate::three_party) use deviation::{observe_checks, observe_totals, outgoing};
+
+#[test]
+fn parallel_checked_columns_preserve_answers_and_traffic() {
+    let (tables, mut query) = absent::example(3, &[], true, 16);
+    query.layout = Layout::Columns;
+    for f in [1, 3, 5] {
+        query.fact_rows[f] = 5000;
+    }
+    let expected = Answer::Totals(tables.totals(&query));
+    let plan = Plan::new(query, [29; 32]).unwrap().with_checks().unwrap();
+    assert!(!plan.sums_with_tests());
+    let rows = tables.rows();
+    let baseline = run_in_process(&plan, &rows).unwrap();
+    let parallel = run_in_process_with_parallel_columns(&plan, &rows).unwrap();
+    for (a, b) in baseline.iter().zip(parallel) {
+        assert_eq!(a.answer, expected);
+        assert_eq!(b.answer, expected);
+        assert_eq!(a.plan, b.plan);
+        let traffic = |o: &Outcome| {
+            o.phases
+                .iter()
+                .map(|p| (p.traffic.rounds, p.traffic.sent_bytes))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(traffic(a), traffic(&b));
+    }
+}
