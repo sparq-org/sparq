@@ -128,10 +128,10 @@ many there are. `slot` is the number in `named/<slot>`. It returns `false` when 
 this slot or its log is empty. Use it to keep the logs of a serving store small, between
 requests. Only `compact` folds the default graph's log, and it can give a graph another slot.
 
-Exact lookups use an in-memory side index;
-`graph.named_graph_index(&name)` returns the first matching Vec position for
-`apply_delta_to_named`. Positions can change after removal and are not durable slot IDs.
-Duplicate names retain their original order and resolve to the first member. Use `add_named`, `extend_named`, `set_named`,
+For `apply_delta_to_named`, get the first matching position with `graph.named_graph_index(&name)`.
+After a removal, look it up again. Surviving graphs keep their order, including duplicates,
+but positions after the removed graph shift even when their durable slots stay the same.
+Use `add_named`, `extend_named`, `set_named`,
 `remove_named`, `retain_named`, and `take_named` for in-memory members; these
 return `Result` and keep both exact-name and prefix indexes current. Store-backed
 members cannot be replaced, extracted, or shifted through those methods. A directory-backed

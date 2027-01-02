@@ -4692,8 +4692,8 @@ impl Graph {
         let tree = std::sync::Arc::clone(&self.tree);
         #[cfg(feature = "mmap")]
         let _permit = tree.write_permit();
-        // Refused while this graph, or any named graph under it, refuses writes (a frozen named
-        // graph would be re-saved from its view) or keeps a failed journal commit for the reopen.
+        // Applying a committed frame only touches this slot. A standalone drop must also
+        // check the other graphs because it checkpoints the tree.
         self.refuse_named_change(idx)?;
         // Directory-backed parent: durably remove the sub-dir + manifest entry. For an in-memory
         // parent (or a non-mmap build) fall through to the plain in-memory entry removal below.
