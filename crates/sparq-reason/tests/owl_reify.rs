@@ -598,3 +598,35 @@ fn incremental_strict_opacity_matches_the_strict_batch_oracle() {
         "`new` is the full bridge"
     );
 }
+
+/// `materialize_owl_rl_reify` returns how many triples it added, whichever of its steps
+/// added them: the rules before the closure, the closure, the reifier rules, and the
+/// closure rounds that the reifier rules start.
+#[test]
+fn the_returned_count_is_the_growth() {
+    // `:r` names `:b :knows :c`, and `:knows` is symmetric, inverse of `:knownBy` and has an
+    // equivalent: destructuring starts another closure round, with its own equivalences.
+    let documents = [
+        ":a :p :b .",
+        ":a a owl:Thing ; :p :b . :p rdfs:domain :C . :C rdfs:subClassOf :D .",
+        ":r rdf:reifies <<( :b :knows :c )>> .",
+        ":r rdf:reifies <<( :b :knows :c )>> . rdf:subject rdfs:range :S . :S owl:equivalentClass :T .
+         rdf:predicate rdfs:subPropertyOf :names . :names owl:inverseOf :namedBy .",
+        ":r rdf:subject :b ; rdf:predicate :knows ; rdf:object :c . :s owl:sameAs :r .
+         :C rdfs:subClassOf :D . :D rdfs:subClassOf :C .",
+    ];
+    for body in documents {
+        for mode in [ReifyMode::Bridge, ReifyMode::DestructureOnly] {
+            let (mut dict, mut triples) = parse(&format!(
+                "@prefix : <{EX}> . @prefix rdf: <{RDF}> .
+                 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+                 @prefix owl: <http://www.w3.org/2002/07/owl#> .
+                 {body}"
+            ));
+            let before = triples.iter().collect::<FxHashSet<_>>().len();
+            let added = materialize_owl_rl_reify(&mut dict, &mut triples, mode);
+            let after = triples.iter().collect::<FxHashSet<_>>().len();
+            assert_eq!(added, after - before, "{mode:?}: {body}");
+        }
+    }
+}

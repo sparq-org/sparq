@@ -157,7 +157,7 @@ pub(crate) fn random_nonce() -> Result<[u8; 12]> {
     Ok(nonce)
 }
 
-fn aes_key(key: &SecretKey) -> Result<LessSafeKey> {
+pub(crate) fn aes_key(key: &SecretKey) -> Result<LessSafeKey> {
     UnboundKey::new(&aead::AES_256_GCM, key.as_bytes())
         .map(LessSafeKey::new)
         .map_err(|_| Error::ProviderUnavailable)

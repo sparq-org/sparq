@@ -13,6 +13,9 @@ use std::path::PathBuf;
 
 pub const BASE: &str = "urn:x-base:default";
 
+/// The first and the last character of each class in the grammar, and their neighbours.
+pub const EDGES: &str = "\0\u{1} !\"#$%&'()*+,-./09:;<=>?@AZ[\\]^_`az{|}~\u{7f}\u{a0}\u{b7}\u{bf}\u{c0}\u{d6}\u{d7}\u{d8}\u{f6}\u{f7}\u{f8}\u{2ff}\u{300}\u{36f}\u{370}\u{37d}\u{37e}\u{37f}\u{1fff}\u{2000}\u{200b}\u{200c}\u{200d}\u{200e}\u{203e}\u{203f}\u{2040}\u{2041}\u{206f}\u{2070}\u{218f}\u{2190}\u{2bff}\u{2c00}\u{2fef}\u{2ff0}\u{3000}\u{3001}\u{d7ff}\u{e000}\u{f8ff}\u{f900}\u{fdcf}\u{fdd0}\u{fdef}\u{fdf0}\u{fffd}\u{fffe}\u{ffff}\u{10000}\u{effff}\u{f0000}";
+
 /// `sparq-wasm` compiles this file too, hence the path through the crate directory.
 pub fn fixture_dir(sub: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -234,5 +237,26 @@ pub fn descriptions(triples: &[Triple]) -> Vec<String> {
                 .clone();
             format!("{s} {}", describe(&node, triples).join(" ; "))
         })
+        .collect()
+}
+
+/// The quoted words of a grammar's productions, comments left out.
+pub fn keywords(grammar: &str) -> BTreeSet<String> {
+    let code: String = grammar
+        .split("/*")
+        .map(|part| part.split_once("*/").map_or(part, |(_, code)| code))
+        .collect();
+    code.lines()
+        .flat_map(|line| {
+            line.split("//")
+                .next()
+                .unwrap_or("")
+                .split('\'')
+                .skip(1)
+                .step_by(2)
+        })
+        .filter(|w| w.len() > 1 || *w == "a")
+        .filter(|w| w.chars().all(|c| c.is_ascii_alphabetic()))
+        .map(String::from)
         .collect()
 }

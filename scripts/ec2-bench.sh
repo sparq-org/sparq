@@ -10,6 +10,11 @@
 # generated per run and deleted in cleanup.
 set -euo pipefail
 
+# Direct invocations need the same preflight as the manual workflow.
+if [ "${BENCH_DBPSB_EC2:-0}" = 1 ]; then
+  python3 "$(dirname "$0")/../bench/dbpsb/run-ec2.py" --check-references
+fi
+
 REGION="${AWS_REGION:-eu-west-2}"
 ITYPE="${BENCH_INSTANCE_TYPE:-c7g.4xlarge}"     # arm64 spot; 16 vCPU, far more than a GH runner
 SCALE="${BENCH_SCALE:-2000000}"                 # ~10x the in-CI scale
@@ -96,6 +101,13 @@ if [ -n "$BENCH_FULL_SUITE" ]; then
 else
   SP2B_EC2_ENV='true'
 fi
+if [ "${BENCH_DBPSB_EC2:-0}" = 1 ]; then
+  BUILD_PACKAGES='-p sparq-cli'
+  RUN_BENCH='bash scripts/ci-bench.sh --suite dbpsb-ec2 0 /tmp/out.json'
+else
+  BUILD_PACKAGES='-p sparq-cli -p sparq-bench'
+  RUN_BENCH="bash scripts/ci-bench.sh \"$SCALE\" /tmp/out.json >/dev/null 2>&1"
+fi
 REMOTE=$(cat <<REMOTE_EOF
 set -e
 sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential pkg-config git >/dev/null 2>&1
@@ -104,10 +116,10 @@ command -v cargo >/dev/null || { curl --proto '=https' --tlsv1.2 -sSf https://sh
 . "\$HOME/.cargo/env"
 $SUITE_WASM
 git clone -q "$REPO" sparq && cd sparq && git checkout -q "$SHA"
-cargo build --release -q -p sparq-cli -p sparq-bench
+cargo build --release -q $BUILD_PACKAGES
 $SUITE_REF
 $SP2B_EC2_ENV
-bash scripts/ci-bench.sh "$SCALE" /tmp/out.json >/dev/null 2>&1
+$RUN_BENCH
 cat /tmp/out.json
 REMOTE_EOF
 )

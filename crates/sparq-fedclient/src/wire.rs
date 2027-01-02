@@ -19,10 +19,8 @@
 //! mapping transport** ([`encode_bindings`] / [`decode_bindings`]) the client can produce
 //! instead of the text wire, plus the text-wire writer ([`encode_bindings_text`]) so the client
 //! can speak EITHER form over the same `FragBinding` model (the server already parses the text
-//! form). The binary form drops the per-pair position key (a length-prefixed name instead of a
-//! repeated `s=`/`p=`/`o=`) and the N-Triples framing (a one-byte **kind tag** distinguishes
-//! IRI / blank node / literal, so the bare lexical bytes travel without `<>` / `""` decoration),
-//! and length-prefixes every payload so it round-trips losslessly with no escaping.
+//! form). The binary form uses flags for position keys and length-prefixed names
+//! for other pairs. Each term has a kind tag. Literal strings retain their decoration.
 //!
 //! # Honest scope (no overclaim)
 //!
@@ -31,9 +29,8 @@
 //! [`FragmentTransport`](crate::source::FragmentTransport) (`HttpFragmentTransport`, bead
 //! `sq-yzca`) attaches the **text** form on the `values` query parameter (the carrier the sparq
 //! server reads); this binary wire is the compact alternative a body-carrying transport emits.
-//! What is load-bearing and tested here is
-//! that the binary form is **lossless** (`decode_bindings(encode_bindings(b)) == b` for every
-//! binding set, whatever its variable names). The sparq server reads the **text** form only.
+//! The binary encoder skips empty mappings and puts position keys first.
+//! The sparq server reads the **text** form only.
 //! Its grammar is [`sparq_engine::brtpf`], which the server's parser also uses, and
 //! `tests/brtpf_loopback.rs` sends blocks to a real server.
 //!
@@ -232,12 +229,9 @@ fn canonical_position_flag(name: &str) -> Option<u8> {
 ///   TERM := KIND tag (1 byte) + varint length-prefixed bare lexical UTF-8
 /// ```
 ///
-/// The compactness win is twofold: the common brTPF case — a mapping over the position
-/// vocabulary `s`/`p`/`o` — pays NO per-pair name bytes (the header bit IS the name), and every
-/// term drops the N-Triples framing (`<>` / `""` / `^^<>`) the text wire repeats, carrying its
-/// bare lexical bytes length-prefixed instead. A binding over an arbitrary (non-position)
-/// variable name still round-trips losslessly via the EXTRA section, so the wire carries any
-/// [`FragBinding`].
+/// The first `s`, `p` and `o` entries use header bits in place of names.
+/// Other pairs, including repeated keys, follow in input order. IRIs and blank
+/// node labels are bare. Literal strings retain their quotes, language or datatype.
 ///
 /// The **empty mapping μ₀** (a binding with no pairs) does not restrict a fragment, so it is
 /// SKIPPED here exactly as the server's `parse_bindings` skips an all-blank line — the block a
@@ -303,11 +297,8 @@ pub fn encode_bindings(bindings: &[FragBinding]) -> Vec<u8> {
 /// [`WireError::EmptyMapping`].
 ///
 /// Position pairs are reconstructed in canonical `s`→`p`→`o` order with the short key names,
-/// followed by the EXTRA (arbitrary-name) pairs in their encoded order. The round-trip is exact
-/// for any [`FragBinding`] whose position keys are the canonical short forms (`s`/`p`/`o`) — the
-/// brTPF position vocabulary — up to that canonical position ordering (a deterministic wire
-/// order is a feature; a brTPF mapping binds each position at most once, so this re-orders only
-/// the position keys, never changes which term binds which position).
+/// followed by extra pairs in encoded order. Empty mappings are skipped on encoding.
+/// Decoding stops after the declared mapping count and ignores trailing bytes.
 pub fn decode_bindings(buf: &[u8]) -> Result<Vec<FragBinding>, WireError> {
     let mut pos = 0usize;
     let magic = buf.get(0..4).ok_or(WireError::Truncated)?;

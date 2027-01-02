@@ -1,19 +1,23 @@
 // Research grade and not externally audited. Every manifest claim is visited.
 import assert from 'node:assert/strict';
 import { hash, randomUUID } from 'node:crypto';
-import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync } from 'node:fs';
+import { readFileSync, readdirSync, writeFileSync, mkdirSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { execFile as execFileCallback, execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { promisify } from 'node:util';
+import { isDeepStrictEqual, promisify } from 'node:util';
 
 const execFile = promisify(execFileCallback);
 
+// Compare the whole artifact, but keep the assertion payload bounded.
+// Node's diagnostic diff can otherwise expand every byte of both programs.
 export function equalArtifacts(wasm, native) {
-  assert.deepEqual(wasm.abi, native.abi, 'compiler ABI differs');
-  assert.deepEqual(Buffer.from(wasm.bytecode, 'base64'), Buffer.from(native.bytecode, 'base64'), 'compiler bytecode differs');
+  assert(isDeepStrictEqual(wasm.abi, native.abi), 'compiler ABI differs');
+  assert(Buffer.from(wasm.bytecode, 'base64').equals(Buffer.from(native.bytecode, 'base64')), 'compiler bytecode differs');
 }
-export function equalKeys(wasm, native) { assert.deepEqual(Buffer.from(wasm), Buffer.from(native), 'compiler key differs'); }
+export function equalKeys(wasm, native) {
+  assert(Buffer.from(wasm).equals(Buffer.from(native)), 'compiler verification key differs');
+}
 
 // The optional cache holds completed evidence only. A stale or damaged entry
 // falls through to the same checks as a cold run.
@@ -55,7 +59,7 @@ export function agreementCache(directory, inputs, expectedStatus) {
 export function agreementCacheInputs(nargo, bb, crsPins) {
   const versions = [nargo, bb].map(tool => execFileSync(tool, ['--version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim());
   assert(versions.every(Boolean), 'native tool version is missing');
-  const files = ['./compiler-agreement.mjs', './compiler-agreement-case.mjs', '../package-lock.json', '../assets/toolchain.pins.json', '../internal/runtime.mjs', '../wasm-prover.mjs'];
+  const files = ['./compiler-agreement.mjs', './compiler-agreement-case.mjs', './compiler-fixtures.mjs', '../package-lock.json', '../assets/toolchain.pins.json', '../internal/runtime.mjs', '../wasm-prover.mjs'];
   return [process.platform, process.arch, ...versions, hash('sha256', crsPins),
     ...files.map(name => hash('sha256', readFileSync(new URL(name, import.meta.url))))];
 }
@@ -125,22 +129,78 @@ export async function checkPrograms(claims, { directory, prepare, check, cache, 
   return results;
 }
 
-export async function agreement({ root, directory, nargo, bb, jobs }) {
+export function corpusPrograms(root) {
+  const host = createRequire(import.meta.url)('../wasm/sparq_zk_query_wasm.cjs');
+  const manifest = JSON.parse(readFileSync(join(root, 'zk/noir-query/coverage.json')));
+  const corpus = JSON.parse(readFileSync(join(root, 'zk/sparql-evaluator/fixtures/conformance/cases.json')));
+  corpus.cases.push(...JSON.parse(readFileSync(join(root, 'zk/noir-query', manifest.evidence.compiler_fixtures))));
+  const replaced = new Set();
+  for (const name of readdirSync(join(root, 'zk/noir-query/coverage.d')).sort()) if (name.endsWith('.json')) {
+    const fragment = JSON.parse(readFileSync(join(root, 'zk/noir-query/coverage.d', name)));
+    corpus.cases.push(...(fragment.fixtures ?? []));
+    for (const row of fragment.cases ?? []) {
+      assert(!replaced.has(row.id), 'conflicting coverage fragment');
+      replaced.add(row.id);
+      const index = manifest.cases.findIndex(c => c.id === row.id);
+      if (index >= 0) {
+        if (row.fixture) assert.equal(row.fixture.query, undefined, 'cannot replace shared query');
+        manifest.cases[index] = row;
+      } else {
+        assert.equal(row.fixture?.expected?.kind, 'result', 'missing local fixture');
+        corpus.cases.push({ ...row.fixture, id: row.id });
+        manifest.cases.push(row);
+      }
+    }
+  }
+  const fixtures = new Map();
+  for (const fixture of corpus.cases) {
+    assert(!fixtures.has(fixture.id), `duplicate coverage fixture: ${fixture.id}`);
+    fixtures.set(fixture.id, fixture);
+  }
+  return {
+    claims: manifest.cases.filter(c => c.status === 'passing'),
+    prepare(claim) {
+      const fixture = fixtures.get(claim.id);
+      assert(fixture, 'manifest fixture absent');
+      const { id, query, rows, quads, rows_per_table, signed_profile } = fixture;
+      const descriptor = { id, query, rows, quads, rows_per_table, signed_profile };
+      const generated = JSON.parse(host.hostCall('testCorpusFixture', JSON.stringify(descriptor)));
+      assert.equal(generated.name, `query_${generated.planHash}`, 'fixture plan and program identity');
+      return { descriptor, generated };
+    },
+  };
+}
+
+// Keep every n-th program in plan hash order, with all of its claims. The scope
+// lists every program, so an aggregate can check that the parts add up to it.
+// A `representative:i/n` part divides the bounded selection of the runs after merges.
+// That scope lists only those programs and is never evidence for the full sweep.
+export function selectPrograms(claims, planHash, part, representative) {
+  const [, bounded, index, parts] = /^(representative:)?([1-9]\d*)\/([1-9]\d*)$/.exec(part) ?? [];
+  const inScope = bounded ? claims.filter(claim => representative(claim.id)) : claims;
+  const programs = Map.groupBy(inScope, claim => planHash(claim.id));
+  const hashes = [...programs.keys()].sort();
+  assert(Number(index) <= Number(parts) && Number(parts) <= hashes.length, `invalid program part: ${part}`);
+  const item = key => `${key}=${programs.get(key).map(claim => claim.id).sort().join(',')}`;
+  const selected = hashes.filter((_, n) => n % parts === index - 1);
+  return { claims: selected.flatMap(key => programs.get(key)), scope: hashes.map(item), selected: selected.map(item) };
+}
+
+export async function agreement({ root, directory, nargo, bb, part, jobs }) {
   const summaryPath = join(directory, 'compiler-agreement.json');
   rmSync(summaryPath, { force: true });
   const { compilerControl } = await import('./compiler-control.mjs');
   const { wasmProverFits } = await import('../wasm-prover.mjs');
-  const host = createRequire(import.meta.url)('../wasm/sparq_zk_query_wasm.cjs');
   await compilerControl({ directory, nargo, bb, equalArtifacts, equalKeys });
   const table = JSON.parse(readFileSync(new URL('../assets/catalogue.json', import.meta.url)));
-  const manifest = JSON.parse(readFileSync(join(root, 'zk/noir-query/coverage.json')));
-  const replaced = new Set();
-  for (const name of readdirSync(join(root, 'zk/noir-query/coverage.d')).sort()) if (name.endsWith('.json')) {
-    const fragment = JSON.parse(readFileSync(join(root, 'zk/noir-query/coverage.d', name)));
-    for (const row of fragment.cases || []) { assert(!replaced.has(row.id), 'conflicting coverage fragment'); replaced.add(row.id); const index = manifest.cases.findIndex(c => c.id === row.id); assert(index >= 0); manifest.cases[index] = row; }
-  }
-  const corpus = JSON.parse(readFileSync(join(root, 'zk/sparql-evaluator/fixtures/conformance/cases.json')));
-  corpus.cases.push(...JSON.parse(readFileSync(join(root, 'zk/noir-query', manifest.evidence.compiler_fixtures))));
+  const { claims: every, prepare } = corpusPrograms(root);
+  // Rust and JavaScript enumerate the fixtures independently. Compare
+  // both the native plan and the exact source before using cached evidence.
+  const { compilerCases } = await import('./compiler-fixtures.mjs');
+  const native = new Map(compilerCases(root).map(c => [c.id, c]));
+  assert.deepEqual([...native.keys()].sort(), every.map(c => c.id).sort(), 'native and WebAssembly fixture inventories differ');
+  const selection = part && selectPrograms(every, id => native.get(id).planHash, part, id => native.get(id).representative);
+  const claims = selection ? selection.claims : every;
   const sources = JSON.parse(readFileSync(new URL('../assets/sources.json', import.meta.url))).files;
   const crsPins = readFileSync(new URL('../assets/crs.pins.json', import.meta.url));
   const crsPoints = JSON.parse(crsPins)['bn254_g1.dat'].bytes / 64 - 1;
@@ -186,12 +246,13 @@ export async function agreement({ root, directory, nargo, bb, jobs }) {
     if (keyed) await step('key agreement', () => equalKeys(readFileSync(join(work, 'wasm.vk')), readFileSync(join(work, 'vk'))));
     return result(status);
   };
-  const claims = manifest.cases.filter(c => c.status === 'passing');
   const results = await checkPrograms(claims, {
     directory,
     prepare(claim) {
-      const fixture = corpus.cases.find(c => c.id === claim.id); assert(fixture, 'manifest fixture absent');
-      const generated = JSON.parse(host.hostCall('testOperatorFixture', JSON.stringify({ query: fixture.query, bounds: { credentials: 1, quadsPerCredential: 16, rowsPerTable: 16 }, generateOnly: true })));
+      const { generated } = prepare(claim);
+      const record = native.get(claim.id);
+      assert.equal(generated.planHash, record.planHash, 'native and WebAssembly operator plans differ');
+      assert.equal(hash('sha256', JSON.stringify(generated.files)), record.digest, 'native and WebAssembly sources differ');
       return { name: generated.name, files: { ...sources, ...generated.files } };
     },
     check,
@@ -201,6 +262,6 @@ export async function agreement({ root, directory, nargo, bb, jobs }) {
   assert.equal(results.length, claims.length);
   const count = status => new Set(results.filter(r => r.status === status).map(r => r.sourceHash)).size;
   const summary = { programs: { agreement: count('agreement'), bytecodeAgreementNativeKey: count('bytecode-agreement-native-key'), nativeKeyWasmCompilerTrap: count('native-key-wasm-compiler-trap'), exceedsPackageCrs: count('exceeds-package-crs') }, keyAgreementBound: 'dyadic circuit size at most the WebAssembly prover bound (2^21)', agreementBound: `dyadic circuit size at most the bundled CRS (${crsPoints} points)` };
-  writeFileSync(summaryPath, JSON.stringify({ authenticated: table.compilerAgreement.authenticated, summary, cases: results }, null, 2));
-  return results;
+  writeFileSync(summaryPath, JSON.stringify({ ...(part && { part }), authenticated: table.compilerAgreement.authenticated, summary, cases: results }, null, 2));
+  return selection ? { results, ...selection } : results;
 }

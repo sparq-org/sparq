@@ -1,110 +1,59 @@
-//! Shared challenge and in-memory nonce vocabulary.
+//! Nonces of a verifier, and the stores that let each of them be used once.
 
-use crate::manifest::FieldHex;
-use sparq_zk::field::{field_from_hex_str, field_from_hex_str_strict, field_to_hex, Fr};
+use crate::types::FieldHex;
+use sparq_zk::field::{field_from_hex_str, field_to_hex, Fr};
 use std::collections::BTreeSet;
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::Path;
 
-/// A verifier-issued freshness nonce (audit #4) — a fresh BN254 field element the
-/// relying party mints out of band and hands to the prover BEFORE proving. The
-/// prover MUST incorporate it as the circuit's `challenge` public input (field 0)
-/// at prove time; [`crate::verifier::verify_manifest`] then reconstructs the public-input vector
-/// using THIS nonce (never `manifest.binding`), so the existing audit-#1
-/// byte-compare rejects any proof whose committed challenge ≠ the verifier's
-/// nonce. A captured manifest re-presented under a fresh nonce therefore fails
-/// the byte-compare (replay defence), and the [`SeenNonces`] store below rejects
-/// a nonce presented twice (single-use defence).
+/// A fresh field element that a verifier draws and sends before the proof is made. The proof
+/// shows it as its first public input, and the verifier compares that with the value it sent,
+/// so a proof for one nonce is no proof for another.
 ///
-/// Stored as a normalized field element so `0x`-padding differences cannot make
-/// two presentations of the same nonce look distinct to the single-use store.
-// audit #4: verifier-issued freshness nonce.
+/// It is kept as a field element: two spellings of the same value are the same nonce.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifierNonce(pub(crate) Fr);
 
 impl VerifierNonce {
-    /// Adopt a caller-chosen field element as the nonce (e.g. from an external
-    /// CSPRNG mapped into the field, or a fresh per-session value). The relying
-    /// party is responsible for unpredictability/uniqueness; this type only
-    /// guarantees a canonical field representation for the binding + single-use
-    /// machinery. `None` if `hex` is not a parseable field element.
+    /// The nonce with this value, or `None` if the text is no field element. The caller has to
+    /// draw it at random and never twice.
     pub fn from_hex(hex: &str) -> Option<Self> {
         field_from_hex_str(hex).map(VerifierNonce)
     }
 
-    /// Adopt a field element directly (e.g. one drawn by the relying party's RNG
-    /// and reduced into the field).
+    /// The nonce with this value, for a caller that draws field elements itself.
     pub fn from_field(f: Fr) -> Self {
         VerifierNonce(f)
     }
 
-    /// The nonce as the `FieldHex` the circuit challenge / reconstruction uses.
+    /// The nonce as the text that stands for a public input.
     pub fn as_field_hex(&self) -> FieldHex {
         FieldHex(field_to_hex(&self.0))
     }
 
-    /// Canonical hex key for the single-use store (representation-insensitive).
+    /// The key of the nonce in a store, the same for each spelling.
     pub(crate) fn canonical_key(&self) -> String {
         field_to_hex(&self.0)
     }
 }
 
-/// Single-use nonce store (audit #4): records every verifier nonce a manifest has
-/// already been accepted (or attempted) under, so a captured (nonce, manifest)
-/// pair cannot be replayed. [`crate::verifier::verify_manifest`] calls [`SeenNonces::record_fresh`]
-/// BEFORE the cryptographic gate; a nonce already present REJECTS
-/// ([`crate::verifier::CheckError::NonceReplay`]).
+/// The nonces that a verifier has already seen. It asks before it checks a proof, and refuses
+/// the proof if the nonce is not fresh.
 ///
-/// # Fail-closed contract
-/// `record_fresh` must (a) return `false` (already-seen) if the nonce was ever
-/// previously recorded, and (b) atomically mark it recorded otherwise. The store
-/// is consulted on EVERY `verify_manifest` call with NO opt-out — there is no
-/// "skip when the store is absent" path (the parameter is mandatory), so the
-/// single-use property cannot be bypassed by omitting a field.
-///
-/// # Persistence — pick the right impl, durability is NOT optional in production
-/// This crate ships TWO implementations and the choice is load-bearing for the
-/// audit-#4 single-use guarantee:
-///
-/// - [`crate::verifier::FileSeenNonces`] (audit #4 durability fix, sq-aih) — DURABLE. Backed by an
-///   append-only file with an `fsync` + an advisory `flock(LOCK_EX)` around every
-///   check-and-append, so a recorded nonce SURVIVES A RESTART and the
-///   check-and-insert is atomic across concurrent processes sharing the path. THIS
-///   is what a relying party that can be restarted (i.e. every real deployment)
-///   MUST use. See its docs for the exact durability/atomicity contract and the
-///   honest "reference impl vs. a DB UNIQUE constraint" caveats.
-/// - [`InMemorySeenNonces`] — NON-DURABLE, TEST / single-session ONLY. Process-local:
-///   it enforces single-use only WITHIN one verifier process. A replayed proof is
-///   accepted again after a restart because the seen-set is lost. It is deliberately
-///   labelled test-only and MUST NOT be used by a relying party that can restart.
-///
-/// The trait boundary exists so the persistence choice is pluggable; a relying
-/// party with an existing datastore can also back it with a database row carrying a
-/// UNIQUE constraint on the nonce or a KV store with compare-and-set — either gives
-/// the same restart-surviving, atomic semantics as [`crate::verifier::FileSeenNonces`].
-// audit #4: single-use nonce store. sq-aih: durability is mandatory —
-// FileSeenNonces is the durable impl; InMemory is test-only.
+/// A verifier that can be restarted needs a store that survives this: [`FileSeenNonces`], or a
+/// database of its own with a `UNIQUE` constraint or a compare-and-set. [`InMemorySeenNonces`]
+/// forgets everything when the process ends and is for tests and single sessions only.
 pub trait SeenNonces {
-    /// Record `nonce` as used and return `true` iff it was FRESH (not previously
-    /// recorded). Returns `false` if the nonce was already seen — the verifier
-    /// then rejects the manifest as a replay. Implementations MUST be atomic
-    /// (check-and-insert) so concurrent verifiers cannot both observe the same
-    /// nonce as fresh.
+    /// Record `nonce` and return `true` if it was not recorded before. This must be one atomic
+    /// step, so that of two verifiers at the same time only one sees the nonce as fresh. After
+    /// any error the answer is `false`.
     fn record_fresh(&self, nonce: &VerifierNonce) -> bool;
 }
 
-/// Process-local, thread-safe [`SeenNonces`] (audit #4) — **NON-DURABLE, TEST /
-/// single-session ONLY.**
+/// [`SeenNonces`] in the memory of this process, for tests and single sessions.
 ///
-/// # ⚠️ NOT durable across restarts — DO NOT use in a restartable relying party.
-/// This enforces single-use only WITHIN one verifier process: the seen-set lives
-/// in memory and is LOST on restart, so a captured (nonce, manifest) pair that was
-/// already rejected once is ACCEPTED AGAIN after the process restarts. That defeats
-/// the audit-#4 single-use guarantee for any deployment that can be restarted (i.e.
-/// every real one). It exists for unit tests and ephemeral single-session tooling
-/// only. A relying party MUST use [`crate::verifier::FileSeenNonces`] (durable: survives restart, is
-/// the sq-aih fix) or another durable backing (a DB row with a UNIQUE constraint /
-/// a KV store with compare-and-set).
-// audit #4 / sq-aih: in-memory store is NON-DURABLE, test-only. The
-// durable impl is FileSeenNonces — single-use survives a restart there.
+/// **Not for a verifier that can be restarted:** the nonces are lost then, and a proof that was
+/// refused as a repetition is accepted again. Use [`FileSeenNonces`] or a database.
 #[derive(Debug, Default)]
 pub struct InMemorySeenNonces {
     seen: std::sync::Mutex<BTreeSet<String>>,
@@ -112,19 +61,13 @@ pub struct InMemorySeenNonces {
 
 impl InMemorySeenNonces {
     pub fn new() -> Self {
-        InMemorySeenNonces {
-            seen: std::sync::Mutex::new(BTreeSet::new()),
-        }
+        Self::default()
     }
 }
 
 impl SeenNonces for InMemorySeenNonces {
     fn record_fresh(&self, nonce: &VerifierNonce) -> bool {
-        // `.insert` returns true iff the value was NOT already present — exactly
-        // the "was fresh" semantics. A poisoned lock fails closed (treat as
-        // already-seen / reject) rather than panicking on prover-triggerable
-        // input: a poisoned mutex means another verify panicked mid-record, and
-        // we must not optimistically accept a possibly-replayed nonce.
+        // After a panic in another thread the lock is poisoned: refuse.
         match self.seen.lock() {
             Ok(mut set) => set.insert(nonce.canonical_key()),
             Err(_) => false,
@@ -132,9 +75,142 @@ impl SeenNonces for InMemorySeenNonces {
     }
 }
 
-/// Normalize field hex by value, retaining case normalization for invalid text.
-pub(crate) fn normalize_hex(h: &str) -> String {
-    field_from_hex_str_strict(h)
-        .map(|f| field_to_hex(&f))
-        .unwrap_or_else(|| h.to_ascii_lowercase())
+/// [`SeenNonces`] in a file, with one nonce in each line. They survive a restart.
+///
+/// Each call holds an exclusive `flock` while it reads the whole file, appends the nonce and
+/// waits until it is on the disk. So processes that share the path cannot both see a nonce as
+/// fresh. A lock that fails, a file that cannot be read or written and a poisoned mutex all
+/// count as "not fresh".
+///
+/// Two limits: `flock` works on one host only, so verifiers on several hosts need a database.
+/// And the file grows with each nonce and is read each time, which suits a moderate load.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub struct FileSeenNonces {
+    /// Open as long as the store lives, because the lock belongs to the open file. The mutex
+    /// keeps the threads of this process apart.
+    file: std::sync::Mutex<std::fs::File>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl FileSeenNonces {
+    /// Open the file at `path`, or create it. The nonces in it count as seen.
+    ///
+    /// A verifier that gets an error here has no store and must stop. It must not go on with
+    /// [`InMemorySeenNonces`].
+    pub fn open<P: AsRef<Path>>(path: P) -> std::io::Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .create(true)
+            .open(path.as_ref())?;
+        Ok(FileSeenNonces { file: std::sync::Mutex::new(file) })
+    }
+
+    /// Append `key` to the locked file and return `true`, or `false` if it is there already.
+    fn record_locked(file: &mut std::fs::File, key: &str) -> std::io::Result<bool> {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        file.seek(SeekFrom::Start(0))?;
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
+        if text.lines().any(|line| line == key) {
+            return Ok(false);
+        }
+        // An append that broke off leaves a line without an end. Start a new one after it.
+        let gap = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
+        file.write_all(format!("{gap}{key}\n").as_bytes())?;
+        // On the disk before the caller goes on, or a crash would make the nonce fresh again.
+        file.sync_all()?;
+        Ok(true)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SeenNonces for FileSeenNonces {
+    fn record_fresh(&self, nonce: &VerifierNonce) -> bool {
+        use std::os::unix::io::AsRawFd;
+
+        let Ok(mut file) = self.file.lock() else {
+            return false;
+        };
+        let fd = file.as_raw_fd();
+        // SAFETY: `fd` belongs to `file`, which the guard keeps open until the end.
+        if unsafe { libc::flock(fd, libc::LOCK_EX) } != 0 {
+            return false;
+        }
+        let fresh = Self::record_locked(&mut file, &nonce.canonical_key()).unwrap_or(false);
+        // SAFETY: the same open file, locked above.
+        let _ = unsafe { libc::flock(fd, libc::LOCK_UN) };
+        fresh
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PADDED: &str = "0x000000000000000000000000000000000000000000000000000000000000002a";
+
+    fn nonce(hex: &str) -> VerifierNonce {
+        VerifierNonce::from_hex(hex).unwrap()
+    }
+
+    #[test]
+    fn a_nonce_is_its_value() {
+        assert_eq!(nonce("0x2a"), nonce(PADDED));
+        assert_eq!(nonce("0x2a"), VerifierNonce::from_field(Fr::from(42u64)));
+        assert_eq!(nonce("0x2a").as_field_hex().0, PADDED);
+        assert!(VerifierNonce::from_hex("0xzz").is_none());
+        assert!(VerifierNonce::from_hex("").is_none());
+    }
+
+    #[test]
+    fn a_nonce_in_memory_is_fresh_once() {
+        let store = InMemorySeenNonces::new();
+        assert!(store.record_fresh(&nonce(PADDED)));
+        assert!(!store.record_fresh(&nonce("0x2a")));
+        assert!(!store.record_fresh(&nonce(PADDED)));
+        assert!(store.record_fresh(&nonce("0x2b")));
+    }
+
+    #[test]
+    fn a_nonce_in_a_file_is_fresh_once_also_after_a_restart() {
+        let path = std::env::temp_dir().join(format!("sparq_seen_nonces_{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let store = FileSeenNonces::open(&path).unwrap();
+            assert!(store.record_fresh(&nonce(PADDED)));
+            assert!(!store.record_fresh(&nonce("0x2a")));
+        }
+        {
+            let store = FileSeenNonces::open(&path).unwrap();
+            assert!(!store.record_fresh(&nonce("0x2a")));
+            assert!(store.record_fresh(&nonce("0x2b")));
+        }
+        assert!(!FileSeenNonces::open(&path).unwrap().record_fresh(&nonce("0x2b")));
+
+        // The next nonce after a broken line has a line of its own.
+        std::fs::write(&path, "0x0000").unwrap();
+        let store = FileSeenNonces::open(&path).unwrap();
+        assert!(store.record_fresh(&nonce("0x2c")));
+        assert!(!store.record_fresh(&nonce("0x2c")));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn two_stores_on_one_file_see_a_nonce_as_fresh_once() {
+        let path = std::env::temp_dir().join(format!("sparq_shared_nonces_{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let fresh: usize = std::thread::scope(|scope| {
+            let visits: Vec<_> = (0..8)
+                .map(|_| {
+                    let store = FileSeenNonces::open(&path).unwrap();
+                    scope.spawn(move || usize::from(store.record_fresh(&nonce("0x2a"))))
+                })
+                .collect();
+            visits.into_iter().map(|visit| visit.join().unwrap()).sum()
+        });
+        assert_eq!(fresh, 1);
+        std::fs::remove_file(&path).unwrap();
+    }
 }

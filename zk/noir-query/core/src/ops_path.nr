@@ -33,13 +33,125 @@ pub fn reach<let D: u32, let C: u32, let V: u32, let E: u32, let R: u32>(
     dataset: Dataset<D>, context: Table<C, V>, edges: Table<E, 2>, seed: TermCell,
     reflexive: bool, repeat: bool, out: Table<R, 2>,
 ) {
+    closure(dataset, context, edges, seed, [true; E], [[true; 2]; D], reflexive, repeat, out);
+}
+
+fn contains<let A: u32, let W: u32>(prefix: Table<A, W>, column: u32, node: TermCell) -> bool {
+    let mut found = false;
+    for i in 0..A {
+        found = found | ((i < prefix.len) & same_term(prefix.rows[i][column], node));
+    }
+    found
+}
+
+/// Start a suffix only at midpoints in the checked prefix. A variable
+/// midpoint can take a zero-length step only at an actual graph node.
+pub fn reach_from<let D: u32, let C: u32, let V: u32, let E: u32, let R: u32, let A: u32, let W: u32>(
+    dataset: Dataset<D>, context: Table<C, V>, edges: Table<E, 2>, prefix: Table<A, W>,
+    column: u32, reflexive: bool, repeat: bool, out: Table<R, 2>,
+) {
+    assert(column < W, "path midpoint column");
+    check_table(prefix);
+    let mut starts = [false; E];
+    for e in 0..E { starts[e] = contains(prefix, column, edges.rows[e][0]); }
+    let mut identities = [[false; 2]; D];
+    if reflexive {
+        for n in 0..D {
+            for side in 0..2 {
+                identities[n][side] = contains(prefix, column, dataset.rows[n][side * 2]);
+            }
+        }
+    }
+    // Membership checks cost one prefix scan per edge and endpoint.
+    // Successor steps below still use every edge, including other origins.
+    closure(dataset, context, edges, unbound(), starts, identities, reflexive, repeat, out);
+}
+
+// A pair is at distance zero exactly when it is one of the checked
+// starting pairs. Discover the other distances by a breadth-first walk.
+// The circuit below checks every distance, target and padding slot.
+unconstrained fn walks<let E: u32, let R: u32>(
+    seeded: [bool; R], edges: Table<E, 2>, out: Table<R, 2>,
+) -> ([u32; R], [[u32; E]; R]) {
+    let mut distance = [0; R];
+    let mut visited = seeded;
+    let mut queue = [0; R];
+    let mut count: u32 = 0;
+    let mut targets = [[0; E]; R];
+    for i in 0..R {
+        if seeded[i] {
+            queue[count] = i;
+            count = count + 1;
+        }
+        if i < out.len {
+            for e in 0..E {
+                if (e < edges.len) & same_term(out.rows[i][1], edges.rows[e][0]) {
+                    let pair = [out.rows[i][0], edges.rows[e][1]];
+                    for j in 0..R {
+                        if (j < out.len) & same_row(pair, out.rows[j]) {
+                            targets[i][e] = j;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for t in 0..R {
+        if t < count {
+            let i = queue[t];
+            for e in 0..E {
+                let j = targets[i][e];
+                if (e < edges.len) & same_term(out.rows[i][1], edges.rows[e][0]) & !visited[j] {
+                    visited[j] = true;
+                    distance[j] = distance[i] + 1;
+                    queue[count] = j;
+                    count = count + 1;
+                }
+            }
+        }
+    }
+    (distance, targets)
+}
+
+// Every possible step must land on the indicated active pair. Every
+// non-seed must have a predecessor at distance one less. Thus cycles
+// disconnected from the checked starting pairs cannot justify themselves.
+// The upper bound on every step makes the distances shortest distances.
+pub(crate) fn check_walks<let E: u32, let R: u32>(
+    seeded: [bool; R], edges: Table<E, 2>, out: Table<R, 2>,
+    distance: [u32; R], targets: [[u32; E]; R],
+) -> [bool; R] {
+    let mut reached = seeded;
+    for i in 0..R {
+        assert(distance[i] < R, "path distance bound");
+        assert(((i < out.len) & !seeded[i]) | (distance[i] == 0), "path initial distance");
+        for e in 0..E {
+            let edge = edges.rows[e];
+            let step = (i < out.len) & (e < edges.len) & same_term(out.rows[i][1], edge[0]);
+            let j = targets[i][e];
+            assert(j < R, "path successor index");
+            assert(step | (j == 0), "path successor padding");
+            let matched = (j < out.len) & same_row(out.rows[j], [out.rows[i][0], edge[1]]);
+            assert(!step | matched, "path not at fixpoint or capacity");
+            let next = distance[i] + 1;
+            assert(!step | (distance[j] <= next), "path distance shortcut");
+            reached[j] = reached[j] | (step & (distance[j] == next));
+        }
+    }
+    reached
+}
+
+fn closure<let D: u32, let C: u32, let V: u32, let E: u32, let R: u32>(
+    dataset: Dataset<D>, context: Table<C, V>, edges: Table<E, 2>, seed: TermCell,
+    starts: [bool; E], identities: [[bool; 2]; D], reflexive: bool, repeat: bool, out: Table<R, 2>,
+) {
     check_table(out);
     let active = context.len > 0;
     let mut seeded = [false; R];
     let mut complete = true;
     for e in 0..E {
         let edge = edges.rows[e];
-        let required = active & (e < edges.len) & (!seed.bound | same_term(seed, edge[0]));
+        let required = active & (e < edges.len) & starts[e] & (!seed.bound | same_term(seed, edge[0]));
         let hits = pair_matches(out, edge, required);
         complete = complete & (!required | any(hits));
         for i in 0..R { seeded[i] = seeded[i] | hits[i]; }
@@ -52,7 +164,7 @@ pub fn reach<let D: u32, let C: u32, let V: u32, let E: u32, let R: u32>(
         for n in 0..D {
             for side in 0..2 {
                 let node = dataset.rows[n][side * 2];
-                let required = active & !seed.bound & dataset.active[n];
+                let required = active & !seed.bound & dataset.active[n] & identities[n][side];
                 let hits = pair_matches(out, [node, node], required);
                 complete = complete & (!required | any(hits));
                 for i in 0..R { seeded[i] = seeded[i] | hits[i]; }
@@ -61,31 +173,12 @@ pub fn reach<let D: u32, let C: u32, let V: u32, let E: u32, let R: u32>(
     }
     assert(complete, "path missing seed or capacity");
 
-    let mut reached = seeded;
-    if repeat {
-        let mut successor = [[false; R]; R];
-        let mut closed = true;
-        for i in 0..R {
-            let pair = out.rows[i];
-            for e in 0..E {
-                let edge = edges.rows[e];
-                let step = (i < out.len) & (e < edges.len) & same_term(pair[1], edge[0]);
-                let hits = pair_matches(out, [pair[0], edge[1]], step);
-                closed = closed & (!step | any(hits));
-                for j in 0..R { successor[i][j] = successor[i][j] | hits[j]; }
-            }
-        }
-        assert(closed, "path not at fixpoint or capacity");
-        // Every shortest derivation visits at most R distinct pair rows.
-        // Starting from the checked seeds rules out disconnected cycles.
-        for _ in 1..R {
-            let mut next = reached;
-            for i in 0..R {
-                for j in 0..R { next[j] = next[j] | (reached[i] & successor[i][j]); }
-            }
-            reached = next;
-        }
-    }
+    let reached = if repeat {
+        // Safety: check_walks constrains every path step and its target
+        // index, distance and predecessor. Active rows must be reached.
+        let (distance, targets) = unsafe { walks(seeded, edges, out) };
+        check_walks(seeded, edges, out, distance, targets)
+    } else { seeded };
     for i in 0..R {
         assert((i >= out.len) | reached[i], "path unreachable pair");
         if i > 0 {

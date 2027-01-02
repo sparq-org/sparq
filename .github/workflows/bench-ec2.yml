@@ -38,11 +38,12 @@ name: Benchmarks (EC2)
 #   * hard caps   — spot instance, a job timeout, and scripts/ec2-bench.sh's always-run cleanup
 #                   trap (terminate instance + delete key/SG) so a run can't leak compute.
 #
-# TWO LANES (both on the SAME cost-capped EC2 rails — spot + tag purpose=sparq-ci-bench + the
+# THREE LANES (all on the SAME cost-capped EC2 rails — spot + tag purpose=sparq-ci-bench + the
 # always-run terminate/delete cleanup trap; NEVER touch prod i-090531b4ede8f2d3f / dev
 # i-00f76802f345b6b77). Select with the `lane` dispatch input:
 #   * ec2-bench (`lane: heavy`) — the HEAVY campaign at the ~2M-triple scale (the
 #     roadmap-G3 large-hardware run). Publishes to dev/bench-ec2.
+#   * ec2-dbpsb runs only the full DBPSB queries after checking references.
 #   * nightly-full-bench (`lane: full-suite`) — sq-6vshe.6, MAINTAINER-DIRECTED. Runs the
 #     FULL NOISY TIMING SUITE (query latencies + well-known sp2b/dbpsb/watdiv/bsbm/lubm + the cargo-only
 #     fts/geo/vector/rsp/hdt/solid/nlq/zk hooks) at the SAME 200k CI scale the per-commit series used, on
@@ -68,13 +69,14 @@ on:
   workflow_dispatch:
     inputs:
       lane:
-        description: 'Which EC2 campaign to run (both require vars.AWS_BENCH_ROLE_ARN)'
+        description: 'Which EC2 campaign to run (requires vars.AWS_BENCH_ROLE_ARN)'
         type: choice
         required: false
         default: heavy
         options:
           - heavy
           - full-suite
+          - dbpsb
 
 # Least-privilege default (Scorecard TokenPermissions): top-level read-only;
 # the single ec2-bench job opts into the writes it genuinely needs (per-job below).
@@ -86,6 +88,31 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  ec2-dbpsb:
+    name: Full DBPSB benchmark on EC2
+    if: >-
+      github.repository == 'sparq-org/sparq' &&
+      github.event.inputs.lane == 'dbpsb' &&
+      vars.AWS_BENCH_ROLE_ARN != ''
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Require full DBPSB reference counts before launch
+        run: python3 bench/dbpsb/run-ec2.py --check-references
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_BENCH_ROLE_ARN }}
+          aws-region: eu-west-2
+      - name: Run the full DBPSB queries on spot
+        run: bash scripts/ec2-bench.sh
+        env:
+          BENCH_DBPSB_EC2: '1'
+
   ec2-bench:
     name: heavy benchmark on EC2 (spot, manual dispatch)
     # sq-6vshe.6: the HEAVY campaign, now maintainer-dispatched (`lane: heavy`, the

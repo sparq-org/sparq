@@ -587,3 +587,86 @@ pub(super) fn evaluate(
         _ => Err(Stop::Written),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A chain of one hundred nodes.
+    fn chain() -> Graph {
+        let edges = (0..99).map(|i| format!("<urn:n{i}> <urn:p> <urn:n{}> .\n", i + 1));
+        Graph::load_str(&edges.collect::<String>(), "ntriples").unwrap()
+    }
+
+    fn nodes(graph: &Graph, name: &str, range: std::ops::Range<usize>) -> Bindings {
+        let node = |i| oxrdf::NamedNode::new_unchecked(format!("urn:n{i}")).into();
+        let rows = range.map(|i| Row::from_slice(&[graph.id_of(&node(i)).unwrap()]));
+        Bindings::unsorted(vec![Variable::new_unchecked(name)], rows.collect())
+    }
+
+    /// The number of solutions and the work done, or nothing if the ordinary plan has to do it.
+    fn walk(graph: &Graph, text: &str, inputs: &[&Bindings]) -> Option<(usize, usize)> {
+        let q = spargebra::SparqlParser::new()
+            .parse_query(&format!("SELECT * {{ {text} }}"))
+            .unwrap();
+        let spargebra::Query::Select { pattern, .. } = q else {
+            unreachable!()
+        };
+        let GraphPattern::Project { inner, .. } = pattern else {
+            unreachable!()
+        };
+        let GraphPattern::Path {
+            subject,
+            path,
+            object,
+        } = *inner
+        else {
+            unreachable!("{text} is one path")
+        };
+        const PLENTY: usize = 1_000_000;
+        let mut work = Work::new(PLENTY);
+        match evaluate(graph, &mut work, &subject, &path, &object, inputs) {
+            Ok((found, _)) => Some((found.rows.len(), PLENTY - work.left)),
+            Err(Stop::Written) => None,
+            Err(Stop::Turn) => panic!("{text}: a turn ends inside the walk"),
+            Err(Stop::Error(e)) => panic!("{text}: {e}"),
+        }
+    }
+
+    #[test]
+    fn a_constant_end_needs_keys_at_the_other_one() {
+        let graph = chain();
+        let keys = nodes(&graph, "x", 90..100);
+        for (text, found) in [
+            ("<urn:n95> <urn:p>* ?x", 5),
+            ("<urn:n95> <urn:p>+ ?x", 4),
+            ("?x <urn:p>* <urn:n95>", 6),
+            ("?x <urn:p>+ <urn:n95>", 5),
+        ] {
+            let rows = |inputs: &[&Bindings]| walk(&graph, text, inputs).map(|(rows, _)| rows);
+            assert_eq!(rows(&[&keys]), Some(found), "{text}");
+            assert_eq!(rows(&[]), None, "{text}");
+        }
+        // The ordinary plan knows what to do with a constant that is no node.
+        for text in [
+            "<urn:p> <urn:p>* ?x",
+            "<urn:none> <urn:p>+ ?x",
+            "?x <urn:p>* <urn:p>",
+        ] {
+            assert_eq!(walk(&graph, text, &[&keys]), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_input_with_the_fewest_keys_drives_the_walk() {
+        let graph = chain();
+        let (few, many) = (nodes(&graph, "x", 0..1), nodes(&graph, "x", 0..90));
+        let text = "?x <urn:p>+ ?y";
+        let (rows, alone) = walk(&graph, text, &[&few]).unwrap();
+        assert_eq!(rows, 99);
+        // The other input is read once, whichever comes first.
+        for inputs in [[&few, &many], [&many, &few]] {
+            assert_eq!(walk(&graph, text, &inputs), Some((99, alone + 90)));
+        }
+    }
+}

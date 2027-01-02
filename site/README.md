@@ -10,7 +10,7 @@ Inter, `--radius 0.7rem`. Design record: `research/feature-showcase-site-design.
 
 - **App shell** — `w-64` sidebar (feature surfaces grouped by the IA), sticky `h-16`
   backdrop-blur header, `max-w-6xl` main, mobile `Sheet` drawer, light/dark theme.
-- **Landing / overview** — what sparq is, the in-fold SPARQL runner, the three flagship cards,
+- **Landing / overview** — what sparq is, the in-fold SPARQL runner, the flagship cards,
   and the full surface grid (each card links to its page; unbuilt pages render an honest
   "coming soon" placeholder that states the planned execution tier).
 - **In-fold SPARQL runner** (the home hero's `hero-runner.tsx`) — runs **real SPARQL** against a
@@ -32,7 +32,7 @@ Inter, `--radius 0.7rem`. Design record: `research/feature-showcase-site-design.
   or if it fails to load, the demo labels its saved answers as captured output.
 - **/about** — the honest "what runs where" matrix.
 
-The per-surface interactive demos and the three flagship demos (ZK car-hire, MPC £100k,
+The per-surface interactive demos and the two flagship demos (MPC £100k,
 Solid pairs) are tracked as child beads of the showcase epic (`sq-4r4b`).
 
 ## Develop
@@ -169,10 +169,7 @@ sections. **Regression guards:** `shacl-rerun-regression.spec.ts` (sq-jp7ry) dri
 fault (`__wbg_ptr` / "null pointer passed to rust" / "recursive use of an object") and a
 fresh report each run — guarding the issue-#835 SHACL `__wbg_ptr` class; `home-runner.spec.ts`
 and `shacl-validator.spec.ts` cover the home runner's typed result table and the single-validate
-report. The
-**ZK car-hire prover pre-warm** (`zk-prewarm.spec.ts`, sq-5q63) loads `/showcase/zk-car-hire`,
-waits for the *Prover ready* pill, and asserts the first **Generate ZK proof** click pays no
-cold start (observed via a test-only `window.__zkProverColdStarts` counter — pure observability).
+report.
 The wasm-engine specs (`try-query`, `shacl-*`, `repl-results`) `test.skip` when the wasm bundle
 is absent; they run in full once `npm run sync-wasm` has synced a `build:wasm` bundle, as in CI.
 CI runs this lane on site-touching pushes to `main` (`.github/workflows/site-e2e.yml`); Playwright outputs (`test-results/`, `playwright-report/`,

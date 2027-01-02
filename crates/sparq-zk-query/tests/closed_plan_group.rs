@@ -8,7 +8,7 @@ use sparq_zk_query::{
     capacity::Bounds,
     codegen::generate_operator_fixture,
     credential::SuiteEncoder,
-    interp::{evaluate, EncodeTerm},
+    interp::{evaluate, evaluate_with_vocabulary, EncodeTerm},
     lower::lower,
     witness::prover_toml,
 };
@@ -33,11 +33,81 @@ fn suite_constants_for_closed_profile_match() {
     assert!(source.contains("crate::term::credential_graph"));
     assert!(source.contains("crate::ops_core_suite::issuer_predicate()"));
     assert!(source.contains("crate::ops_core_suite::verified_issuers_graph()"));
-    let issuer=SuiteEncoder.encode(&fixture_support::iri(ISSUER)).unwrap();
-    let suite_source=std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zk/noir-query/core/src/suite_constants.nr")).unwrap();
-    assert!(suite_source.contains(&format!("0x{}",issuer.enc.iter().map(|b|format!("{b:02x}")).collect::<String>())));
+    let issuer = SuiteEncoder.encode(&fixture_support::iri(ISSUER)).unwrap();
+    let suite_source = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../zk/noir-query/core/src/suite_constants.nr"),
+    )
+    .unwrap();
+    assert!(suite_source.contains(&format!(
+        "0x{}",
+        issuer
+            .enc
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    )));
     assert!(source.contains("crate::term::iri_issuer().identity()"));
 }
+/// The assertion that refuses a group node without rows.
+fn hidden_group(plan: &sparq_zk_query::plan::Plan, group: usize) -> &'static str {
+    use sparq_zk_query::{plan::Operator, plan_closed::ClosedOperator};
+    match &plan.nodes()[group].operator {
+        Operator::Closed(ClosedOperator::Group { keys, .. }) if keys.is_empty() => "global group",
+        Operator::Closed(ClosedOperator::Group { .. }) => "missing group",
+        _ => "concat group count",
+    }
+}
+
+/// Another term for one aggregate, in every table and in the answer, and the
+/// assertion that refuses it.
+fn other_aggregate(
+    plan: &sparq_zk_query::plan::Plan,
+    group: usize,
+    trace: &sparq_zk_query::interp::Trace,
+) -> (sparq_zk_query::interp::Trace, &'static str) {
+    use sparq_zk_query::interp::{Cell, ResultValue};
+    use sparq_zk_query::{plan::Operator, plan_closed::ClosedOperator};
+    let (first, diagnostic) = match &plan.nodes()[group].operator {
+        Operator::Closed(ClosedOperator::Group { keys, .. }) => (keys.len(), "aggregate value"),
+        _ => (
+            plan.nodes()[group].output.variables.len() - 1,
+            "concat text",
+        ),
+    };
+    let mut trace = trace.clone();
+    let cells = trace.tables[group].rows.iter().flat_map(|r| &r[first..]);
+    let from = *cells.clone().find(|c| c.bound).expect("bound aggregate");
+    // Prefer a term of the trace, which later consumers can open.
+    let mut other = trace.tables.iter().flat_map(|t| t.rows.iter().flatten());
+    let other = other.find(|c| c.bound && c.kind == 3 && c.enc != from.enc);
+    let to = other.copied().unwrap_or_else(|| {
+        let mut cell = from;
+        cell.enc[31] ^= 1;
+        cell
+    });
+    let released = Cell {
+        key_class: 0,
+        key: [0; 32],
+        ..to
+    };
+    let answer = match &mut trace.result {
+        ResultValue::Ask(_) => None,
+        ResultValue::Select { rows, .. } | ResultValue::Construct(rows) => Some(rows),
+    };
+    let tables = trace.tables.iter_mut().skip(group).map(|t| &mut t.rows);
+    let tables = tables.flatten().map(|row| (row, to));
+    let answer = answer.into_iter().flatten().map(|row| (row, released));
+    for (row, to) in tables.chain(answer) {
+        for cell in row {
+            if cell.bound && cell.kind == from.kind && cell.enc == from.enc {
+                *cell = to;
+            }
+        }
+    }
+    (trace, diagnostic)
+}
+
 #[test]
 fn groups_having_subquery_and_empty_sum_execute() {
     let Some(gate) = support::gate(
@@ -58,7 +128,7 @@ fn groups_having_subquery_and_empty_sum_execute() {
         let pkg=generate_operator_fixture(&p).unwrap();let workspace=closed_native::Workspace::new(&pkg);let driver=ProgramProver::new(workspace.0.path(),&pkg.name).unwrap();
         let input=prover_toml(&p,&[],&SuiteEncoder,&trace,[7;32],[3;32]).unwrap();driver.execute(&input,"group").unwrap_or_else(|e|panic!("{query}: {e}"));
         let group=p.nodes().iter().position(|n|matches!(n.operator,sparq_zk_query::plan::Operator::Closed(sparq_zk_query::plan_closed::ClosedOperator::Group{..}))).unwrap();
-        let mut bad=trace.clone();bad.tables[group].rows.clear();let input=prover_toml(&p,&[],&SuiteEncoder,&bad,[7;32],[3;32]).unwrap();assert!(driver.execute(&input,"missing_group").is_err());
+        let mut bad=trace.clone();bad.tables[group].rows.clear();let input=prover_toml(&p,&[],&SuiteEncoder,&bad,[7;32],[3;32]).unwrap();fixture_support::assert_execution_refused(&driver,&input,"missing_group",hidden_group(&p,group));
     }
     support::complete(gate);
 }
@@ -72,19 +142,31 @@ fn aggregate_corpus_executes_with_engine_expected_and_altered_controls() {
     };
     use sparq_zk_query::interp::ResultValue;
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let corpus: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(root.join("../../zk/sparql-evaluator/fixtures/conformance/cases.json")).unwrap()).unwrap();
-    for fixture in corpus["cases"].as_array().unwrap().iter().filter(|c| {
-        c["id"].as_str().unwrap().starts_with("aggregate-")
-            && c["id"] != "aggregate-group-concat-unambiguous"
-    }) {
+    let corpus: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            root.join("../../zk/sparql-evaluator/fixtures/conformance/cases.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    for fixture in corpus["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["id"].as_str().unwrap().starts_with("aggregate-"))
+    {
         let query = fixture["query"].as_str().unwrap();
         eprintln!("executing corpus {}", fixture["id"]);
         let rdf = fixture["dataset"]
             .as_str()
             .map(str::to_owned)
-            .unwrap_or_else(|| std::fs::read_to_string(root.join("../../zk/sparql-evaluator/fixtures/conformance/core.nt")).unwrap());
-        let (data, _) = fixture_support::dataset(&rdf);
+            .unwrap_or_else(|| {
+                std::fs::read_to_string(
+                    root.join("../../zk/sparql-evaluator/fixtures/conformance/core.nt"),
+                )
+                .unwrap()
+            });
+        let (data, vocabulary) = fixture_support::dataset(&rdf);
         let p = lower(
             query,
             Bounds {
@@ -93,7 +175,7 @@ fn aggregate_corpus_executes_with_engine_expected_and_altered_controls() {
             },
         )
         .unwrap();
-        let trace = evaluate(&p, &data, &SuiteEncoder).unwrap();
+        let trace = evaluate_with_vocabulary(&p, &data, &SuiteEncoder, vocabulary).unwrap();
         fixture_support::assert_engine(query, &rdf, &trace.result);
         let expected = &fixture["expected"]["result"];
         match &trace.result {
@@ -152,24 +234,24 @@ fn aggregate_corpus_executes_with_engine_expected_and_altered_controls() {
                     n.operator,
                     sparq_zk_query::plan::Operator::Closed(
                         sparq_zk_query::plan_closed::ClosedOperator::Group { .. }
-                    )
+                    ) | sparq_zk_query::plan::Operator::Concat { .. }
                 )
             })
             .unwrap();
         bad.tables[group].rows.clear();
-        assert!(driver
-            .execute(&render(&bad), "aggregate_hidden_group")
-            .is_err());
-        let mut bad = trace.clone();
-        match &mut bad.result {
-            ResultValue::Ask(v) => *v = !*v,
-            ResultValue::Select { rows, .. } | ResultValue::Construct(rows) => {
-                rows[0][0].enc[31] ^= 1
-            }
-        };
-        assert!(driver
-            .execute(&render(&bad), "aggregate_wrong_result")
-            .is_err());
+        fixture_support::assert_execution_refused(
+            &driver,
+            &render(&bad),
+            "aggregate_hidden_group",
+            hidden_group(&p, group),
+        );
+        let (bad, diagnostic) = other_aggregate(&p, group, &trace);
+        fixture_support::assert_execution_refused(
+            &driver,
+            &render(&bad),
+            "aggregate_wrong_result",
+            diagnostic,
+        );
     }
     support::complete(gate);
 }
@@ -229,8 +311,10 @@ fn credential_profile_codegen_only_wires_the_checked_activation_flags() {
 
 #[test]
 fn numeric_promotion_and_decimal_sum_bind_execute() {
-    let Some(gate) = support::gate("numeric_promotion_and_decimal_sum_bind_execute", &["nargo", "bb"])
-    else {
+    let Some(gate) = support::gate(
+        "numeric_promotion_and_decimal_sum_bind_execute",
+        &["nargo", "bb"],
+    ) else {
         return;
     };
     for query in [
@@ -242,64 +326,58 @@ fn numeric_promotion_and_decimal_sum_bind_execute() {
         let p=lower(query,B).unwrap();let trace=evaluate(&p,&[],&SuiteEncoder).unwrap();fixture_support::assert_engine(query,"",&trace.result);
         let pkg=generate_operator_fixture(&p).unwrap();let root=closed_native::Workspace::new(&pkg);let driver=ProgramProver::new(root.0.path(),&pkg.name).unwrap();
         let render=|t|prover_toml(&p,&[],&SuiteEncoder,t,[7;32],[3;32]).unwrap();driver.execute(&render(&trace),"decimal_honest").unwrap();
-        let mut wrong=trace.clone();match &mut wrong.result{sparq_zk_query::interp::ResultValue::Ask(v)=>*v = !*v,sparq_zk_query::interp::ResultValue::Select{rows,..}|sparq_zk_query::interp::ResultValue::Construct(rows)=>rows[0][0].enc[31]^=1};
-        assert!(driver.execute(&render(&wrong),"decimal_wrong_result").is_err());
+        let group=p.nodes().iter().position(|n|matches!(n.operator,sparq_zk_query::plan::Operator::Closed(sparq_zk_query::plan_closed::ClosedOperator::Group{..})));
+        if let Some(group)=group{
+            let(wrong,diagnostic)=other_aggregate(&p,group,&trace);
+            fixture_support::assert_execution_refused(&driver,&render(&wrong),"decimal_wrong_result",diagnostic);
+        }else{
+            let mut wrong=trace.clone();
+            match &mut wrong.result {
+                sparq_zk_query::interp::ResultValue::Ask(v) => *v = !*v,
+                sparq_zk_query::interp::ResultValue::Select { rows, .. }
+                | sparq_zk_query::interp::ResultValue::Construct(rows) => rows[0][0].enc[31] ^= 1,
+            }
+            assert!(driver.execute(&render(&wrong),"decimal_wrong_result").is_err());
+        }
     }
     support::complete(gate);
 }
 
-/// MIN and MAX over values SPARQL leaves unordered refuse by name, never pick one;
-/// ordered pairs agree with the engine. SAMPLE returns one of the group's values
-/// (SPARQL allows any).
+/// The value order puts numbers before strings and strings before booleans,
+/// where the engine puts booleans first. SAMPLE takes a member.
 #[test]
-fn min_max_sample_over_unordered_values_match_the_engine() {
+fn min_max_sample_follow_the_value_order_across_kinds() {
     let xsd = "http://www.w3.org/2001/XMLSchema#";
     let values = [
+        format!("\"2.5\"^^<{xsd}decimal>"),
         format!("\"5\"^^<{xsd}integer>"),
         "\"abc\"".to_owned(),
         format!("\"true\"^^<{xsd}boolean>"),
-        format!("\"2.5\"^^<{xsd}decimal>"),
+        format!("\"2000-01-01T00:00:00Z\"^^<{xsd}dateTime>"),
+        format!("\"1999-01-01\"^^<{xsd}date>"),
+        "\"a\"@en".to_owned(),
+        format!("\"NaN\"^^<{xsd}double>"),
     ];
-    let mut compared = 0;
     for (i, a) in values.iter().enumerate() {
         for b in &values[i + 1..] {
-            let rdf = format!("<urn:a> <urn:p> {a} .\n<urn:b> <urn:p> {b} .\n");
-            let (data, _) = fixture_support::dataset(&rdf);
-            for aggregate in ["MIN", "MAX", "SAMPLE"] {
-                let query = format!("SELECT ({aggregate}(?v) AS ?m) WHERE {{ ?s <urn:p> ?v }}");
-                let p = lower(&query, B).unwrap();
-                match evaluate(&p, &data, &SuiteEncoder) {
-                    Ok(trace) if aggregate == "SAMPLE" => {
-                        // SPARQL allows any member; the circuit's choice must be one.
-                        let sparq_zk_query::interp::ResultValue::Select { rows, .. } = &trace.result
-                        else {
-                            panic!("SELECT result")
-                        };
-                        let members = [a, b].map(|t| {
-                            let (_, terms) =
-                                fixture_support::dataset(&format!("<urn:s> <urn:p> {t} ."));
-                            Some(SuiteEncoder.encode(&terms[2]).unwrap().enc)
-                        });
-                        assert!(members.contains(&Some(rows[0][0].enc)), "{query}");
-                    }
-                    Ok(trace) => {
-                        fixture_support::assert_engine(&query, &rdf, &trace.result);
-                        compared += 1;
-                    }
-                    Err(e) => {
-                        // Only pairs SPARQL leaves unordered refuse, and by name.
-                        let numeric = |t: &str| t.contains("integer") || t.contains("decimal");
-                        assert!(!(numeric(a) && numeric(b)), "{query} over {a}, {b}: {e}");
-                        assert_eq!(
-                            e,
-                            sparq_zk_query::Error::Capacity("ORDER BY comparison capacity".into()),
-                            "{query} over {a}, {b}"
-                        );
-                    }
-                }
+            for [first, second] in [[a, b], [b, a]] {
+                let rdf = format!("<urn:a> <urn:p> {first} .\n<urn:b> <urn:p> {second} .\n");
+                let (data, vocabulary) = fixture_support::dataset(&rdf);
+                let query = "SELECT (MIN(?v) AS ?lo) (MAX(?v) AS ?hi) (SAMPLE(?v) AS ?m) \
+                             WHERE { ?s <urn:p> ?v }";
+                let p = lower(query, B).unwrap();
+                let trace = evaluate_with_vocabulary(&p, &data, &SuiteEncoder, vocabulary)
+                    .unwrap_or_else(|e| panic!("{a}, {b}: {e}"));
+                let sparq_zk_query::interp::ResultValue::Select { rows, .. } = &trace.result else {
+                    panic!("SELECT result")
+                };
+                let members = [a, b].map(|t| {
+                    let (_, terms) = fixture_support::dataset(&format!("<urn:s> <urn:p> {t} ."));
+                    SuiteEncoder.encode(&terms[2]).unwrap().enc
+                });
+                assert_eq!([rows[0][0].enc, rows[0][1].enc], members, "{a}, {b}");
+                assert!(members.contains(&rows[0][2].enc), "{a}, {b}");
             }
         }
     }
-    // MIN and MAX over the ordered pair (integer, decimal) are compared with the engine.
-    assert_eq!(compared, 2);
 }

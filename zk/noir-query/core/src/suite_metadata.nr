@@ -1,11 +1,12 @@
 //! Authenticated envelope interface. Raw openings enter; derived values leave.
 use std::collections::bounded_vec::BoundedVec;
-use compose::issuer::{Point, schnorr_verify, assert_on_curve, assert_in_prime_order_subgroup};
+use compose::issuer::{Point, assert_on_curve};
+use crate::suite_signature::{verify, assert_in_prime_order_subgroup};
 use poseidon::poseidon2::Poseidon2;
 use crate::term::{TermCell, padding, same_term, open_term, recompute_key_for};
-use crate::suite_entry::{TermOpening, open_cell, BoundedTermOpening, open_bounded_cell, open_credential_quads, open_credential_bounded_quads, merge_mixed_rows, DigestQuadOpening, open_credential_digest_quads};
-use crate::suite::{credential_root_and_content, signed_message};
-use crate::suite_constants::{METADATA_DOMAIN, MULTIKEY_LENGTH, MULTIKEY_PREFIX_0, MULTIKEY_PREFIX_1, MULTIKEY_PREFIX_2, MULTIKEY_PREFIX_3, CLASS_STRING_PREFIX, DT_DATETIME, DT_STRING, CLASS_DATE_TIME};
+use crate::suite_entry::{TermOpening, open_cell, BoundedTermOpening, open_bounded_cell, open_credential_quads, open_credential_bounded_quads, merge_mixed_rows, DigestQuadOpening, ObjectDigest, ResourceDigest, open_credential_digest_quads, open_method_cell, open_object_cell};
+use crate::suite::{credential_root_and_content, signed_message_for_suite};
+use crate::suite_constants::{METADATA_DOMAIN, MULTIKEY_LENGTH, MULTIKEY_PREFIX_0, MULTIKEY_PREFIX_1, MULTIKEY_PREFIX_2, MULTIKEY_PREFIX_3, CLASS_STRING_PREFIX, DT_DATETIME, DT_STRING, CLASS_DATE_TIME, SUITE_ID};
 
 pub struct Timestamp { known: bool, millis: i64 }
 impl Timestamp {
@@ -25,9 +26,7 @@ pub fn open_time<let L: u32>(cell: TermCell, lexical: BoundedVec<u8,L>) -> Times
         let dt = BoundedVec::<u8,64>::from_array("http://www.w3.org/2001/XMLSchema#dateTime".as_bytes());
         let checked = recompute_key_for(cell, lexical, dt, BoundedVec::<u8,1>::new(), DT_DATETIME).cell();
         if checked.key_class() == CLASS_DATE_TIME {
-            let bytes = checked.key().to_be_bytes::<32>();
-            let mut biased: u64 = 0;
-            for i in 0..8 { biased = biased * 256 + bytes[i + 2] as u64; }
+            let biased = crate::ops_core_expr::temporal_payload_for_class(checked.key(), CLASS_DATE_TIME) as u64;
             Timestamp { known: true, millis: (biased ^ 0x8000000000000000) as i64 }
         } else { unknown() }
     } else {
@@ -36,7 +35,52 @@ pub fn open_time<let L: u32>(cell: TermCell, lexical: BoundedVec<u8,L>) -> Times
     }
 }
 
-fn hex_digit(nibble: u8) -> u8 { if nibble < 10 { 48 + nibble } else { 87 + nibble } }
+unconstrained fn nibbles_hint(half: Field) -> [u8; 32] {
+    let bytes = half.to_be_bytes::<16>();
+    let mut digits = [0; 32];
+    for i in 0..16 { digits[2 * i] = bytes[i] / 16; digits[2 * i + 1] = bytes[i] % 16; }
+    digits
+}
+/// Sixty-four lower-case hexadecimal digits of the canonical field value.
+fn hex_digits(value: Field) -> [u8; 64] {
+    let alphabet = "0123456789abcdef".as_bytes();
+    let (low, high) = std::field::bn254::decompose(value);
+    let halves = [high, low];
+    let mut text = [0; 64];
+    for h in 0..2 {
+        // Safety: digits below 16 with this weighted sum are the only expansion
+        // of a 128-bit half, and the halves are the canonical decomposition.
+        let digits = unsafe { nibbles_hint(halves[h]) };
+        let mut sum: Field = 0;
+        for i in 0..32 {
+            (digits[i] as Field).assert_max_bit_size::<4>();
+            sum = sum * 16 + digits[i] as Field;
+            text[32 * h + i] = alphabet[digits[i] as u32];
+        }
+        assert(sum == halves[h], "hexadecimal digits");
+    }
+    text
+}
+/// String literal of a codec prefix and field values in lower-case base16
+/// Multibase. The field values are written as 32 canonical big-endian bytes.
+pub(crate) fn multibase_cell<let P: u32, let F: u32, let T: u32>(prefix: [u8; P], values: [Field; F]) -> TermCell {
+    std::static_assert(T == 2 * P + 64 * F + 1, "multikey length");
+    let alphabet = "0123456789abcdef".as_bytes();
+    let mut lexical: [u8; T] = [0; T]; lexical[0] = 102;
+    for i in 0..P {
+        lexical[2 * i + 1] = alphabet[(prefix[i] / 16) as u32];
+        lexical[2 * i + 2] = alphabet[(prefix[i] % 16) as u32];
+    }
+    for f in 0..F {
+        let digits = hex_digits(values[f]);
+        for i in 0..64 { lexical[1 + 2 * P + 64 * f + i] = digits[i]; }
+    }
+    let mut key: [u8;31] = [0;31]; key[0] = CLASS_STRING_PREFIX;
+    for i in 0..30 { key[i + 1] = lexical[i]; }
+    open_term(3, BoundedVec::<u8,T>::from_array(lexical),
+        BoundedVec::<u8,64>::from_array("http://www.w3.org/2001/XMLSchema#string".as_bytes()),
+        BoundedVec::<u8,1>::new(), key, 0)
+}
 
 /// Canonical lower-case base16 Multibase with the suite's private-use multicodec.
 /// Coordinate validation reuses the existing Baby Jubjub implementation.
@@ -44,21 +88,8 @@ pub fn multikey_cell(pk: Point) -> TermCell {
     assert_on_curve(pk);
     assert_in_prime_order_subgroup(pk);
     assert((pk.x != 0) | (pk.y != 1), "identity key is not admitted");
-    let mut binary: [u8;68] = [0;68];
-    binary[0] = MULTIKEY_PREFIX_0; binary[1] = MULTIKEY_PREFIX_1;
-    binary[2] = MULTIKEY_PREFIX_2; binary[3] = MULTIKEY_PREFIX_3;
-    let x = pk.x.to_be_bytes::<32>(); let y = pk.y.to_be_bytes::<32>();
-    for i in 0..32 { binary[i + 4] = x[i]; binary[i + 36] = y[i]; }
-    let mut lexical: [u8;MULTIKEY_LENGTH] = [0;MULTIKEY_LENGTH]; lexical[0] = 102;
-    for i in 0..68 {
-        lexical[2 * i + 1] = hex_digit(binary[i] / 16);
-        lexical[2 * i + 2] = hex_digit(binary[i] % 16);
-    }
-    let mut key: [u8;31] = [0;31]; key[0] = CLASS_STRING_PREFIX;
-    for i in 0..30 { key[i + 1] = lexical[i]; }
-    open_term(3, BoundedVec::<u8,MULTIKEY_LENGTH>::from_array(lexical),
-        BoundedVec::<u8,64>::from_array("http://www.w3.org/2001/XMLSchema#string".as_bytes()),
-        BoundedVec::<u8,1>::new(), key, 0)
+    multibase_cell::<4, 2, MULTIKEY_LENGTH>(
+        [MULTIKEY_PREFIX_0, MULTIKEY_PREFIX_1, MULTIKEY_PREFIX_2, MULTIKEY_PREFIX_3], [pk.x, pk.y])
 }
 pub fn open_multikey(cell: TermCell, pk: Point) {
     assert(same_term(cell, multikey_cell(pk)), "verification key opening differs");
@@ -104,9 +135,9 @@ pub fn open_credential_revealed<let N: u32, let L: u32, let C: u32, let V: u32>(
         configuration, created_raw, method_raw, pk, credential_index)
 }
 
-fn finish_opening<let N: u32, let C: u32>(quads: [[TermCell; 4]; N], salts: [Field; N],
-    salt: Field, count: u32, configuration: [u128; 2], created_at: TermCell,
-    created_lexical: BoundedVec<u8, C>, method: TermCell, pk: Point, credential_index: u32,
+fn finish_opening<let N: u32>(quads: [[TermCell; 4]; N], salts: [Field; N],
+    salt: Field, count: u32, configuration: [u128; 2], created_at: TermCell, created: Timestamp,
+    method: TermCell, key: TermCell, suite: Field, credential_index: u32,
 ) -> OpenedCredential<N> {
     assert(credential_index < 0xffffffff, "credential scope capacity");
     let scope = credential_index + 1;
@@ -120,40 +151,26 @@ fn finish_opening<let N: u32, let C: u32>(quads: [[TermCell; 4]; N], salts: [Fie
     }
     let (root, content) = credential_root_and_content(quads, salts, salt, count);
     assert(!created_at.bound() | (created_at.kind() == 3), "created must be a literal");
-    let created = open_time(created_at, created_lexical);
-    let key = multikey_cell(pk);
     assert(!method.bound() | (method.kind() == 1), "verification method must be an IRI");
-    let message = signed_message(salt, count, root, configuration, metadata_digest(created_at, key, method));
+    let message = signed_message_for_suite(suite, salt, count, root, configuration, metadata_digest(created_at, key, method));
     OpenedCredential { quads, count, root, content, message, created_at, created, verification_key: key, verification_method: method }
 }
 
-/// Digest opening for another suite member: the caller supplies the member's
+/// Digest opening for any suite member: the caller supplies the member's
 /// verification-key cell and suite identifier and verifies its signature on
-/// the returned message.
-pub fn open_digest_credential_keyed<let N: u32, let L: u32, let C: u32, let V: u32, let D: u32, let G: u32>(
-    raw: [DigestQuadOpening<L, D, G>; N], salts: [Field; N], salt: Field, count: u32,
-    configuration: [u128; 2], created_raw: BoundedTermOpening<C, D, G>, method_raw: BoundedTermOpening<V, D, G>,
+/// the returned message. No term enters by its bytes. `created_text` is the
+/// lexical form of the creation time, for requests that check an instant.
+/// Without it the instant is unknown, which every such check refuses.
+pub fn open_digest_credential_keyed<let N: u32>(
+    raw: [DigestQuadOpening; N], salts: [Field; N], salt: Field, count: u32, configuration: [u128; 2],
+    created_raw: ObjectDigest, method_raw: ResourceDigest, created_text: Option<BoundedVec<u8, 32>>,
     key: TermCell, suite: Field, credential_index: u32,
 ) -> OpenedCredential<N> {
     assert(credential_index < 0xffffffff, "credential scope capacity");
-    let scope = credential_index + 1;
-    let quads = open_credential_digest_quads(raw, scope);
-    for i in 0..N {
-        for j in 0..4 {
-            let cell = quads[i][j];
-            if cell.bound() & (cell.kind() == crate::suite_constants::KIND_BLANK_NODE) {
-                assert(cell.credential() == scope, "credential blank-node scope");
-            }
-        }
-    }
-    let (root, content) = credential_root_and_content(quads, salts, salt, count);
-    let created_at = open_bounded_cell(created_raw, 0);
-    assert(!created_at.bound() | (created_at.kind() == 3), "created must be a literal");
-    let created = open_time(created_at, BoundedVec::from_parts_unchecked(created_raw.lexical, created_raw.lexical_len));
-    let method = open_bounded_cell(method_raw, 0);
-    assert(!method.bound() | (method.kind() == 1), "verification method must be an IRI");
-    let message = crate::suite::signed_message_for_suite(suite, salt, count, root, configuration, metadata_digest(created_at, key, method));
-    OpenedCredential { quads, count, root, content, message, created_at, created, verification_key: key, verification_method: method }
+    let created_at = open_object_cell(created_raw, 0);
+    let created = if created_text.is_some() { open_time(created_at, created_text.unwrap_unchecked()) } else { unknown() };
+    finish_opening(open_credential_digest_quads(raw, credential_index + 1), salts, salt, count, configuration,
+        created_at, created, open_method_cell(method_raw), key, suite, credential_index)
 }
 
 pub fn open_credential_hidden<let N: u32, let L: u32, let C: u32, let V: u32>(
@@ -173,8 +190,10 @@ pub fn open_credential_revealed_from_quads<let N: u32, let C: u32, let V: u32>(
     configuration: [u128; 2], created_raw: TermOpening<C>, method_raw: TermOpening<V>,
     pk: Point, credential_index: u32,
 ) -> OpenedCredential<N> {
-    finish_opening(quads, salts, salt, count, configuration, open_cell(created_raw, 0),
-        BoundedVec::from_parts_unchecked(created_raw.lexical, created_raw.lexical_len), open_cell(method_raw, 0), pk, credential_index)
+    let created_at = open_cell(created_raw, 0);
+    let created = open_time(created_at, BoundedVec::from_parts_unchecked(created_raw.lexical, created_raw.lexical_len));
+    finish_opening(quads, salts, salt, count, configuration, created_at, created, open_cell(method_raw, 0),
+        multikey_cell(pk), SUITE_ID, credential_index)
 }
 /// Hidden counterpart of the same complete table authentication relation.
 pub fn open_credential_hidden_from_quads<let N: u32, let C: u32, let V: u32>(
@@ -189,7 +208,7 @@ pub fn open_credential_hidden_from_quads<let N: u32, let C: u32, let V: u32>(
 fn authenticate_signature<let N: u32>(opened: OpenedCredential<N>, pk: Point,
     r: Point, s: Field, e: Field, e_k: Field,
 ) -> OpenedCredential<N> {
-    schnorr_verify(pk, r, s, e, e_k, opened.message);
+    verify(pk, r, s, e, e_k, opened.message);
     opened
 }
 
@@ -271,61 +290,33 @@ fn finish_bounded<let N: u32, let C: u32, let V: u32, let D: u32, let G: u32>(qu
     salts: [Field; N], salt: Field, count: u32, configuration: [u128; 2],
     created_raw: BoundedTermOpening<C, D, G>, method_raw: BoundedTermOpening<V, D, G>, pk: Point, credential_index: u32,
 ) -> OpenedCredential<N> {
-    finish_opening(quads, salts, salt, count, configuration,
-        open_bounded_cell(created_raw, 0), BoundedVec::from_parts_unchecked(created_raw.lexical, created_raw.lexical_len),
-        open_bounded_cell(method_raw, 0), pk, credential_index)
+    let created_at = open_bounded_cell(created_raw, 0);
+    let created = open_time(created_at, BoundedVec::from_parts_unchecked(created_raw.lexical, created_raw.lexical_len));
+    finish_opening(quads, salts, salt, count, configuration, created_at, created,
+        crate::suite_entry::open_bounded_method(method_raw), multikey_cell(pk), SUITE_ID, credential_index)
 }
 
-/// Complete opening whose subjects, predicates and graph names enter by framed
-/// digest; objects keep their bytes. Leaves, root, identities and the returned
-/// opening equal the byte opening. Read resource bytes, if ever needed, with
+/// Complete opening whose terms enter by framed digest. Leaves, root, identities
+/// and the returned opening equal the byte opening. Read the bytes of a term with
 /// `term::open_lexical` against the returned cell.
-pub fn open_digest_credential_revealed<let N: u32, let L: u32, let C: u32, let V: u32, let D: u32, let G: u32>(
-    raw: [DigestQuadOpening<L, D, G>; N], salts: [Field; N], salt: Field, count: u32,
-    configuration: [u128; 2], created_raw: BoundedTermOpening<C, D, G>, method_raw: BoundedTermOpening<V, D, G>,
+pub fn open_digest_credential_revealed<let N: u32>(
+    raw: [DigestQuadOpening; N], salts: [Field; N], salt: Field, count: u32, configuration: [u128; 2],
+    created_raw: ObjectDigest, method_raw: ResourceDigest, created_text: Option<BoundedVec<u8, 32>>,
     pk: Point, credential_index: u32,
 ) -> OpenedCredential<N> {
-    assert(credential_index < 0xffffffff, "credential scope capacity");
-    finish_bounded(open_credential_digest_quads(raw, credential_index + 1), salts, salt, count, configuration,
-        created_raw, method_raw, pk, credential_index)
+    open_digest_credential_keyed(raw, salts, salt, count, configuration, created_raw, method_raw, created_text,
+        multikey_cell(pk), SUITE_ID, credential_index)
 }
 /// Hidden signature mode over the digest opening.
-pub fn open_digest_credential_hidden<let N: u32, let L: u32, let C: u32, let V: u32, let D: u32, let G: u32>(
-    raw: [DigestQuadOpening<L, D, G>; N], salts: [Field; N], salt: Field, count: u32,
-    configuration: [u128; 2], created_raw: BoundedTermOpening<C, D, G>, method_raw: BoundedTermOpening<V, D, G>,
+pub fn open_digest_credential_hidden<let N: u32>(
+    raw: [DigestQuadOpening; N], salts: [Field; N], salt: Field, count: u32, configuration: [u128; 2],
+    created_raw: ObjectDigest, method_raw: ResourceDigest, created_text: Option<BoundedVec<u8, 32>>,
     pk: Point, credential_index: u32, r: Point, s: Field, e: Field, e_k: Field,
 ) -> OpenedCredential<N> {
-    let opened = open_digest_credential_revealed(raw, salts, salt, count, configuration, created_raw, method_raw, pk, credential_index);
+    let opened = open_digest_credential_revealed(raw, salts, salt, count, configuration, created_raw, method_raw,
+        created_text, pk, credential_index);
     authenticate_signature(opened, pk, r, s, e, e_k)
 }
-/// Digest opening with S short-bound and K long-bound objects; placement as in
-/// `open_bounded_credential_mixed_revealed`.
-pub fn open_digest_credential_mixed_revealed<let N: u32, let S: u32, let K: u32, let L: u32, let LL: u32,
-    let C: u32, let V: u32, let D: u32, let G: u32>(
-    raw_short: [DigestQuadOpening<L, D, G>; S], raw_long: [DigestQuadOpening<LL, D, G>; K],
-    long_index: [u32; K], salts: [Field; N], salt: Field, count: u32,
-    configuration: [u128; 2], created_raw: BoundedTermOpening<C, D, G>, method_raw: BoundedTermOpening<V, D, G>,
-    pk: Point, credential_index: u32,
-) -> OpenedCredential<N> {
-    assert(credential_index < 0xffffffff, "credential scope capacity");
-    let scope = credential_index + 1;
-    let quads = merge_mixed_rows(open_credential_digest_quads(raw_short, scope),
-        open_credential_digest_quads(raw_long, scope), long_index);
-    finish_bounded(quads, salts, salt, count, configuration, created_raw, method_raw, pk, credential_index)
-}
-/// Hidden signature mode over the mixed digest opening.
-pub fn open_digest_credential_mixed_hidden<let N: u32, let S: u32, let K: u32, let L: u32, let LL: u32,
-    let C: u32, let V: u32, let D: u32, let G: u32>(
-    raw_short: [DigestQuadOpening<L, D, G>; S], raw_long: [DigestQuadOpening<LL, D, G>; K],
-    long_index: [u32; K], salts: [Field; N], salt: Field, count: u32,
-    configuration: [u128; 2], created_raw: BoundedTermOpening<C, D, G>, method_raw: BoundedTermOpening<V, D, G>,
-    pk: Point, credential_index: u32, r: Point, s: Field, e: Field, e_k: Field,
-) -> OpenedCredential<N> {
-    let opened = open_digest_credential_mixed_revealed(raw_short, raw_long, long_index, salts, salt, count,
-        configuration, created_raw, method_raw, pk, credential_index);
-    authenticate_signature(opened, pk, r, s, e, e_k)
-}
-
 pub(crate) fn property<let N: u32>(quads: [[TermCell;4];N], count: u32, subject: TermCell, predicate: TermCell) -> TermCell {
     let mut value = padding(); let mut matches: u32 = 0;
     for i in 0..N {

@@ -10,7 +10,7 @@ use super::oracle::{Oracle, OracleError, Oxigraph};
 use super::review::DivergenceAllowlist;
 use super::summary::Summary;
 use super::triage::{assess, Verdict};
-use super::{case, sparq_answer, CATEGORIES};
+use super::{case, graphs, sparq_answer, CATEGORIES};
 
 pub(crate) fn run(args: &[String]) -> Result<bool, String> {
     let mut jena = false;
@@ -125,7 +125,7 @@ fn evaluate(
     if failed {
         summary.oracle_failure += 1;
     }
-    let g = match Graph::load_str(data, "turtle") {
+    let g = match graphs::load(data) {
         Ok(g) => storage(g),
         Err(e) => {
             summary.mismatch();
@@ -235,8 +235,9 @@ fn storage(g: Graph) -> Graph {
     // Agreement with Oxigraph over thousands of cases validates the spilled id
     // assignment + streamed dictionary end-to-end. The parsed graph is re-serialized
     // to N-Triples (the only format the spill path accepts; the generated Turtle is
-    // triple-term-free, so terms round-trip exactly).
-    let g = if std::env::var("SPARQ_FUZZ_DICTSPILL").is_ok() {
+    // triple-term-free, so terms round-trip exactly). That format has no named graphs, so
+    // a dataset with any stays as it is.
+    let g = if std::env::var("SPARQ_FUZZ_DICTSPILL").is_ok() && g.named().is_empty() {
         let scan = g.store().scan(&[None, None, None]);
         let mut nt = String::new();
         for r in scan.rows.iter() {

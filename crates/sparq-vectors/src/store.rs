@@ -36,13 +36,10 @@
 //! closing the reproducibility gap the v2 container left open (a query in a different embedding space
 //! returns arithmetically-defined but semantically-WRONG neighbours). See [`crate::spqv_provenance`].
 //!
-//! **Opt-in write discipline (mirrors how v2 was introduced).** v3 is WRITTEN only when the opt-in
-//! `spqv-provenance` feature is on AND a provenance was bound (`VectorStore::with_provenance`); with
-//! the feature off (or no provenance) the writer emits v2 exactly as before — the default on-disk
-//! format is unchanged. The v3 READ path is ALWAYS compiled: a v3 store opens on a feature-off build
-//! (its provenance is exposed via [`VectorStore::provenance`]; only the demanding query check is
-//! feature-gated), exactly as v1 and v2 both open regardless of features. A v2/v1 store carries no
-//! provenance, so `check_provenance` fails closed against it unless the caller opts into
+//! `spqv-provenance` enables binding provenance to a new store. Without metadata, the
+//! writer emits v3 with provenance and v2 without it. Compaction preserves existing
+//! provenance even when `spqv-provenance` is off. All builds can read v3 and call
+//! [`VectorStore::check_provenance`]. It rejects stores without provenance unless given
 //! [`LegacyMode::Allow`].
 //!
 //! # Version 4 — opt-in per-vector metadata
@@ -52,12 +49,11 @@
 //! aligned vector data. Each entry is `(id, opaque UTF-8 bytes)`, sorted by id. Ordinary `put` calls
 //! write v2 (or v3 when provenance is bound) exactly as before, even when the feature is enabled.
 //! Metadata is accessed with `meta` and decorates `nearest_exact_with_meta`; it never participates
-//! in scoring or ordering.
+//! in scoring or ordering. Reading v4 also requires `metadata-sidecar`.
 //!
-//! (sq-32i5) The **fingerprint** binds the store to the graph it was built against
-//! (see [`crate::fingerprint`]): a store keyed by dictionary id is meaningless against a graph
-//! whose ids have shifted, so [`VectorStore::check_graph`] errors on a mismatch instead of letting
-//! a query silently mis-resolve. Version-1 files (no fingerprint block, 32-byte header) still open,
+//! A store keyed by dictionary id needs the original id assignment.
+//! [`VectorStore::check_graph`] detects fingerprint mismatches but cannot detect
+//! reordered ids. Version-1 files (no fingerprint block, 32-byte header) still open,
 //! but `check_graph` reports them as unverifiable — see [`VectorStore::open`] and the back-compat
 //! note there.
 //!
@@ -110,13 +106,11 @@ use std::path::{Path, PathBuf};
 pub const SPQV_MAGIC: [u8; 4] = *b"SPQV";
 /// Current DEFAULT format version. (sq-32i5) v2 adds the 24-byte graph fingerprint block
 /// at offset 32; v1 files (32-byte header, no fingerprint) still open but cannot be verified. v2
-/// remains the default WRITE version — the v3 embedding-provenance format ([`SPQV_VERSION_V3`]) is
-/// written only under the opt-in `spqv-provenance` feature with a bound provenance.
+/// remains the default for stores without provenance or metadata.
 pub const SPQV_VERSION: u32 = 2;
 /// (sq-lhcot.1) The embedding-provenance format version — a v2 header plus a
-/// length-prefixed [`EmbeddingProvenance`] block after the fingerprint. WRITTEN only when the opt-in
-/// `spqv-provenance` feature is on and a provenance was bound (`VectorStore::with_provenance`); READ
-/// always (a v3 file opens regardless of features).
+/// length-prefixed [`EmbeddingProvenance`] block after the fingerprint. All builds read
+/// v3. Compaction can preserve v3 without the `spqv-provenance` feature.
 pub const SPQV_VERSION_V3: u32 = 3;
 /// Metadata-bearing `.spqv` format, written only by the opt-in `metadata-sidecar` feature when at
 /// least one vector carries a tag.
@@ -379,6 +373,10 @@ pub struct VectorStore {
 impl VectorStore {
     /// Starts a new store that will be written to `path` (build phase). `dim` is fixed
     /// for the store's lifetime; every [`put`](Self::put) must match it.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` on big-endian targets or if `dim` is zero or exceeds `u32::MAX`.
     pub fn create<P: Into<PathBuf>>(path: P, dim: usize) -> Result<VectorStore, String> {
         if dim == 0 || dim > u32::MAX as usize {
             return Err(format!("invalid vector dimension {dim}"));
@@ -404,7 +402,7 @@ impl VectorStore {
     /// (sq-32i5) Binds this build-phase store to `graph`'s fingerprint, which
     /// [`finalize`](Self::finalize) then embeds in the `.spqv` header. Call it before `finalize`
     /// (most naturally right after `create`, against the SAME graph whose term ids the vectors are
-    /// keyed by). A store finalized WITHOUT a fingerprint is written in the version-2 format with a
+    /// keyed by). Without a fingerprint, the header contains a
     /// zeroed fingerprint, which [`check_graph`](Self::check_graph) treats as "unverified"; prefer
     /// setting it so a stale store is caught. Chains: `VectorStore::create(p, d)?.with_fingerprint(g)`.
     #[must_use]
@@ -415,12 +413,11 @@ impl VectorStore {
 
     /// (sq-lhcot.1) Binds this build-phase store to the embedding `provenance` its vectors
     /// were produced with — the model id, model/content version, metric, normalization, and
-    /// verbalization regime. [`finalize`](Self::finalize) then writes the store in the **v3** format
+    /// verbalization regime. [`finalize`](Self::finalize) writes v3, or v4 with metadata,
     /// with the provenance embedded in the header. Call it before `finalize` (most naturally right
     /// after `create`, with the provenance of the embedder used to `put` the vectors).
     ///
-    /// Binding a provenance is what selects the v3 write path: a store finalized WITHOUT one is
-    /// written in the v2 format (no provenance), exactly as before. This method is gated behind the
+    /// Without metadata or provenance, the writer emits v2. This method requires the
     /// opt-in `spqv-provenance` feature — mirroring how the v2 fingerprint format was introduced, the
     /// v3 WRITE surface is opt-in so the default build's on-disk format is unchanged. Chains:
     /// `VectorStore::create(p, d)?.with_provenance(prov)`.
@@ -436,7 +433,7 @@ impl VectorStore {
     /// so no later read can panic on a corrupt file); the vector data — the overwhelming bulk of the
     /// file — stays memory-mapped and is paged in by the OS on access.
     ///
-    /// (sq-32i5) Back-compat: a current (version-2) file's graph fingerprint is read into
+    /// Version 2 and later store a graph fingerprint block, read into
     /// [`fingerprint`](Self::fingerprint) for [`check_graph`](Self::check_graph). A legacy version-1
     /// file (32-byte header, no fingerprint) still opens — its `fingerprint` is `None`, so
     /// `check_graph` reports it as unverifiable rather than silently passing. Rebuild such a store to
@@ -921,8 +918,7 @@ impl VectorStore {
         self.fingerprint
     }
 
-    /// (sq-32i5) **Checked open guard**: verifies this store was built against `graph`
-    /// by recomputing `graph`'s fingerprint and comparing it to the stored one. Returns a
+    /// Compares the stored fingerprint with the one computed from `graph`. Returns a
     /// descriptive `Err` if they differ — the store is keyed by `graph`'s dictionary ids, so a
     /// mismatch means a query would silently resolve to the WRONG vectors. A legacy version-1 file
     /// (no stored fingerprint) also errors, as "unverifiable" rather than silently passing.
@@ -930,7 +926,8 @@ impl VectorStore {
     /// This catches accidents (a stale or mixed-up store), not forgery: the stored fingerprint is a
     /// plain header field that whoever wrote the file chose.
     ///
-    /// Call this once after [`open`](Self::open) (it is O(dict_len), not per-query) before issuing
+    /// Use the original dictionary id assignment. The fingerprint ignores id order and
+    /// takes O(n log n) time to compute for n dictionary entries. Call once before issuing
     /// `get`/`nearest_term` against `graph`. The term-by-query entry points
     /// ([`crate::ann::nearest_term_exact_checked`], `DiskAnnIndex::nearest_term_checked`) run it.
     pub fn check_graph(&self, graph: &Graph) -> fingerprint::CheckResult {
@@ -951,15 +948,14 @@ impl VectorStore {
         self.provenance.as_ref()
     }
 
-    /// (sq-lhcot.1) **Mandatory compatibility guard.** Verifies a query issued under
-    /// `query` embedding provenance is compatible with this store's — the SAME model id, model/content
-    /// version, metric, normalization, and verbalization regime, AND the same `dim` — so the query
-    /// vector lands in the store's embedding space. Returns a descriptive `Err` naming every mismatched
-    /// axis; the query would otherwise return arithmetically-defined but semantically WRONG neighbours.
+    /// Compares the supplied provenance with the stored model id, model and content
+    /// versions, metric, normalization and verbalization regime. Returns `Err` listing
+    /// the mismatches. Call this explicitly before search and check vector dimensions
+    /// separately.
     ///
-    /// **Fail-closed for legacy stores.** A v1/v2 store carries no provenance ([`provenance`](Self::provenance)
-    /// is `None`). By default (`legacy` = [`LegacyMode::Reject`]) this REJECTS such a store — its
-    /// embedding pipeline is unverifiable, so we cannot certify the query is compatible. A caller that
+    /// **Missing provenance.** This includes v1 and v2 stores and v4 stores without
+    /// provenance. By default (`legacy` = [`LegacyMode::Reject`]) the check rejects
+    /// these stores as unverifiable. A caller that
     /// KNOWS the legacy store is compatible can pass [`LegacyMode::Allow`] to bypass the check for a
     /// legacy store only (a v3 store is ALWAYS checked against its recorded provenance regardless of
     /// `legacy`). See [`LegacyMode`].
@@ -996,7 +992,7 @@ impl VectorStore {
     }
 
     /// Iterates all `(id, vector)` pairs — what ANN index construction consumes. Base entries come
-    /// first in insertion-slot order, then any delta-appended entries.
+    /// first in insertion-slot order, then delta entries in unspecified order.
     ///
     /// (sq-pi44) With the `delta` feature, the EFFECTIVE set is yielded: a tombstoned
     /// base id is skipped, a base id shadowed by a delta append is skipped (the appended vector is
@@ -1195,12 +1191,9 @@ impl VectorStore {
         self.delta.take()
     }
 
-    /// (sq-pi44) Installs `delta` onto this store, REJECTING it if its bound graph
-    /// generation does not match this base store's fingerprint — a delta built against generation N
-    /// must not be applied to a base of generation M ≠ N (its ids would mis-key). Both a present
-    /// mismatch and a delta-without-generation against a fingerprinted base (or vice-versa) are
-    /// errors; only an exact generation match (or both `None`, the unverified-by-design case) is
-    /// accepted. Replaces any delta already present.
+    /// Installs `delta`, replacing any existing delta. Returns `Err` if the optional
+    /// fingerprints differ. Two missing fingerprints match. Check vector dimensions
+    /// and dictionary id assignments separately.
     pub fn apply_delta(&mut self, delta: crate::delta::VectorDelta) -> Result<(), String> {
         if delta.generation() != self.fingerprint {
             return Err(format!(
@@ -1221,9 +1214,8 @@ impl VectorStore {
     /// The new base is bound to `graph`'s fingerprint (pass the SAME graph the effective ids are
     /// keyed by); the compacted store carries no delta.
     ///
-    /// `out_path` may equal the base path — the new file is written first, then opened, so a
-    /// same-path compaction replaces the old base atomically enough for the single-writer contract
-    /// (concurrent external mutation is out of contract, as for [`open`](Self::open)).
+    /// Use a separate `out_path`. Finalization truncates an existing file before writing
+    /// and does not atomically replace it. The original store may still map its base file.
     pub fn compact<P: Into<PathBuf>>(
         &self,
         out_path: P,
@@ -1319,11 +1311,9 @@ impl VectorStore {
     ///
     ///   * the base is fully validated exactly as [`open`](Self::open),
     ///   * the persisted delta's `dim` must match the base (else a descriptive `Err`),
-    ///   * the persisted delta's base-generation fingerprint must match the base store's bound
-    ///     fingerprint — `apply_delta` REJECTS a sidecar written against a different graph generation
-    ///     (the sq-32i5 generation tie), so a stale `.spqd` against a rebuilt base can never mis-key,
-    ///   * a truncated / corrupt sidecar is rejected by [`VectorDelta::from_bytes`](crate::delta::VectorDelta)
-    ///     (the exact-length partial-write guard), never read out of bounds.
+    ///   * the optional fingerprints must match. Two absent fingerprints match.
+    ///     The caller must ensure that the dictionary ids still agree.
+    ///   * The sidecar reader checks the exact file length and validates the entries.
     ///
     /// If NO sidecar exists this is exactly [`open`](Self::open) (the store reads the bare base).
     pub fn open_with_delta<P: AsRef<Path>>(base: P) -> Result<VectorStore, String> {

@@ -1,8 +1,8 @@
 # sparq-substrate
 
 **Shared zero-overhead evaluation substrate** for the sparq SPARQL engine and the
-reasoners — an **opt-in**, **leaf** crate (epic sq-qonbz) that depends **only** on
-`sparq-core`, never on `sparq-engine`. It shares the id-tuple **row/key** vocabulary,
+reasoners — an **opt-in**, **leaf** crate (epic sq-qonbz) whose base dependencies are
+`sparq-core` and `smallvec`. It shares the id-tuple **row/key** vocabulary,
 XSD **numeric tower**, **join kernels** and SPARQL **term order** without dependency
 cycles or default-feature growth in core/WASM consumers.
 
@@ -16,6 +16,7 @@ Everything is behind **default-off** features — opt into exactly the slice you
 
 ```toml
 [dependencies]
+oxrdf = "0.3"
 sparq-substrate = { git = "https://github.com/sparq-org/sparq", tag = "v0.1.6", features = ["rows", "numeric", "join", "compare"] }
 ```
 
@@ -47,9 +48,8 @@ Validation scans lexicals on decode. Cached values avoid per-row parsing. [Numer
 
 - **`rows`** — the `SmallVec`-based `Row` (`[Id; 4]`), `Key` (`[Id; 2]`) and `Posting`
   (`[usize; 2]`) aliases over the `sparq-core` dictionary `Id`, plus the re-exported
-  inline-integer id helpers (`inline_id_of_int`, `is_inline`, `NO_ID`). These mirror the
-  engine's private `exec` aliases byte for byte so the eventual join-kernel move is a pure
-  code-move. The aliases are concrete monomorphic types, **not** generic over a `dyn` trait.
+  inline-integer id helpers (`inline_id_of_int`, `is_inline`, `NO_ID`). The shared join
+  kernels use these concrete types.
 - **`numeric`** — the XSD numeric value tower: `Num` (`Int`/`Dec`/`Float`/`Double`, XPath
   promotion ranks), `as_numeric` (classifies an `oxrdf::Literal` while keeping the **exact**
   integer / fixed-point `Dec` — a high-precision decimal is not silently flattened to `f64`),
@@ -68,8 +68,8 @@ Validation scans lexicals on decode. Cached values avoid per-row parsing. [Numer
   `lftj_recurse` over `Trie` / `TrieIter` (WCOJ), plus `compatible` / `merge_rows` / `any_unbound`.
   `build_table_from_indices` preserves row indices, order and duplicates. `merge_join_blocks` can drain or stop within a group.
   `probe_matches` borrows postings (empty on a miss). `probe_gather_indices` appends them. `emit_matches` expands a slice in build order.
-  `join::delta::DeltaTable` preserves insertion order across OWL-RL Δ⋈full rounds (sq-qonbz.1). Each
-  kernel is generic over `JoinKeys` + `Budget`; `JoinKeys` fast-paths the single-column key to a
+  `join::delta::DeltaTable` preserves insertion order across OWL-RL Δ⋈full rounds (sq-qonbz.1).
+  `JoinKeys` is a concrete column descriptor. It fast-paths the single-column key to a
   direct push (result-identical, sq-4r8uy). Pulls `rustc-hash` + `hashbrown`; implies `rows`.
 - **`compare`** — the SPARQL **term total order** `compare_terms` (the engine's `compare_values`):
   the spec-fixed class precedence error/unbound < blank < IRI < literal < triple, then a
@@ -100,11 +100,10 @@ All features are **off by default**. The crate is `forbid(unsafe_code)`.
 
 ### Zero-overhead intent
 
-Every item is monomorphic over `Id = u32` and the concrete numeric tiers — **never**
-`Box<dyn>` / `&dyn` / a vtable on a hot path (the `JoinKeys` / `Budget` parameters are
-monomorphised, not trait objects). Each item carries `#[inline]`, so cross-crate inlining keeps
-the engine's FILTER / BIND / ORDER BY and join hot loops identical to pre-move codegen. The
-`overhead` feature **measures** this (`substrate.overhead_<kernel>`); see §8 of the systems paper.
+The hot loops use `Id = u32` and concrete numeric tiers. Kernels with cancellation
+checks take a generic `Budget` so the compiler can inline those checks.
+The `overhead` feature compares shared and specialised implementations
+(`substrate.overhead_<kernel>`). See §8 of the systems paper.
 
 ## 📚 Learn more
 

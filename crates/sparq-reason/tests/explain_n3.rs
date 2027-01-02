@@ -6,7 +6,7 @@
 
 mod explain_common;
 
-use explain_common::{check_proof, proof_leaves};
+use explain_common::{check_depth_cap, check_proof, proof_leaves};
 use rustc_hash::FxHashSet;
 use sparq_reason::n3::Term;
 use sparq_reason::{
@@ -340,6 +340,9 @@ fn id_level_bridge_from_reason_n3_proof() {
         })
         .collect();
     check_proof(&tree, &asserted, None);
+    // The transitive step, an `:ancestor` step below it and its `:parent` fact: two levels.
+    let cut = check_depth_cap(|opts| n3_proof_tree(&dict, &run, target, opts).expect("unambiguous"));
+    assert_eq!(cut, 2);
     assert_eq!(tree.conclusion()[1], "<http://ex/ancestor>");
     // Inputs have no step: the bridge returns None for them (callers explain those as asserted).
     let b = dict.lookup(&oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked("http://ex/b")));

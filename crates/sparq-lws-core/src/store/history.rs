@@ -151,6 +151,14 @@ pub struct TrashFields {
     /// in an entry stored before rules moved with their document.
     pub rules: Option<String>,
 }
+impl TrashFields {
+    /// Where the kept rules belong once the document is `target` again: under the name that the
+    /// access control system in force at the delete gives them.
+    pub(crate) fn rules_of(&self, target: &str) -> Option<String> {
+        let suffix = self.rules.as_deref()?.strip_prefix(&self.original)?;
+        Some(format!("{target}{suffix}"))
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrashEntry {
     pub member: String,
@@ -812,13 +820,14 @@ mod tests {
     /// The document with rules of its own, stored as the Solid surface stores them.
     async fn with_rules<S: SparqClient>(
         index: S,
+        suffix: &str,
     ) -> (CompositeStore<S, InMemoryBlobStore>, String) {
         let mut policy = config();
         policy.trash_retention = Duration::from_secs(20);
         let store = CompositeStore::new(index, InMemoryBlobStore::new())
             .with_history(policy)
             .unwrap();
-        let rules = crate::authz::mode::acl_of(IRI);
+        let rules = format!("{IRI}{suffix}");
         store
             .write(ROOT, Bytes::new(), "text/turtle")
             .await
@@ -833,19 +842,19 @@ mod tests {
             .unwrap();
         (store, rules)
     }
-    fn rules_fields() -> TrashFields {
+    fn rules_fields(rules: &str) -> TrashFields {
         TrashFields {
-            rules: Some(crate::authz::mode::acl_of(IRI)),
+            rules: Some(rules.to_string()),
             ..fields()
         }
     }
 
-    async fn rules_follow_their_document<S: SparqClient>(index: S) {
-        let (store, rules) = with_rules(index).await;
+    async fn rules_follow_their_document<S: SparqClient>(index: S, suffix: &str) {
+        let (store, rules) = with_rules(index, suffix).await;
         for expire in [false, true] {
             let original = store.meta(&rules).await.unwrap().unwrap();
             let key = &original.blob_key;
-            let mut f = rules_fields();
+            let mut f = rules_fields(&rules);
             f.trashed_at = crate::clock::now();
             let at = f.trashed_at;
             let member = store
@@ -908,18 +917,23 @@ mod tests {
     }
     #[tokio::test]
     async fn rules_follow_their_document_memory() {
-        rules_follow_their_document(InMemorySparqClient::new()).await;
+        for suffix in [".acl", ".acr"] {
+            rules_follow_their_document(InMemorySparqClient::new(), suffix).await;
+        }
     }
     #[cfg(feature = "embedded-sparq")]
     #[tokio::test]
     async fn rules_follow_their_document_embedded() {
-        rules_follow_their_document(crate::store::EmbeddedSparqClient::in_memory().unwrap()).await;
+        for suffix in [".acl", ".acr"] {
+            let index = crate::store::EmbeddedSparqClient::in_memory().unwrap();
+            rules_follow_their_document(index, suffix).await;
+        }
     }
 
     /// Entries that do not say where their rules were restore as they always did, whatever is
     /// stored at the document's rules, and so does a document that had none.
     async fn restores_without_kept_rules<S: SparqClient>(index: S) {
-        let (store, rules) = with_rules(index).await;
+        let (store, rules) = with_rules(index, ".acl").await;
         let member = store
             .trash_resource(IRI, Some(ROOT), fields())
             .await
@@ -930,7 +944,7 @@ mod tests {
 
         store.delete(&rules, None).await.unwrap();
         let member = store
-            .trash_resource(IRI, Some(ROOT), rules_fields())
+            .trash_resource(IRI, Some(ROOT), rules_fields(&rules))
             .await
             .unwrap();
         // It inherited its rules: any stored since may be wider.
@@ -956,7 +970,7 @@ mod tests {
 
     /// Bytes another record names outlive the rules, and go with the last of them.
     async fn held_rules<S: SparqClient>(index: S) {
-        let (store, rules) = with_rules(index).await;
+        let (store, rules) = with_rules(index, ".acl").await;
         let held = store.hold(&rules, "urn:holder").await.unwrap().unwrap();
         let outcome = store
             .delete_with_rules(IRI, Some(ROOT), &rules)
@@ -984,10 +998,10 @@ mod tests {
     #[tokio::test]
     async fn rules_keep_their_quota_slot() {
         let index = InMemorySparqClient::with_limits(InMemoryStoreLimits::new(1024, 3));
-        let (store, rules) = with_rules(index).await;
+        let (store, rules) = with_rules(index, ".acl").await;
         let used = store.usage().unwrap();
         let member = store
-            .trash_resource(IRI, Some(ROOT), rules_fields())
+            .trash_resource(IRI, Some(ROOT), rules_fields(&rules))
             .await
             .unwrap();
         assert_eq!(store.usage().unwrap(), used);

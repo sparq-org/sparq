@@ -56,8 +56,8 @@ scope**, not "FIPS-pending".
 > is sound or production-safe — that is a *separate* and currently *open* question
 > gated on `CR-G1` (external accredited-cryptographer audit; see
 > [`gap-register.md`](./gap-register.md)) and on `SECURITY.md`'s published posture
-> (§"`sparq-zk` and `sparq-zk-compose` — ZK verifier: remediated, but NOT externally
-> audited"): the binding layer landed and the internal re-audit found it "sound as
+> (§"`sparq-zk` and `sparq-zk-compose`: research code,
+> NOT externally audited"): the binding layer landed and the internal re-audit found it "sound as
 > landed for the assumed threat model," but no production guarantee may be presented
 > until the external sign-off (`sq-qhy4`) completes. "Non-FIPS-approved" and "not
 > externally verified for soundness" are two independent statements; both are true. A

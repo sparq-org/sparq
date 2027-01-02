@@ -3,11 +3,11 @@
 use oxrdf::{BlankNode, Literal, NamedNode, Term, Triple};
 use sparq_zk::commit::{commit_triples, GraphCommitment};
 use sparq_zk::field::Fr;
-use sparq_zk_compose::manifest::FilterOp;
 use sparq_zk_compose::planner::{
     plan_disclosure, DisclosureQuery, FilterObligation, MembershipRef, PlanError, PlannerLimits,
     QueryKind, QuerySlot, SlotRef,
 };
+use sparq_zk_compose::types::FilterOp;
 use std::collections::BTreeMap;
 
 fn iri(local: &str) -> NamedNode {

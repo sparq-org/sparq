@@ -26,21 +26,45 @@ export const FORMAT_OPTIONS: FormatOption[] = [
 
 /** The compression suffixes the native loader streams; stripped before the format guess. */
 const COMPRESSION_EXTS = new Set(["gz", "bz2", "zst", "zstd"]);
+const URL_START = /^\s*(?:[a-z][a-z\d+.-]*:)?\/\//i;
+
+function extension(path: string): string {
+  const dot = path.lastIndexOf(".");
+  return dot < 0 ? "" : path.slice(dot + 1).toLowerCase();
+}
+
+/** Only the path of a download URL carries a filename. */
+export function downloadPath(url: string): string {
+  const bare = url.split(/[?#]/)[0];
+  try {
+    return decodeURI(URL_START.test(url) ? new URL(url, "https://localhost/").pathname : bare);
+  } catch {
+    return bare;
+  }
+}
+
+function documentPath(name: string): string {
+  if (URL_START.test(name) || name.includes("?")) return downloadPath(name);
+  // A local filename can contain a hash before its extension.
+  if (!name.includes("#")) return name;
+  const bare = name.split("#")[0];
+  const ext = extension(bare);
+  return COMPRESSION_EXTS.has(ext) || FORMAT_OPTIONS.some((f) => f.exts.includes(ext)) ? bare : name;
+}
 
 /**
  * Strip the path/query off a name and the compression suffix (`.gz` / `.bz2` / `.zst[d]`) so the
  * INNER extension drives the format guess. `data.ttl.gz` → `data.ttl`; `x.hdt.gz` → `x.hdt`.
  */
 export function stripCompression(name: string): string {
-  const bare = name.split(/[?#]/)[0];
-  const ext = bare.split(".").pop()?.toLowerCase() ?? "";
+  const bare = documentPath(name);
+  const ext = extension(bare);
   return COMPRESSION_EXTS.has(ext) ? bare.slice(0, bare.length - ext.length - 1) : bare;
 }
 
 /** True when the name has a compression suffix the native loader will decode. */
 export function isCompressed(name: string): boolean {
-  const ext = name.split(/[?#]/)[0].split(".").pop()?.toLowerCase() ?? "";
-  return COMPRESSION_EXTS.has(ext);
+  return COMPRESSION_EXTS.has(extension(documentPath(name)));
 }
 
 /** True when the name is an HDT archive (`.hdt` or `.hdt.gz`) — native-only ingest. */
@@ -55,9 +79,7 @@ export function isHdt(name: string): boolean {
  * falling back to Turtle.
  */
 export function guessFormat(name: string): string {
-  if (isHdt(name)) return "hdt";
-  const inner = stripCompression(name);
-  const ext = inner.split(".").pop()?.toLowerCase() ?? "";
+  const ext = extension(stripCompression(name));
   const hit = FORMAT_OPTIONS.find((f) => f.exts.includes(ext));
   return hit?.value ?? "turtle";
 }
@@ -83,7 +105,7 @@ export function formatFromContentType(contentType: string | null): string | unde
   if (["application/vc+jwt", "application/vp+jwt", "application/vc+sd-jwt", "application/dc+sd-jwt"].includes(mime)) {
     throw new Error(JWT_MESSAGE);
   }
-  return CONTENT_TYPE_FORMATS[mime];
+  return Object.hasOwn(CONTENT_TYPE_FORMATS, mime) ? CONTENT_TYPE_FORMATS[mime] : undefined;
 }
 
 // [OPUS-4.8] sq-xvj9 (epic sq-ixc3) — the store-EXPORT serialisations offered by the DatasetViewer's
@@ -146,7 +168,8 @@ export function urlLabel(url: string): string {
     const tail = u.pathname.split("/").filter(Boolean).pop();
     return tail || u.host;
   } catch {
-    return url.length > 40 ? `${url.slice(0, 39)}…` : url;
+    const chars = Array.from(url);
+    return chars.length > 40 ? `${chars.slice(0, 39).join("")}…` : url;
   }
 }
 

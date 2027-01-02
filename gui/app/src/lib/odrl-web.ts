@@ -39,7 +39,7 @@ export function previewPolicy(
   module: PolicyModule,
   args: OdrlPreviewArgs,
 ): OdrlPreviewResult {
-  if (args.dataset.length > MAX_DATASET) {
+  if (args.dataset.length > MAX_DATASET || new TextEncoder().encode(args.dataset).length > MAX_DATASET) {
     throw new Error("The dataset is too large to preview in the browser. The limit is 8 MB.");
   }
   const raw = args.dataset.trim() ? Store.loadDataset(args.dataset, args.format) : new Store();

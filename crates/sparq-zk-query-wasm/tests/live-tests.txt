@@ -1,1 +1,2 @@
 live tests/live.rs::node_split_prover_and_operator_agreement
+live tests/live.rs::native_and_js_corpus_programs_match

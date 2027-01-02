@@ -157,6 +157,21 @@ pub struct Entry {
     pub ordered: Option<bool>,
 }
 
+pub(super) fn resolve_iri(base: &str, reference: &str) -> String {
+    sparq_jsonld::ActiveContext::new(Some(base))
+        .expand_iri(reference, true, false)
+        .unwrap_or_else(|| reference.into())
+}
+
+fn test_iri(cat: &str, id: &str) -> String {
+    let base = if cat == "frame" {
+        FRAME_SUITE_BASE
+    } else {
+        SUITE_BASE
+    };
+    resolve_iri(&format!("{base}{cat}-manifest"), id)
+}
+
 /// Read `<cat>-manifest.jsonld` and return its `sequence` entries.
 pub fn read_manifest(root: &Path, cat: &str) -> Result<Vec<Entry>, String> {
     let path = root.join(format!("{}-manifest.jsonld", cat));
@@ -169,12 +184,17 @@ pub fn read_manifest(root: &Path, cat: &str) -> Result<Vec<Entry>, String> {
         .and_then(Value::as_array)
         .ok_or("manifest has no sequence array")?;
     let mut out = Vec::new();
+    let mut ids = std::collections::HashSet::new();
     for e in seq {
         let id = e
             .get("@id")
             .and_then(Value::as_str)
-            .unwrap_or("?")
-            .to_string();
+            .filter(|id| !id.is_empty())
+            .ok_or("manifest entry has no @id")?;
+        if !ids.insert(test_iri(cat, id)) {
+            return Err(format!("duplicate manifest entry {id}"));
+        }
+        let id = id.to_string();
         let types: Vec<&str> = e
             .get("@type")
             .map(|t| match t {
@@ -293,25 +313,12 @@ fn outcome_rows<'a>(
     entries: impl Iterator<Item = &'a Entry>,
     score: &Score,
 ) -> Vec<(String, bool)> {
-    let base = if cat == "frame" {
-        FRAME_SUITE_BASE
-    } else {
-        SUITE_BASE
-    };
     entries
         .filter(|e| {
             e.spec_version.as_deref() != Some("json-ld-1.0")
                 && e.processing_mode.as_deref() != Some("json-ld-1.0")
         })
-        .map(|e| {
-            let id = e.id.as_str();
-            let iri = if id.starts_with("https://") || id.starts_with("http://") {
-                id.to_owned()
-            } else {
-                format!("{base}{cat}-manifest{id}")
-            };
-            (iri, score.passed.contains(id))
-        })
+        .map(|e| (test_iri(cat, &e.id), score.passed.contains(&e.id)))
         .collect()
 }
 
@@ -475,4 +482,36 @@ fn explicitly_missing_jsonld_roots_fail_without_earl() {
         );
         assert!(String::from_utf8_lossy(&output.stderr).contains(message));
     }
+}
+
+#[test]
+fn ambiguous_manifest_ids_cannot_share_a_pass() {
+    let f = crate::earl_fixture::Fixture::new();
+    for sequence in [
+        r##"[{"@id":"#a"},{"@id":"#a"}]"##,
+        r##"[{"@id":"#a"},{"@id":"expand-manifest#a"}]"##,
+        "[{}]",
+    ] {
+        f.write(
+            "expand-manifest.jsonld",
+            format!(r#"{{"sequence":{sequence}}}"#),
+        );
+        assert!(read_manifest(f.root(), "expand").is_err());
+    }
+}
+
+#[test]
+fn earl_resolves_test_iris_against_the_published_manifest() {
+    let f = crate::earl_fixture::Fixture::new();
+    f.write(
+        "expand-manifest.jsonld",
+        r#"{"sequence":[
+        {"@id":"urn:test:one"}, {"@id":"other#two"}, {"@id":"./expand-manifest#three"}
+    ]}"#,
+    );
+    let entries = read_manifest(f.root(), "expand").unwrap();
+    let rows = outcome_rows("expand", entries.iter(), &Score::default());
+    assert_eq!(rows[0].0, "urn:test:one");
+    assert_eq!(rows[1].0, format!("{SUITE_BASE}other#two"));
+    assert_eq!(rows[2].0, format!("{SUITE_BASE}expand-manifest#three"));
 }

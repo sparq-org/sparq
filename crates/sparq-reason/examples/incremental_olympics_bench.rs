@@ -39,6 +39,31 @@ fn secs(t: Instant) -> f64 {
     t.elapsed().as_secs_f64()
 }
 
+fn facts_per_second(n: usize, seconds: f64) -> String {
+    if seconds == 0.0 {
+        return "n/a".into();
+    }
+    format!("{:.2}", n as f64 / seconds)
+}
+
+fn delta_stats(n: usize, ti: f64, td: f64, full_secs: f64, baseline: &str) -> String {
+    let speedup = |seconds| {
+        if seconds == 0.0 {
+            "n/a".to_string()
+        } else {
+            format!("{:.0}x", full_secs / seconds)
+        }
+    };
+    format!(
+        "insert {ti:9.6}s ({:>10} vs {baseline})   delete {td:9.6}s ({:>10} vs {baseline})   \
+         input facts/s: insert {} delete {}",
+        speedup(ti),
+        speedup(td),
+        facts_per_second(n, ti),
+        facts_per_second(n, td)
+    )
+}
+
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 const RDFS: &str = "http://www.w3.org/2000/01/rdf-schema#";
 const OWL: &str = "http://www.w3.org/2002/07/owl#";
@@ -230,9 +255,8 @@ fn bench_rdfs(base: &[[Id; 3]], dict: &mut Dict) {
         g.delete(&ins);
         g.insert(&del);
         println!(
-            "delta {n:>6}: insert {ti:9.6}s ({:>9.0}x vs full)   delete {td:9.6}s ({:>9.0}x vs full)",
-            full_secs / ti,
-            full_secs / td
+            "delta {n:>6}: {}",
+            delta_stats(n, ti, td, full_secs, "full")
         );
     }
     assert_eq!(g.full_rebuilds(), 0, "ABox deltas must not rebuild");
@@ -274,9 +298,8 @@ fn bench_owl(base: &[[Id; 3]], dict: &mut Dict, label: &str, expect: OwlMode) {
         g.delete(dict, &ins);
         g.insert(dict, &del);
         println!(
-            "delta {n:>6}: insert {ti:9.6}s ({:>9.0}x vs full)   delete {td:9.6}s ({:>9.0}x vs full)",
-            full_secs / ti,
-            full_secs / td
+            "delta {n:>6}: {}",
+            delta_stats(n, ti, td, full_secs, "full")
         );
     }
     assert_eq!(g.full_rebuilds(), 0, "ABox deltas must not rebuild");
@@ -436,9 +459,8 @@ fn bench_n3_wac() {
         g.delete(std::slice::from_ref(t3));
         let td = secs(t);
         println!(
-            "{label:<12} insert {ti:9.6}s ({:>9.0}x vs re-run)   delete {td:9.6}s ({:>9.0}x vs re-run)",
-            full_secs / ti,
-            full_secs / td
+            "{label:<12} {}",
+            delta_stats(1, ti, td, full_secs, "re-run")
         );
     }
     // A NEW own ACL on a container is an ownAcl (guard-predicate) delta: the inherited
@@ -454,9 +476,10 @@ fn bench_n3_wac() {
     g.insert(std::slice::from_ref(&t3));
     let tg = secs(t);
     println!(
-        "ownAcl edit (guard predicate): {tg:9.6}s   (rebuilds {} -> {})",
+        "ownAcl edit (guard predicate): {tg:9.6}s   (rebuilds {} -> {})   input facts/s: insert {}",
         before,
-        g.full_rebuilds()
+        g.full_rebuilds(),
+        facts_per_second(1, tg)
     );
 }
 
@@ -498,6 +521,22 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rates_use_each_batch_time_and_the_input_count() {
+        let stats = delta_stats(3, 0.5, 2.0, 10.0, "full");
+        assert!(stats.ends_with("input facts/s: insert 6.00 delete 1.50"));
+    }
+
+    #[test]
+    fn unmeasurable_delta_has_no_rate_or_speedup() {
+        let stats = delta_stats(1, 0.0, 0.25, 1.0, "full");
+        assert!(stats.ends_with("input facts/s: insert n/a delete 4.00"));
+        assert!(stats.contains("n/a vs full"));
+        assert!(!stats.contains("inf"));
+        assert!(!stats.contains("NaN"));
+        assert_eq!(facts_per_second(0, 0.0), "n/a");
+    }
 
     #[test]
     fn only_distinct_incremental_deletions_are_sampled() {

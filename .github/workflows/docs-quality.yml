@@ -205,6 +205,12 @@ jobs:
           # needs: tools bench/pss-update-set/**
           python3 scripts/tests/test_same_box.py
 
+          # needs: tools bench/confidence-calibration/**
+          python3 scripts/tests/test_confidence_calibration.py
+
+          # needs: tools bench/jsonld/**
+          python3 scripts/tests/test_jsonld_corpus.py
+
           # needs: tools bench/sp2b/**
           python3 scripts/tests/test_resource_paper.py
 
@@ -297,6 +303,9 @@ jobs:
           # needs: tools deletions **/package-lock.json **/Dockerfile*
           python3 scripts/tests/test_dependabot_coverage.py
 
+          # needs: tools deletions **/package-lock.json supply-chain/npm-advisories.md
+          python3 scripts/tests/test_npm_audit_scope.py
+
           # The checks of the Rust dependencies, against every lock.
           # needs: tools deletions dependencies vendor/zk-sdk/UPSTREAM.json
           python3 scripts/tests/test_rust_dependency_graphs.py
@@ -310,6 +319,7 @@ jobs:
 
           # needs: tools bench/** book/** crates/** skills/** vendor/** zk/**
           python3 scripts/tests/test_gates.py
+          python3 scripts/tests/test_earl_report.py
           python3 scripts/tests/test_bench_registry.py
           python3 scripts/tests/test_check_new_bench_registered.py
           python3 scripts/tests/test_ratchet.py

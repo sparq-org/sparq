@@ -4,11 +4,10 @@
 **Compressed serialization of query results** for [sparq](../../README.md):
 chunk-at-a-time gzip / zstd encoding of serialized result chunks, built around
 one format property — *multi-member gzip and multi-frame zstd are valid single
-streams*. Each chunk is compressed as an independent gzip member / zstd frame and
-the members are concatenated in order, so the result decodes as **one stream with
-stock decoders** (browser `Content-Encoding: gzip`, `MultiGzDecoder`, `gzip -d`,
-the `zstd` CLI) while chunks are compressed in parallel as they are produced —
-compression overlaps serialization instead of following it.
+streams*. `CompressedSink` compresses each chunk as a gzip member or zstd frame
+and emits them in order. `MultiGzDecoder`, `gzip -d` and the `zstd` CLI decode
+concatenated streams. For browser `Content-Encoding: gzip` use `SingleMemberGzipSink`.
+It compresses chunks in parallel within one member for decoders that stop at the first.
 
 Hard constraint: this crate must **not** enter `sparq-wasm`'s dependency graph
 (flate2 / zstd / rayon stay out of the browser bundle).
