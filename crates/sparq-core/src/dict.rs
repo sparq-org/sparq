@@ -1445,9 +1445,7 @@ impl Dict {
             };
             let p = self.lookup(&Term::NamedNode(t.predicate.clone()));
             let o = self.lookup(&t.object);
-            if s == NO_ID || p == NO_ID || o == NO_ID {
-                return NO_ID;
-            }
+            // No stored triple term has a component `NO_ID`.
             return self.lookup_triple_ids([s, p, o]);
         }
         if let Some(id) = try_inline(term) {
@@ -3052,6 +3050,7 @@ mod tests {
         // normal lookup/intern invariant — lookup hits every term, and re-interning an existing
         // term returns its id (no duplicate), while a fresh term appends above the merged ids.
         let mut sd = ShardedDict::new(4);
+        assert_eq!(sd.n(), 4);
         let mk = |i: usize| -> Term { Term::NamedNode(NamedNode::new_unchecked(format!("http://ex/n{i}"))) };
         let terms: Vec<Term> = (0..50).map(mk).collect();
         let items: Vec<(u32, Id, Term)> =
@@ -3219,6 +3218,22 @@ mod tests {
         assert_eq!(rebuilt.datatypes.len(), 1);
         assert_eq!(rebuilt.datatype_ids.len(), 1);
         assert!(rebuilt.heap_bytes() < before - 400, "the dropped text is still held");
+    }
+
+    #[test]
+    fn filtered_rebuild_keeps_the_components_of_a_triple_term_and_nothing_between_them() {
+        let mut d = Dict::new();
+        let mut kept = Vec::new();
+        for i in 0..3 {
+            d.intern_blank(&format!("dead{i}"));
+            kept.push(d.intern_iri(&format!("http://ex/{i}")));
+        }
+        d.intern_blank("dead");
+        let triple = d.intern_triple_ids([kept[0], kept[1], kept[2]]);
+        let (rebuilt, remap) = d.rebuild_filtered(|id| id == triple);
+        assert_eq!(remap, [NO_ID, 1, NO_ID, 2, NO_ID, 3, NO_ID, 4]);
+        assert_eq!(rebuilt.len(), 4);
+        assert_eq!(rebuilt.lookup_triple_ids([1, 2, 3]), 4);
     }
 
     #[test]
@@ -3802,7 +3817,34 @@ mod tests {
         let hashids = 1u32.to_le_bytes().to_vec();
         let err = validate_dict_bytes(&blob, &offsets, &hashes, &hashids, 1, &[], &[])
             .expect_err("a self/forward-referential quoted-triple must be rejected");
-        assert!(err.to_string().contains("quoted-triple"), "{err}");
+        assert!(err.to_string().contains("self component id"), "{err}");
+    }
+
+    /// The same for each position: no term, the triple itself, a later term, one that isn't there.
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_stored_triple_term_refers_only_to_terms_before_it() {
+        let check = |ids: [Id; 3]| {
+            let (mut blob, mut offsets) = (Vec::new(), Vec::new());
+            let iri = StoredRef::Iri { prefix: 0, suffix: "a" };
+            for record in [iri, StoredRef::Blank("b"), StoredRef::Triple(ids), StoredRef::Blank("c")] {
+                offsets.extend((blob.len() as u64).to_le_bytes());
+                write_record(&mut blob, &record).unwrap();
+            }
+            let hashids: Vec<u8> = (1..=4u32).flat_map(u32::to_le_bytes).collect();
+            validate_dict_bytes(&blob, &offsets, &[0; 32], &hashids, 4, &["http://ex/".into()], &[])
+        };
+        check([2, 1, 2]).unwrap();
+        check([1, 1, INLINE_BASE]).unwrap();
+        check([1, 1, INLINE_BASE + INLINE_MAX]).unwrap();
+        for position in 0..3 {
+            for bad in [NO_ID, 3, 4, 5, INLINE_BASE - 1] {
+                let mut ids = [1; 3];
+                ids[position] = bad;
+                let err = check(ids).unwrap_err().to_string();
+                assert!(err.contains("self component id"), "{ids:?}: {err}");
+            }
+        }
     }
 
     #[test]
@@ -3878,5 +3920,226 @@ mod tests {
         // One past the inline range is the engine's local-vocab space, NOT an inline integer.
         assert!(!is_inline(INLINE_BASE + INLINE_MAX + 1), "above the inline range is not inline");
         assert!(!is_inline(u32::MAX), "the very top of the id space is not inline");
+        // The partition itself: 2^31 dictionary ids, then 2^30 inline integers.
+        assert_eq!((INLINE_BASE, INLINE_MAX), (0x8000_0000, 0x3fff_ffff));
+    }
+
+    #[test]
+    fn only_literals_have_literal_ids() {
+        let mut d = Dict::new();
+        let iri = d.intern_iri("http://ex/a");
+        let blank = d.intern_blank("b");
+        let literals = [
+            d.intern_lit("x", xsd::STRING.as_str(), None),
+            d.intern_lit("007", xsd::INTEGER.as_str(), None),
+            d.intern(&int("7")),
+        ];
+        let triple = d.intern_triple_ids([blank, iri, literals[0]]);
+        assert!(literals.iter().all(|&id| is_literal_id(&d, id)));
+        assert!([NO_ID, iri, blank, triple].iter().all(|&id| !is_literal_id(&d, id)));
+    }
+
+    #[test]
+    fn a_record_matches_a_literal_only_in_value_datatype_and_tag() {
+        let datatypes = [xsd::STRING.into_owned(), oxrdf::vocab::rdf::LANG_STRING.into_owned()];
+        let stored = StoredRef::Lit { value: "chat", datatype: 1, lang: Some("en") };
+        let is = |l: Literal| stored_ref_eq_term(&stored, &Term::Literal(l), &[], &datatypes);
+        let tagged = Literal::new_language_tagged_literal_unchecked;
+        assert!(is(tagged("chat", "en")));
+        assert!(!is(tagged("chien", "en")));
+        assert!(!is(tagged("chat", "fr")));
+        assert!(!is(Literal::new_simple_literal("chat")));
+        assert!(!is(Literal::new_typed_literal("chat", xsd::STRING)));
+    }
+
+    /// Interns `n` new terms of every kind whose texts contain `name`.
+    fn intern_every_kind(d: &mut Dict, name: &str, n: usize) -> Vec<Id> {
+        let mut ids = Vec::new();
+        for i in 0..n {
+            let text = format!("{name} {i}");
+            let iri = d.intern_iri(&format!("http://{name}.example/{i}"));
+            let blank = d.intern_blank(&format!("{name}{i}"));
+            let tagged = d.intern_lit(&text, oxrdf::vocab::rdf::LANG_STRING.as_str(), Some("de-AT"));
+            let typed = d.intern_lit(&text, "http://ex/type", None);
+            ids.extend([iri, blank, tagged, typed, d.intern_triple_ids([blank, iri, tagged])]);
+        }
+        ids
+    }
+
+    fn assert_same_terms(actual: &Dict, expected: &Dict) {
+        assert_eq!(actual.len(), expected.len());
+        for id in 1..=expected.len() as Id {
+            let term = expected.term(id);
+            assert_eq!(actual.term(id), term);
+            assert_eq!(actual.lookup(&term), id, "{term}");
+            if let Term::Literal(l) = &term {
+                assert_eq!(actual.lookup_lit(l.value(), l.datatype().as_str(), l.language()), id, "{term}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_fork_grows_like_the_dictionary_it_came_from() {
+        let mut plain = Dict::new();
+        intern_every_kind(&mut plain, "old", 100);
+        let mut fork = plain.fork();
+        assert_eq!((plain.is_forked(), plain.appended_len()), (false, 0));
+        assert_eq!((fork.is_forked(), fork.appended_len()), (true, 0));
+        for name in ["old", "new"] {
+            assert_eq!(intern_every_kind(&mut fork, name, 100), intern_every_kind(&mut plain, name, 100));
+        }
+        assert_eq!((plain.appended_len(), fork.appended_len()), (0, 500));
+        assert_same_terms(&fork, &plain);
+        assert_same_terms(&fork.fork(), &plain);
+        let compacted = fork.compacted();
+        assert_eq!((compacted.is_forked(), compacted.appended_len()), (true, 0));
+        assert_same_terms(&compacted, &plain);
+        // A fork of an empty dictionary has no base, but what it adds counts too.
+        let mut fork = Dict::new().fork();
+        intern_every_kind(&mut fork, "new", 1);
+        assert_eq!(fork.appended_len(), 5);
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_dictionary_opened_from_files_grows_like_the_one_in_memory() {
+        let mut saved = Dict::new();
+        let old = intern_every_kind(&mut saved, "old", 100);
+        let dir = std::env::temp_dir().join(format!("sparq-dict-grow-{}", std::process::id()));
+        saved.save_mmap(&dir).unwrap();
+        let size = |file: &str| std::fs::metadata(dir.join(file)).unwrap().len() as usize;
+        let (terms, offsets) = (size("dict-terms.bin"), size("dict-offs.bin"));
+        assert!(terms > offsets);
+        // Files up to the threshold are read, larger ones mapped: all, only the terms, none.
+        for (threshold, mapped) in [(0, true), (offsets, true), (usize::MAX, false)] {
+            let mut opened = crate::backing::with_threshold(threshold, || Dict::open_mmap(&dir, None)).unwrap();
+            assert_eq!(opened.is_mapped(), mapped);
+            assert_eq!(opened.mapped_find(u64::MAX, |_| true), None);
+            let files = opened.mapped.as_ref().unwrap();
+            assert_eq!((files.offsets().len(), files.hashes().len(), files.hashids().len()), (500, 500, 500));
+            assert_eq!(intern_every_kind(&mut opened, "old", 100), old);
+            assert_eq!((opened.is_forked(), opened.appended_len()), (false, 0));
+            let mut memory = saved.clone();
+            assert_eq!(intern_every_kind(&mut opened, "new", 100), intern_every_kind(&mut memory, "new", 100));
+            assert_eq!(opened.appended_len(), 500);
+            assert_same_terms(&opened, &memory);
+            assert_eq!(opened.fork().is_mapped(), mapped);
+            assert_same_terms(&opened.fork(), &memory);
+            assert!(!opened.fork().compacted().is_mapped());
+            assert_same_terms(&opened.fork().compacted(), &memory);
+        }
+        // Terms with the same hash are all compared.
+        let mut hashes = std::fs::read(dir.join("dict-hash.bin")).unwrap();
+        hashes.copy_within(8..16, 16);
+        std::fs::write(dir.join("dict-hash.bin"), &hashes).unwrap();
+        let opened = Dict::open_mmap(&dir, None).unwrap();
+        let files = opened.mapped.as_ref().unwrap();
+        let compared = std::cell::Cell::new(0);
+        let second = |_: &StoredRef| compared.replace(compared.get() + 1) == 1;
+        assert_eq!(opened.mapped_find(files.hashes()[1], second), Some(files.hashids()[2]));
+        std::fs::write(dir.join("dict-offs.bin"), [0; 8]).unwrap();
+        for threshold in [0, usize::MAX] {
+            let opened = crate::backing::with_threshold(threshold, || Dict::open_mmap(&dir, None));
+            assert!(opened.err().unwrap().to_string().contains("dict-offs.bin"));
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn heap_bytes_counts_every_part() {
+        assert_eq!(Dict::new().heap_bytes(), 0);
+        assert!(Dict::with_capacity(100).heap_bytes() >= 100 * (16 + 5));
+        let mut roomy = Dict::with_capacity(100);
+        roomy.intern_blank("b");
+        let table = 5 * roomy.table.capacity();
+        assert!(roomy.into_blob().heap_bytes() - table < 100 * 16);
+        let mut d = Dict::new();
+        d.intern_iri("http://ex/a");
+        d.intern_iri("http://example/a");
+        d.intern_lit("a", "http://ex/type", None);
+        let terms = |d: &Dict| d.terms.heap_bytes() + 5 * d.table.capacity();
+        assert!(terms(&d) >= 3 * 16 + 3 * 5);
+        // The text and an entry for each namespace, the text and 32 bytes for a datatype.
+        let (namespaces, datatype) = (10 + 15 + 2 * std::mem::size_of::<Box<str>>(), 14 + 32);
+        // The namespaces are also the keys of a map.
+        let tables = 2 * namespaces + datatype;
+        assert_eq!(d.heap_bytes(), terms(&d) + tables);
+        let fork = d.fork();
+        assert_eq!(fork.heap_bytes(), fork.frozen.as_ref().unwrap().heap_bytes() + tables);
+
+        #[cfg(feature = "mmap")]
+        {
+            let dir = std::env::temp_dir().join(format!("sparq-dict-heap-{}", std::process::id()));
+            d.save_mmap(&dir).unwrap();
+            let open = |threshold| crate::backing::with_threshold(threshold, || Dict::open_mmap(&dir, None)).unwrap();
+            let mut mapped = open(0);
+            assert_eq!(mapped.heap_bytes(), namespaces + datatype);
+            mapped.intern_blank("b");
+            assert_eq!(mapped.heap_bytes(), terms(&mapped) + namespaces + datatype);
+            // Files that were read count in full.
+            let read = open(usize::MAX);
+            let text = read.mapped.as_ref().unwrap().blob.heap_bytes();
+            assert!(text as u64 >= std::fs::metadata(dir.join("dict-terms.bin")).unwrap().len());
+            assert_eq!(read.heap_bytes(), text + 3 * (8 + 8 + 4) + namespaces + datatype);
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_record_reads_back_whole_or_not_at_all() {
+        for record in [
+            StoredRef::Iri { prefix: 7, suffix: "suffix" },
+            StoredRef::Lit { value: "value", datatype: 3, lang: None },
+            StoredRef::Lit { value: "value", datatype: 3, lang: Some("de") },
+            StoredRef::Blank("label"),
+            StoredRef::Triple([1, 2, 3]),
+        ] {
+            let mut bytes = Vec::new();
+            assert_eq!(write_record(&mut bytes, &record).unwrap(), bytes.len() as u64);
+            for end in 0..bytes.len() {
+                assert!(parse_stored_ref_checked(&bytes[..end]).is_none(), "{end} of {bytes:?}");
+            }
+            // The next record follows directly.
+            bytes.push(9);
+            let read = parse_stored_ref_checked(&bytes).unwrap();
+            let mut again = Vec::new();
+            write_record(&mut again, &read).unwrap();
+            assert_eq!(again, bytes[..bytes.len() - 1]);
+        }
+    }
+
+    #[test]
+    fn a_string_is_at_most_as_long_as_its_file() {
+        let bytes = [&5u32.to_le_bytes()[..], b"hello"].concat();
+        for max in [5, 6] {
+            assert_eq!(&*read_str_bounded_io(&mut &bytes[..], max).unwrap(), "hello");
+            #[cfg(feature = "mmap")]
+            assert_eq!(&*read_str_bounded(&mut &bytes[..], max).unwrap(), "hello");
+        }
+        let refused = |r: std::io::Result<Box<str>>| r.unwrap_err().to_string().contains("exceeds the");
+        for max in [0, 4] {
+            assert!(refused(read_str_bounded_io(&mut &bytes[..], max)));
+            #[cfg(feature = "mmap")]
+            assert!(refused(read_str_bounded(&mut &bytes[..], max)));
+        }
+    }
+
+    /// Equal hashes cost only time, so nothing else notices them.
+    #[test]
+    fn terms_of_every_kind_have_hashes_of_their_own() {
+        let mut hashes = std::collections::HashSet::new();
+        for i in 0..1_000 {
+            let text = format!("http://ex/{i}");
+            hashes.extend([
+                hash_iri(&text),
+                hash_blank(&text),
+                hash_lit(&text, xsd::STRING.as_str(), None),
+                hash_lit(&text, xsd::INTEGER.as_str(), None),
+                hash_lit(&text, xsd::STRING.as_str(), Some("en")),
+                hash_triple_ids([i, 1, 2]),
+            ]);
+        }
+        assert_eq!(hashes.len(), 6_000);
     }
 }

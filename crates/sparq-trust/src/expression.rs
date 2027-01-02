@@ -521,10 +521,13 @@ pub fn parse_request(
         _ => return Err(ExpressionError::MultipleRequirements),
     };
     let objects_of = |prop: &'static str| {
+        // Repeating a triple in the input adds no value to the RDF graph.
+        let mut seen = std::collections::HashSet::new();
         requirements
             .iter()
             .filter(move |t| &t.subject == node && t.predicate.as_str() == prop)
             .map(|t| &t.object)
+            .filter(move |o| seen.insert(*o))
     };
 
     // trustx:question — exactly one IRI.

@@ -20,7 +20,7 @@ if (!checked.verified) throw new Error(checked.reason);
 
 Use `verify` on the full RDF result. For eligible catalogue plans it
 recomputes projected bindings, checks unsliced order on disclosed keys
-and checks terminal DISTINCT or REDUCED uniqueness before accepting a proof.
+and checks terminal DISTINCT uniqueness before accepting a proof.
 The `released-bindings` example combines these checks. Its constant filter
 is folded at plan time. Issue a fresh request for the updated catalogue key.
 Hidden inputs, removed rows and sliced results still require circuit checks.
@@ -29,11 +29,16 @@ Keep the verifier's own stored request. Its query, audience, bounds, challenge,
 issuer set and key are authoritative. Do not substitute presentation metadata.
 Missing catalogue plans and mismatched keys refuse. Request constants remain
 public parameters, while capacities select a compiled shape.
-The reserved issuer graph changes the plan encoding and all catalogue plan hashes.
+A plan hash identifies a query shape, and a release can compile the same shape to
+a different circuit. A program is identified by its plan hash together with the
+pinned digests of its ACIR and verification key. Never store or look up a key by
+plan hash alone. The package checks each file against its catalogue digest, and
+`verify` accepts the key in the stored request only if this release pins it to
+that request's plan hash.
+The expression circuit update replaces every catalogue verification key.
+The recycled-content MIN, SUM and HAVING plans also have new hashes.
 Finish outstanding requests with the issuing package version or issue fresh requests
-after upgrading.
-Reissue requests for the one-row authenticated smoke profile after its plan
-identity migration. Its verification key remains the same.
+after upgrading, even for the one-row authenticated smoke profile.
 
 Set `policy.signatureMode` to `'revealed'` when creating the stored request to
 disclose each credential's issuer Schnorr signature, signed digest word, signer
@@ -101,9 +106,13 @@ Issuance preserves the supplied graph.
 Pass credentials in presentation order. In either signature mode, repeating
 the same issuer IRI and canonical quads causes `CREDENTIAL_NOT_ADMITTED_ERROR`,
 even if the issuer changes the tree salt or signing key.
-In FILTER, membership and released bindings, a language-tagged literal compares
-unequal to a plain string or a well-typed number. For two distinct literal terms,
-an ill-typed literal or an unsupported datatype causes an expression error.
+In FILTER, membership and released bindings, values of two kinds compare
+unequal, such as a string and a number. Ordering them is an expression error, and
+so is ordering two language-tagged strings. Comparing two distinct literals is an
+expression error if either one is ill-typed, has an unsupported datatype or is an
+`xsd:string` with U+0000, U+FFFE or U+FFFF. A date or dateTime without a timezone
+counts as UTC. Invalid literals and language-tagged strings have no effective
+boolean value.
 Default graph patterns read the merged credential claims. In issuer-scoped
 queries, join the credential graph label to an assertion in the reserved graph.
 
@@ -124,8 +133,37 @@ captured by FILTER, BIND or an OPTIONAL condition. A LIMIT 1 on an outer
 OPTIONAL that supplies only unrelated columns can preserve the captured
 bindings and row count. The compiler checks the condition and later captures
 together. A join on a captured group key can return an unrelated MAX.
-REDUCED keeps duplicate rows in subqueries and before LIMIT or OFFSET.
-Optional `credentialQuadBounds` sets ordered slot limits. Request validity uses
+REDUCED keeps duplicate rows through release. A private sort key or a sorted
+slice requires a catalogue entry with the corresponding circuit. Numeric keys
+compare exact decimals with the rounded values of float and double literals.
+NaN precedes negative infinity in ascending numeric order. Complete ties
+use the canonical projected row, then occurrence index for identical rows.
+MIN and MAX use the same term order, breaking equal keys by canonical input order.
+The engine can order ties such as `1`, `1.0` and `1E0` differently. Add an
+explicit tie-breaking key for reproducible slices across implementations.
+GROUP_CONCAT preserves direct inline VALUES order and otherwise sorts by
+the UTF-8 bytes of the operand. The engine can visit the same members in a
+different order. A blank member makes the result unbound for its group.
+Blank-node keys in ORDER BY, MIN and MAX can reveal the
+relative order of their raw labels through the released rows. When a concatenation
+feeds another concatenation or a private sort, the compiler sizes the read
+from the public member count, spelling bound and UTF-8 separator length.
+ORDER BY separates dates and dateTimes, using the full fractional part and
+timezone offset. A local time precedes a zoned time at the same instant in
+ascending order.
+The public `openingProfile` option accepts `'wide'` for resource, datatype IRI
+and object spellings up to 256 UTF-8 bytes and language tags up to 128 bytes. A matching
+catalogue entry is required. The compiler supports bounds up to four
+credentials, 256 quads per credential and 64 result rows. A direct scan
+feeding a private sort, GROUP_CONCAT or keyed GROUP BY reserves enough
+space for all requested quads even with smaller `tableRowBounds`.
+This includes intervening projections, aliases, groups and filters.
+Direct path steps and scans with query blank nodes use this same rule.
+For a bare ASK over acyclic triple patterns with query blank nodes, the
+compiler tests compatibility without enumerating all combinations.
+Optional `credentialQuadBounds` sets ordered slot limits. The compiler rounds
+each limit up to the smallest fitting bucket in 4, 8, 16, 32, 64, 128 or 256.
+Request validity uses
 `notBefore` and `notAfter` in Unix seconds, defaulting to creation and an hour
 later. `maxResultSize` defaults to the table bound; `maxPresentationBytes` defaults
 to sixteen mebibytes. `inputCommitment` names an agreed salted dataset commitment.
@@ -174,13 +212,10 @@ holder before asking for consent.
 Where an indexed plan falls back to full recomputation, two credentials are
 admitted only when their issuers or their unsalted content (the quad count and
 the sorted quad hashes) differ; the same quads issued twice by one issuer reject
-with `CREDENTIAL_NOT_ADMITTED_ERROR`, whatever their tree salts. A
-filter that reads an opened literal through a private opening admits
-`xsd:string` and the comparison-key classes `0x01`, `0x03`, `0x05` and `0x08`,
-so the integer subtypes are admitted by class and a zone-free `xsd:dateTime`
-rejects with `indexed read datatype`. An integer subtype whose datatype IRI is
-longer than the 41-byte datatype capacity, such as `xsd:unsignedInt` or
-`xsd:nonNegativeInteger`, rejects with
+with `CREDENTIAL_NOT_ADMITTED_ERROR`, whatever their tree salts. An
+integer subtype whose datatype IRI is longer than the 41-byte datatype capacity,
+such as `xsd:unsignedInt` or `xsd:nonNegativeInteger`, rejects where a filter or
+a selector reads it, with
 `capacity refusal: term opening datatype bytes`; the
 [query-proofs skill](../zk-query-proofs/SKILL.md#issuance) lists the examples. Issuance under this cryptosuite requires a
 `cred:credentialSubject` on the credential root, refuses an object literal
@@ -226,11 +261,17 @@ A source checkout builds bindings and pinned CRS with
 means serial. Generated sources, the library bundle and the toolchain pins
 together select the cache entry. Rebuilt programs and keys are checked against
 the committed pins. A changed source bundle requires a full catalogue selection
-for `--write-pins`. With an unchanged bundle, omitted plans must still match
+for `--write-pins`. If the plan encoding changed, omit `--cases` so the builder
+regenerates each stored example in place and rejects duplicate plan hashes.
+With an unchanged bundle, omitted plans must still match
 their generated build-input pins. The builder publishes under a lock after
 every selected build succeeds and the catalogue revision still matches.
 After rebuilding, regenerate every plan, key and fixture together; the catalogue
 test rejects stale assets and examples whose Rust-derived plan differs.
+Run `node js/zk-query/scripts/check-package.mjs` after the host rebuild.
+It checks that the pinned CRS covers each key, including native-only plans.
+If the native compiler extended its local CRS, verify the longer prefix,
+update `crs.pins.json` and its catalogue digest, and rebuild the host.
 The toolchain workflow's package job rebuilds the catalogue, runs the offline
 live bridge and verifies its own completion ledger. The fast JavaScript job
 checks pinned native proof verification and the portable operator prover.
@@ -247,6 +288,12 @@ salt as `backend: { type: 'native', presentationSaltHex }` (or the corresponding
 WebAssembly option). The salt is a full hexadecimal byte string, goes only into
 private witness inputs, and is checked against the stored commitment in Rust.
 Omitting this prover option draws a fresh random presentation salt.
+
+The request field `openingProfile` defaults to `solid`. The Rust generator also
+accepts `long-objects`, `extended` and `wide`. The `wide` profile allows 256-byte
+IRIs, including datatype IRIs, 256-byte object lexicals and 128-byte language
+tags. Changing the profile changes the plan hash. Availability in Node depends
+on the selected catalogue entry.
 
 The consumer catalogue examples in
 [`consumer-cases.mjs`](../../js/zk-query/scripts/consumer-cases.mjs) include the
@@ -273,3 +320,9 @@ completeness value in its credential: its outer tables use the smallest two-row 
 medication scan and filter retain their full list capacity. The pinned plan
 admits up to sixteen exclusion constants. A dataset exceeding
 any table bucket refuses; the query expressions are unchanged.
+
+The test-only host call `testCorpusFixture` generates the same coverage
+program as the native runner from the fixture ID, query and optional
+`signed_profile` and `rows_per_table` fields. A signed profile selects
+credential authentication. The response includes `planHash`, `name` and
+`files`. The live agreement test checks all three against native generation.

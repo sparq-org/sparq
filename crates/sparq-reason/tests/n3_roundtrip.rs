@@ -402,6 +402,7 @@ fn every_re_reasonable_write_preserves_semantics_or_refuses() {
         "@forAll :x.\n{ :go :go :go } => { :out :has { :m :q :o. { :x :q :o } => { :x :r :o } } }.\n:go :go :go.\n",
         // Builtin-generated terms that DO have an exact form (Codex round 8).
         "{ ( \"hi\" \"en\" ) log:langlit ?l } => { :s :p ?l }.\n",
+        "{ ( \"hi\" \"ar--rtl\" ) log:langlit ?l } => { :s :p ?l }.\n",
         "{ ( \"1\" <http://ex/d> ) log:dtlit ?l } => { :s :p ?l }.\n",
         "{ ( \"x\" rdf:langString ) log:dtlit ?l } => { :s :p ?l }.\n",
         "{ ?u log:uri \"http://ex/a\\\\b\" } => { :s :p ?u }.\n",

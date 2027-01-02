@@ -1,6 +1,9 @@
 //! Dual-leaf value-lane host encoding (sq-xojl) — the host mirror of the
 //! `filter_value_dl_int` Noir circuit member.
 //!
+//! The `filter_value_dl_*` circuits named here are no longer in this repository. They are in
+//! <https://github.com/sparq-org/sparq-zk-compose-archive>.
+//!
 //! OPT-IN, behind the `dual-leaf` cargo feature (OFF by default). This module is
 //! compiled out of a normal build: the default `string-canonical` commitment
 //! pipeline (`encode.rs`/`commit.rs`) is byte-unchanged.

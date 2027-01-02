@@ -2,9 +2,9 @@
 //! answer. In particular a predicate on a discarded row is never public.
 use crate::{
     interp::{self, row_key, Cell, ResultValue, Row},
-    interp_closed_order::OrderKey,
-    plan::{Expr, Operator, Parameter, Plan, ResultForm, Slot, Var},
+    plan::{CanonicalOrder, Expr, Operator, Parameter, Plan, ResultForm, Slot, Var},
     plan_closed::{ClosedOperator as C, Predicate},
+    value_order::OrderKey,
     Error,
 };
 use spargebra::algebra::{Expression, GraphPattern as G, OrderExpression};
@@ -18,11 +18,11 @@ pub(crate) struct Disclosure {
     pub folded: bool,
 }
 
-/// Only peel the outer ORDER BY, before lowering rejects other orderings.
+/// Only peel the outer ORDER BY when every key can be checked from the release.
 /// A Slice or a subquery is a barrier even if today's parameters seem benign.
 pub(crate) fn order(pattern: &mut G) -> Result<Vec<OrderKey>, Error> {
     let project = match pattern {
-        G::Distinct { inner } | G::Reduced { inner } => inner.as_mut(),
+        G::Distinct { inner } => inner.as_mut(),
         _ => pattern,
     };
     let G::Project { inner, variables } = project else {
@@ -42,12 +42,11 @@ pub(crate) fn order(pattern: &mut G) -> Result<Vec<OrderKey>, Error> {
             OrderExpression::Desc(e) => (e, true),
         };
         let Expression::Variable(v) = expr else {
-            return Err(Error::Unsupported("ORDER BY expression".into()));
+            return Ok(vec![]);
         };
-        let column = variables
-            .iter()
-            .position(|x| x == v)
-            .ok_or_else(|| Error::Unsupported("ORDER BY hidden key".into()))?;
+        let Some(column) = variables.iter().position(|x| x == v) else {
+            return Ok(vec![]);
+        };
         keys.push(OrderKey { column, descending });
     }
     *inner = std::mem::take(input);
@@ -57,6 +56,16 @@ pub(crate) fn order(pattern: &mut G) -> Result<Vec<OrderKey>, Error> {
 impl Plan {
     /// The terminal DISTINCT proves set equality. The verifier checks uniqueness.
     pub fn released_set(&self) -> bool {
+        self.released_distinct()
+            && matches!(
+                self.nodes[self.result as usize].operator,
+                Operator::Distinct(_)
+            )
+    }
+
+    /// No two released rows are equal. The circuit proves this below a slice
+    /// or a sort, and the verifier checks it in every case.
+    pub fn released_distinct(&self) -> bool {
         self.disclosure.distinct
     }
 
@@ -73,21 +82,37 @@ impl Plan {
         if self.form != ResultForm::Select {
             return;
         }
-        let project = match self.nodes[self.result as usize].operator {
-            Operator::Distinct(id) => {
-                self.disclosure.distinct = true;
-                id
+        // The outermost level ends in Project or Ordered, then DISTINCT, then
+        // a slice. Ordered applies its own projection and slice. A window or
+        // a hidden sort key reads the computed columns, so they stay nodes.
+        let mut head = self.result;
+        let mut window = false;
+        let mut input = loop {
+            match &self.nodes[head as usize].operator {
+                Operator::Slice { input, .. } => {
+                    window = true;
+                    head = *input;
+                }
+                Operator::Distinct(input) => {
+                    self.disclosure.distinct = true;
+                    head = *input;
+                }
+                Operator::Project(input) => break *input,
+                Operator::Ordered { distinct, .. } => {
+                    self.disclosure.distinct |= distinct;
+                    return;
+                }
+                _ => return,
             }
-            _ => self.result,
         };
-        let Operator::Project(mut input) = self.nodes[project as usize].operator else {
+        if window {
             return;
-        };
+        }
         let projection = self.result_schema().variables.clone();
         let mut columns = projection.clone();
         // The lowered graph is topological. Peel a contiguous tail only, so
         // no other consumer (including a captured EXISTS) can refer to it.
-        while input + 1 + self.disclosure.bindings.len() as u32 == project {
+        while input + 1 + self.disclosure.bindings.len() as u32 == head {
             let Operator::Closed(op) = &self.nodes[input as usize].operator else {
                 break;
             };
@@ -138,20 +163,38 @@ impl Plan {
         }
         self.disclosure.bindings.reverse();
         self.disclosure.projection = projection;
-        self.nodes.drain(input as usize + 1..project as usize);
-        self.result -= self.disclosure.bindings.len() as u32;
-        let project = input + 1;
-        self.nodes[project as usize].operator = Operator::Project(input);
-        self.nodes[project as usize].output.variables = columns.clone();
-        if self.disclosure.distinct {
-            self.nodes[self.result as usize].operator = Operator::Distinct(project);
-            self.nodes[self.result as usize].output.variables = columns;
+        let removed = self.disclosure.bindings.len() as u32;
+        self.nodes.drain(input as usize + 1..head as usize);
+        self.result -= removed;
+        // Every later node belongs to the outermost level, and each reads the
+        // node before it.
+        for id in input + 1..=self.result {
+            let node = &mut self.nodes[id as usize];
+            node.output.variables.clone_from(&columns);
+            match &mut node.operator {
+                Operator::Project(source) | Operator::Distinct(source) => *source = id - 1,
+                _ => unreachable!("outermost solution modifiers"),
+            }
         }
+        let domains = std::mem::take(&mut self.member_domains);
+        self.member_domains = domains
+            .into_iter()
+            .filter(|(id, _)| *id <= input as usize || *id >= head as usize)
+            .map(|(id, bound)| {
+                let shift = if id >= head as usize { removed } else { 0 };
+                (id - shift as usize, bound)
+            })
+            .collect();
     }
 
     /// Rebuild each expression solely from the proved columns, in dependency
     /// order. Never use the presentation's proposed value as an operand.
-    pub(crate) fn expand_row(&self, base: &[Cell], params: &[Option<Cell>]) -> Result<Row, Error> {
+    pub(crate) fn expand_row(
+        &self,
+        base: &[Cell],
+        params: &[Option<Cell>],
+        terms: &crate::lexical::Terms,
+    ) -> Result<Row, Error> {
         let mut vars = self.result_schema().variables.clone();
         let mut row = base.to_vec();
         for op in &self.disclosure.bindings {
@@ -171,7 +214,13 @@ impl Plan {
                     ..
                 } => (
                     *variable,
-                    interp::closed::boolean::<true>(predicate, 0, &vars, &row, params, &[], self)?,
+                    interp::closed::Predicates {
+                        params,
+                        tables: &[],
+                        plan: self,
+                        terms: Some(terms),
+                    }
+                    .boolean(predicate, 0, &vars, &row)?,
                 ),
                 _ => unreachable!("projection binding"),
             };
@@ -226,7 +275,10 @@ impl Plan {
     pub(crate) fn project_result(&self, rows: &[Row]) -> ResultValue {
         let base = &self.result_schema().variables;
         let mut rows: Vec<Row> = rows.iter().map(|r| self.base_row(r)).collect();
-        rows.sort_by_key(|r| row_key(r));
+        // A proved sequence keeps its order. Other rows are sorted by identity.
+        if self.result_schema().order == CanonicalOrder::TermEncoding {
+            rows.sort_by_key(|r| row_key(r));
+        }
         ResultValue::Select {
             variables: base
                 .iter()
@@ -237,7 +289,7 @@ impl Plan {
     }
 }
 
-/// Fold only EBV positions. An error is observable under NOT, AND and OR.
+/// Fold only Boolean values. An error is observable under NOT, AND and OR.
 /// Keep it as an expression, and never turn a capacity refusal into false.
 pub(crate) fn fold(expr: &mut Expr, plan: &mut Plan) {
     if matches!(expr, Expr::Term(_)) {
@@ -246,7 +298,7 @@ pub(crate) fn fold(expr: &mut Expr, plan: &mut Plan) {
     let mut constant = true;
     expr.visit_variables(&mut |_| constant = false);
     if constant && plan.parameters.len() < crate::lower::MAX_PARAMETERS {
-        if let Ok((value, false)) = interp::constant_ebv(expr, &plan.parameters) {
+        if let Ok(Some(value)) = interp::constant_boolean(expr, &plan.parameters) {
             *expr = folded_boolean(plan, value);
         }
     } else {
@@ -283,9 +335,13 @@ pub(crate) fn fold_closed(p: &mut Predicate, plan: &mut Plan) {
         if let Ok(params) =
             interp::parameter_cells(&plan.parameters, &crate::credential::SuiteEncoder)
         {
-            if let Ok((value, false)) =
-                interp::closed::predicate_value::<false>(p, 0, &[], &[], &params, &[], plan)
-            {
+            let values = interp::closed::Predicates {
+                params: &params,
+                tables: &[],
+                plan,
+                terms: None,
+            };
+            if let Ok((value, false)) = values.value(p, 0, &[], &[]) {
                 *p = Predicate::Expression(folded_boolean(plan, value));
             }
         }

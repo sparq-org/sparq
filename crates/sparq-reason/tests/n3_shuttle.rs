@@ -112,7 +112,7 @@ impl Writer {
             "'''m'n'''",
         ]);
         match self.rng.below(5) {
-            0 => self.put(&["@en", "@en-GB", "@DE-1a", "@a", "@is", "@true", "@prefix"]),
+            0 => self.put(&["@en", "@en-GB", "@DE-1a", "@ar--rtl", "@is--ltr", "@a", "@is", "@true", "@prefix"]),
             1 => {
                 self.put(&["^^"]);
                 self.iri();
@@ -142,7 +142,7 @@ impl Writer {
                 1 => self.put(&["?x@de"]),
                 _ => self.put(&["?x", "?y1", "?1", "?é"]),
             },
-            7 => self.put(&["_:b", "_:c.d", "_:", "_:0", "_:e-"]),
+            7 => self.put(&["_:b", "_:c.d", "_:", "_:0", "_:e-", "_:_b1", "_:__path1", "_:__ex_a"]),
             8 => self.put(&[
                 "1", "-2", "+3", "007", "1.5", "+.5", "-.5", ".5", "1e3", "1.e3", "2.5E-1", "-.5e1",
             ]),
@@ -287,7 +287,7 @@ fn document(rng: &mut Rng, depth: usize, apart: usize) -> String {
         src.push_str(token);
         let word = token.starts_with('@') || token.chars().all(char::is_alphanumeric);
         if word || w.rng.below(100) < apart {
-            src.push_str(w.rng.of(&[" ", " ", "\n", "\t", " # c\n"]));
+            src.push_str(w.rng.of(&[" ", " ", "\n", "\t", " # c\n", " # c\r"]));
         }
     }
     src
@@ -361,6 +361,20 @@ fn no_document_has_two_readings() {
         read[0] > 4_000 && read[1] > 1_500,
         "{read:?} documents were read"
     );
+}
+
+/// The base direction of RDF 1.2 has two values, in lower case.
+#[test]
+fn both_parsers_read_the_same_directions() {
+    for tag in ["ar--rtl", "AR-eg--rtl", "en--ltr", "a--ltr", "prefix--rtl"] {
+        let [hand, generated] = both(&format!("<s> <p> \"x\"@{tag} ."));
+        assert_eq!(hand.unwrap(), generated.unwrap(), "{tag}");
+    }
+    for tag in ["en--", "en--x", "en--LTR", "en--ltrs", "en--ltr-a", "en--ltr--rtl", "en---ltr", "--ltr"] {
+        for parsed in both(&format!("<s> <p> \"x\"@{tag} .")) {
+            parsed.expect_err(tag);
+        }
+    }
 }
 
 #[test]

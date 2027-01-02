@@ -43,6 +43,7 @@
 //! are a subset of the full result; a LIMIT past the result size returns the
 //! complete multiset).
 
+use spargebra::SparqlParser;
 use sparq_core::Graph;
 use sparq_engine::{
     ask, ask_with_budget, query, query_prepared_with_budget_detailed, query_with_budget, sip_testing,
@@ -107,8 +108,11 @@ const EXPENSIVE_JOIN: &str = "?s :p ?x . ?s :q ?y . FILTER(?x != ?y)";
 /// Asserts the witness pair: the SELECT twin of `body` trips the row budget
 /// (non-vacuity — the full materialisation genuinely exceeds it), while the ASK
 /// under the same budget early-exits and answers `expected` without erroring.
+/// The twin runs the ordinary plan, because another one can start from the keys
+/// of a small operand and need far fewer rows.
 fn assert_budget_witness(g: &Graph, budget: &QueryBudget, body: &str, expected: bool) {
-    let twin = query_with_budget(g, &format!("{PFX}SELECT * WHERE {{ {body} }}"), budget);
+    let twin = format!("{PFX}SELECT * WHERE {{ {body} }}");
+    let twin = sparq_engine::with_ordinary_plans(|| query_with_budget(g, &twin, budget));
     assert!(
         twin.as_ref().is_err_and(|e| e.contains("budget")),
         "the SELECT twin must trip the row budget (got {:?} rows / err) for: {body}",
@@ -600,6 +604,12 @@ fn cyclic_join_preserves_exists_capture() {
     }
 }
 
+/// The query without the rewrite pass, which leaves out what nothing reads.
+fn as_written(text: &str) -> PreparedQuery {
+    let q = SparqlParser::new().parse_query(&format!("{PFX}{text}"));
+    PreparedQuery::from(q.unwrap())
+}
+
 fn ask_limit_results(
     g: &Graph,
     body: &str,
@@ -610,10 +620,7 @@ fn ask_limit_results(
         format!("ASK {{ {body} }}"),
         format!("SELECT * {{ {body} }} LIMIT {limit}"),
     ]
-    .map(|text| {
-        let q = PreparedQuery::parse(&format!("{PFX}{text}")).unwrap();
-        query_prepared_with_budget_detailed(g, &q, budget)
-    })
+    .map(|text| query_prepared_with_budget_detailed(g, &as_written(&text), budget))
 }
 
 fn assert_ask_limit_failure(
@@ -1928,7 +1935,7 @@ fn cyclic_parents_charge_width_before_projection() {
             true,
         ),
     ] {
-        let q = PreparedQuery::parse(&format!("{PFX}SELECT ?x {{ {body} }} LIMIT 1")).unwrap();
+        let q = as_written(&format!("SELECT ?x {{ {body} }} LIMIT 1"));
         let run = |max_bytes| {
             let budget = QueryBudget {
                 max_bytes: Some(max_bytes),

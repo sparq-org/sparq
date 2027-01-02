@@ -2,7 +2,7 @@
 
 The interface between the Linked Web Storage authorization server in `sparq-lws-core` and its
 authentication suites (LWS 1.0 core section 5.2.3), and what the suites share. A suite in its
-own package depends on this crate only, never on the server.
+own package uses this interface without depending on the server.
 
 ## 🚀 Quickstart
 
@@ -16,8 +16,8 @@ impl Suite for MySuite {
     fn name(&self) -> &'static str { "my-suite" }
     fn token_types(&self) -> &[&'static str] { &["urn:example:my-token"] }
     fn identifier_types(&self) -> &[&'static str] { &["https"] }
-    async fn verify(&self, ex: &Exchange<'_>) -> Result<Verified, String> {
-        todo!("check ex.subject_token")
+    async fn verify(&self, _ex: &Exchange<'_>) -> Result<Verified, String> {
+        todo!("check _ex.subject_token")
     }
 }
 // In the server: cfg.register_suite(std::sync::Arc::new(MySuite))?;
@@ -35,8 +35,7 @@ cargo test -p sparq-lws-authn
 - `jose`: ES256 keys and compact JWS, JWK thumbprints, base64url.
 - `parse_datetime`, `SKEW_SECS`, `is_uri`: subject token times and IRIs.
 - `parse_jwt`, `check_times`, `addressed_to`: what every JWT subject token is checked for.
-- `fetch`: document fetches that refuse private and loopback addresses and cap size and
-  redirects.
+- `fetch` caps document size and redirects. It refuses private and loopback addresses by default.
 
 ## 📚 Learn more
 

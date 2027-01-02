@@ -12,14 +12,23 @@
 import * as React from "react";
 import { Radio, Info, RefreshCw } from "lucide-react";
 
+import { formatTerm } from "@sparq/client";
+
 import { Badge } from "@/components/ui/badge";
 import { useEngine } from "@/lib/engine-context";
-import { FEED_BUSY_MESSAGE, INITIAL_VIEW, StreamSession, type RspConfig } from "@/lib/rsp-session";
+import {
+  FEED_BUSY_MESSAGE,
+  INITIAL_VIEW,
+  StreamSession,
+  type ClosedWindow,
+  type RspConfig,
+} from "@/lib/rsp-session";
 import { loadRspModule } from "@/lib/rsp-wasm";
 import { acquireStream } from "@/lib/stream-store";
 import { useWorkspace } from "@/lib/workspace-context";
 import { yieldToBrowser } from "@/lib/yield";
 import { feedSummary, useStream, useStreamView } from "@/components/workbench/stream-feed";
+import { TermTable } from "@/components/workbench/term-table";
 import { toolById, TIER_META } from "@/data/tools";
 // [FABLE-5] sq-qgkwy.2 — the override lives in the sibling `.meta.ts` (eagerly bundled for the
 // rail/tab honesty read path) so THIS panel module can stay behind a lazy dynamic import().
@@ -36,6 +45,58 @@ function configForm(config: RspConfig) {
     maxDelay: String(config.maxDelay),
     r2s: config.r2s,
   };
+}
+
+const MAX_BLOCKS = 100;
+
+/** One window with results, or all the windows without any between two of those. */
+interface WindowBlock {
+  first: ClosedWindow;
+  last: ClosedWindow;
+  count: number;
+}
+
+/** A gap in the stream closes one window for each step in it: thousands, and all of them empty. */
+function windowBlocks(windows: readonly ClosedWindow[]): WindowBlock[] {
+  const blocks: WindowBlock[] = [];
+  const isEmpty = (w: ClosedWindow) => w.results.results.bindings.length === 0;
+  for (const w of windows) {
+    const block = blocks.at(-1);
+    if (block && isEmpty(w) && isEmpty(block.last)) {
+      block.last = w;
+      block.count += 1;
+    } else {
+      blocks.push({ first: w, last: w, count: 1 });
+    }
+  }
+  return blocks;
+}
+
+/** The rows of a block, with the terms written as in the Query tool. */
+function WindowResult({ block: { first, last, count } }: { block: WindowBlock }) {
+  const { start, results } = first;
+  const { end } = last;
+  const { vars } = results.head;
+  const { bindings } = results.results;
+  return (
+    <div data-rsp-window-item="" className="rounded-lg border bg-background p-3 space-y-2">
+      <p className="text-xs font-semibold">
+        {count === 1
+          ? `Window [${start}, ${end})`
+          : `${count.toLocaleString()} windows from ${start} to ${end}`}
+      </p>
+      {bindings.length === 0 ? (
+        <p className="text-xs text-muted-foreground">No results.</p>
+      ) : (
+        <TermTable
+          label={`Results of window ${start} to ${end}`}
+          columns={vars.map((v) => `?${v}`)}
+          count={bindings.length}
+          row={(i) => vars.map((v) => formatTerm(bindings[i][v]))}
+        />
+      )}
+    </div>
+  );
 }
 
 export function StreamingTool() {
@@ -114,6 +175,11 @@ export function StreamingTool() {
   }
 
   function handlePush() {
+    // `Number("")` is 0, which would put the event at the start of the stream.
+    if (pushTs.trim() === "") {
+      setFormError("timestamp must be a non-negative whole number");
+      return;
+    }
     setFormError("");
     session?.push(pushS, pushP, pushO, Number(pushTs));
   }
@@ -128,6 +194,9 @@ export function StreamingTool() {
     else session?.startFeed(storeEpoch);
   }
 
+  const blocks = windowBlocks(windows);
+  const hiddenBlocks = Math.max(0, blocks.length - MAX_BLOCKS);
+  const hiddenWindows = blocks.slice(0, hiddenBlocks).reduce((sum, { count }) => sum + count, 0);
   const windowShape = applied.step === applied.range ? "Tumbling" : "Sliding";
 
   return (
@@ -195,8 +264,9 @@ export function StreamingTool() {
                 </div>
                 <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                   <div className="flex flex-col gap-1">
-                    <label className="text-[11px] text-muted-foreground">Range (ticks)</label>
+                    <label className="text-[11px] text-muted-foreground" htmlFor="rsp-cfg-range">Range (ticks)</label>
                     <input
+                      id="rsp-cfg-range"
                       data-rsp-config-range=""
                       className="rounded border bg-muted px-2 py-1 text-xs font-mono"
                       value={form.range}
@@ -204,8 +274,9 @@ export function StreamingTool() {
                     />
                   </div>
                   <div className="flex flex-col gap-1">
-                    <label className="text-[11px] text-muted-foreground">Step (ticks)</label>
+                    <label className="text-[11px] text-muted-foreground" htmlFor="rsp-cfg-step">Step (ticks)</label>
                     <input
+                      id="rsp-cfg-step"
                       data-rsp-config-step=""
                       className="rounded border bg-muted px-2 py-1 text-xs font-mono"
                       value={form.step}
@@ -213,8 +284,9 @@ export function StreamingTool() {
                     />
                   </div>
                   <div className="flex flex-col gap-1">
-                    <label className="text-[11px] text-muted-foreground">Max delay</label>
+                    <label className="text-[11px] text-muted-foreground" htmlFor="rsp-cfg-delay">Max delay</label>
                     <input
+                      id="rsp-cfg-delay"
                       data-rsp-config-delay=""
                       className="rounded border bg-muted px-2 py-1 text-xs font-mono"
                       value={form.maxDelay}
@@ -222,8 +294,9 @@ export function StreamingTool() {
                     />
                   </div>
                   <div className="flex flex-col gap-1">
-                    <label className="text-[11px] text-muted-foreground">R2S</label>
+                    <label className="text-[11px] text-muted-foreground" htmlFor="rsp-cfg-r2s">R2S</label>
                     <select
+                      id="rsp-cfg-r2s"
                       data-rsp-config-r2s=""
                       className="rounded border bg-muted px-2 py-1 text-xs font-mono"
                       value={form.r2s}
@@ -290,8 +363,9 @@ export function StreamingTool() {
                 </h3>
                 <div className="grid grid-cols-2 gap-2">
                   <div className="flex flex-col gap-1">
-                    <label className="text-[11px] text-muted-foreground">Subject</label>
+                    <label className="text-[11px] text-muted-foreground" htmlFor="rsp-push-s">Subject</label>
                     <input
+                      id="rsp-push-s"
                       data-rsp-push-s=""
                       className="rounded border bg-muted px-2 py-1 text-xs font-mono"
                       value={pushS}
@@ -299,8 +373,9 @@ export function StreamingTool() {
                     />
                   </div>
                   <div className="flex flex-col gap-1">
-                    <label className="text-[11px] text-muted-foreground">Predicate</label>
+                    <label className="text-[11px] text-muted-foreground" htmlFor="rsp-push-p">Predicate</label>
                     <input
+                      id="rsp-push-p"
                       data-rsp-push-p=""
                       className="rounded border bg-muted px-2 py-1 text-xs font-mono"
                       value={pushP}
@@ -308,8 +383,9 @@ export function StreamingTool() {
                     />
                   </div>
                   <div className="flex flex-col gap-1">
-                    <label className="text-[11px] text-muted-foreground">Object</label>
+                    <label className="text-[11px] text-muted-foreground" htmlFor="rsp-push-o">Object</label>
                     <input
+                      id="rsp-push-o"
                       data-rsp-push-o=""
                       className="rounded border bg-muted px-2 py-1 text-xs font-mono"
                       value={pushO}
@@ -317,8 +393,9 @@ export function StreamingTool() {
                     />
                   </div>
                   <div className="flex flex-col gap-1">
-                    <label className="text-[11px] text-muted-foreground">Timestamp</label>
+                    <label className="text-[11px] text-muted-foreground" htmlFor="rsp-push-ts">Timestamp</label>
                     <input
+                      id="rsp-push-ts"
                       data-rsp-push-ts=""
                       className="rounded border bg-muted px-2 py-1 text-xs font-mono"
                       value={pushTs}
@@ -378,46 +455,16 @@ export function StreamingTool() {
                       No windows closed yet — push events to fill a window.
                     </p>
                   ) : (
-                    windows.map((w, i) => (
-                      <div
-                        key={i}
-                        data-rsp-window-item=""
-                        className="rounded-lg border bg-background p-3 space-y-2"
-                      >
-                        <p className="text-xs font-semibold">
-                          Window [{w.start}, {w.end})
+                    <>
+                      {hiddenWindows > 0 ? (
+                        <p data-rsp-windows-hidden="" className="text-xs text-muted-foreground">
+                          {hiddenWindows.toLocaleString()} earlier windows are not shown.
                         </p>
-                        {w.results.results.bindings.length === 0 ? (
-                          <p className="text-xs text-muted-foreground">No results.</p>
-                        ) : (
-                          <table className="w-full text-xs">
-                            <thead>
-                              <tr>
-                                {w.results.head.vars.map((v) => (
-                                  <th
-                                    key={v}
-                                    className="text-left text-muted-foreground font-normal pb-1 pr-4"
-                                  >
-                                    ?{v}
-                                  </th>
-                                ))}
-                              </tr>
-                            </thead>
-                            <tbody>
-                              {w.results.results.bindings.map((binding, j) => (
-                                <tr key={j}>
-                                  {w.results.head.vars.map((v) => (
-                                    <td key={v} className="font-mono pr-4">
-                                      {binding[v]?.value ?? ""}
-                                    </td>
-                                  ))}
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
-                        )}
-                      </div>
-                    ))
+                      ) : null}
+                      {blocks.slice(hiddenBlocks).map((block, i) => (
+                        <WindowResult key={hiddenBlocks + i} block={block} />
+                      ))}
+                    </>
                   )}
                 </div>
               </div>

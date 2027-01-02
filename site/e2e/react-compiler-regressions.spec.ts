@@ -245,16 +245,15 @@ test.describe("hydrated site navigation", () => {
     }));
     await gotoAppReady(page, "examples/");
     const cards = page.locator("main [data-slot=card] a");
-    await expect(cards).toHaveCount(5);
+    await expect(cards).toHaveCount(4);
     expect((await cards.evaluateAll((links) => links.map((link) => link.getAttribute("href")))).sort()).toEqual([
       "/sparq/app/",
       "/sparq/showcase/mpc-100k/",
       "/sparq/showcase/solid-pairs/",
       "/sparq/showcase/verifiable-credentials/",
-      "/sparq/showcase/zk-car-hire/",
     ]);
     // A click anywhere on the card opens the demo, not only one on its title.
-    await page.locator("main [data-slot=card]").filter({ hasText: "One query, one Pod" }).click();
+    await page.locator("main [data-slot=card]").filter({ hasText: "Solid (user, app)-pair result sets" }).click();
     await expect(page).toHaveURL(/\/sparq\/showcase\/solid-pairs\/$/);
     await gotoAppReady(page, "examples/");
     await page.getByRole("link", { name: "Live SPARQL workbench", exact: true }).click();

@@ -131,6 +131,19 @@ fn read_only_pod_server_advertises_read_tools_only() {
     );
 }
 
+/// A client takes a tool without this hint for one that may delete data.
+#[test]
+fn only_the_tools_that_change_the_pod_are_not_marked_as_reading() {
+    let mut s = server_for(ALICE, true);
+    let list = rpc(&mut s, r#"{"jsonrpc":"2.0","id":9,"method":"tools/list"}"#);
+    let reading = tool_names(&mut server_for(ALICE, false));
+    for tool in list["result"]["tools"].as_array().unwrap() {
+        let name = tool["name"].as_str().unwrap().to_string();
+        let hint = &tool["annotations"]["readOnlyHint"];
+        assert_eq!(hint.as_bool(), Some(reading.contains(&name)), "{name}");
+    }
+}
+
 /// They count or list over the whole store, so a session could learn about documents that it
 /// may not read.
 #[test]

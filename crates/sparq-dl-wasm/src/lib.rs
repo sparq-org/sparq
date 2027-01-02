@@ -2,14 +2,14 @@
 //! WebAssembly — the bundle behind `checkOwlDl` in the `@sparq-org/sparq` npm package.
 //!
 //! A SEPARATE bundle from the lean `sparq-wasm` triplestore bundle: the npm package loads it
-//! with a dynamic `import()` on the first `checkOwlDl` call, so a page that never calls it
-//! never fetches it.
+//! with a dynamic `import()` on the first `checkOwlDl` or `openOwlDlSession` call.
 //!
 //! The main export, [`check_owl_dl`] (`checkOwlDl` in JS), parses a TBox document and an
 //! optional ABox document into one graph, reads it as an OWL 2 ontology (the fail-closed
 //! reverse RDF mapping), runs the OWL 2 DL profile check, consistency and classification,
-//! and returns the result as a JSON string. Every answer is three-valued: `"unknown"` comes
-//! with the reason and, where there are any, the offending input triples as N-Triples lines.
+//! and returns the result as a JSON string. An `"unknown"` consistency verdict includes
+//! a reason and, when available, the offending triples as N-Triples lines. Classification
+//! is `"complete"`, an object with an `unknown` reason, or `null`.
 //!
 //! [`OwlDlSession`] rechecks successive versions of an ontology, reusing the last decided
 //! answer ([`OwlDlSessionCore`] is its native core).
@@ -479,7 +479,8 @@ impl Writer<'_> {
 /// `tbox` and the optional `abox` are parsed in `format` (`"turtle"` when empty; any format
 /// `sparq_core::Graph::parse_to_triples` accepts in this build: `"turtle"`, `"ntriples"`,
 /// `"nquads"`, `"trig"` — named graphs are folded into the default graph) and merged into
-/// one graph. For the optional JSON object, see the crate README.
+/// one graph. Blank nodes are scoped to each document. For the optional JSON object,
+/// see the crate README.
 ///
 /// # Errors
 /// A parse error in either document, or malformed options. An ontology the reverse mapping
@@ -542,8 +543,9 @@ fn check_with(
 }
 
 /// A session that rechecks successive versions of an ontology, reusing the last decided
-/// answer when the next version has the same axioms or adds to them (see
-/// `sparq_reason_dl::owl2dl::IncrementalChecker`). Not shared between threads.
+/// answer when the datatype map is unchanged and the sets of logical axioms,
+/// declarations and imports are unchanged or extended. See
+/// `sparq_reason_dl::owl2dl::IncrementalChecker`.
 #[derive(Default)]
 pub struct OwlDlSessionCore {
     checker: IncrementalChecker,
@@ -572,8 +574,9 @@ impl OwlDlSessionCore {
     }
 }
 
-/// JS: `checkOwlDl(tbox, abox?, format, optionsJson?) -> string` — the JSON result of
-/// [`check_owl_dl_json`]. Throws on a parse error or malformed options.
+/// `checkOwlDl(tbox, abox, format, optionsJson?)` returns the JSON string from
+/// [`check_owl_dl_json`]. Pass `undefined` for an absent ABox. Throws on a parse
+/// error or malformed options.
 #[wasm_bindgen(js_name = checkOwlDl)]
 pub fn check_owl_dl(
     tbox: &str,
@@ -585,8 +588,9 @@ pub fn check_owl_dl(
         .map_err(|e| JsError::new(&e))
 }
 
-/// JS: `new OwlDlSession()`, then `session.check(tbox, abox?, format, optionsJson?) -> string`
-/// — [`OwlDlSessionCore::check_json`]. `free()` releases it.
+/// Use `new OwlDlSession()`, then `session.check(tbox, abox, format, optionsJson?)`.
+/// Pass `undefined` for an absent ABox. Returns the JSON string from
+/// [`OwlDlSessionCore::check_json`]. `free()` releases the session.
 #[wasm_bindgen(js_name = OwlDlSession)]
 #[derive(Default)]
 pub struct OwlDlSession {

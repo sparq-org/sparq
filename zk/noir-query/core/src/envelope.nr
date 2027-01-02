@@ -1,7 +1,7 @@
 //! Authenticated credential statement gadgets. Research grade; not externally audited.
 //! Public policy words and request digest are reconstructed by the verifier.
 use compose::hashes::{commit_fold, h2, h3, h5};
-use compose::issuer::schnorr_verify;
+use crate::suite_signature::{verify, verify_if};
 use std::collections::bounded_vec::BoundedVec;
 pub use crate::suite_metadata::OpenedCredential;
 pub use compose::issuer::Point;
@@ -142,7 +142,7 @@ pub fn contains<let N: u32>(c: OpenedCredential<N>, s: TermCell, p: TermCell, o:
 }
 fn verify_signature(pk: Point, sig: Signature, message: Field) {
     assert(sig.present, "signature evidence absent");
-    schnorr_verify(pk, sig.r, sig.s, sig.e, sig.e_k, message);
+    verify(pk, sig.r, sig.s, sig.e, sig.e_k, message);
 }
 // Directions and range come from one index; hashing dominates the path.
 pub fn merkle_root<let D: u32>(leaf: Field, member: Membership<D>) -> Field {
@@ -159,7 +159,10 @@ pub fn merkle_root<let D: u32>(leaf: Field, member: Membership<D>) -> Field {
 /// Same fields and hash arities as envelope_policy::trust_member_digest.
 /// The method and Multikey come from the signed suite metadata.
 pub fn trusted_key_leaf(issuer: TermCell, method: TermCell, pk: Point) -> Field {
-    trust_leaf(issuer, method, h3(crate::suite_constants::SUITE_ID, pk.x, pk.y))
+    trust_leaf(issuer, method, suite_key(pk))
+}
+pub(crate) fn suite_key(pk: Point) -> Field {
+    h3(crate::suite_constants::SUITE_ID, pk.x, pk.y)
 }
 
 pub(crate) fn trust_leaf(issuer: TermCell, method: TermCell, suite_key: Field) -> Field {
@@ -172,18 +175,26 @@ pub fn check_issuer<let N: u32, let K: u32>(
     pk: Point,
     membership: Membership<K>,
 ) -> TermCell {
+    checked_multikey(c.verification_key(), pk);
+    authorize_issuer(c, issuer_root, issuer_depth, suite_key(pk), membership)
+}
+
+/// The signed issuer, its method and `suite_key` form a leaf of the public
+/// trust set. The caller has tied `suite_key` to the credential's signed
+/// verification key, by opening the credential under it or by comparing keys.
+pub(crate) fn authorize_issuer<let N: u32, let K: u32>(
+    c: OpenedCredential<N>,
+    issuer_root: Field,
+    issuer_depth: u32,
+    suite_key: Field,
+    membership: Membership<K>,
+) -> TermCell {
     check_credential(c);
     let issuer = required_property(c, c.credential_subject(), crate::term::iri_issuer());
     let method = c.verification_method();
     assert((issuer.kind() == 1) & method.bound() & (method.kind() == 1), "issuer identity kind");
-    checked_multikey(c.verification_key(), pk);
     assert(
-        set_merkle_root(
-            trusted_key_leaf(issuer, method, pk),
-            membership,
-            issuer_depth,
-        )
-            == issuer_root,
+        set_merkle_root(trust_leaf(issuer, method, suite_key), membership, issuer_depth) == issuer_root,
         "issuer authorization set",
     );
     issuer
@@ -676,8 +687,9 @@ pub fn check_holder_signatures<let C: u32>(
                     "duplicate holder key",
                 );
             }
-            verify_signature(evidence[i].pk, evidence[i].sig, holder_message(digest));
         }
+        let sig = evidence[i].sig;
+        verify_if(used[i], evidence[i].pk, sig.r, sig.s, sig.e, sig.e_k, holder_message(digest));
     }
 }
 pub fn check_public_envelope<let C: u32, let N: u32, let K: u32, let D: u32, let A: u32>(
@@ -805,7 +817,7 @@ fn sort_dataset<let M: u32, let O: u32, let G: u32>(
 }
 /// Consume B's conversion made with the opener's generated index binding.
 /// Its graph already binds that index to the public request digest. Callers must
-/// obtain this view from from_authenticated_bounded, never from a witness.
+/// obtain this view from `convert_authenticated`, never from a witness.
 /// No independent index or graph-name computation enters this consumer.
 pub fn credential_dataset<let N: u32, let O: u32, let G: u32>(
     c: OpenedCredential<N>,

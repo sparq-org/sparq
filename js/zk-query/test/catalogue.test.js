@@ -32,6 +32,10 @@ test('every catalogue example derives its pinned plan and leaves no stale assets
     if (wasmExamples.has(entry.example.name)) assert.equal(entry.wasmProving, true, `WebAssembly proving disabled for ${entry.example.name}`);
     if (entry.wasmProving) assert(wasmProverFits(keyDyadicSize(Buffer.from(stored.verificationKey, 'hex'))), `${entry.planHash} admits WebAssembly beyond its bound`);
   }
+  for (const sample of basicCases) {
+    const entry = table.entries.find(entry => entry.planHash === sample.planHash);
+    assert.equal(entry?.packageName, sample.packageName, `stale plan hash in fixtures/n0.json for ${sample.name}`);
+  }
   const keys = readdirSync(directory).filter(name => /^[a-f0-9]{64}\.vk\.hex$/.test(name));
   assert.deepEqual(keys.sort(), table.entries.map(entry => entry.vk).sort());
   for (const name of readdirSync(directory).filter(name => /^[a-f0-9]{64}\.json$/.test(name))) assert(table.entries.some(entry => entry.acir === name), 'stale catalogue program');
@@ -100,6 +104,22 @@ test('catalogue, binary pins and keys fail closed when their stored digests diff
       assert.throws(() => api.request(input), /digest rejected|pin data rejected/);
       writeFileSync(path, original);
     }
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('proving refuses a catalogue program that differs from the digest pinned beside its plan hash', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'sparq-query-program-test-'));
+  const packageDir = fileURLToPath(new URL('../', import.meta.url));
+  try {
+    for (const name of ['index.js', 'wasm-prover.mjs', 'package.json', 'internal']) cpSync(join(packageDir, name), join(directory, name), { recursive: true });
+    for (const name of ['node_modules', 'wasm']) symlinkSync(join(packageDir, name), join(directory, name));
+    cpSync(join(packageDir, 'assets'), join(directory, 'assets'), { recursive: true, filter: path => !path.endsWith('.dat') && !path.endsWith('sources.json') && (!path.endsWith('.json') || /catalogue|pins/.test(path)) });
+    const api = await import(pathToFileURL(join(directory, 'index.js')));
+    const { request: stored } = JSON.parse(readFileSync(new URL('./fixtures/authenticated.json', import.meta.url)));
+    t.mock.method(Date, 'now', () => stored.policy.notBefore * 1000);
+    // The file name, plan hash and key still match. Only the program does not.
+    writeFileSync(join(directory, 'assets', `${stored.planHash}.json`), '{}');
+    await assert.rejects(api.prove({ request: stored, credentials: [], backend: 'wasm' }), /catalogue program digest rejected/);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 

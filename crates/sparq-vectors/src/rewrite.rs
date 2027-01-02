@@ -64,15 +64,16 @@
 //! - a **vector literal** — a comma-separated list of `dim` floats
 //!   (`"0.1,0.9,..."`) — a query-by-vector. The dimension must match the store.
 //!
-//! `<k>` is a **constant** non-negative integer literal.
+//! `<k>` must be a literal whose lexical form parses as a `usize`.
 //!
 //! ## Constraints (each a hard query error, not a silent mismatch)
 //!
 //! the neighbour position(s) must be variables; the query/`k` arguments must be
 //! constants (bind-time rewriting has no per-row values); the object argument
 //! list must be exactly `( query k )`, and the `vec:search` subject list exactly
-//! `( ?node ?score )` with both positions variables. Any other IRI in the `vec:`
-//! namespace is unknown.
+//! `( ?node ?score )` with both positions variables. Unknown `vec:` predicates are errors.
+//! Exact search also rejects blank nodes, including those inside triple terms, in the
+//! selected hits or the group tied across the cutoff.
 //!
 //! Result ordering: `VALUES` rows carry no order through joins — sort with
 //! `ORDER BY DESC(?score)` over a `vec:search` score variable to recover the
@@ -92,7 +93,7 @@
 //! [`prepare_vec_hybrid`], [`rewrite_query_hybrid`]) — a `vec:hybrid` pattern in a plain
 //! [`query_vec`] is a hard error rather than a silently dense-only answer.
 //!
-//! The subject is a **prefix-optional** list — a bare `?node`, or `( ?node ?score )`,
+//! The subject can be a bare `?node`, `( ?node )`, `( ?node ?score )`,
 //! `( ?node ?score ?rank )`, `( ?node ?score ?rank ?prov )` — binding, in order:
 //!
 //! - `?node` — the retrieved entity;
@@ -329,14 +330,12 @@ pub fn prepare_vec(
 /// [`query_vec`]: parse, rewrite, VALUES inlining, joins, error checks, the seed-self-exclusion, and
 /// (when `filtered-ann` composes in) the BGP→mask filtered path.
 ///
-/// **Approximate ⇒ recall < 1.0.** The index can miss a true neighbour the greedy beam never
-/// visits; this is the *approximate* ranking, NOT the exact top-`k`. Use [`query_vec`] (the exact
-/// scan) when answer-exactness matters. `OFF by default` — gated on `approx-ann` (the only feature
-/// that pulls an approximate index into the build) on top of `vec-predicate`.
+/// The index can miss neighbours. Use [`query_vec`] for exact search. This entry point
+/// requires both `approx-ann` and `vec-predicate`. The on-disk index itself needs neither.
 ///
 /// The `index` must be built against the SAME graph generation as `graph`/`store` (its dictionary
-/// ids must match): pass an index built with [`DiskAnnIndex::build_for`] so the fingerprint guard
-/// catches a stale index, exactly as the store's own fingerprint guard does.
+/// ids must match). If the index carries a fingerprint, both it and the store must have
+/// matching graph fingerprints. This check cannot detect reordered dictionary ids.
 ///
 /// Note: the **filtered** `vec:` path (when `filtered-ann` is also on and the neighbour variable is
 /// constrained) is unaffected — it still goes through the cost-model'd filtered search. This entry

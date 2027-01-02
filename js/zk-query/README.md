@@ -9,7 +9,9 @@ reveal more through their answers. Queries, capacities and released results are 
 
 Use `verify` on the full RDF result. For eligible catalogue plans it
 recomputes projected bindings, checks unsliced order on disclosed keys
-and checks terminal DISTINCT or REDUCED uniqueness before accepting a proof.
+and checks terminal DISTINCT uniqueness. REDUCED retains duplicates.
+Ordering on private blank-node keys can reveal the relative order of
+credential labels. A blank member makes GROUP_CONCAT unbound for its group.
 The `released-bindings` example combines these checks. Its constant filter
 is folded at plan time. Issue a fresh request for the updated catalogue key.
 Hidden inputs, removed rows and sliced results still require circuit checks.
@@ -28,9 +30,9 @@ if (!checked.verified) throw new Error(checked.reason);
 
 The verifier stores its own request and supplies that copy to `verify`.
 
-The reserved issuer graph changes the plan encoding and all catalogue plan hashes.
-The catalogue pins the keys for the resulting programs. Finish outstanding requests
-with the package version that issued them, or issue fresh requests after upgrading.
+The second version of the circuit method replaces all catalogue plan hashes
+and verification keys. Finish outstanding requests with the package version
+that issued them, or issue fresh requests after upgrading.
 A holder using the refreshed catalogue refuses a request with an older plan hash with
 `stored request reconstruction differs`.
 
@@ -129,8 +131,10 @@ catalogued combinations prove.
 - `tableRowBounds` gives one row limit per plan node in plan order. The catalogue
   allow-lists the compiled buckets and exact `rowsPerTable` limit before witness
   preparation. An intermediate row overflow refuses proving.
-- `openingProfile` selects the lexical opening limits: `solid` (default),
-  `long-objects` or `extended`.
+- `openingProfile` selects `solid` (default), `long-objects`, `extended` or
+  `wide`. The wide profile admits up to 256 UTF-8 bytes for resources,
+  datatype IRIs and object spellings and 128 bytes for language tags.
+  It requires a matching catalogue entry.
 - `openingProfile: 'indexed'` and `'indexed-presence'` select the indexed
   credential suite `schnorr-poseidon2-merkle-pos-2026` and open a plan's scans
   against its signed index tree. Both require `openedRun`, the opened-run
@@ -164,10 +168,7 @@ catalogued combinations prove.
   before asking for consent. Where an indexed plan
   falls back to full recomputation, two credentials are admitted only when
   their issuers or their unsalted content differ; the same quads issued twice
-  by one issuer refuse with `CREDENTIAL_NOT_ADMITTED_ERROR`. A filter that reads an opened literal through a
-  private opening admits `xsd:string` and the comparison-key classes `0x01`,
-  `0x03`, `0x05` and `0x08`, so a zone-free `xsd:dateTime` refuses with
-  `indexed read datatype`.
+  by one issuer refuse with `CREDENTIAL_NOT_ADMITTED_ERROR`.
   Issuance under this cryptosuite requires a `cred:credentialSubject` on the
   credential root, refuses an object literal whose timezone only the legacy
   key reading accepts (`indexed timezone reading`), and requires any
@@ -271,6 +272,13 @@ Omitting this prover option draws a fresh random presentation salt.
 
 ## Prover backends and catalogue
 
+A plan hash identifies a query shape. It does not identify the compiled circuit,
+which can change between releases while the hash stays the same. Program identity
+is the plan hash together with the `acirSha256` and `vkSha256` digests pinned in
+the catalogue entry. A file that differs from its digest is refused, and so is a
+stored request whose key is not the one pinned to its plan hash. An application
+that keeps its own keys must index them by both values.
+
 The default `native` backend executes pinned native binaries on the holder's
 machine, offline, as child processes. It is not a network service. Supply
 `backend: { type: 'native', nargoPath, bbPath }`, or set `SPARQ_NARGO` and
@@ -337,9 +345,12 @@ bound below. A larger program is recorded separately, and a live check retains
 its native key. Above that bound, a program on which the WebAssembly compiler
 traps for memory keeps its native key with no agreement claim, and a program
 beyond the bundled CRS is counted with no claim at all. The evidence summary
-counts both. CI reuses completed checks from `SPARQ_QUERY_AGREEMENT_CACHE`, where
-entries bind the program contents, toolchain versions and native binary pins,
-bundled CRS pins, and agreement code.
+counts both. The check runs apart from the package's live suite: the CI run
+after merges checks a bounded selection with at least one program for each circuit operator
+function, and the full sweep checks every program. A local run can reuse completed checks by
+setting `SPARQ_QUERY_AGREEMENT_CACHE` to a directory, where entries bind the
+program contents, toolchain versions and native binary pins, bundled CRS pins,
+and agreement code.
 Cache hits publish only the result JSON, marked `cached`, in the program evidence
 directory. The maintainer source snapshot carries the query core and tagged
 dependencies as local files, so native witness execution needs no network or
@@ -399,8 +410,9 @@ The JS workflow runs issuance, stored-request refusals, a frozen native proof,
 report checks, binary refusals and shared/layout drift checks without native
 proof tools. The toolchain workflow rebuilds the catalogue and runs the explicit
 Rust `live` test target, which invokes the offline Node live suite for available
-authenticated profiles, a supplied-cell WebAssembly proof verified natively,
-independent native seeded issuance and the coverage-manifest agreement ratchet.
+authenticated profiles, a supplied-cell WebAssembly proof verified natively and
+independent native seeded issuance. Separate jobs run the coverage-manifest
+agreement ratchet.
 The private live harness takes `SPARQ_QUERY_TEST_DIR` for resumable evidence and
 `SPARQ_ISSUANCE_REFERENCE` for its freshly built native reference executable.
 Neither variable affects the installed API.
@@ -448,7 +460,6 @@ Bounds flatten as credential, quad and row limits.
 - `revealed_keys: [Field; length]`
 - `revealed_methods: [Field; length]`
 - `revealed_issuers: [Field; length]`
-- `statement_binding: Field`
 
 Cell field order: `bound`, `kind`, `enc`, `key_class`, `key`, `dt`, `lang`, `scope`.
 SELECT table field order: `rows`, `len`.

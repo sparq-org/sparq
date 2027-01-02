@@ -16,7 +16,7 @@ DISTINCT, ORDER BY, LIMIT/OFFSET, and ASK. Registry entry: `sp2b` in
 
 ## Layout
 
-```
+```text
 bench/sp2b/
 ├── gen.sh                 build-once-and-cache the real sp2b_gen, emit a FIXED corpus
 ├── expected-rows.tsv      deterministic per-commit solution counts (correctness diff)
@@ -69,3 +69,13 @@ queries at 250k, then generates 5M, 25M, and 100M corpora and runs the committed
 subset at each scale. Each query has an independent timeout (set
 `SP2B_QUERY_TIMEOUT_SECONDS`), and each count must match `expected-rows-ec2.tsv`. Set
 `SP2B_FULL_SCALES` to select scales for a manual diagnostic run.
+
+## HTTP comparison
+
+Set `SP2B_Q04_COMPUTE=1` for a same-box HTTP runner or the canonical HTTP gather.
+The default sends q04 unchanged. With the option on, the runner wraps the original
+`SELECT DISTINCT` in a subquery and returns only its `COUNT(*)`. The TSV key is
+`q04_count` and the count column holds the number of distinct name pairs. The gather
+uses a separate `sp2b-compute-http` series. Other queries keep their original text.
+Run `python3 bench/sp2b/test_q04.py` after building the development CLI for an offline
+check with duplicate pairs.

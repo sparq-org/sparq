@@ -115,8 +115,9 @@ impl<'graph> GraphScope<'graph> {
     /// [`with_default_graph`](Self::with_default_graph) to include it in the
     /// read projection. The `write_graph` does not need to be readable and is
     /// created on the first insert or remove when it does not yet exist. It
-    /// must be an IRI or a blank node; with any other term every insert and
-    /// remove fails with [`GraphScopeError::InvalidGraphName`].
+    /// must be an IRI or a blank node. A literal subject fails first with
+    /// [`GraphScopeError::LiteralSubject`]. Otherwise an invalid write graph
+    /// returns [`GraphScopeError::InvalidGraphName`].
     pub fn new<I, G>(
         graph: &'graph mut Graph,
         readable_named_graphs: I,

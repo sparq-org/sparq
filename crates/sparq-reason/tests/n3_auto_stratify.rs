@@ -50,6 +50,46 @@ fn rejected(body: &str) -> String {
 const ACCESS_FACTS: &str = ":r :target :g . :p :prohibits :g . :s :target :h .\n\
     { ?r :target ?g . ?p :prohibits ?g } => { ?r :prohibitedIn ?g } .\n";
 
+/// A formula as the scope is not the store, so the rule may conclude what it finds missing
+/// there. The empty formula `{}` is one too.
+#[test]
+fn a_formula_scope_does_not_depend_on_the_store() {
+    for scope in ["{}", "true", "{ :x :y :z }"] {
+        for guard in [
+            format!("{scope} log:notIncludes {{ ?v :p ?w }}"),
+            format!("( ?v {{ ?v :p ?w }} () ) log:collectAllIn {scope}"),
+            format!("( {{ ?v :p ?w }} {{ :x :y :z }} ) log:forAllIn {scope}"),
+        ] {
+            let (facts, warnings) = run(&format!(":a :q :b . {{ {guard} . :a :q ?z }} => {{ :s :p ?z }} ."));
+            assert!(facts.contains(&t("s", "p", "b")), "{guard}: {facts:?}");
+            assert!(warnings.is_empty(), "{guard}: {warnings:?}");
+        }
+    }
+    // Over the store the same guard needs its own conclusion to be missing.
+    rejected(":a :q :b . { ?S log:notIncludes { ?v :p ?w } . :a :q ?z } => { :s :p ?z } .");
+}
+
+/// An aggregation needs a list of the right length. Another one has no value, and the rule
+/// does not fire.
+#[test]
+fn an_aggregation_over_a_list_of_another_length_does_not_fire() {
+    let all = ["?v", "{ ?v :q ?w }", "?l", "?m"];
+    for (op, right) in [("collectAllIn", 3), ("forAllIn", 2)] {
+        for n in 0..=4 {
+            let mut args = all[..n].join(" ");
+            if op == "forAllIn" {
+                args = vec!["{ :a :q ?w }"; n].join(" ");
+            }
+            for scope in ["?S", "{ :a :q :b }"] {
+                let rule = format!("{{ :a :q ?z . ( {args} ) log:{op} {scope} }} => {{ :s :p ?z }} .");
+                let (facts, _) = run(&format!(":a :q :b . {rule}"));
+                let fired = facts.contains(&t("s", "p", "b"));
+                assert_eq!(fired, n == right, "{rule}: {facts:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn collect_all_in_empty_guard_over_a_derived_predicate_does_not_fail_open() {
     // The lws-spec access-decision.n3 guard shape (#6201 / #5756).

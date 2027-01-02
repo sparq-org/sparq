@@ -11,7 +11,6 @@ PUBLIC = [
     "parameters",
     "indices",
     "result",
-    "statement_binding",
 ]
 
 

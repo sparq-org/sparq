@@ -171,7 +171,7 @@ fn appendix_a_escapes_determine_graph_bytes_and_private_blank_labels() {
             [2; 32],
         )
         .unwrap();
-        assert!(witness.contains("graph_labels = [[0, 1], [0, 2], [1, 0], [2, 0],"));
+        assert!(witness.contains("labels = [[0, 1], [0, 2], [1, 0], [2, 0],"));
     }
 }
 
@@ -180,14 +180,14 @@ fn capacity_is_checked_before_dedup_and_never_truncates_the_graph() {
     let template = "<urn:s> <urn:p> <urn:o> . ";
     let query = |count| format!("CONSTRUCT {{ {} }} WHERE {{}}", template.repeat(count));
     // An impossible template must refuse before its variables exhaust the projection width.
-    let wide = (0..33)
+    let wide = (0..65)
         .map(|i| format!("<urn:s> <urn:p> ?v{i} . "))
         .collect::<String>();
     assert_eq!(
         lower(&format!("CONSTRUCT {{ {wide} }} WHERE {{}}"), B).unwrap_err(),
         Error::Capacity("CONSTRUCT row-template pairs".into())
     );
-    let boundary = lower(&query(32), B).unwrap();
+    let boundary = lower(&query(64), B).unwrap();
     let rows = vec![4; boundary.nodes().len()];
     assert_eq!(
         sparq_zk_query::plan_closed::with_row_bounds(
@@ -202,7 +202,7 @@ fn capacity_is_checked_before_dedup_and_never_truncates_the_graph() {
         Error::Capacity("CONSTRUCT row-template pairs".into())
     );
     assert_eq!(
-        lower(&query(33), B).unwrap_err(),
+        lower(&query(65), B).unwrap_err(),
         Error::Capacity("CONSTRUCT row-template pairs".into())
     );
     let plan = lower(
@@ -244,6 +244,47 @@ fn graph_oracle_preserves_shared_input_blanks_and_template_scope() {
             trace.witness_result(&plan).unwrap()
         );
     }
+}
+
+#[test]
+fn template_projection_keeps_private_matches_until_after_the_window() {
+    let rdf = "<urn:a> <urn:p> <urn:x> .\n<urn:b> <urn:p> <urn:x> .\n\
+               <urn:c> <urn:p> <urn:y> .\n<urn:d> <urn:p> <urn:y> .\n";
+    let (data, vocabulary) = fixture_support::dataset(rdf);
+    for query in [
+        "CONSTRUCT { <urn:s> <urn:q> ?o } WHERE { ?s <urn:p> ?o }",
+        "CONSTRUCT { <urn:s> <urn:q> ?o } WHERE { ?s <urn:p> ?o } ORDER BY ?s LIMIT 3 OFFSET 1",
+        "CONSTRUCT { <urn:s> <urn:q> <urn:o> } WHERE { ?s <urn:p> ?o }",
+        "CONSTRUCT {} WHERE { ?s <urn:p> ?o }",
+    ] {
+        let plan = lower(query, B).unwrap();
+        let rows = vec![B.rows_per_table; plan.nodes().len()];
+        let explicit =
+            sparq_zk_query::plan_closed::with_row_bounds(plan.clone(), B, &rows).unwrap();
+        for p in [&plan, &explicit] {
+            assert_eq!(p.result_schema().capacity, B.rows_per_table);
+            let mut trace =
+                evaluate(p, &data, &SuiteEncoder).unwrap_or_else(|e| panic!("{query}: {e}"));
+            let answer = trace.release(p, &vocabulary, &SuiteEncoder).unwrap();
+            fixture_support::assert_engine_graph(query, rdf, &answer);
+            assert_eq!(
+                answer.encode_for_plan(p).unwrap(),
+                trace.witness_result(p).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn hidden_matches_create_separate_template_blanks() {
+    let rdf = "<urn:a> <urn:p> <urn:x> .\n<urn:b> <urn:p> <urn:x> .\n";
+    let (data, vocabulary) = fixture_support::dataset(rdf);
+    let query = "CONSTRUCT { _:b <urn:q> ?o } WHERE { ?s <urn:p> ?o }";
+    let plan = lower(query, B).unwrap();
+    let mut trace = evaluate(&plan, &data, &SuiteEncoder).unwrap();
+    let answer = trace.release(&plan, &vocabulary, &SuiteEncoder).unwrap();
+    fixture_support::assert_engine_graph(query, rdf, &answer);
+    assert!(matches!(trace.result, ResultValue::Construct(rows) if rows.len() == 2));
 }
 
 #[path = "support/fixture.rs"]

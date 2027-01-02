@@ -5,8 +5,8 @@
 //!
 //! # Why a recompute at all
 //!
-//! The shipped `scan` / `join` relations witness each term encoding as ONE
-//! opaque `Field` and only re-hash the triple leaf (`scan.nr` step 1). That is
+//! The relations over graphs witness each term encoding as ONE
+//! opaque `Field` and only re-hash the triple leaf. That is
 //! sound for the string-canonical method, whose encoding is a flat
 //! `h2(TYPE_CODE, h_s(value))`, but it means a V2 dual-leaf graph's INTERNAL
 //! leaf structure is never a circuit operand: the value component, the datatype

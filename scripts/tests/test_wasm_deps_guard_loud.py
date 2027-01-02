@@ -46,10 +46,20 @@ class WasmDepsGuardLoud(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("::error::forbidden crate 'rayon'", r.stdout)
 
+    def test_the_features_of_the_npm_package_are_scanned(self):
+        r = _run_with_stub_cargo(
+            'case "$3 $4 $5," in "sparq-wasm --features "*shacl,*regex,*)\n'
+            '  echo "└── aho-corasick v1.1.4";;\n'
+            'esac\n'
+        )
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual(r.stdout.count("::error::"), 1)
+        self.assertIn("::error::forbidden crate 'aho-corasick' is in the sparq-wasm --features ", r.stdout)
+
     def test_long_tree_rejects_a_match_and_finishes_the_report(self):
         # Both the first match and the diagnostic limit come before the end of the tree.
         r = _run_with_stub_cargo(
-            'if [ "$3" = sparq-wasm ]; then\n'
+            'if [ "$3 $4" = "sparq-wasm --target" ]; then\n'
             '  awk \'BEGIN { for (i = 0; i < 32768; ++i) print "    rayon v1" }\'\n'
             'fi\n'
         )

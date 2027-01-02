@@ -132,6 +132,15 @@ class Parser:
         return name
 
     def expr(self):
+        if self.eat("("):
+            family = self.number()
+            self.take(",")
+            column = self.number()
+            self.take(",")
+            reverse = self.take()
+            require(reverse in ("true", "false"), "read operand order")
+            self.take(")")
+            return (family, column, reverse)
         if self.peek().isdecimal():
             return self.number()
         if self.eat("["):
@@ -218,7 +227,6 @@ def public_types(p):
     if p["mode"] == "CanonicalEnvelope":
         types.update(result_digest="[u8;32]")
         types.update(POLICY, credential_quad_bounds="[u32;1]", **DISCLOSURE)
-    types["statement_binding"] = "Field"
     return types
 
 
@@ -242,7 +250,9 @@ def obligations(p):
         "core::ops_core",
         "core::ops_core_statement",
     ]
-    if any(n["op"][0] in ("filter", "closed") for n in nodes):
+    # In this inventory the closed operator is a negated semijoin. It
+    # combines checked predicates without emitting expression steps.
+    if any(n["op"][0] == "filter" for n in nodes):
         imports.append("core::ops_core_expr")
     # `unbound()` is imported exactly when some scan slot is a variable.
     if any("v" in x for n in nodes if n["op"][0] == "scan" for x in n["op"][1]):
@@ -253,7 +263,7 @@ def obligations(p):
         fields.append((name, False, ty))
 
     if auth:
-        private("credential_0", f"[core::ops_core_profile::QuadOpening<64,65>;{q}]")
+        private("credential_0", f"[core::ops_core_profile::QuadOpening;{q}]")
         private("credential_proof_0", f"core::ops_core_suite::BoundedCredentialProof<{q}>")
     else:
         private("credentials", f"[[[TermCell;4];{q}];1]")
@@ -263,6 +273,11 @@ def obligations(p):
     if auth:
         private("holder_evidence", "[core::envelope::HolderEvidence;1]")
         private("envelope_0", f"core::ops_core_envelope::CredentialEvidence<{q}>")
+    labels = []
+    if p["form"] == "Select":
+        width = max(1, len(nodes[p["result"]]["vars"]))
+        private("labels", f"[[u32;{width}];{r}]")
+        labels.append("labels")
     checks = []
 
     def check(fn, *args, lhs=None, gen=()):
@@ -304,7 +319,7 @@ def obligations(p):
             "envelope_0",
             "holder_evidence",
             lhs=("opened_0", "issuer_0", "used_0"),
-            gen=[q, 64, 65, 32, c, 0, 0, 0, 0],
+            gen=[q, c, 0, 0, 0, 0],
         )
         check(env + "merge_coverage", "holder_used_start", "used_0", lhs="holder_used_0")
         check(suite + "append_credential", "dataset_start", "opened_0", 0, lhs="facts_0")
@@ -396,7 +411,10 @@ def obligations(p):
         elif kind == "join":
             a, b = args
             eq(set(variables), set(schema(a)) | set(schema(b)), "join schema")
-            check(core + "join", f"t{a}", f"t{b}", columns(a, variables), columns(b, variables), t)
+            check(
+                "core::ops_closed_join::join", f"t{a}", f"t{b}",
+                columns(a, variables), columns(b, variables), f"closed_pairs_{i}", t,
+            )
         elif kind == "project":
             (a,) = args
             check(core + "project", f"t{a}", columns(a, variables), t)
@@ -430,7 +448,7 @@ def obligations(p):
                 )
                 col = variables.index(left["v"])
                 if auth:
-                    private(f"reads_{i}", f"[[core::suite_entry::BoundedTermOpening<65,41,1>;1];{r}]")
+                    private(f"reads_{i}", f"[[core::suite_entry::BoundedTermOpening<65,64,16>;1];{r}]")
                     check(
                         "core::ops_core_reads::check_profiled",
                         f"t{a}",
@@ -438,6 +456,7 @@ def obligations(p):
                         [col],
                         [2 | 4],
                         "parameters",
+                        lhs=f"view_{i}",
                     )
 
                 def step(op, parameter, b=0, comparison=0):
@@ -447,12 +466,16 @@ def obligations(p):
                     )
 
                 neg = f"predicate_{i}"
+                # The two load steps have no read. Greater compares an
+                # opened column (read index zero) to the integer on its right.
+                reads = [f"reads_{i}", [(0, 0, "false"), (0, 0, "false"), (2, 0, "false")]]
                 check(
-                    "ops_core_expr::evaluate_indexed",
-                    f"t{a}",
+                    "ops_core_expr::evaluate_opened" if auth else "ops_core_expr::evaluate_indexed",
+                    f"view_{i}" if auth else f"t{a}",
                     "parameters",
                     "indices",
                     [step(0, col), step(1, right["p"]), step(2, 0, b=1, comparison=3)],
+                    *(reads if auth else []),
                     lhs=neg,
                 )
             check(core + "filter", f"t{a}", neg, t)
@@ -460,20 +483,12 @@ def obligations(p):
             raise Reject(f"out of scope {kind}")
         check(core + "check_bound", t, at("bounds", 2))
     form = p["form"].lower()
-    check(core + form, f"t{p['result']}", "result")
+    check(core + form, f"t{p['result']}", *labels, "result")
     if auth:
-        check(st + "envelope_words", *POLICY, lhs="envelope")
-        check(
-            st + "bind_" + form + "_authenticated_modes",
-            "envelope",
-            "credential_quad_bounds",
-            *PUBLIC,
-            "result_digest",
-            *DISCLOSURE,
-            "statement_binding",
-        )
-    else:
-        check(st + "bind_" + form, *PUBLIC, "statement_binding")
+        check(st + "check_policy", *(k for k in POLICY if k not in ("issuer_root", "issuer_depth")))
+    for i, n in enumerate(nodes):
+        if n["op"][0] == "join":
+            private(f"closed_pairs_{i}", f"[[u32;2];{r}]")
     return imports, fields, checks
 
 
@@ -496,22 +511,25 @@ def controls():
     yield "join", "parameter", "parameters[1]", "parameters[0]"
     yield "join", "project", "project(t2, [0]", "project(t2, [1]"
     yield "absence", "negation", "_2_1, closed_predicate_2_1, 0", "_2_1, closed_predicate_2_1, 1"
-    yield "absence", "wrong-release", "select(t3, result)", "select(t0, result)"
+    yield "absence", "wrong-release", "select(t3, labels, result)", "select(t0, labels, result)"
     yield "signed", "opening", "counts[0],credential_flags", "counts[1],credential_flags"
     yield "signed", "graph-view", "named(dataset_0, 0, 4)", "named(dataset_0, 0, 5)"
     yield (
         "signed",
-        "binding",
-        "credential_quad_bounds, request_digest, input_commitment",
-        "credential_quad_bounds, input_commitment, request_digest",
+        "policy-order",
+        "check_policy(holder_required, holder_issuers_present,",
+        "check_policy(holder_issuers_present, holder_required,",
     )
     yield "signed", "visibility", "issuer_root: pub Field", "issuer_root: Field"
     yield "signed", "policy", "select_policy::<0,0,0,0>", "select_policy::<0,1,0,0>"
+    yield "signed_filter", "read-family", "(2, 0, false)", "(1, 0, false)"
+    yield "signed_filter", "read-column", "(2, 0, false)", "(2, 1, false)"
+    yield "signed_filter", "read-order", "(2, 0, false)", "(2, 0, true)"
     yield "signed_filter", "read-profile", "[1], [6], parameters", "[1], [2], parameters"
     yield (
         "signed_filter",
         "missing-read",
-        "    core::ops_core_reads::check_profiled(t0, reads_1, [1], [6], parameters);",
+        "    let view_1 = core::ops_core_reads::check_profiled(t0, reads_1, [1], [6], parameters);",
         "",
     )
     yield "ask", "unknown-syntax", "ops_core::ask(t1, result);", "if true { ops_core::ask(t1, result); }"
@@ -567,7 +585,7 @@ def main(sites):
         except Reject as e:
             row.update(status="detected", reason=str(e))
         faults.append(row)
-    eq(len({r["id"] for r in faults}), 16, "fault inventory")
+    eq(len({r["id"] for r in faults}), 19, "fault inventory")
     snapshot("validator_controls", faults)
     print([(r["case"], r["status"], r.get("reason", "")) for r in records])
     print([(r["id"], r["status"]) for r in faults])

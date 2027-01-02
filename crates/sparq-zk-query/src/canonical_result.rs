@@ -1,17 +1,9 @@
 //! Canonical ASK and SELECT results: row order, blank-node labels and JCS bytes.
 //! The statement carries the digest of these bytes (CIRC-25 item 7).
 
-use crate::{
-    answer::Answer,
-    interp::{Cell, Row},
-    interp_closed_order::OrderKey,
-    plan::CommitmentHash,
-    Error,
-};
+use crate::{answer::Answer, plan::CommitmentHash, Error};
 use oxrdf::Term;
 use sha2::{Digest, Sha256};
-use sparq_merkle_suite::key_class;
-use std::cmp::Ordering;
 
 const DIGEST_DOMAIN: u64 = u64::from_be_bytes(*b"VCQDIGST");
 
@@ -130,142 +122,6 @@ fn binding(out: &mut String, term: &Term) -> Result<(), Error> {
     Ok(())
 }
 
-/// Position of a term in canonical term order, with unbound first. Blank nodes
-/// compare equal because their labels are empty here.
-fn term_key(term: Option<&Term>) -> (u8, String) {
-    match term {
-        None => (0, String::new()),
-        Some(Term::BlankNode(_)) => (1, String::new()),
-        Some(t @ Term::NamedNode(_)) => (2, t.to_string()),
-        Some(t @ Term::Literal(_)) => (3, t.to_string()),
-        Some(t @ Term::Triple(_)) => (4, t.to_string()),
-    }
-}
-
-/// Position of an ORDER BY value: its class, its literal group, then its order
-/// within that group. Value keys come from re-encoding the released term.
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct ValueKey {
-    class: u8,
-    group: u8,
-    key: [u8; 32],
-    text: String,
-    tag: String,
-}
-
-impl ValueKey {
-    fn new(cell: Cell, term: Option<&Term>) -> Result<Self, Error> {
-        use key_class::*;
-        let mut value = Self {
-            class: 0,
-            group: 0,
-            key: [0; 32],
-            text: String::new(),
-            tag: String::new(),
-        };
-        match term {
-            None => {}
-            Some(Term::BlankNode(_)) => value.class = 1,
-            Some(Term::NamedNode(n)) => {
-                value.class = 2;
-                value.text = n.as_str().into();
-            }
-            Some(Term::Literal(l)) => {
-                value.class = 3;
-                value.group = match cell.key_class {
-                    DECIMAL => 1,
-                    STRING | STRING_PREFIX => 2,
-                    BOOLEAN => 3,
-                    DATE_TIME | LOCAL_DATE_TIME => 4,
-                    DATE => 5,
-                    NONE if l.language().is_some() => 6,
-                    UNREPRESENTABLE => {
-                        return Err(Error::Capacity("ORDER BY comparison capacity".into()))
-                    }
-                    DOUBLE => {
-                        return Err(Error::Unsupported(
-                            "ORDER BY double arithmetic pending".into(),
-                        ))
-                    }
-                    _ => {
-                        return Err(Error::Unsupported(
-                            "ORDER BY literal datatype or lexical form".into(),
-                        ))
-                    }
-                };
-                // Strings compare by their entire spelling, other groups by value.
-                if matches!(value.group, 2 | 6) {
-                    value.text = l.value().into();
-                    value.tag = l.language().unwrap_or("").into();
-                } else {
-                    value.key = cell.key;
-                }
-            }
-            Some(Term::Triple(_)) => return Err(Error::Unsupported("ORDER BY term".into())),
-        }
-        Ok(value)
-    }
-}
-
-/// One row's position in canonical row order.
-pub(crate) struct RowKey {
-    order: Vec<(ValueKey, bool)>,
-    terms: Vec<(u8, String)>,
-}
-
-impl RowKey {
-    pub fn compare(&self, other: &Self) -> Ordering {
-        for ((a, descending), (b, _)) in self.order.iter().zip(&other.order) {
-            let order = if *descending { b.cmp(a) } else { a.cmp(b) };
-            if order != Ordering::Equal {
-                return order;
-            }
-        }
-        self.terms.cmp(&other.terms)
-    }
-}
-
-/// Canonical row order keys: ORDER BY conditions in request order, then the
-/// released columns by canonical term order. Equal keys differ only in blanks.
-pub(crate) fn row_keys(
-    terms: &[Vec<Option<Term>>],
-    cells: &[Row],
-    keys: &[OrderKey],
-) -> Result<Vec<RowKey>, Error> {
-    let mut timezones = vec![None; keys.len()];
-    terms
-        .iter()
-        .zip(cells)
-        .map(|(row, cells)| {
-            let order = keys
-                .iter()
-                .zip(&mut timezones)
-                .map(|(key, timezone)| {
-                    let (Some(cell), Some(term)) = (cells.get(key.column), row.get(key.column))
-                    else {
-                        return Err(Error::Invalid("ORDER BY column".into()));
-                    };
-                    let value = ValueKey::new(*cell, term.as_ref())?;
-                    if value.group == 4
-                        && timezone
-                            .replace(cell.key_class)
-                            .is_some_and(|old| old != cell.key_class)
-                    {
-                        return Err(Error::Unsupported(
-                            "ORDER BY mixed timezone comparison pending".into(),
-                        ));
-                    }
-                    Ok((value, key.descending))
-                })
-                .collect::<Result<_, _>>()?;
-            Ok(RowKey {
-                order,
-                terms: row.iter().map(|t| term_key(t.as_ref())).collect(),
-            })
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -352,30 +208,5 @@ mod tests {
         let poseidon = CommitmentHash::Poseidon2.digest(b"abc");
         assert_ne!(poseidon, CommitmentHash::Sha256.digest(b"abc"));
         assert_ne!(poseidon, CommitmentHash::Poseidon2.digest(b"abd"));
-    }
-
-    #[test]
-    fn rows_without_conditions_follow_canonical_term_order() {
-        let iri = |s: &str| Some(Term::from(NamedNode::new(s).unwrap()));
-        let rows = [
-            vec![None],
-            vec![Some(BlankNode::new("b7").unwrap().into())],
-            vec![iri("urn:a")],
-            vec![iri("urn:b")],
-            vec![Some(Literal::new_simple_literal("1").into())],
-            vec![Some(Literal::from(1).into())],
-            vec![Some(Literal::from(10).into())],
-        ];
-        let cells = vec![vec![Cell::default()]; rows.len()];
-        let keys = row_keys(&rows, &cells, &[]).unwrap();
-        assert!(keys
-            .windows(2)
-            .all(|k| k[0].compare(&k[1]) == Ordering::Less));
-        let blanks = [
-            vec![Some(Term::from(BlankNode::new("b0").unwrap()))],
-            vec![Some(BlankNode::new("b1").unwrap().into())],
-        ];
-        let keys = row_keys(&blanks, &cells[..2], &[]).unwrap();
-        assert_eq!(keys[0].compare(&keys[1]), Ordering::Equal);
     }
 }

@@ -73,7 +73,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A solution tuple: variable bindings as `(variable, value)` pairs. Values are stored as
 /// their lexical string (an IRI bare, a literal already rendered), matching the light term
-/// model the planner uses ([`crate::pattern::Term`]). Bindings are kept in a stable,
+/// model the planner uses ([`crate::Term`]). Bindings are kept in a stable,
 /// variable-sorted order so equal tuples are byte-identical (deterministic spill + compare).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tuple {
@@ -307,7 +307,8 @@ fn create_spill_file(dir: &Path, next: &AtomicU64) -> io::Result<(PathBuf, File)
 ///
 /// Feed it tuples from either side as they arrive ([`StreamJoin::push_left`] /
 /// [`StreamJoin::push_right`]); each call returns the joined tuples that newly became
-/// derivable from that arrival. The operator never blocks on either input being complete.
+/// derivable from that arrival. Tuples missing any join variable are discarded.
+/// An empty join key matches every pair. Matches in memory precede spilled matches.
 pub struct StreamJoin {
     join_vars: Vec<Var>,
     left: Side,
@@ -332,11 +333,17 @@ impl StreamJoin {
 
     /// Feeds one tuple from the **left** input; returns every result that this arrival
     /// completes (probing the right side, both in memory and spilled).
+    ///
+    /// # Panics
+    /// Panics if a temporary spill file cannot be created, written or read.
     pub fn push_left(&mut self, tuple: Tuple) -> Vec<Tuple> {
         self.push(tuple, true)
     }
 
-    /// Feeds one tuple from the **right** input; returns every newly-derivable result.
+    /// Feeds one tuple from the **right** input and returns every newly derived result.
+    ///
+    /// # Panics
+    /// Panics if a temporary spill file cannot be created, written or read.
     pub fn push_right(&mut self, tuple: Tuple) -> Vec<Tuple> {
         self.push(tuple, false)
     }
@@ -459,7 +466,8 @@ fn largest_bucket(mem: &HashMap<String, Vec<Tuple>>) -> Option<(&String, usize)>
 /// A reference **blocking** hash join, used both as a building block and as the test
 /// oracle: materialise the whole right side into a hash table keyed by join key, then scan
 /// the left and emit every match. Result order is left-scan × bucket order. This is the
-/// multiset the streaming operator must reproduce.
+/// multiset the streaming operator must reproduce. Tuples missing any join variable
+/// are skipped. An empty join key matches every pair.
 pub fn blocking_hash_join(left: &[Tuple], right: &[Tuple], join_vars: &[Var]) -> Vec<Tuple> {
     let mut jv: Vec<Var> = join_vars.to_vec();
     jv.sort();
@@ -485,8 +493,11 @@ pub fn blocking_hash_join(left: &[Tuple], right: &[Tuple], join_vars: &[Var]) ->
 
 /// Drives a [`StreamJoin`] over two fully-known inputs by interleaving their arrivals
 /// according to `schedule` (each `true` takes the next left tuple, each `false` the next
-/// right), returning the full result. Whatever the schedule does not cover is drained at
-/// the end. Used by tests to exercise arbitrary stream interleavings deterministically.
+/// right), returning the full result. Remaining left tuples are drained first, then
+/// remaining right tuples.
+///
+/// # Panics
+/// Panics if a temporary spill file cannot be created, written or read.
 pub fn run_streaming(
     left: &[Tuple],
     right: &[Tuple],

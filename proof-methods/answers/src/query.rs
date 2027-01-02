@@ -117,13 +117,8 @@ pub(crate) fn check(
                 {
                     return Err(Rejection::ResultForm);
                 }
-                // The circuit numbers blanks before its public sort. The ordered
-                // and typed matches keep the row sequence of their proofs.
-                let own_form = [
-                    sparq_zk_query::request::METHOD,
-                    sparq_zkrdf::matches_iri(),
-                    sparq_zkrdf::typed_matches_iri(),
-                ];
+                // The ordered and typed matches keep the row sequence of their proofs.
+                let own_form = [sparq_zkrdf::matches_iri(), sparq_zkrdf::typed_matches_iri()];
                 if !own_form.contains(&method.iri) {
                     // The exact method declares its own ORDER BY sequence.
                     let check = if exact {

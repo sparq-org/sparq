@@ -29,10 +29,10 @@ no holder-to-verifier transport.
   whose field dispatch does not include it. It applies to swanky at
   `409d1ceb0831e2de11eb8da1b8f961f59a8b5276`, which builds with Rust 1.99.0.
 - `circuits/gen.py K ...` writes Nargo packages that check K independent copies
-  of the `hidden_issuer_d4` relation (in-circuit Schnorr verification and
-  issuer key-set membership), with a Prover.toml repeating the honest witness
-  from `zk/compose/hidden_issuer_d4/Prover_hi_ok.toml` (written by the
-  `sparq-zk-compose` e2e tests).
+  of the hidden-issuer relation (in-circuit Schnorr verification and
+  membership in a set of 16 issuer keys), with a Prover.toml repeating the honest
+  witness in `circuits/hidden_issuer.toml`, which the example
+  `hidden_issuer_inputs` of `sparq-zk-compose` prints.
 - `quicksilver_run.py` runs one QuickSilver proof and reports the prover's
   time and CPU time, the verifier's CPU time and the time it stays online
   (from the prover's launch to its own exit), and, with `--count-bytes`, the
@@ -52,7 +52,9 @@ git clone https://github.com/GaloisInc/swanky && cd swanky
 git checkout 409d1ceb0831e2de11eb8da1b8f961f59a8b5276
 git apply ../sparq/proof-methods/vole/swanky-fbn254.patch
 cargo build --release -p diet-mac-and-cheese --bin dietmc
-cd ../sparq/proof-methods/vole/circuits && python3 gen.py 1 4 16 32
+cd ../sparq
+cargo run -p sparq-zk-compose --example hidden_issuer_inputs > proof-methods/vole/circuits/hidden_issuer.toml
+cd proof-methods/vole/circuits && python3 gen.py 1 4 16 32
 for k in 1 4 16 32; do (cd hidden_issuer_x$k && nargo execute w); done
 cd .. && ./bench.sh ../../../swanky/target/release/dietmc 3 \
   circuits/hidden_issuer_x1/target/hidden_issuer_x1.json circuits/hidden_issuer_x1/target/w.gz

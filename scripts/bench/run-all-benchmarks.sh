@@ -110,7 +110,6 @@ CATALOG=(
   "sparql-conformance|standard|3600|3|sparql-conformance|W3C SPARQL conformance (fetch + run; correctness, not perf)"
   "inference-conformance|standard|3600|3|inference-conformance|W3C reasoning conformance (fetch + run; correctness, not perf)"
   "zk-gate-counts|standard|5400|3|zk-compose-gates|zk circuit gate-count snapshot (nargo + bb; deterministic)"
-  "zk-prove-verify|standard|5400|3|zk-compose-prove-verify|zk prove+verify one circuit member (filter_int_d1; nargo + bb)"
   "sim-olympics|standard|2700|4|sim-olympics-eval|sparq-sim olympics evaluation (needs fetched olympics.nt)"
   "introspect-olympics|standard|2700|4|introspect-olympics|sparq-introspect olympics run (needs fetched olympics.nt)"
   "ci-bench|heavy|10800|12|ci-bench|the full per-commit CI emitter (scripts/ci-bench.sh 200000) — many sub-suites, one JSON"
@@ -169,7 +168,6 @@ suite_skip_reason() {
     wasm-bundle)
       rustup target list --installed 2>/dev/null | grep wasm32-unknown-unknown >/dev/null || echo "wasm32-unknown-unknown target not installed (rustup target add wasm32-unknown-unknown)" ;;
     site-bundle) have npm || echo "npm missing (site build)" ;;
-    zk-gate-counts|zk-prove-verify)
       have nargo || echo "nargo not on PATH (Noir toolchain; see skills/noir-circuit-patterns)"
       have bb || echo "bb not on PATH (Barretenberg; see skills/noir-circuit-patterns)" ;;
     eye-comparison)
@@ -246,7 +244,6 @@ suite_cmd() {
     sparql-conformance) echo 'scripts/fetch-conformance.sh && cargo run --release -p sparq-conformance' ;;
     inference-conformance) echo 'scripts/fetch-inference-suites.sh && cargo run --release -p sparq-conformance --bin sparq-inference-conformance' ;;
     zk-gate-counts) echo 'bench/zk-compose/scripts/gate_counts.sh | tee "$SUITE_OUT/gate_counts_latest.json"' ;;
-    zk-prove-verify) echo 'bench/zk-compose/scripts/prove_verify.sh filter_int_d1' ;;
     sim-olympics) echo 'cargo run --release -p sparq-sim --example olympics_eval' ;;
     introspect-olympics) echo 'cargo run -p sparq-introspect --example olympics_introspect --release' ;;
     ci-bench) echo 'cargo build --release -p sparq-cli -p sparq-bench && bash scripts/ci-bench.sh 200000 "$SUITE_OUT/ci-bench-results.json"' ;;

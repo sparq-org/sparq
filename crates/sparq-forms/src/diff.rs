@@ -1,4 +1,4 @@
-//! Pure form-value differencing and SPARQL 1.1 Update rendering.
+//! Pure form-value differencing and SPARQL Update rendering.
 //! sq-wn788
 
 use crate::changes::{render_update, Changes};
@@ -40,9 +40,10 @@ impl FormDiff {
     /// Computes the writable difference between two descriptions, including
     /// their nested sub-forms.
     ///
-    /// A mismatched focus node produces an empty diff. Only fields editable in
-    /// both descriptions are compared; a newly introduced editable field may
-    /// contribute additions. The annotations of a removed value are not listed:
+    /// A mismatched focus node produces an empty diff. Each writable field in `after`
+    /// is compared with the first writable field for that predicate in `before`, or with
+    /// no values if absent. Dropping a whole field produces no removals.
+    /// The annotations of a removed value are not listed.
     /// [`crate::review`] removes them. Inverse, read-only, and complex-path fields are ignored
     /// ([`try_sparql_update`] refuses an edit to one instead).
     pub fn between(before: &FormDescription, after: &FormDescription) -> Self {
@@ -249,7 +250,7 @@ pub(crate) fn resolve(change: &FieldValueDiff, focus: &TermRef) -> Result<Triple
     Ok(Triple::new(subject, predicate, object))
 }
 
-/// Builds one SPARQL 1.1 `DELETE`/`INSERT` update for an edited form.
+/// Builds one SPARQL update for an edited form. Annotations use RDF 1.2 triple terms.
 ///
 /// Returns an empty string both when nothing changed and when the edit was
 /// refused. Use [`try_sparql_update`] to tell the two apart.
@@ -260,8 +261,8 @@ pub fn to_sparql_update(before: &FormDescription, after: &FormDescription) -> St
         .unwrap_or_default()
 }
 
-/// Builds one SPARQL 1.1 `DELETE`/`INSERT` update for an edited form:
-/// `Ok(None)` when nothing changed, `Err` when the edit cannot be written.
+/// Builds one SPARQL update, using RDF 1.2 syntax for triple terms.
+/// Returns `Ok(None)` when nothing changed or `Err` when the edit cannot be written.
 ///
 /// The build is all-or-nothing: a [`Refusal`] is returned if any changed term or
 /// any editable field path cannot be rendered safely (an invalid IRI, blank-node

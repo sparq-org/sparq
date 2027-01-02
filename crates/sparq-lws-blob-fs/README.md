@@ -1,6 +1,6 @@
 # sparq-lws-blob-fs
 
-Standalone, std-only filesystem storage for immutable opaque LWS blob keys.
+Standalone filesystem storage for immutable opaque LWS blob keys.
 This workspace crate is not published and does not depend on `sparq-lws-core`.
 
 ## 🚀 Quickstart

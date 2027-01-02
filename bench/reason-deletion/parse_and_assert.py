@@ -34,7 +34,7 @@ RE_SECTION = re.compile(r"^== (RDFS \(MaterializedGraph\)|OWL 2 RL \(Materialize
 RE_INCR = re.compile(r"^initial incremental build:\s+([0-9.]+)s\s+closure (\d+) \(base (\d+)")
 RE_FULL = re.compile(r"^full materialize\S*(?: \(v1 path\))?:\s*([0-9.]+)s\s+closure (\d+)")
 RE_DELTA = re.compile(
-    r"^delta\s+(\d+): insert\s+([0-9.]+)s \(\s*(\S+)x vs full\)\s+delete\s+([0-9.]+)s \(\s*(\S+)x vs full\)"
+    r"^delta\s+(\d+): insert\s+([0-9.]+)s \(\s*(\d+x|n/a) vs full\)\s+delete\s+([0-9.]+)s \(\s*(\d+x|n/a) vs full\)"
 )
 
 WL_OF_SECTION = {

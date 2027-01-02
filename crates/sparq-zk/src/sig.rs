@@ -115,6 +115,8 @@ const SIG_DOMAIN_COMMITMENT_STATUS_SCHEME: u64 = 0x5a4b_5349_475f_4d33; // "ZKSI
 const SIG_DOMAIN_COMMITMENT_HOLDER_SCHEME: u64 = 0x5a4b_5349_475f_4d34; // "ZKSIG_M4"
 const SIG_DOMAIN_PRESENTATION_STATUS_SCHEME: u64 = 0x5a4b_5349_475f_4d35; // "ZKSIG_M5"
 const SIG_DOMAIN_HOLDER_POP: u64 = 0x5a4b_5349_475f_4850; // "ZKSIG_HP"
+const SIG_DOMAIN_RULES: u64 = 0x5a4b_5349_475f_524c; // "ZKSIG_RL"
+const SIG_DOMAIN_CHALLENGE: u64 = 0x5a4b_5349_475f_4348; // "ZKSIG_CH"
 
 /// Which signature scheme an issuer key/signature uses. v1 ships Schnorr over
 /// Baby-JubJub only; the enum is the modularity swap-point (BBS+, SD-JWT-VC,
@@ -168,8 +170,8 @@ impl SignatureScheme {
 // SCOPE + HONESTY (load-bearing): this is the trait BOUNDARY plus the existing
 // Schnorr-over-Baby-JubJub scheme moved BEHIND it, byte-for-byte unchanged. It
 // adds NO new production scheme, NO circuit, and NO dependency. The closed
-// [`SignatureScheme`] enum tag is RETAINED unchanged (the registry, the manifest
-// verifier in `sparq-zk-compose`, and already-issued credentials reference it),
+// [`SignatureScheme`] enum tag is RETAINED unchanged (the registry
+// and already-issued credentials reference it),
 // so this is purely additive and back-compatible. The whole ZK estate is
 // remediated + internally re-audited but NOT externally audited (sq-qhy4, P0);
 // nothing here asserts a soundness or privacy property.
@@ -181,10 +183,8 @@ impl SignatureScheme {
 /// non-embedded curve does not (it is verifiable verifier-side only, which
 /// sacrifices the hidden-issuer privacy upgrade).
 ///
-/// This is a LOCAL descriptor, NOT a `sparq-zk-compose::CircuitId` — `sparq-zk`
-/// is the lower crate and does not depend on the circuit crate (the in-circuit
-/// gadget for the v1 scheme lives in `sparq-zk-compose`'s `hidden_issuer_d{depth}`
-/// member; this only NAMES that such a member exists). Fail-closed by default:
+/// This only NAMES the in-circuit check; `sparq-zk` does not depend on the circuits
+/// (the one for the v1 scheme is `compose_core::issuer::hidden_issuer_attestation`). Fail-closed by default:
 /// a scheme with no in-circuit verifier returns [`Self::None`].
 // sq-1hsl.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,12 +194,12 @@ pub enum InCircuitVerifier {
     /// hidden-issuer ("signed by SOME key in `K`") privacy upgrade is NOT reachable.
     None,
     /// The scheme has a native in-circuit verifier (over BN254's embedded curve),
-    /// reachable as a `sparq-zk-compose` hidden-issuer circuit member. The hidden-key
+    /// `compose_core::issuer::hidden_issuer_attestation`. The hidden-key
     /// set-membership privacy upgrade is reachable. `member_hint` names the member
     /// family for documentation/dispatch (`hidden_issuer`), NOT a circuit handle.
     Native {
         /// The in-circuit member-family name (e.g. `"hidden_issuer"`). A stable
-        /// string, NOT a typed `CircuitId` (that lives in the higher crate).
+        /// string.
         member_hint: &'static str,
     },
 }
@@ -276,8 +276,8 @@ impl IssuerSignatureScheme for SchnorrBjjScheme {
     }
 
     fn in_circuit(&self) -> InCircuitVerifier {
-        // Embedded-curve scheme => a native hidden-issuer in-circuit member exists
-        // (`sparq-zk-compose`'s `hidden_issuer_d{depth}`).
+        // Embedded-curve scheme => a native in-circuit check exists
+        // (`compose_core::issuer::hidden_issuer_attestation`).
         InCircuitVerifier::Native { member_hint: "hidden_issuer" }
     }
 }
@@ -614,16 +614,9 @@ impl SecretKey {
     /// as [`Self::sign_commitment`].
     ///
     /// Purely additive — it does not change [`Self::sign_commitment_with_status`]
-    /// or any existing signature; bearer credentials remain valid. The verifier-side
-    /// fail-closed enforcement has LANDED (T3/sq-z8s7): given the disclosed holder
-    /// key, `sparq_zk_compose::verifier::bind_holder_pop` recovers this signed
-    /// `holder_pk_digest` from the credential's attestation and rejects a presenter
-    /// whose key digest disagrees (`HolderKeyMismatch`); a relying party opting in
-    /// with `HolderBindingPolicy::require_binding()` additionally rejects a bearer
-    /// credential (`HolderBindingMissing`). Research-grade, NOT externally audited
+    /// or any existing signature; bearer credentials remain valid. Research-grade, NOT externally audited
     /// (sq-qhy4) — no soundness or privacy property is claimed as achieved.
     // sq-y464 (HolderPoP T1): holder-bound issuance.
-    // sq-sg37 (HolderPoP T8): deferral note retired — T3/sq-z8s7 landed.
     pub fn sign_commitment_with_holder(
         &self,
         commitment: &Fr,
@@ -1009,25 +1002,17 @@ pub fn status_ref_commit_digest(list_id: &Fr, index_commitment: &Fr, version: u6
 /// version open. Domain-separated and binding under the Poseidon2
 /// collision/hiding assumption.
 ///
-/// # In-circuit use today (sq-kndw, see `research/zk-statuslist-hide-iri-version.md`)
-/// The COMPILED fully-hidden member `revoke_hidden_ref_d10_a4` recomputes this
-/// commitment IN-CIRCUIT from the SAME private `(list_id, version)` it (a) proves
-/// member of the relying party's accepted `(list, version, status_list_root)` set
-/// and (b) freshness-checks (`version >= public min_version`), exposing it as a
-/// PUBLIC input so the verifier byte-matches it against the ISSUER-SIGNED value —
-/// exactly the cross-binding discipline [`status_index_commitment`] uses for the
-/// index. So `list_id` and `version` are disclosed in NEITHER the signed object NOR
-/// any clear field, yet the proof is bound to a list/version the issuer attested and
-/// the relying party accepts. The relying-party side is the
-/// `sparq_zk_compose::verifier` `bind_fully_hidden_revocation` stage (run by
-/// `verify_manifest`), which derives the accepted-set root and the epoch floor from
-/// its OWN curated snapshots and rebuilds the public inputs from them, so the prover
-/// chooses neither anchor. Research-grade, NOT externally audited (sq-qhy4) — no
-/// soundness or privacy property is claimed as achieved.
+/// # In-circuit use (`research/zk-statuslist-hide-iri-version.md`)
+/// `compose_core::revoke` recomputes this commitment from the private
+/// `(list_id, version)` whose place in the relying party's accepted set it checks.
+/// The commitment is a public input, and the verifier compares it with the value
+/// that the issuer signed. So neither the signed object nor a public input shows
+/// `list_id` or `version`. The relying party derives the accepted set and the
+/// oldest accepted version from its own status lists. Research-grade, NOT
+/// externally audited (sq-qhy4).
 ///
 /// Maps to a Noir `Poseidon2::hash([DOMAIN, list_id, version, ref_blinding], 4)`.
 // sq-6qe: hiding (list, version) reference commitment.
-// sq-kndw: deferral note retired — the fully-hidden member is compiled.
 pub fn status_ref_commitment(list_id: &Fr, version: u64, ref_blinding: &Fr) -> Fr {
     poseidon2::hash(&[
         Fr::from(SIG_DOMAIN_STATUS_REF_COMMITMENT),
@@ -1048,23 +1033,15 @@ pub fn status_ref_commitment(list_id: &Fr, version: u64, ref_blinding: &Fr) -> F
 /// three disclosure modes is possible.
 ///
 /// `ref_commitment` is [`status_ref_commitment`]`(list_id, version, ref_blinding)`
-/// and `index_commitment` is [`status_index_commitment`]`(index, blinding)`. On the
-/// fully-hidden path (sq-kndw, landed) the verifier recomputes this digest from the
-/// disclosed commitments to check the issuer signature; the compiled
-/// `revoke_hidden_ref_d10_a4` proof then cross-binds BOTH commitments in-circuit (the
-/// proven-unset index to `index_commitment`, and the membership-resolved
-/// `(list, version)` to `ref_commitment`), so the disclosure floor is "some accepted
-/// (list, version) in the RP's committed set, version >= public min_version, my
-/// hidden index unset". That check is the `sparq_zk_compose::verifier`
-/// `bind_fully_hidden_revocation` stage, which also enforces single-use of the
-/// `(ref_commitment, index_commitment)` pair — the pair is stable per ISSUANCE, so
-/// the issuer must re-blind and RE-SIGN per presentation or the pair itself becomes a
-/// cross-presentation linkage handle. Research-grade, NOT externally audited
-/// (sq-qhy4) — no soundness or privacy property is claimed as achieved.
+/// and `index_commitment` is [`status_index_commitment`]`(index, blinding)`. The
+/// verifier recomputes this digest from the two commitments to check the issuer's
+/// signature, and the circuit opens both. The pair is the same for the lifetime of
+/// one issuance and links its presentations, so a verifier accepts it once and the
+/// issuer has to blind and sign again for the next one. Research-grade, NOT
+/// externally audited (sq-qhy4).
 ///
 /// Maps to a Noir `Poseidon2::hash([DOMAIN, ref_commitment, index_commitment], 3)`.
 // sq-6qe: fully-committed (list+version+index hidden) status-reference digest.
-// sq-kndw: deferral note retired — the fully-hidden path is landed.
 pub fn status_ref_fully_committed_digest(ref_commitment: &Fr, index_commitment: &Fr) -> Fr {
     poseidon2::hash(&[
         Fr::from(SIG_DOMAIN_STATUS_REF_FULL_COMMIT),
@@ -1139,7 +1116,7 @@ pub fn status_list_id_to_field(list_iri: &str) -> Fr {
 /// verifier then (a) recomputes this message from the disclosed reference and
 /// checks the signature, (b) checks the disclosed status-list snapshot's
 /// bit[index] is UNSET, and (c) checks the snapshot version is within a
-/// freshness window. See `sparq_zk_compose::verifier`.
+/// freshness window.
 // audit #12: status-bound commitment message.
 const SIG_DOMAIN_COMMITMENT_STATUS: u64 = 0x5a4b_5349_475f_4333; // "ZKSIG_C3"
 pub fn commitment_message_with_status(commitment: &Fr, salt: &Fr, status_ref: &Fr) -> Fr {
@@ -1345,9 +1322,8 @@ impl std::error::Error for HolderKeyError {}
 /// confused with the issuer key-set Merkle leaf computed over the same coordinates.
 ///
 /// # Mirrors the in-circuit digest (single source of truth)
-/// The B2 in-circuit holder PoK has LANDED (circuit T5/sq-xqfg, verifier
-/// T6/sq-i1dt): `zk/compose/compose_core/src/holder.nr`'s `holder_key_digest`,
-/// driven by the `holder_pok` member, recomputes the SAME
+/// `zk/compose/compose_core/src/holder.nr`'s `holder_key_digest`,
+/// recomputes the SAME
 /// `Poseidon2([ZKSIG_HK, hpk.x, hpk.y])` from a PRIVATE `hpk` and asserts it equals
 /// the PUBLIC `holder_pk_digest` the verifier folded into the issuer-signed message
 /// (design §2.B/B2). So this host helper and that gadget must agree bit-for-bit; a
@@ -1392,8 +1368,7 @@ pub fn holder_key_digest(hpk: &PublicKey) -> Result<Fr, HolderKeyError> {
 /// any holder key, so the issuer-attested credential is a pure BEARER credential:
 /// anyone presenting the manifest is treated as the holder, and the
 /// proof-of-possession ([`holder_pop_message`]) can only be checked against an
-/// EXTERNAL holder registry the issuer never bound to this credential (the G1 gap
-/// in `bind_holder_pop`). By folding `holder_pk_digest` into the SAME Schnorr
+/// EXTERNAL holder registry the issuer never bound to this credential (the G1 gap). By folding `holder_pk_digest` into the SAME Schnorr
 /// signature that already binds `C(G)`, the salt, and the status reference, the
 /// holder key is bound BY THE ISSUER AT MINT — a presenter cannot substitute its
 /// own key without invalidating the issuer signature.
@@ -1404,21 +1379,13 @@ pub fn holder_key_digest(hpk: &PublicKey) -> Result<Fr, HolderKeyError> {
 /// over the audit-#12 status message) remains a valid bearer credential — its
 /// signature still verifies under [`verify`] over that older message. Credentials
 /// minted before holder binding existed carry no attested digest, so the verifier
-/// treats them as BEARER — accepted on the sq-cwq registry + nonce-PoP path under
-/// the back-compatible default policy, rejected outright once the relying party
-/// opts into `HolderBindingPolicy::require_binding()`. Re-issuance is the migration
+/// has to treat them as BEARER credentials. Re-issuance is the migration
 /// path; an absent binding is never read as a satisfied one.
 ///
-/// # End-to-end today (the enforcement side, for orientation)
-/// The fail-CLOSED enforcement this message enables now exists in
-/// `sparq-zk-compose`: `manifest::AttestedHolderBinding` carries the attested
-/// digest (T2/sq-h8rg), `verifier::bind_holder_pop` cross-checks a DISCLOSED holder
-/// key against it (B1, T3/sq-z8s7 — `HolderKeyMismatch` / `HolderBindingMissing`
-/// under `HolderBindingPolicy::require_binding()`), and `verifier::bind_holder_pok`
-/// binds an in-circuit `holder_pok` proof to the same digest so the key stays
-/// HIDDEN (B2, T5/sq-xqfg + T6/sq-i1dt, opt in with
-/// `HolderBindingPolicy::require_in_circuit_pok()`). Research-grade, NOT externally
-/// audited (sq-qhy4) — no soundness or privacy property is claimed as achieved.
+/// # Who checks it
+/// `sparq_zk_inference::answer::admit` compares a disclosed holder key with the
+/// signed digest. `compose_core::holder` does the same for a hidden key inside a
+/// circuit. Research-grade, NOT externally audited (sq-qhy4).
 ///
 /// Issuer, verifier, and the B2 circuit all recompute this message identically from
 /// the disclosed `(C(G), salt, status_ref, holder_pk_digest)`, so a drift cannot
@@ -1455,15 +1422,12 @@ pub fn commitment_message_with_holder(
 /// This message binds possession of the holder KEY to the verifier's challenge. It
 /// does NOT, on its own, bind that key to a SPECIFIC credential — that is the job of
 /// the issuer-attested holder binding ([`commitment_message_with_holder`] /
-/// [`SecretKey::sign_commitment_with_holder`], sq-y464), which is no longer a
-/// deferral: `sparq_zk_compose::verifier::bind_holder_pop` runs BOTH checks, so the
-/// combined `HolderPop` gate proves "possession, freshly, of the key THIS issuer
-/// bound to THIS credential" and rejects trusted holder A presenting trusted holder
-/// B's credential. The relying party still anchors the holder key in an EXTERNAL
+/// [`SecretKey::sign_commitment_with_holder`], sq-y464). A verifier checks BOTH, and then
+/// knows that the presenter holds the key that THIS issuer bound to THIS credential.
+/// The relying party still anchors the holder key in an EXTERNAL
 /// holder registry (mirroring the issuer key-set `K`), so an absent/untrusted/forged
 /// PoP fails closed.
 // sq-cwq: holder proof-of-possession message (challenge-bound).
-// sq-sg37 (HolderPoP T8): deferral note retired — the binding is enforced.
 pub fn holder_pop_message(challenge: &Fr) -> Fr {
     poseidon2::hash(&[Fr::from(SIG_DOMAIN_HOLDER_POP), *challenge])
 }
@@ -1479,6 +1443,40 @@ impl SecretKey {
         let sig = sign_deterministic(self, &holder_pop_message(challenge));
         signature_to_hex(&sig)
     }
+}
+
+/// The signed message for the commitment of a set of rules: `Poseidon2([ZKSIG_RL, rules])`.
+///
+/// `rules` is the public input `rules_root` of the circuits `n3_*`. The tag keeps the author
+/// of rules apart from the issuer of a graph: neither signature stands for the other.
+pub fn rules_message(rules: &Fr) -> Fr {
+    poseidon2::hash(&[Fr::from(SIG_DOMAIN_RULES), *rules])
+}
+
+impl SecretKey {
+    /// Sign the commitment of a set of rules, for proofs of what follows by them. Returns the
+    /// signature of [`rules_message`] in hexadecimal digits.
+    pub fn sign_rules(&self, rules: &Fr) -> String {
+        signature_to_hex(&sign_deterministic(self, &rules_message(rules)))
+    }
+}
+
+/// The public input `challenge` for one verifier and one question.
+///
+/// `verifier` is what names the verifier to its users, such as the origin of its website, and
+/// `nonce` a fresh random number. Whoever makes a proof computes the challenge from the name of
+/// the verifier they talk to. So a verifier can't take the question of another one, ask it
+/// again and pass the proof on as its own answer.
+pub fn challenge_for(verifier: &str, nonce: &Fr) -> Fr {
+    // The length first, so that no byte can move from the name to the number.
+    let mut input = vec![
+        Fr::from(SIG_DOMAIN_CHALLENGE),
+        Fr::from(verifier.len() as u64),
+    ];
+    let bytes = verifier.as_bytes().chunks(31);
+    input.extend(bytes.map(Fr::from_be_bytes_mod_order));
+    input.push(*nonce);
+    poseidon2::hash(&input)
 }
 
 /// Sign a message field element `m` with `sk`, drawing the nonce `k` from `rng`.
@@ -3199,10 +3197,10 @@ mod tests {
         );
     }
 
-    /// Every `ZKSIG_*` domain tag in this module, with the ASCII label its value
+    /// Every `ZKSIG_*` domain tag in this crate, with the ASCII label its value
     /// spells. `sig_domain_tags_are_pinned_and_pairwise_distinct` checks the
-    /// table; a tag added to the module belongs here too.
-    const ALL_SIG_DOMAIN_TAGS: [(&str, u64, &[u8; 8]); 20] = [
+    /// table; a tag added to the crate belongs here too.
+    const ALL_SIG_DOMAIN_TAGS: [(&str, u64, &[u8; 8]); 27] = [
         ("COMMITMENT", SIG_DOMAIN_COMMITMENT, b"ZKSIG_C1"),
         ("COMMITMENT_SALT", SIG_DOMAIN_COMMITMENT_SALT, b"ZKSIG_C2"),
         ("COMMITMENT_STATUS", SIG_DOMAIN_COMMITMENT_STATUS, b"ZKSIG_C3"),
@@ -3223,6 +3221,13 @@ mod tests {
         ("SCHEME_IRI", SIG_DOMAIN_SCHEME_IRI, b"ZKSIG_SI"),
         ("HOLDER_KEY", SIG_DOMAIN_HOLDER_KEY, b"ZKSIG_HK"),
         ("HOLDER_POP", SIG_DOMAIN_HOLDER_POP, b"ZKSIG_HP"),
+        ("RULES", SIG_DOMAIN_RULES, b"ZKSIG_RL"),
+        ("CHALLENGE", SIG_DOMAIN_CHALLENGE, b"ZKSIG_CH"),
+        ("NULLIFIER", crate::nullifier::DOMAIN_NULLIFIER, b"ZKSIG_NF"),
+        ("EPOCH", crate::nullifier::DOMAIN_EPOCH, b"ZKSIG_NE"),
+        ("CREDENTIAL", crate::nullifier::DOMAIN_CREDENTIAL, b"ZKSIG_NC"),
+        ("DELEGATION", crate::delegation::DOMAIN_DELEGATION, b"ZKSIG_DG"),
+        ("VERIFIER", crate::delegation::DOMAIN_VERIFIER, b"ZKSIG_VN"),
     ];
 
     /// Every domain tag is pairwise distinct, and each one's exact value is
@@ -3244,6 +3249,49 @@ mod tests {
                 String::from_utf8_lossy(label)
             );
         }
+    }
+
+    /// The author of rules signs their commitment, and nothing else stands for it.
+    #[test]
+    fn rules_are_signed_under_a_tag_of_their_own() {
+        let author = SecretKey::from_seed(1);
+        let rules = Fr::from(7u64);
+        let signature = signature_from_hex(&author.sign_rules(&rules)).unwrap();
+        let key = author.public_key();
+        assert!(verify(&key, &rules_message(&rules), &signature));
+        assert!(!verify(&key, &rules_message(&Fr::from(8u64)), &signature));
+        assert!(!verify(&key, &commitment_message(&rules), &signature));
+        assert!(!verify(&key, &holder_pop_message(&rules), &signature));
+        assert!(!verify(&key, &rules, &signature));
+    }
+
+    /// Another name, another number, and every way to cut a name into blocks give another
+    /// challenge. The number can't stand for a part of the name.
+    #[test]
+    fn a_challenge_belongs_to_one_verifier_and_one_number() {
+        let long = "https://cars.example/a/rather/long/address/of/a/website";
+        let names = ["", "\0", "a", "\0a", "a\0", &long[..31], &long[..32], long];
+        let mut seen = std::collections::HashSet::new();
+        for name in names {
+            for nonce in [0u64, 1, 97] {
+                assert!(
+                    seen.insert(challenge_for(name, &Fr::from(nonce))),
+                    "{name} {nonce}"
+                );
+            }
+        }
+        // The exact value is what holders and verifiers in other languages compute.
+        let input = [
+            Fr::from(SIG_DOMAIN_CHALLENGE),
+            Fr::from(32u64),
+            Fr::from_be_bytes_mod_order(&long.as_bytes()[..31]),
+            Fr::from(u64::from(long.as_bytes()[31])),
+            Fr::from(5u64),
+        ];
+        assert_eq!(
+            challenge_for(&long[..32], &Fr::from(5u64)),
+            poseidon2::hash(&input)
+        );
     }
 
     /// Known-answer digests for the six signed commitment messages: the
