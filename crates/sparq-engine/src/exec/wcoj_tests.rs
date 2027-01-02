@@ -495,6 +495,144 @@ fn wcoj_matches_binary_over_random_graphs() {
     }
 }
 
+/// Each position holds one of three variables or a constant, in every combination.
+#[test]
+fn scans_bind_every_mix_of_variables() {
+    let g = Graph::load_str(
+        "@prefix : <urn:> . :a :a :a, :b . :a :b :a, :b, :c . :b :a :a, :b . :b :b :b . :b :c :c . :c :a :b .",
+        "turtle",
+    )
+    .unwrap();
+    let constant = g.id_of(&Term::NamedNode(oxrdf::NamedNode::new_unchecked("urn:b"))).unwrap();
+    let names = ["x", "y", "z"].map(Variable::new_unchecked);
+    for mix in 0..64 {
+        let slots = [mix & 3, (mix >> 2) & 3, mix >> 4];
+        let vars = slots.map(|slot| names.get(slot).cloned());
+        let pattern = slots.map(|slot| (slot == 3).then_some(constant));
+        let mut columns: Vec<Variable> = Vec::new();
+        for v in vars.iter().flatten() {
+            if !columns.contains(v) {
+                columns.push(v.clone());
+            }
+        }
+        let mut want: Vec<Vec<Id>> = g
+            .iter_ids()
+            .filter(|t| {
+                let fits = |i: usize| match &vars[i] {
+                    None => t[i] == constant,
+                    v => (0..i).all(|j| &vars[j] != v || t[j] == t[i]),
+                };
+                (0..3).all(fits)
+            })
+            .map(|t| columns.iter().map(|c| t[vars.iter().position(|v| v.as_ref() == Some(c)).unwrap()]).collect())
+            .collect();
+        want.sort();
+        let found = scan_to_bindings(
+            &g, &pattern, &vars, None, None, None,
+            #[cfg(feature = "semijoin-bitmap")]
+            None,
+        );
+        assert_eq!(found.vars, columns);
+        let mut rows: Vec<Vec<Id>> = found.rows.iter().map(|row| row.to_vec()).collect();
+        rows.sort();
+        assert_eq!(rows, want, "{slots:?}");
+    }
+}
+
+#[test]
+fn streamed_merge_limits_apply_to_blocks_instead_of_the_whole_group() {
+    use crate::QueryBudget;
+    use sjoin::Budget;
+
+    let limits = QueryBudget { max_rows: Some(7), ..QueryBudget::unlimited() };
+    budget::with_budget(&limits, || {
+        let blocks = BlockBudget(EngineBudget::new());
+        assert!(blocks.poll_within_group());
+        assert!(!blocks.refuses(sjoin::GROUP_POLL + 1));
+        assert!(!blocks.exhausted(7));
+        assert!(blocks.exhausted(8));
+        assert!(budget::failure().is_some());
+    });
+}
+
+/// The joins read the clock and the cancel flag after some work, but compare caps at each poll.
+#[test]
+fn joins_stop_soon_after_a_limit() {
+    use crate::{BudgetExceeded, QueryBudget, QueryFailure};
+    use budget::with_budget;
+    use sjoin::Budget;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const WORK: usize = EngineBudget::WORK;
+
+    // `grown` new rows between two polls.
+    for (grown, most) in [(0, WORK), (3, WORK / 4), (WORK, 1)] {
+        let flag = std::sync::Arc::new(AtomicBool::new(false));
+        with_budget(&QueryBudget::cancelled_by(flag.clone()), || {
+            let limits = EngineBudget::new();
+            assert!(!limits.exhausted(0));
+            flag.store(true, Ordering::Relaxed);
+            let polls = (1..).take_while(|i| !limits.exhausted(i * grown)).count();
+            assert_eq!(polls, most - usize::from(grown == WORK), "{grown}");
+            assert!(limits.exhausted(polls * grown), "it stays stopped");
+            assert!(EngineBudget::new().exhausted(0), "a new join reads the flag at once");
+        });
+    }
+
+    let side = |other: &str, n: usize, key: fn(Id) -> Id| {
+        let mut b = Bindings::unsorted(
+            ["k", other].map(Variable::new_unchecked).to_vec(),
+            (0..n as Id).map(|i| Row::from_slice(&[key(i), i])).collect(),
+        );
+        b.sorted_by = Some(b.vars[0].clone());
+        b
+    };
+    let n = 4 * WORK;
+    let same = [side("a", n, |i| i), side("b", n, |i| i)];
+    let apart = [side("a", n, |i| 2 * i), side("b", n, |i| 2 * i + 1)];
+    type Join = fn(&[Bindings; 2]) -> Bindings;
+    let merge: Join = |[l, r]| merge_join_to(l, r, &l.vars[0], None);
+    let hash: Join = |[l, r]| hash_join_to(l, r, false, None);
+    for join in [merge, hash] {
+        assert_eq!(join(&same).rows.len(), n);
+        assert!(join(&apart).rows.is_empty());
+        let failed = Some(QueryFailure::Budget(BudgetExceeded::Cancelled));
+        // The flag goes up at the first read after the row, which is the poll that stops.
+        bind_join_run_grouping::cancel_at(1..WORK + 1, 0, |limits| {
+            with_budget(limits, || {
+                let rows = join(&same).rows.len();
+                assert!(rows <= WORK, "{rows}");
+                assert_eq!(budget::failure(), failed);
+            })
+        });
+        // Without a match no row counts, and the polls alone lead to the next read.
+        bind_join_run_grouping::cancel_at(0..1, 1, |limits| {
+            with_budget(limits, || {
+                join(&apart);
+                assert_eq!(budget::failure(), failed);
+            })
+        });
+        for (rows, bytes) in [(Some(7), None), (None, Some(7 * 3 * size_of::<Id>()))] {
+            let limits = QueryBudget { max_rows: rows, max_bytes: bytes, ..QueryBudget::unlimited() };
+            with_budget(&limits, || {
+                assert_eq!(join(&same).rows.len(), 8);
+                assert!(budget::failure().is_some());
+            });
+        }
+    }
+
+    // Three nested joins, where every level has to stop.
+    let mut everyone = String::from("@prefix : <http://ex/> .");
+    for i in 0..40 {
+        everyone += &format!(" :n{i} :e {} .", (0..40).map(|j| format!(":n{j}")).collect::<Vec<_>>().join(", "));
+    }
+    let g = Graph::load_str(&everyone, "turtle").unwrap();
+    let triangle = bgp("PREFIX : <http://ex/> SELECT * WHERE { ?a :e ?b . ?b :e ?c . ?c :e ?a }");
+    let run = || eval_bgp_wcoj(&g, &triangle, None, None, &[], usize::MAX).unwrap().rows.len();
+    assert_eq!(run(), 40 * 40 * 40);
+    let rows = bind_join_run_grouping::cancel_at(1..WORK + 1, 0, |limits| with_budget(limits, run));
+    assert!((1..=WORK).contains(&rows), "{rows}");
+}
+
 #[test]
 fn wcoj_repeated_variable_pattern() {
     // self-loops: ?x ex:e ?x  — repeated-variable handling in build_trie.

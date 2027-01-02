@@ -324,11 +324,7 @@ pub fn merge_join_blocks<B: Budget>(
                     }
                     until_poll -= 1;
                     if extra_shared.iter().all(|&(lc, rc)| lrow[lc] == rrow[rc]) {
-                        let mut row = lrow.clone();
-                        for &rc in right_only {
-                            row.push(rrow[rc]);
-                        }
-                        out.push(row);
+                        out.push(joined(lrow, rrow, right_only));
                         if drain(out) {
                             return;
                         }
@@ -562,22 +558,7 @@ pub fn bind_combine_rows(result_rows: &[Row], new_vals: &[Id], out: &mut Vec<Row
 // Indexed and contiguous groups share the same row construction.
 #[inline]
 fn bind_emit(row: &Row, new_vals: &[Id], out: &mut Vec<Row>) {
-    // The final width is known. Fill the inline buffer directly or
-    // allocate once for the whole tuple, including the new columns.
-    let width = row.len() + new_vals.len();
-    let mut inline = [NO_ID; 4];
-    let combined = if width <= inline.len() {
-        for (slot, &id) in inline.iter_mut().zip(row.iter().chain(new_vals)) {
-            *slot = id;
-        }
-        Row::from_buf_and_len(inline, width)
-    } else {
-        let mut wide = Row::with_capacity(width);
-        wide.extend_from_slice(row);
-        wide.extend_from_slice(new_vals);
-        wide
-    };
-    out.push(combined);
+    out.push(row_of(row.len() + new_vals.len(), row.iter().chain(new_vals).copied()));
 }
 
 // ---- Leapfrog Triejoin (WCOJ) ------------------------------------------------
@@ -906,15 +887,33 @@ pub fn compatible(lrow: &[Id], rrow: &[Id], shared: &[(usize, usize)]) -> bool {
 /// Panics if an accessed column is out of bounds.
 #[inline]
 pub fn merge_rows(lrow: &[Id], rrow: &[Id], shared: &[(usize, usize)], right_only: &[usize]) -> Row {
-    let mut row = Row::from_slice(lrow);
+    let mut row = joined(lrow, rrow, right_only);
     for &(lc, rc) in shared {
         if row[lc] == NO_ID {
             row[lc] = rrow[rc];
         }
     }
-    for &rc in right_only {
-        row.push(rrow[rc]);
+    row
+}
+
+/// `lrow` with the `right_only` columns of `rrow` behind it.
+#[inline]
+fn joined(lrow: &[Id], rrow: &[Id], right_only: &[usize]) -> Row {
+    row_of(lrow.len() + right_only.len(), lrow.iter().copied().chain(right_only.iter().map(|&rc| rrow[rc])))
+}
+
+/// The row of `width` cells. It is filled in place, or allocated once if it is wide.
+#[inline]
+fn row_of(width: usize, cells: impl Iterator<Item = Id>) -> Row {
+    let mut inline = [NO_ID; 4];
+    if width <= inline.len() {
+        for (slot, id) in inline.iter_mut().zip(cells) {
+            *slot = id;
+        }
+        return Row::from_buf_and_len(inline, width);
     }
+    let mut row = Row::with_capacity(width);
+    row.extend(cells);
     row
 }
 
@@ -1925,6 +1924,27 @@ mod tests {
         let mut out = Vec::new();
         lftj_recurse(&mut iters, &parts_at_level, 0, 2, &mut current, &Cap(1), &mut out);
         assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn combined_rows_of_every_width_hold_the_same_cells() {
+        for left in 1..7 {
+            for right in 0..5 {
+                let l: Row = (0..left).map(|i| 10 + i).collect();
+                let r: Row = [10].into_iter().chain((0..right).map(|i| 20 + i)).collect();
+                let new: Vec<usize> = (1..=right as usize).rev().collect();
+                let mut want = l.to_vec();
+                want.extend(new.iter().map(|&c| r[c]));
+
+                assert_eq!(merge_rows(&l, &r, &[], &new).as_slice(), want);
+                let mut out = Vec::new();
+                let (one, other) = (std::slice::from_ref(&l), std::slice::from_ref(&r));
+                merge_join(one, 0, other, 0, &[], &new, &NoBudget, &mut out);
+                bind_combine_rows(one, &want[left as usize..], &mut out);
+                assert!(out.len() == 2 && out.iter().all(|row| row.as_slice() == want));
+                assert!(out.iter().all(|row| row.spilled() == (want.len() > 4)));
+            }
+        }
     }
 
     #[test]
