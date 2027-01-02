@@ -156,6 +156,11 @@ crates = ["sparq-zk-result-wasm"]
 pattern = "AGENTS.md"
 crates = ["sparq-kb"]
 
+# The contributor guides continue the same charter. Match before docs/**.
+[[map]]
+pattern = "docs/contributing/**"
+crates = ["sparq-kb"]
+
 [[map]]
 pattern = "skills/**"
 crates = ["sparq-kb"]

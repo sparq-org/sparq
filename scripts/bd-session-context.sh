@@ -6,7 +6,7 @@
 # rules ("do NOT use TaskCreate", "do NOT use MEMORY.md files") that conflict with this
 # harness's own task tracker and MEMORY.md auto-memory, and it duplicates the beads
 # guidance already in AGENTS.md. This hook ships only the useful, non-conflicting bit:
-# the unblocked-work list + an open count. See AGENTS.md "Beads session-context hook".
+# the unblocked-work list + an open count. See docs/contributing/tasks.md.
 set -uo pipefail
 
 # Always operate from the repo root, regardless of the CWD the hook is invoked from
@@ -27,7 +27,7 @@ open_count="$(bd count --status open 2>/dev/null | tr -dc '0-9')"
 ctx="Beads (bd) is the task tracker for this repo (source of truth: .beads/issues.jsonl — never edit it directly; use bd commands). Unblocked work right now:
 ${ready}
 
-(${open_count} open beads total. Use 'bd ready', 'bd show <id>', 'bd create \"title\" -t task -p 2'. Title is POSITIONAL; --type is one of bug|feature|task|epic|chore|spike (run 'bd types' for the full list). Full workflow: AGENTS.md 'Task tracking — beads'.)"
+(${open_count} open beads total. Use 'bd ready', 'bd show <id>', 'bd create \"title\" -t task -p 2'. Title is POSITIONAL; --type is one of bug|feature|task|epic|chore|spike (run 'bd types' for the full list). Full workflow: docs/contributing/tasks.md.)"
 
 # Emit as SessionStart additionalContext (injected into the model's context at session start).
 python3 -c 'import json,sys; print(json.dumps({"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":sys.argv[1]}}))' "$ctx"

@@ -226,6 +226,13 @@ class NegativeKbSelectionTests(unittest.TestCase):
         self.assertEqual(sel.mode, "selected")
         self.assertIn("sparq-kb", sel.affected)
 
+    def test_contributor_guides_keep_the_charter_owner(self):
+        guide = "docs/contributing/checks.md"
+        self.assertEqual(cs.select([guide], self.meta, self.map).affected, ["sparq-kb"])
+        for entries in (None, self.map):
+            self.assertEqual(cs.classify_change([guide], entries), cs.classify_change(["AGENTS.md"], entries))
+        self.assertEqual(cs.select(["docs/branch-protection.md"], self.meta, self.map).affected, [])
+
     def test_skill_change_selects_kb(self):
         sel = cs.select(["skills/query-pkg/SKILL.md"], self.meta, self.map)
         self.assertEqual(sel.mode, "selected")

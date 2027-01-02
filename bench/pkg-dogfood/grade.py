@@ -24,10 +24,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
-AGENTS = REPO / "AGENTS.md"
 BEADS = REPO / ".beads" / "issues.jsonl"
 sys.path.insert(0, str(HERE))
-from run import bd_show_chars, slice_section  # noqa: E402  (reuse the readers)
+from run import AGENTS, bd_show_chars, slice_section  # noqa: E402  (reuse the readers)
 
 
 def _bd_text(bd_args: str) -> str:

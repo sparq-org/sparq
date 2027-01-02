@@ -405,6 +405,74 @@ class Tasks(unittest.TestCase):
         self.assertEqual(stats["deps_emitted"], 1)
 
 
+class ContributorGuide(unittest.TestCase):
+    """Exercise the live read paths without running or re-freezing the benchmark."""
+
+    def test_finding_citations_resolve_at_their_original_urls(self):
+        root = (ROOT / "AGENTS.md").read_text()
+        for source in ("agents-findings.yaml.ld", "agents-findings.ttl", "pkg-instances.ttl"):
+            with self.subTest(source=source):
+                anchors = set(re.findall(r'AGENTS\.md#([\w-]+)', (INGEST / source).read_text()))
+                self.assertTrue(anchors)
+                for anchor in anchors:
+                    self.assertEqual(root.count(f'id="{anchor}"'), 1, anchor)
+
+    def test_guide_map_and_local_links(self):
+        charter = ROOT / "AGENTS.md"
+        guides = sorted((ROOT / "docs/contributing").glob("*.md"))
+        self.assertTrue(guides)
+        for guide in guides:
+            self.assertIn(f"]({guide.relative_to(ROOT)})", charter.read_text())
+        for doc in [charter, *guides]:
+            for url in re.findall(r'\]\(([^)]+)\)', doc.read_text()):
+                if url.startswith(("https://", "http://")):
+                    continue
+                path, _, fragment = url.partition("#")
+                target = doc.parent / path if path else doc
+                with self.subTest(doc=doc.name, url=url):
+                    self.assertTrue(target.exists())
+                    if fragment:
+                        headings = re.findall(r"^#+ (.+)$", target.read_text(), re.M)
+                        self.assertIn(fragment, [
+                            re.sub(r"[^\w -]", "", h.lower()).replace(" ", "-") for h in headings
+                        ])
+
+    def test_dogfood_reader_and_grader_find_the_same_sections(self):
+        dogfood = ROOT / "bench/pkg-dogfood"
+        previous_path = sys.path.copy()
+        sys.path.insert(0, str(dogfood))
+        try:
+            import grade
+            import run
+        finally:
+            sys.path[:] = previous_path
+        expected = {
+            "## Contribution workflow": "ci-fast",
+            "## Orchestration — delegate": "worktree",
+            "## Post-batch re-evaluation": "forge_gates",
+            "## Skills — how to USE": "sparql-query",
+        }
+        seen = set()
+        for line in (dogfood / "tasks/tasks.jsonl").read_text().splitlines():
+            task = json.loads(line)
+            arm = task["armA"]
+            if arm.get("doc") != "AGENTS.md":
+                continue
+            with self.subTest(task=task["id"]):
+                start = arm["section"]
+                section = run.slice_section(run.AGENTS, start, arm.get("section_to"))
+                self.assertIn(expected[start], section)
+                self.assertEqual(grade.armA_answer_text(task), section)
+                seen.add(start)
+        self.assertEqual(seen, set(expected))
+        with tempfile.TemporaryDirectory() as tmp:
+            doc = Path(tmp) / "AGENTS.md"
+            doc.write_text("## Contribution workflow\noriginal\n## Automated review\nother\n")
+            self.assertEqual(run.slice_section(doc, "## Contribution workflow", "## Automated review"),
+                             "## Contribution workflow\noriginal\n")
+            self.assertEqual(run.slice_section(doc, "## Unknown", None), "")
+
+
 class ThisRepository(unittest.TestCase):
     """The counts, taken from the tree in another way than the readers take them."""
 
