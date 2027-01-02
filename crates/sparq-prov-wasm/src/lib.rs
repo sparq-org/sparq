@@ -49,8 +49,11 @@ fn now() -> SystemTime {
     SystemTime::now()
 }
 
-/// Returns JSON with N-Triples terms, activity and entity IRIs, and the record in two formats.
-/// `options` is JSON with an array of input IRIs and an optional agent IRI.
+/// Returns JSON with N-Triples terms, activity and entity IRIs, and the record as Turtle
+/// and default-graph N-Quads. `options` accepts up to 256 `inputs` IRIs (default empty)
+/// and an optional `agent` IRI. The dataset may use up to 8 MiB, `format` 64 bytes and
+/// `query` and `options` 64 KiB each. Loading and querying each have a 32 MiB budget and
+/// limits of 100,000 facts and rows respectively. Derived term strings may total 16 MiB.
 #[wasm_bindgen]
 pub fn derive(data: &str, format: &str, query: &str, options: &str) -> Result<String, String> {
     derive_json(data, format, query, options, now)

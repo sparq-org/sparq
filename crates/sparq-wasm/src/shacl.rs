@@ -58,22 +58,20 @@ impl Store {
     /// sq-yqi1 (#162): validates an RDF **data graph** against a SHACL
     /// **shapes graph**, returning a SHACL validation report as a JSON string.
     ///
-    /// Both arguments are RDF documents in the same syntaxes [`Store::load`]
-    /// accepts (`"turtle"` | `"ntriples"` | `"nquads"` | `"trig"`); they are
-    /// parsed identically (named graphs folded into the default graph). This is a
-    /// stateless one-shot — it does not consult the receiver's stored triples —
-    /// so it is the drop-in replacement for `rdf-validate-shacl`'s
-    /// `validate(dataDataset, { shapes })`: validation runs through
-    /// `sparq-shacl`'s SHACL Core + SHACL-SPARQL (`sh:sparql`, §5.2) engine. To
+    /// `data` and `shapes` use the same `format`, any syntax [`Store::load`] accepts,
+    /// including JSON-LD with the `jsonld` feature. Both loads fold named graphs into
+    /// the default graph. This stateless call ignores the receiver's stored triples and
+    /// uses `sparq-shacl`'s SHACL Core + SHACL-SPARQL (`sh:sparql`, §5.2) engine. To
     /// validate the triples the store already holds instead, use
     /// [`validate_store`](Self::validate_store) (`validateStore`).
     ///
-    /// Returns a JSON object `{ conforms: boolean, results: [...] }`; each result
+    /// Returns a JSON string encoding `{ conforms: boolean, results: [...] }`. Each result
     /// has `focusNode`, `path`, `value`, `sourceShape`,
-    /// `sourceConstraintComponent`, `severity` and `message` (see the module
-    /// docs for the exact shape). `JSON.parse` it on the JS side. `sh:conforms`
-    /// counts EVERY result regardless of severity (the W3C-suite notion); filter
-    /// `results` by `severity` for a violations-only gate.
+    /// `sourceConstraintComponent`, `severity` and `message`. `path` and `value` can
+    /// be `null`. A result fails conformance if its severity is in `sh:conformanceDisallows`,
+    /// which defaults to `sh:Violation`, `sh:Warning` and `sh:Info`. An incomplete
+    /// shapes model can also give `conforms: false` with no results. This JSON omits
+    /// diagnostics, including rule failures with `shacl-af`.
     ///
     /// Errors only if a graph fails to parse (a `JsError` carrying the parse
     /// error) — malformed shapes are skipped by the engine, never surfaced as an
@@ -81,8 +79,7 @@ impl Store {
     /// the wasm linear-memory ceiling; very large data graphs should use the
     /// server-side HTTP `validate` path instead (#162 path (c)).
     ///
-    /// The `data`/`shapes` arguments take ownership of two parameters; both
-    /// graphs are dropped when the call returns.
+    /// The method borrows both input strings and drops the parsed graphs on return.
     pub fn validate(&self, data: &str, shapes: &str, format: &str) -> Result<String, JsError> {
         let data_graph = Graph::load_str(data, format).map_err(|e| JsError::new(&e))?;
         let shapes_graph = Graph::load_str(shapes, format).map_err(|e| JsError::new(&e))?;
@@ -99,15 +96,10 @@ impl Store {
     /// `update` / `applyDelta` left in it), so a repeat validation — the same
     /// store re-checked as shapes are edited — parses only the *shapes* document
     /// per call instead of re-parsing the data document every time. `shapes` is an
-    /// RDF document in any syntax [`Store::load`] accepts (`"turtle"` |
-    /// `"ntriples"` | `"nquads"` | `"trig"`); the report shape, `sh:conforms`
-    /// semantics and error behaviour are identical to
-    /// [`validate`](Self::validate)'s (only a shapes parse failure errors —
-    /// malformed shapes are skipped by the engine, never surfaced). Given the same
-    /// two documents the two methods report the same results, *up to blank-node
-    /// labels*: parsing a shapes document mints fresh labels, so a `sourceShape`
-    /// naming an anonymous property shape (`_:…`) differs between any two calls —
-    /// of either method. Treat those labels as per-call identifiers, not stable keys.
+    /// RDF document in any syntax [`Store::load`] accepts. Only a failure to load
+    /// that document throws. For data loaded with `load`, the results match
+    /// [`validate`](Self::validate) up to blank node labels. Labels for anonymous
+    /// shapes can change between calls.
     ///
     /// **Scope:** validation observes the store's **default graph** only. Triples
     /// loaded into named graphs by [`load_dataset`](Self::load_dataset) are not

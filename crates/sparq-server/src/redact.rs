@@ -73,7 +73,7 @@ fn fnv1a_hex(bytes: &[u8]) -> String {
 /// redacted in full; no URL decoding is needed.
 pub fn redact_target(target: &str) -> String {
     match target.split_once('?') {
-        Some(("/tpf", query)) if !query.is_empty() => {
+        Some(("/tpf", query)) => {
             let params = query
                 .split('&')
                 .map(|param| {
@@ -152,6 +152,14 @@ mod tests {
     use super::{fnv1a_hex, redact_target};
 
     const SECRET: &str = "SELECT ?s WHERE { ?s <http://ex/email> \"alice@example.com\" }";
+
+    /// The published values of FNV-1a with 64 bits. A fingerprint must not change between builds.
+    #[test]
+    fn a_fingerprint_is_the_fnv_1a_hash() {
+        assert_eq!(fnv1a_hex(b""), "cbf29ce484222325");
+        assert_eq!(fnv1a_hex(b"a"), "af63dc4c8601ec8c");
+        assert_eq!(fnv1a_hex(b"foobar"), "85944171f73967e8");
+    }
 
     #[test]
     fn redacts_query_string_content() {

@@ -184,3 +184,22 @@ _:b :p _:d1_b.`;
   const bases = await n3reasoner(['@base <http://ex/x/>. <s> <p> <o>.', '<s> <p> <o>.'], undefined, { output: 'deductive_closure' });
   assert.deepEqual(bases.trim().split('\n').sort(), ['<file:///s> <file:///p> <file:///o> .', '<http://ex/x/s> <http://ex/x/p> <http://ex/x/o> .']);
 });
+
+test('a blank node after a statement dot belongs to the second document', async () => {
+  const first = '_:b a <urn:A>.';
+  const second = '<urn:s> <urn:p> <urn:o>._:b a <urn:B>. '
+    + '{ ?x a <urn:A>, <urn:B> } => { <urn:same> <urn:node> ?x }.';
+  assert.equal(await n3reasoner([first, second]), '');
+  // A dot inside a prefix is part of the name, not a statement boundary.
+  const dotted = '@prefix a._: <http://ex/>. <urn:s> <urn:p> a._:b.';
+  const facts = await n3reasoner([first, dotted], undefined, { output: 'deductive_closure' });
+  assert.match(facts, /<urn:s> <urn:p> <http:\/\/ex\/b> \./);
+});
+
+test('a long list round-trips without passing every cell as a function argument', () => {
+  const n = 70_000;
+  const input = '<urn:s> <urn:p> ( ' + '<urn:item> '.repeat(n) + ') .';
+  const quads = parseNTriples(input);
+  assert.equal(quads.length, 2 * n + 1);
+  assert.equal(writeQuads(quads), input);
+});

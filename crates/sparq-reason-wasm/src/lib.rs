@@ -6,9 +6,8 @@
 //! document, plus — behind the opt-in `explain` feature — the `why()` derivation proof tree,
 //! for in-tab live inference on the showcase site's `/surface/inference` page.
 //!
-//! Like the lean bundle it carries no serde: results are serialised by hand or via
-//! `sparq-engine`'s canonical N-Triples serialiser, and the proof tree via
-//! `sparq-reason`'s own house-style JSON (`ProofTree::to_json`).
+//! Results use hand-written JSON or the `sparq-engine` N-Triples serialiser.
+//! Proof trees use `sparq-reason`'s `ProofTree::to_json`.
 //!
 //! ```js
 //! import init, { Reasoner } from "./sparq_reason_wasm.js";
@@ -139,9 +138,9 @@ fn n3_new_ntriples(n3: &str) -> Result<String, String> {
 /// derivation proof tree for a single entailed triple.
 ///
 /// Every method is a stateless one-shot — it parses the supplied document, runs the closure,
-/// and returns a string — so the JS side never holds a long-lived reasoner handle. The
-/// document syntaxes are those [`sparq_core::Graph::load_str`] accepts (`"turtle"` |
-/// `"ntriples"` | `"nquads"` | `"trig"`; named graphs are folded into the default graph).
+/// and returns a string. Methods with a `format` argument accept `"turtle"`, `"ntriples"`,
+/// `"nquads"` or `"trig"` and fold named graphs into the default graph. The N3 methods
+/// read Notation3 directly.
 #[wasm_bindgen]
 pub struct Reasoner;
 
@@ -149,9 +148,9 @@ pub struct Reasoner;
 impl Reasoner {
     /// Forward-chains the deductive closure for `profile` over the RDF `data` document and
     /// returns the **full closure** (the asserted base triples PLUS every entailed triple)
-    /// as canonical N-Triples (which is also valid Turtle). `profile` is `"rdfs"` or
-    /// `"owl-rl"` (OWL 2 RL includes RDFS). Errors if the document fails to parse or the
-    /// profile name is unknown.
+    /// as N-Triples. Profile names are case-insensitive. Use `"rdfs"`, `"owl-rl"`
+    /// (also `"owl"` or `"owlrl"`), or `"d"` with the `d-entail` feature. Errors if the
+    /// document fails to parse or the profile name is unknown.
     pub fn materialize(data: &str, format: &str, profile: &str) -> Result<String, JsError> {
         let profile = parse_profile(profile)?;
         let (mut dict, mut triples) =
@@ -180,7 +179,7 @@ impl Reasoner {
 
     /// Forward-chains the closure and returns a small JSON summary
     /// `{"profile":"…","baseTriples":N,"closureTriples":M,"entailed":M-N}` — the
-    /// base/closure triple counts and the number of entailed triples — without serialising
+    /// distinct base and closure counts and the number of new triples, without serialising
     /// the (potentially large) closure itself. Ideal for the "base vs entailed triple count"
     /// the inference page shows before rendering any triples.
     #[wasm_bindgen(js_name = materializeStats)]

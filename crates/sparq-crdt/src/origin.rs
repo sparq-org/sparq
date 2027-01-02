@@ -301,7 +301,7 @@ impl OriginEvaluator {
 mod tests {
     use super::*;
     use crate::id::DatasetId;
-    use crate::journal::{steps, Step};
+    use crate::journal::{frame, steps, Step};
     use crate::quad::CanonicalQuad;
     use crate::state::DatasetState;
     use sparq_engine::query;
@@ -410,6 +410,32 @@ mod tests {
     }
 
     #[test]
+    fn a_key_log_has_only_the_records_it_knows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(KEYS_FILE);
+        keyed(&mut open(&dir), INSERT, "k");
+        let good = fs::read(&path).unwrap();
+        let (key, settled) = (4, 5);
+        for (record_type, payload, refused) in [
+            (settled, &[][..], None),
+            (settled, &[0], Some("unexpected record type")),
+            (3, &[], Some("unexpected record type")),
+            (key, &[], Some("malformed record")),
+            (key, &[0], Some("malformed record")),
+        ] {
+            fs::write(&path, [&good[..], &frame(record_type, payload)].concat()).unwrap();
+            match (try_open(&dir), refused) {
+                (Ok(mut a), None) => assert!(a.keys.get("k").unwrap().is_some()),
+                (Err(CrdtError::CorruptJournal { offset, reason }), Some(expected)) => {
+                    assert_eq!(offset, good.len() as u64);
+                    assert_eq!(reason, format!("idempotency log: {expected}"));
+                }
+                (got, _) => panic!("{record_type}: {:?}", got.err()),
+            }
+        }
+    }
+
+    #[test]
     fn keys_of_a_lost_journal_are_not_accepted() {
         let dir = tempfile::tempdir().unwrap();
         let mut a = open(&dir);
@@ -443,9 +469,21 @@ mod tests {
     }
 
     #[test]
+    fn an_error_of_the_replica_is_the_source_of_an_update_error() {
+        use std::error::Error as _;
+        let error = UpdateError::from(CrdtError::UnsupportedFormat { found: "x".into() });
+        assert_eq!(error.to_string(), error.source().unwrap().to_string());
+        assert!(UpdateError::KeyReused.source().is_none());
+    }
+
+    #[test]
     fn compaction_keeps_the_query_view_intact() {
         let dir = tempfile::tempdir().unwrap();
         let mut a = open(&dir);
+        assert!(format!("{a:?}").starts_with("OriginEvaluator { replica: "));
+        assert_eq!(format!("{:?}", a.view), "QueryView { .. }");
+        update(&mut a, "INSERT DATA { <http://e/s> <http://e/p> 1 }", None).unwrap();
+        assert!(a.graph().pending_delta_len() > 0, "too small to compact");
         for batch in 0..5 {
             let quads: String = (0..4_000)
                 .map(|n| format!("<http://e/{batch}/{n}> <http://e/p> {n} . "))

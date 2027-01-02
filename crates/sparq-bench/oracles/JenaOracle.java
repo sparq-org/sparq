@@ -69,8 +69,8 @@ public class JenaOracle {
         // Dataset state (including the named graph catalogue) belongs to one case.
         Dataset data = DatasetFactory.create();
         try {
-            RDFParser.fromString(request.get("data").getAsString(), Lang.TURTLE)
-                .parse(data.getDefaultModel());
+            // Every Turtle document is a TriG document too.
+            RDFParser.fromString(request.get("data").getAsString(), Lang.TRIG).parse(data);
             try (var exec = QueryExecution.create(query, data)) {
                 if (query.isSelectType()) {
                     reply.add("solutions", solutions(exec.execSelect()));

@@ -751,8 +751,7 @@ are minted.
 == Multi-party computation <sec-mpc>
 
 In the federated case #cite("MPC-SPARQL"), the trust-requirements document is the #emph[generator] of the
-trusted key set #emph[K] the MPC attestation gate consumes (`bind_issuer_attestations` in
-`crates/sparq-zk-compose/src/verifier.rs` and the planned M4 verifier-side attestation gate):
+trusted key set #emph[K] the MPC attestation gate consumes (the planned M4 verifier-side attestation gate):
 mode 1 enumerates #emph[K]; mode 2 derives #emph[K] from the framework's valid
 certifications at #emph[t]. This document designs no new MPC surface, and the standing caveat
 applies wherever MPC is mentioned: `sparq-mpc` is honest-majority #strong[semi-honest] only.
@@ -841,8 +840,8 @@ provides today, per the design record's verified estate survey
     trust-requirements parsing, the reference rewrite, response assembly — is future work
     (bead sq-6syab.4), sequenced after the zkSPARQL fragment-extension program],
   [`TE-NON-*`], [Built (ZK path)], [the zkSPARQL verifier-nonce discipline, reused verbatim],
-  [`TE-MODE-1`], [Built (ZK path)], [issuer-attestation binding in
-    `crates/sparq-zk-compose/src/verifier.rs`; hidden-issuer set membership for the
+  [`TE-MODE-1`], [Built (ZK path)], [the trusted issuers of `ResultPolicy` in
+    `crates/sparq-zk-compose/src/result.rs`; hidden-issuer set membership for the
     issuer-hiding variant],
   [`TE-MODE-2`, `TE-CERT-*`], [Not built], [the certification/scope layer is new; its
     vocabulary file is authored in parallel (bead sq-6syab.2); zero-knowledge scope binding

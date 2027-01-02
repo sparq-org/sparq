@@ -82,8 +82,8 @@
   guarantee.** This remains binding: ZK/MPC contributes **zero** to any CDMC protection-by-cryptography
   maturity until that external sign-off completes.
 - `SECURITY.md` — codifies the "remediated, but NOT externally audited" ZK posture + the MPC-deferred
-  caveat as the public security posture (§"`sparq-zk` and `sparq-zk-compose` — ZK verifier:
-  remediated, but NOT externally audited"). [OPUS-4.8]
+  caveat as the public security posture (§"`sparq-zk` and `sparq-zk-compose`: research code,
+  NOT externally audited"). [OPUS-4.8]
 - `compliance/data-flow.md` / `compliance/dpia.md` (privacy slice) — the operator-is-controller
   scoping; what the binary can touch (loaded RDF, query logs, WASM client surface).
 

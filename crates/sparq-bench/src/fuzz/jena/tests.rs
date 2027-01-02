@@ -164,6 +164,10 @@ fn real_jena_uses_new_datasets_and_strict_sparql() {
         ("", "ASK { ?s ?p ?o }"),
         (data, "CONSTRUCT { [] <urn:p> ?o } WHERE { ?s ?p ?o }"),
         (data, "DESCRIBE <urn:x>"),
+        (
+            "GRAPH <urn:g> { <urn:x> <urn:p> 4 }",
+            "SELECT * { GRAPH ?g { ?s ?p ?o } }",
+        ),
     ] {
         let observed = jena.eval(data, query).unwrap();
         let reference = Oxigraph.eval(data, query).unwrap();

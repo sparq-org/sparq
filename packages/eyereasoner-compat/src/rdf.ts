@@ -285,8 +285,10 @@ function closingQuote(text: string, from: number, quote: string): number {
 
 // A blank node in N3 text, or the start of a token in which `_:` is something else: a string (1),
 // an IRI, a comment or an escape in a name.
+// A dot can end a statement immediately before _:b (as in <o>._:b), but
+// a dot following a name character can still belong to a prefix like a._:b.
 const BLANK_NODE_OR_OPAQUE = new RegExp(
-  String.raw`("""|'''|"|')|<[^<>"{}|^\x60\s]*>|#[^\r\n]*|\\.|(?<![${PN_CHARS}.])_:`,
+  String.raw`("""|'''|"|')|<[^<>"{}|^\x60\s]*>|#[^\r\n]*|\\.|(?<![${PN_CHARS}])(?<![${PN_CHARS}.]\.)_:`,
   'gu',
 );
 
@@ -410,7 +412,7 @@ export function parseNTriples(text: string): Quad[] {
           );
           return cell;
         }, namedNode(RDF_NIL));
-        out.push(...cells.reverse());
+        for (let i = cells.length - 1; i >= 0; i--) out.push(cells[i]);
         return head;
       }
       if (punctuation === '<<(' || punctuation === '<<') {

@@ -271,18 +271,26 @@ pub(crate) fn wcoj_global_order<'a>(
     patterns: &[TriplePattern],
     prepared: &[(IdPattern, [Option<Variable>; 3])],
 ) -> Vec<Variable> {
-    let degree = |v: &Variable| prepared.iter().filter(|(_, pv)| pv.iter().flatten().any(|x| x == v)).count();
-    let min_est = |v: &Variable| {
-        prepared
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, pv))| pv.iter().flatten().any(|x| x == v))
-            .map(|(i, (ip, _))| store_for(i).estimate(ip))
-            .min()
-            .unwrap_or(usize::MAX)
+    let estimates: Vec<usize> =
+        prepared.iter().enumerate().map(|(i, (ip, _))| store_for(i).estimate(ip)).collect();
+    order_by_degree(patterns, prepared, &estimates)
+}
+
+/// [`wcoj_global_order`] with the estimate of each pattern, not generic so that
+/// its sort is compiled once.
+fn order_by_degree(
+    patterns: &[TriplePattern],
+    prepared: &[(IdPattern, [Option<Variable>; 3])],
+    estimates: &[usize],
+) -> Vec<Variable> {
+    let rank = |v: &Variable| {
+        let mentions = || {
+            prepared.iter().zip(estimates).filter(|((_, pv), _)| pv.iter().flatten().any(|x| x == v))
+        };
+        (std::cmp::Reverse(mentions().count()), mentions().map(|(_, &e)| e).min().unwrap_or(usize::MAX))
     };
     let mut order_vars = collect_vars(patterns);
-    order_vars.sort_by(|a, b| degree(b).cmp(&degree(a)).then(min_est(a).cmp(&min_est(b))));
+    order_vars.sort_by_key(rank);
     order_vars
 }
 
@@ -566,8 +574,15 @@ pub(super) fn merge_join_to(
     let mut rows = Vec::new();
     // The residual filters of a sink hold no pattern, and there are none under a row or byte limit.
     budget::with_width(out_vars.len(), || {
-        if let Some(sink) = sink {
-            let mut blocks = sink.begin(stream_pipeline::Join::Merge, &out_vars);
+        let blocks = sink.and_then(|s| {
+            let probe = Probe {
+                vars: &left.vars,
+                rows: &left.rows,
+                run: None,
+            };
+            s.begin(stream_pipeline::Join::Merge, &out_vars, probe)
+        });
+        if let Some(mut blocks) = blocks {
             sjoin::merge_join_blocks(
                 &left.rows,
                 lk,
@@ -799,7 +814,8 @@ fn hash_join_at_width(
                 .enumerate()
                 .map(|(i, row)| (row[bk], i as u32))
                 .collect();
-            let rows = probe_unique_batches(&probe.rows, sink, &out_vars, |chunk, out| {
+            let blocks = probe_blocks(sink, &out_vars, probe);
+            let rows = probe_unique_batches(&probe.rows, blocks, |chunk, out| {
                 for row in chunk {
                     if let Some(&i) = offsets.get(&row[pk]) {
                         out.push(merge_rows(
@@ -832,7 +848,8 @@ fn hash_join_at_width(
         && tables[0].len() == build.rows.len()
         && !budget::keep_ordinary_plan()
     {
-        let rows = probe_unique_batches(&probe.rows, sink, &out_vars, |chunk, out| {
+        let blocks = probe_blocks(sink, &out_vars, probe);
+        let rows = probe_unique_batches(&probe.rows, blocks, |chunk, out| {
             sjoin::hash_probe_serial(
                 chunk,
                 &keys,
@@ -845,8 +862,7 @@ fn hash_join_at_width(
         });
         return Bindings::unsorted(out_vars, rows);
     }
-    if let Some(sink) = sink.filter(|_| !budget::replanned()) {
-        let mut blocks = sink.begin(stream_pipeline::Join::Hash, &out_vars);
+    if let Some(mut blocks) = probe_blocks(sink, &out_vars, probe) {
         let mut rows = Vec::new();
         let key = match keys.key_cols.as_slice() {
             [(_, col)] => Some(*col),
@@ -946,14 +962,28 @@ fn hash_join_at_width(
     Bindings::unsorted(out_vars, rows)
 }
 
+/// The output of a hash join, unless the query may be tried again.
+pub(super) fn probe_blocks<'a, 's>(
+    sink: Option<&'a mut JoinSink<'_, 's>>,
+    vars: &[Variable],
+    probe: &'a Bindings,
+) -> Option<stream_pipeline::Blocks<'a, 's>> {
+    let probe = Probe {
+        vars: &probe.vars,
+        rows: &probe.rows,
+        run: None,
+    };
+    sink.filter(|_| !budget::replanned())?
+        .begin(stream_pipeline::Join::Hash, vars, probe)
+}
+
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
 const PROBE_BATCH: usize = 256;
 
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
 fn probe_unique_batches<T>(
     mut probe: &[T],
-    sink: Option<&mut JoinSink>,
-    vars: &[Variable],
+    mut blocks: Option<stream_pipeline::Blocks>,
     emit: impl Fn(&[T], &mut Vec<Row>),
 ) -> Vec<Row> {
     #[cfg(test)]
@@ -963,9 +993,6 @@ fn probe_unique_batches<T>(
     }
     let limits = budget::snapshot();
     let mut rows = Vec::new();
-    let mut blocks = sink
-        .filter(|_| !budget::replanned())
-        .map(|s| s.begin(stream_pipeline::Join::Hash, vars));
     while !probe.is_empty() {
         let n = blocks.as_ref().map_or(PROBE_BATCH, |b| b.room(rows.len()).min(PROBE_BATCH));
         let (chunk, rest) = probe.split_at(n.min(probe.len()));
@@ -1088,8 +1115,15 @@ fn collect_bind_runs(runs: &[(usize, usize)], rows: &[[Id; 3]], col: usize) -> O
     })
 }
 
+/// Sort rows by one column. Every join sorts through here: a sort in place at
+/// each join would add its own copy of the sorting code to the build.
+#[inline(never)]
+pub(super) fn sort_rows(rows: &mut [Row], col: usize) {
+    rows.sort_unstable_by_key(|row| row[col]);
+}
+
 fn sort_bind_rows(rows: &mut [Row], rk: usize) {
-    rows.sort_unstable_by_key(|row| row[rk]);
+    sort_rows(rows, rk);
     #[cfg(test)]
     bind_join_run_grouping::observe_sort();
 }
@@ -1204,6 +1238,7 @@ fn bind_join_inner<const TRIAL: bool>(
         .filter(|&p| p != pp && pos_vars[p].is_some())
         .collect();
     let mut out_vars = result.vars;
+    let width = out_vars.len();
 
     // A fixed-predicate probe adds at most one column. At the inline
     // boundary, omit a dead payload or replace a column after its last
@@ -1229,7 +1264,14 @@ fn bind_join_inner<const TRIAL: bool>(
     let mut col = id_pat.iter().flatten().count();
     let mut cursor = 0;
     let mut out_rows: Vec<Row> = Vec::new();
-    let mut blocks = sink.map(|s| s.begin(stream_pipeline::Join::Bind, &out_vars));
+    let mut blocks = sink.and_then(|s| {
+        let probe = Probe {
+            vars: &out_vars[..width],
+            rows: &result.rows,
+            run: Some(rk),
+        };
+        s.begin(stream_pipeline::Join::Bind, &out_vars, probe)
+    });
     // The join key occupies one triple slot. Reuse the other two slots
     // across all matches, including runs that span multiple budget polls.
     let mut values = [NO_ID; 2];
@@ -1527,15 +1569,25 @@ pub(super) fn join_bindings_to(
         return hash_join_to(&left, &right, true, sink);
     }
     let mut rows = Vec::new();
-    for lrow in &left.rows {
-        // Coarse budget check once per left row.
-        if budget::exhausted(rows.len()) {
-            break;
-        }
-        for rrow in &right.rows {
-            if compatible(lrow, rrow, &shared) {
-                rows.push(merge_rows(lrow, rrow, &shared, &right_only));
+    // Look up the rows of the smaller side.
+    let swap = left.rows.len() < right.rows.len();
+    let (own, other) = if swap { (&left, &right) } else { (&right, &left) };
+    let pairs = shared.iter().map(|&(lc, rc)| if swap { (lc, rc) } else { (rc, lc) });
+    let mut keys = partial_keys::PartialKeys::new(&own.rows, pairs.collect());
+    let mut found = Vec::new();
+    let mut work = usize::MAX;
+    for row in &other.rows {
+        if work >= 4096 {
+            work = 0;
+            if budget::exhausted(rows.len()) {
+                break;
             }
+        }
+        let listed = keys.find(row, &mut found);
+        work += if listed { 1 + found.len() } else { own.rows.len() };
+        for i in keys.matches(row, listed.then_some(&found)) {
+            let (lrow, rrow) = if swap { (&own.rows[i], row) } else { (row, &own.rows[i]) };
+            rows.push(merge_rows(lrow, rrow, &shared, &right_only));
         }
     }
     Bindings::unsorted(out_vars, rows)
@@ -1673,8 +1725,7 @@ fn try_direct_join(
         }
         Ok(false)
     };
-    if let Some(sink) = sink.filter(|_| !budget::replanned()) {
-        let mut blocks = sink.begin(stream_pipeline::Join::Hash, &vars);
+    if let Some(mut blocks) = probe_blocks(sink, &vars, probe) {
         let mut rows = Vec::new();
         let find = |chunk: &[Row], start: usize, found: &mut Vec<(usize, u32)>| {
             found.extend(chunk.iter().enumerate().filter_map(|(i, row)| {
@@ -4652,7 +4703,7 @@ pub(super) fn try_keyed_star(
                 return Some(Bindings::unsorted(vars, Vec::new()));
             }
             let subjects: FxHashSet<_> = keys.rows.iter().map(|row| row[0]).collect();
-            let rows = probe_unique_batches(edges, None, &[], |chunk, out| {
+            let rows = probe_unique_batches(edges, None, |chunk, out| {
                 for &[_, source, target] in chunk {
                     if subjects.contains(&target) {
                         out.push(Row::from_slice(&[target, source]));

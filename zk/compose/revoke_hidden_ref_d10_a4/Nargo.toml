@@ -1,7 +1,0 @@
-[package]
-name = "revoke_hidden_ref_d10_a4"
-type = "bin"
-authors = ["sparq"]
-
-[dependencies]
-sparq_zk_compose_core = { path = "../compose_core" }

@@ -9,6 +9,8 @@
 // to push, so chunking never changes which window a triple falls into. Updates are pushed strictly
 // in arrival order, one after the other.
 
+import type { SparqlBinding } from "@sparq/client";
+
 import { SnapshotDiff, type FeedTriple } from "./rsp-feed.js";
 import type { WasmRsp, WasmRspQuery } from "./rsp-wasm.js";
 
@@ -30,21 +32,13 @@ export const DEFAULT_CONFIG: RspConfig = {
   r2s: "rstream",
 };
 
-/** A binding value in a SPARQL JSON Results row. */
-interface BindingValue {
-  type: string;
-  value: string;
-  datatype?: string;
-  "xml:lang"?: string;
-}
-
 /** A single closed window returned by push() / flush(). */
 export interface ClosedWindow {
   start: number;
   end: number;
   results: {
     head: { vars: string[] };
-    results: { bindings: Record<string, BindingValue>[] };
+    results: { bindings: SparqlBinding[] };
   };
 }
 

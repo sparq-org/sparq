@@ -10,7 +10,7 @@ use sparq_core::Graph;
 use super::oracle::Oxigraph;
 use super::review::{derive, Class, DivergenceAllowlist, Review};
 use super::triage::{assess, Verdict};
-use super::{case, query_form, sparq_answer, Form, CATEGORIES};
+use super::{query_form, sparq_answer, turtle_case, Form, CATEGORIES};
 use sparq_difftest::answer::{Answer, Compared};
 
 const MODES: &[&str] = &[
@@ -243,7 +243,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     }
     let output = Path::new(&args[3]);
     std::fs::create_dir(output).map_err(diagnostic)?;
-    let (ttl, query) = case(seed, category);
+    let (ttl, query) = turtle_case(seed, category);
     std::fs::write(output.join("data.ttl"), &ttl).map_err(diagnostic)?;
     std::fs::write(output.join("query.rq"), &query).map_err(diagnostic)?;
     let path = output.join("store");
@@ -310,7 +310,7 @@ mod tests {
     #[test]
     fn every_storage_mode_retains_original_seed_and_raw_dataset() {
         // Small original fixture, including raw typed literals; no new oracle.
-        let (ttl, query) = case(0, "bgp");
+        let (ttl, query) = turtle_case(0, "bgp");
         let original = Graph::load_str(&ttl, "turtle").unwrap();
         let expected = dataset(&original);
         let base =

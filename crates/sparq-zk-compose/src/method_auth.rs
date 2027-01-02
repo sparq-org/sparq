@@ -1,14 +1,10 @@
 //! Verifier-side authentication of a commitment's COMMITMENT METHOD from the
-//! issuer signature, and the relying party's policy over the result.
+//! issuer signature.
 //!
 //! # What this module decides
 //! A committed graph's [`CommitmentMethod`] determines which leaf shape it was
 //! committed under, and therefore which circuit family may legally be run
-//! against it. Until now the verifier had no way to learn that method: the
-//! manifest's [`crate::manifest::CommitmentAttestation`] carries no scheme
-//! field, and inventing one would make the method a prover-supplied value — the
-//! same shape as the `manifest.key_set` anchor that made audit #3 vacuous
-//! before the trust anchor moved outside the proof.
+//! against it. A field that names it would be a value that the prover supplies.
 //!
 //! So the method is not read anywhere. It is RECOVERED from the signature. The
 //! METHOD-BOUND presentation messages are `ZKSIG_M5`
@@ -31,14 +27,8 @@
 //!
 //! # Who chooses what
 //! Every candidate MESSAGE is verifier-built: the verifier computes the whole set
-//! from its own values, so no prover field enters a candidate. On the CLEAR path
-//! the prover supplies only the signature, and which candidate verifies is
-//! decided by the signature scheme. On the HIDDEN path the prover additionally
-//! declares WHICH candidate its hidden-issuer proof is over, and that declared
-//! message must EQUAL one of them — an unmatched message is refused
-//! (`CheckError::HiddenIssuerMessageMismatch`) rather than ignored, and whichever
-//! candidate it selects, the prover must still exhibit a key-set-membership proof
-//! over that exact message under the relying party's own root. Either way a
+//! from its own values, so no prover field enters a candidate. The prover supplies
+//! the signature, or a proof about a message that must EQUAL one of them. So a
 //! prover cannot make a method be recovered that its issuer did not sign, because
 //! every candidate is a distinct signed message under a distinct domain tag, and
 //! producing a signature over a message the issuer never signed is exactly the
@@ -48,19 +38,14 @@
 //! Every credential issued before the method-bound message shapes existed signs
 //! a method-UNBOUND message (`ZKSIG_C3` or `ZKSIG_C4`). Those are candidates
 //! too, and a signature that verifies only over one of them authenticates as
-//! [`AuthenticatedMethod::Unbound`] — "this issuer attested the commitment, the
-//! salt and the status reference, but attested NO method". Under the default
-//! [`MethodPolicy::current`] that is now REFUSED: a commitment whose method is
-//! not issuer-attested has no authenticated leaf shape. `Unbound` is never read
-//! as a method — it is the explicit absence of one — and a relying party that
-//! must keep accepting already-issued method-unbound material opts into
-//! [`MethodPolicy::admit_unbound`].
+//! [`AuthenticatedMethod::Unbound`]: this issuer attested the commitment, the
+//! salt and the status reference, but attested NO method. A commitment whose
+//! method is not issuer-attested has no authenticated leaf shape, so `Unbound`
+//! is never read as a method, and [`crate::result`] refuses it unless the
+//! relying party sets `ResultPolicy::admit_unbound_legacy`.
 //!
 //! # Honest scope
-//! Authenticating the method does NOT open any value-lane gate. The stage-0
-//! value-lane refusal and the stage-2 operand match are unchanged; what this
-//! adds is the input those gates will need. Research-grade, NOT externally
-//! audited (sq-qhy4); no soundness or privacy property is claimed as achieved.
+//! Research-grade, NOT externally audited (sq-qhy4).
 
 use sparq_zk::commit::CommitmentMethod;
 use sparq_zk::field::Fr;
@@ -91,8 +76,7 @@ pub enum AuthenticatedMethod {
 
 impl AuthenticatedMethod {
     /// The attested method, or `None` for [`Self::Unbound`]. The `None` means
-    /// "no method was attested"; only the explicit [`MethodPolicy::admit_unbound`]
-    /// downgrade permits the verifier's string-canonical legacy reading.
+    /// "no method was attested".
     pub fn method(self) -> Option<CommitmentMethod> {
         match self {
             AuthenticatedMethod::Bound(m) => Some(m),
@@ -101,192 +85,14 @@ impl AuthenticatedMethod {
     }
 }
 
-/// The authenticated commitment method of each commitment a verified sub-proof
-/// references, keyed by canonical `sparq_zk::field::field_to_hex` commitment hex.
-///
-/// A commitment ABSENT from the map had no method authenticated for it. That is
-/// NOT the same fact as an explicit [`AuthenticatedMethod::Unbound`] entry, which
-/// records an attestation that verified and attested no method, and the consumers
-/// do not read it alike:
-///
-/// * the per-sub-proof member resolution (`verifier`, `dual-leaf`) refuses an
-///   absent entry BY NAME (`CheckError::SubProofCommitmentNotAuthenticated`) —
-///   nothing was authenticated for the commitment, so there is nothing to fold;
-/// * the pattern-constant ENCODER selection reads an absent entry as `Unbound`,
-///   which selects the string-canonical encoder — the state that predates method
-///   authentication.
-///
-/// What no consumer may do is read absence as a DEFAULT METHOD.
-pub type AuthenticatedMethods = std::collections::BTreeMap<String, AuthenticatedMethod>;
-
-/// The relying party's policy over an [`AuthenticatedMethod`] — the external
-/// decision about which attested methods it will act on.
-///
-/// It lives beside the issuer trust anchor on [`crate::verifier::KeySet`]
-/// (`KeySet::with_method_policy`) for the same reason the key set does: it is
-/// the relying party's own input, never read from the manifest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MethodPolicy {
-    admit_legacy_dual_leaf_v1: bool,
-    accept_unbound: bool,
-}
-
-impl MethodPolicy {
-    /// Today's default: REFUSE a method-UNBOUND attestation, and refuse an
-    /// attested `DualLeafV1`, which is recognised and verifiable but superseded
-    /// for new issuance.
-    ///
-    /// # The unbound default is fail-closed
-    /// It used to accept an unbound attestation, so that every credential issued
-    /// before the method-bound message shapes existed kept verifying. That was
-    /// the transitional setting, and it is the one no value-lane gate can be
-    /// opened over: a commitment whose method is not issuer-attested has no
-    /// authenticated leaf shape, so there is nothing to pin a lane constant or a
-    /// pattern-slot encoding against. Refusing it by default is a PREREQUISITE
-    /// (sq-j506), not the gate itself — the Stage-0 value-lane refusals stay
-    /// closed regardless.
-    ///
-    /// A relying party that must keep accepting already-issued method-unbound
-    /// material states so with [`Self::admit_unbound`]. That is a deliberate,
-    /// written-down downgrade rather than a silent default.
-    pub fn current() -> Self {
-        MethodPolicy {
-            admit_legacy_dual_leaf_v1: false,
-            accept_unbound: false,
-        }
-    }
-
-    /// Also admit an attested `DualLeafV1` — the written-down opt-in for a
-    /// relying party that must keep accepting credentials issued under the
-    /// superseded dual-leaf version. Mirrors
-    /// `CommitmentMethod::checked_for(MethodUse::LegacyAlreadyIssued)`: legacy
-    /// acceptance has to be stated at the call site instead of being silent.
-    #[must_use]
-    pub fn admit_legacy_dual_leaf_v1(mut self) -> Self {
-        self.admit_legacy_dual_leaf_v1 = true;
-        self
-    }
-
-    /// Require an attested method: a method-UNBOUND attestation is REFUSED.
-    ///
-    /// This is now the DEFAULT ([`Self::current`]), so calling it on a fresh
-    /// policy changes nothing. It is kept because it states the requirement
-    /// explicitly at a call site, and because it is how the requirement is taken
-    /// back after [`Self::admit_unbound`].
-    #[must_use]
-    pub fn require_method_bound(mut self) -> Self {
-        self.accept_unbound = false;
-        self
-    }
-
-    /// Also accept a method-UNBOUND attestation (`ZKSIG_C3` / `ZKSIG_C4`) — the
-    /// written-down opt-in for a relying party that must keep verifying
-    /// credentials issued before the method-bound message shapes existed.
-    ///
-    /// It is a DOWNGRADE, and the weaker of the two settings: an unbound
-    /// attestation covers the commitment, the salt and the status reference but
-    /// attests NO commitment method, so nothing authenticates which leaf shape
-    /// the graph was committed under. Under `admit_unbound` the commitment is
-    /// ASSUMED string-canonical; nothing checks it. The downgrade is sound only
-    /// if the issuer signed unbound messages over string-canonical commitments
-    /// alone. A dual-leaf commitment signed unbound cannot use the V2 members,
-    /// and its opaque presentations are not sound.
-    #[must_use]
-    pub fn admit_unbound(mut self) -> Self {
-        self.accept_unbound = true;
-        self
-    }
-
-    /// The WIDEST policy over attested methods — the one that admits every method
-    /// some policy admits.
-    ///
-    /// The orphan member rule in `crate::verifier` has to
-    /// quantify over the methods a commitment could ever have authenticated.
-    /// Stage 2d refuses any method the relying party's policy does not admit, so
-    /// that set is exactly the union over all policies, and this names it in one
-    /// place instead of each caller rebuilding it from the settings.
-    ///
-    /// `accept_unbound` is deliberately NOT part of it: it decides whether the
-    /// ABSENCE of a method is tolerated, not which method is admitted, and
-    /// [`Self::admits_method`] does not read it.
-    #[must_use]
-    pub fn widest_admissible() -> Self {
-        MethodPolicy::current().admit_legacy_dual_leaf_v1()
-    }
-
-    /// Whether a method-UNBOUND attestation is accepted.
-    pub fn accepts_unbound(&self) -> bool {
-        self.accept_unbound
-    }
-
-    /// Apply the policy to a classified result: `Ok` when the relying party will
-    /// act on it, else the refusal.
-    ///
-    /// Two refusals, both fail-closed:
-    /// - an UNBOUND attestation under [`Self::require_method_bound`];
-    /// - an attested method the policy does not admit — `DualLeafV1` without
-    ///   [`Self::admit_legacy_dual_leaf_v1`], and the `value-only` research dial
-    ///   under every policy (it is never admissible, so there is no setting that
-    ///   turns it on).
-    pub fn admit(&self, authenticated: AuthenticatedMethod) -> Result<AuthenticatedMethod, MethodAuthError> {
-        match authenticated {
-            AuthenticatedMethod::Unbound => {
-                if self.accept_unbound {
-                    Ok(authenticated)
-                } else {
-                    Err(MethodAuthError::MethodNotAuthenticated)
-                }
-            }
-            AuthenticatedMethod::Bound(m) => {
-                if self.admits_method(m) {
-                    Ok(authenticated)
-                } else {
-                    Err(MethodAuthError::MethodNotAdmitted(m))
-                }
-            }
-        }
-    }
-
-    /// Whether this policy admits an ATTESTED method.
-    ///
-    /// The `match` is exhaustive over [`CommitmentMethod`] on purpose: a new
-    /// method does not compile until this policy states whether it is admitted,
-    /// so a method can never be admitted by falling through a wildcard.
-    pub fn admits_method(&self, method: CommitmentMethod) -> bool {
-        match method {
-            CommitmentMethod::StringCanonicalV1 | CommitmentMethod::DualLeafV2 => true,
-            CommitmentMethod::DualLeafV1 => self.admit_legacy_dual_leaf_v1,
-            // The research dial is never admitted on a verify path, under any
-            // policy: it drops term identity entirely. There is no setting for it.
-            #[cfg(feature = "commitment-value-only")]
-            CommitmentMethod::ValueOnlyV1 => false,
-        }
-    }
-}
-
-impl Default for MethodPolicy {
-    fn default() -> Self {
-        MethodPolicy::current()
-    }
-}
-
-/// Why method authentication refused. Mapped to a
-/// [`crate::verifier::CheckError`] by the caller, so the verifier's error
-/// surface stays one enum.
+/// Why method authentication refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MethodAuthError {
     /// More than one METHOD-BOUND candidate verified, so the attested method is
     /// not unique. Fail-closed: the verifier refuses rather than picking one.
     AmbiguousMethod,
-    /// No candidate verified at all. The caller reports its existing
-    /// invalid-signature refusal, so the error precedence a manifest sees for a
-    /// genuinely bad signature is unchanged.
+    /// No candidate verified at all.
     NoCandidateVerified,
-    /// Only a method-UNBOUND candidate verified, and the policy requires an
-    /// attested method ([`MethodPolicy::require_method_bound`]).
-    MethodNotAuthenticated,
-    /// A method WAS attested, and the policy does not admit it.
-    MethodNotAdmitted(CommitmentMethod),
 }
 
 impl std::fmt::Display for MethodAuthError {
@@ -299,15 +105,6 @@ impl std::fmt::Display for MethodAuthError {
             MethodAuthError::NoCandidateVerified => {
                 write!(f, "no candidate issuer-signed message verified")
             }
-            MethodAuthError::MethodNotAuthenticated => write!(
-                f,
-                "the issuer signature attests no commitment method, and the policy requires an authenticated one"
-            ),
-            MethodAuthError::MethodNotAdmitted(m) => write!(
-                f,
-                "the authenticated commitment method {} is not admitted by the policy",
-                m.scheme_iri()
-            ),
         }
     }
 }
@@ -386,7 +183,7 @@ pub fn candidate_messages(inputs: &CommitmentMessageInputs<'_>) -> Vec<(Authenti
 /// Decide which [`AuthenticatedMethod`] a set of candidates authenticates, given
 /// a predicate that says whether a candidate message verifies.
 ///
-/// A PURE function of `candidates` and `verifies` — it reads no manifest, runs
+/// A PURE function of `candidates` and `verifies` — it runs
 /// no signature check of its own, and applies no policy. That is what makes the
 /// decision rule testable on its own, independently of signing keys.
 ///
@@ -434,41 +231,16 @@ pub fn classify(
     Err(MethodAuthError::NoCandidateVerified)
 }
 
-/// [`candidate_messages`] + [`classify`] + [`MethodPolicy::admit`] in one call —
-/// the single entry point every verifier-side authentication site uses, so the
-/// rule cannot be stated twice and drift.
-pub fn authenticate(
-    inputs: &CommitmentMessageInputs<'_>,
-    policy: &MethodPolicy,
-    verifies: impl Fn(&Fr) -> bool,
-) -> Result<AuthenticatedMethod, MethodAuthError> {
-    let candidates = candidate_messages(inputs);
-    let authenticated = classify(&candidates, verifies)?;
-    policy.admit(authenticated)
-}
-
-/// The signed message an authenticated method implies — the message a verifier
-/// must use wherever it has to RECOMPUTE this commitment's issuer-signed value
-/// (the hidden-issuer public-input binding, for instance) rather than re-check a
-/// clear signature.
-///
-/// For [`AuthenticatedMethod::Unbound`] this is the method-unbound message, i.e.
-/// exactly what the verifier computed before method authentication existed. So a
-/// commitment that authenticates as `Unbound` reproduces the previous bytes.
-pub fn authenticated_message(
-    inputs: &CommitmentMessageInputs<'_>,
-    authenticated: AuthenticatedMethod,
-) -> Fr {
-    candidate_messages(inputs)
-        .into_iter()
-        .find(|(which, _)| *which == authenticated)
-        .map(|(_, m)| m)
-        .expect("candidate_messages covers every AuthenticatedMethod this build can produce")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn authenticate(
+        inputs: &CommitmentMessageInputs<'_>,
+        verifies: impl Fn(&Fr) -> bool,
+    ) -> Result<AuthenticatedMethod, MethodAuthError> {
+        classify(&candidate_messages(inputs), verifies)
+    }
 
     fn inputs<'a>(holder: Option<&'a Fr>, c: &'a Fr, s: &'a Fr, r: &'a Fr) -> CommitmentMessageInputs<'a> {
         CommitmentMessageInputs { commitment: c, salt: s, status_ref: r, holder_digest: holder }
@@ -578,149 +350,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn default_policy_refuses_unbound_and_refuses_legacy_v1() {
-        let p = MethodPolicy::current();
-        assert_eq!(p, MethodPolicy::default());
-        assert!(!p.accepts_unbound());
-        assert_eq!(
-            p.admit(AuthenticatedMethod::Unbound),
-            Err(MethodAuthError::MethodNotAuthenticated)
-        );
-        for m in [CommitmentMethod::StringCanonicalV1, CommitmentMethod::DualLeafV2] {
-            assert_eq!(
-                p.admit(AuthenticatedMethod::Bound(m)),
-                Ok(AuthenticatedMethod::Bound(m))
-            );
-        }
-        assert_eq!(
-            p.admit(AuthenticatedMethod::Bound(CommitmentMethod::DualLeafV1)),
-            Err(MethodAuthError::MethodNotAdmitted(CommitmentMethod::DualLeafV1))
-        );
-    }
-
-    #[test]
-    fn the_legacy_opt_in_is_what_admits_dual_leaf_v1() {
-        let p = MethodPolicy::current().admit_legacy_dual_leaf_v1();
-        assert_eq!(
-            p.admit(AuthenticatedMethod::Bound(CommitmentMethod::DualLeafV1)),
-            Ok(AuthenticatedMethod::Bound(CommitmentMethod::DualLeafV1))
-        );
-        // The opt-in does not widen anything else — in particular it does not
-        // also admit a method-UNBOUND attestation.
-        assert!(!p.accepts_unbound());
-        assert_eq!(
-            p.admit(AuthenticatedMethod::Unbound),
-            Err(MethodAuthError::MethodNotAuthenticated)
-        );
-    }
-
-    #[test]
-    fn require_method_bound_refuses_an_unbound_attestation_only() {
-        let p = MethodPolicy::current().require_method_bound();
-        assert!(!p.accepts_unbound());
-        assert_eq!(
-            p.admit(AuthenticatedMethod::Unbound),
-            Err(MethodAuthError::MethodNotAuthenticated)
-        );
-        assert_eq!(
-            p.admit(AuthenticatedMethod::Bound(CommitmentMethod::DualLeafV2)),
-            Ok(AuthenticatedMethod::Bound(CommitmentMethod::DualLeafV2))
-        );
-    }
-
-    /// `widest_admissible` really is the union over every policy this build can
-    /// construct: no setting admits a method it does not.
-    ///
-    /// The verifier's method-independence rule quantifies over this set, so a
-    /// policy that admitted a method outside it would make that rule unsound —
-    /// a member could be legal under every method the rule checks and illegal
-    /// under the one actually authenticated.
-    #[test]
-    fn widest_admissible_is_a_superset_of_every_constructible_policy() {
-        let widest = MethodPolicy::widest_admissible();
-        for p in [
-            MethodPolicy::default(),
-            MethodPolicy::current(),
-            MethodPolicy::current().admit_unbound(),
-            MethodPolicy::current().admit_legacy_dual_leaf_v1(),
-            MethodPolicy::current().require_method_bound(),
-            MethodPolicy::current()
-                .admit_legacy_dual_leaf_v1()
-                .admit_unbound(),
-            MethodPolicy::current()
-                .admit_legacy_dual_leaf_v1()
-                .require_method_bound(),
-        ] {
-            for m in CommitmentMethod::recognised() {
-                assert!(
-                    !p.admits_method(*m) || widest.admits_method(*m),
-                    "{} is admitted by a policy but not by widest_admissible",
-                    m.scheme_iri()
-                );
-            }
-        }
-        // Not vacuous: the widest policy admits a method the DEFAULT one refuses.
-        assert!(widest.admits_method(CommitmentMethod::DualLeafV1));
-        assert!(!MethodPolicy::current().admits_method(CommitmentMethod::DualLeafV1));
-        // And it is a policy over METHODS only: it does not tolerate the absence
-        // of one.
-        assert!(!widest.accepts_unbound());
-    }
-
-    /// The research dial is never admitted, under any policy setting.
-    #[cfg(feature = "commitment-value-only")]
-    #[test]
-    fn the_value_only_dial_is_never_admitted() {
-        for p in [
-            MethodPolicy::current(),
-            MethodPolicy::current().admit_legacy_dual_leaf_v1(),
-            MethodPolicy::current().require_method_bound(),
-            MethodPolicy::current()
-                .admit_legacy_dual_leaf_v1()
-                .require_method_bound(),
-        ] {
-            assert!(!p.admits_method(CommitmentMethod::ValueOnlyV1));
-            assert_eq!(
-                p.admit(AuthenticatedMethod::Bound(CommitmentMethod::ValueOnlyV1)),
-                Err(MethodAuthError::MethodNotAdmitted(CommitmentMethod::ValueOnlyV1))
-            );
-        }
-    }
-
-    /// `authenticated_message(.., Unbound)` must be byte-identical to the
-    /// method-unbound message the verifier computed before this module existed —
-    /// that equality is the whole back-compatibility argument.
-    #[test]
-    fn the_unbound_authenticated_message_is_the_pre_existing_message() {
-        let (c, s, r) = (Fr::from(31u64), Fr::from(41u64), Fr::from(59u64));
-        assert_eq!(
-            authenticated_message(&inputs(None, &c, &s, &r), AuthenticatedMethod::Unbound),
-            commitment_message_with_status(&c, &s, &r)
-        );
-        let holder = Fr::from(26u64);
-        assert_eq!(
-            authenticated_message(
-                &inputs(Some(&holder), &c, &s, &r),
-                AuthenticatedMethod::Unbound
-            ),
-            commitment_message_with_holder(&c, &s, &r, &holder)
-        );
-        // And a BOUND method yields that method's own message.
-        assert_eq!(
-            authenticated_message(
-                &inputs(None, &c, &s, &r),
-                AuthenticatedMethod::Bound(CommitmentMethod::StringCanonicalV1)
-            ),
-            presentation_message_with_status_and_scheme(
-                &c,
-                &s,
-                &r,
-                &scheme_iri_to_field(CommitmentMethod::StringCanonicalV1.scheme_iri())
-            )
-        );
-    }
-
     /// End to end against a REAL signature: an issuer that signs the `ZKSIG_M5`
     /// presentation message of one method is authenticated as that method, and
     /// the same signature authenticates as nothing else.
@@ -730,45 +359,25 @@ mod tests {
         let sk = SecretKey::from_seed(9);
         let pk_hex = sparq_zk::sig::public_key_to_hex(&sk.public_key());
         let (c, s, r) = (Fr::from(12u64), Fr::from(34u64), Fr::from(56u64));
-        for method in [CommitmentMethod::StringCanonicalV1, CommitmentMethod::DualLeafV2] {
+        for method in [CommitmentMethod::StringCanonicalV1, CommitmentMethod::DualLeafV1, CommitmentMethod::DualLeafV2] {
             let scheme = scheme_iri_to_field(method.scheme_iri());
             let sig_hex = sk.sign_presentation_with_status_and_scheme(&c, &s, &r, &scheme);
             let pk = public_key_from_hex(&pk_hex).unwrap();
             let sig = signature_from_hex(&sig_hex).unwrap();
             assert_eq!(
-                authenticate(&inputs(None, &c, &s, &r), &MethodPolicy::current(), |m| {
+                authenticate(&inputs(None, &c, &s, &r), |m| {
                     verify(&pk, m, &sig)
                 }),
                 Ok(AuthenticatedMethod::Bound(method))
             );
         }
-        // A method-UNBOUND signature is refused under the default policy, and
-        // authenticates as Unbound only under the explicit downgrade.
-        // Legacy unbound attestation fixture retained for negative tests.
+        // A method-UNBOUND signature attests no method.
         let sig_hex = sk.sign_commitment_with_status(&c, &s, &r);
         let pk = public_key_from_hex(&pk_hex).unwrap();
         let sig = signature_from_hex(&sig_hex).unwrap();
         assert_eq!(
-            authenticate(&inputs(None, &c, &s, &r), &MethodPolicy::current(), |m| {
-                verify(&pk, m, &sig)
-            }),
-            Err(MethodAuthError::MethodNotAuthenticated)
-        );
-        assert_eq!(
-            authenticate(
-                &inputs(None, &c, &s, &r),
-                &MethodPolicy::current().admit_unbound(),
-                |m| verify(&pk, m, &sig)
-            ),
+            authenticate(&inputs(None, &c, &s, &r), |m| verify(&pk, m, &sig)),
             Ok(AuthenticatedMethod::Unbound)
-        );
-        assert_eq!(
-            authenticate(
-                &inputs(None, &c, &s, &r),
-                &MethodPolicy::current().require_method_bound(),
-                |m| verify(&pk, m, &sig)
-            ),
-            Err(MethodAuthError::MethodNotAuthenticated)
         );
     }
 
@@ -819,7 +428,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            authenticate(&inputs(None, &c, &s, &r), &MethodPolicy::current(), |m| {
+            authenticate(&inputs(None, &c, &s, &r), |m| {
                 verify(&pk, m, &registry_sig)
             }),
             Err(MethodAuthError::NoCandidateVerified)
@@ -831,40 +440,10 @@ mod tests {
             signature_from_hex(&sk.sign_presentation_with_status_and_scheme(&c, &s, &r, &scheme))
                 .unwrap();
         assert_eq!(
-            authenticate(&inputs(None, &c, &s, &r), &MethodPolicy::current(), |m| {
+            authenticate(&inputs(None, &c, &s, &r), |m| {
                 verify(&pk, m, &presentation_sig)
             }),
             Ok(AuthenticatedMethod::Bound(method))
-        );
-    }
-
-    /// An attested `DualLeafV1` is refused by the default policy at the POLICY
-    /// step, not by failing to authenticate — the two refusals are distinct.
-    #[test]
-    fn an_attested_legacy_method_is_refused_by_policy_not_by_authentication() {
-        use sparq_zk::sig::{public_key_from_hex, signature_from_hex, verify, SecretKey};
-        let sk = SecretKey::from_seed(11);
-        let pk = public_key_from_hex(&sparq_zk::sig::public_key_to_hex(&sk.public_key())).unwrap();
-        let (c, s, r) = (Fr::from(1u64), Fr::from(2u64), Fr::from(3u64));
-        let scheme = scheme_iri_to_field(CommitmentMethod::DualLeafV1.scheme_iri());
-        let sig = signature_from_hex(&sk.sign_presentation_with_status_and_scheme(&c, &s, &r, &scheme))
-            .unwrap();
-        let i = inputs(None, &c, &s, &r);
-        // It DOES authenticate.
-        assert_eq!(
-            classify(&candidate_messages(&i), |m| verify(&pk, m, &sig)),
-            Ok(AuthenticatedMethod::Bound(CommitmentMethod::DualLeafV1))
-        );
-        // The policy is what refuses it.
-        assert_eq!(
-            authenticate(&i, &MethodPolicy::current(), |m| verify(&pk, m, &sig)),
-            Err(MethodAuthError::MethodNotAdmitted(CommitmentMethod::DualLeafV1))
-        );
-        assert_eq!(
-            authenticate(&i, &MethodPolicy::current().admit_legacy_dual_leaf_v1(), |m| {
-                verify(&pk, m, &sig)
-            }),
-            Ok(AuthenticatedMethod::Bound(CommitmentMethod::DualLeafV1))
         );
     }
 
@@ -885,13 +464,12 @@ mod tests {
         assert_eq!(
             authenticate(
                 &inputs(Some(&h), &c, &s, &r),
-                &MethodPolicy::current(),
                 |m| verify(&pk, m, &sig)
             ),
             Ok(AuthenticatedMethod::Bound(CommitmentMethod::DualLeafV2))
         );
         assert_eq!(
-            authenticate(&inputs(None, &c, &s, &r), &MethodPolicy::current(), |m| {
+            authenticate(&inputs(None, &c, &s, &r), |m| {
                 verify(&pk, m, &sig)
             }),
             Err(MethodAuthError::NoCandidateVerified)

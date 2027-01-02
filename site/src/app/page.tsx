@@ -36,7 +36,6 @@ const REPO_URL = "https://github.com/sparq-org/sparq";
 const TIER_LEGEND: { tier: Tier; note: string }[] = [
   { tier: "live", note: "the real Rust engine, compiled to wasm, in your browser tab" },
   { tier: "live-new-wasm", note: "a separate wasm bundle loaded for the demo" },
-  { tier: "live-bbjs", note: "in-tab proving via the 3rd-party bb.js UltraHonk prover" },
   { tier: "live-sim", note: "an in-tab JS illustration of a native protocol" },
   { tier: "hosted", note: "a small hosted sparq-server where a wasm rebuild is uneconomic" },
   // [GPT-5.6] sq-vw3ax.15 — the dot used by built opt-in crates has an explicit legend.
@@ -74,7 +73,7 @@ export default function HomePage() {
             </>
           }
         />
-        <div className="grid gap-4 md:grid-cols-3">
+        <div className="grid gap-4 md:grid-cols-2">
           {FLAGSHIPS.map((surface) => (
             <FlagshipCard key={surface.href} surface={surface} />
           ))}
@@ -141,12 +140,12 @@ export default function HomePage() {
             <p>
               The lean wasm build parses four RDF text formats. The site bundle
               also includes JSON-LD and SHACL. Some demos load separate wasm
-              bundles on demand or use a third-party prover. Native entries link
-              to Rust crates, and walkthroughs replay captured output.
+              bundles on demand. Native entries link to Rust crates, and
+              walkthroughs replay captured output.
             </p>
             <p>
-              The research-grade v1 ZK verifier is <strong>not externally audited</strong>.
-              External cryptographer sign-off is pending. The MPC demo illustrates
+              The zero-knowledge proof methods are research-grade and{" "}
+              <strong>not externally audited</strong>. The MPC demo illustrates
               the threshold calculation with additive shares in JavaScript. The
               native <code className="font-mono">sparq-mpc</code> example uses
               Shamir sharing under an honest-majority, semi-honest model.

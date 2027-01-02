@@ -35,6 +35,11 @@ cargo run --release -p sparq-cli --features ql -- query data.ttl turtle --reason
   json (`--format`), CONSTRUCT/DESCRIBE as N-Triples.
 - **`--shapes <shapes-file>`** on `query` / `query-mmap` *(opt-in `shacl`)* — read SHACL validation results
   of the loaded graph as rows of `SERVICE <urn:sparq:shacl:validate> { … }`, and join them with the data.
+- **`ask <data-file> <format> <question>`** or **`ask <index-dir> <question>`** *(opt-in `ask`)* — answer a question in
+  plain language. A model behind your own chat-completions endpoint (`SPARQ_NLQ_ENDPOINT_URL`, `_MODEL` and, if
+  needed, `_KEY`) writes a SPARQL query, and the answer comes with that query, so that you can check it. The endpoint
+  gets the question, a summary of the schema and some values of the data. The quality depends on your model.
+  `--no-run`, `--transcript`, `--record` and `--replay`: see the skill. Only in a build from git.
 - **`build` / `query-mmap`** — build on-disk indexes once and query them memory-mapped.
 - **`memstat <file> <format> [compressed]`** reports encoding, permutation count, heap and Linux
   post-load and peak RSS. Load time includes the default mimalloc collection. Opt in to
@@ -54,13 +59,8 @@ cargo run --release -p sparq-cli --features ql -- query data.ttl turtle --reason
   itself included) as a standard-layout **HDT v1.0 archive** via `sparq-hdt`'s direct in-memory
   encoder; the output container is chosen by the output extension. HDT holds a single default
   graph: named graphs are dropped **loudly** (a stderr warning with the dropped counts).
-- **JSON-LD I/O is default-on** (sq-oy1f.4, user-prioritised epic sq-oy1f) — the
-  default CLI **reads** a JSON-LD document (`<in-fmt>` ∈ `jsonld` / `json-ld` / `application/ld+json`;
-  `@graph` named graphs are preserved as a dataset) AND **writes** one (the `jsonld*` out-formats
-  above), out of the box. This is a deliberate maintainer-directed exception to sparq's
-  opt-in-by-default principle. It stays toggleable: `--no-default-features --features mmap,mimalloc,dict-spill`
-  drops the JSON-LD parser and RDF/XML (such an input then errors, exit 2).
-- **RDF/XML input is default-on** (`rdfxml`) for every loading subcommand.
+- **JSON-LD I/O (`jsonld`) and RDF/XML input (`rdfxml`) are default-on.** A JSON-LD input keeps its named
+  graphs. `--no-default-features --features mmap,mimalloc,dict-spill` drops both (such an input then exits 2).
 - **`--reason <rdfs|owl-rl|n3>`** — opt-in forward-chaining materialization before query.
 - **`--reason datalog:<rules.dlog>`** *(opt-in `datalog`; sq-p4zci)* — run a **stratified Datalog** program
   over the parsed triples, then query the closure: negation as failure + `AGGREGATE`/`FILTER`, which monotone RDFS/OWL-RL

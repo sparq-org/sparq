@@ -10,7 +10,7 @@
 //!
 //! * [`label_propagation`] — the classic near-linear **label-propagation** community
 //!   heuristic (Raghavan, Albert, Kumara 2007): each node adopts the label held by the
-//!   plurality of its neighbours, iterated to a fixed point. This finds *denser*
+//!   plurality of votes until labels stabilize or sweeps run out. This can find denser
 //!   communities within a connected component (a connected component can contain several
 //!   label-propagation communities). It is a heuristic, made deterministic here by a fixed
 //!   visiting order and an ascending-id tie-break, so repeated runs on the same graph give
@@ -115,9 +115,9 @@ impl Default for LabelPropConfig {
 /// Deterministic label-propagation communities. `labels[i]` is the community id of node
 /// `i`; ids are dense and assigned in ascending-node order.
 ///
-/// Each sweep, in ascending node order, every node adopts the label held by the most of
-/// its (undirected) neighbours; ties break toward the **smallest label** so the result is
-/// reproducible (the original paper randomises — we do not, by design). Isolated nodes
+/// Each sweep updates nodes in ascending order, using the latest labels. Each incoming
+/// and outgoing edge casts one vote for the adjacent node’s label. Reciprocal edges
+/// and self-loops count twice. The smallest label wins ties. Isolated nodes
 /// keep their own label and so form singleton communities. `O((V + E) · iterations)`.
 pub fn label_propagation(g: &NodeGraph, cfg: LabelPropConfig) -> Vec<usize> {
     let n = g.len();

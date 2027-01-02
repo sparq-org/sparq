@@ -51,6 +51,15 @@
   only as a model driven by the gate counts (§7).
 ]]
 
+#block(stroke: 0.5pt + gray, inset: 8pt)[
+  *Status: archived design.* sparq no longer contains the manifest verifier and the circuits that
+  this paper describes. They are not sound, must not be used for real proofs, and are kept for
+  reference in the #link("https://github.com/sparq-org/sparq-zk-compose-archive")[archive repository]. Every
+  count below is from their last version. Newer proof methods replace them: see
+  #link("https://github.com/sparq-org/sparq/blob/main/skills/zk-query-proofs/SKILL.md")[the guide to
+  ZK query proofs].
+]
+
 #heading(level: 2, numbering: none, outlined: false)[Abstract]
 
 Federated SPARQL assumes every endpoint discloses its solution mappings in cleartext. A single
