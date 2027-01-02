@@ -62,7 +62,7 @@
 //! is one **32-byte big-endian word**; field elements are the word verbatim,
 //! `bool` is `{0,1}`, `u32`/`u64` is the integer value; arrays are flattened in
 //! index order (row-major); no header, no trailing length.
-//! Both encoders check the common words against `tests/data/scan-public-inputs.txt`.
+//! The words of one holder are checked against `tests/data/scan-public-inputs.txt`.
 //!
 //! ```text
 //! challenge                     -- field 0, the VERIFIER's fresh challenge N (#4)

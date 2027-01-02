@@ -4,6 +4,12 @@
 
 # Cryptographic review — readiness (sparq crypto estate)
 
+> **Archived, 2 January 2027.** The manifest verifier (`verify_manifest`), its circuits and its
+> tests are no longer in this repository. They are not sound, must not be used for real proofs, and
+> are in [sparq-zk-compose-archive](https://github.com/sparq-org/sparq-zk-compose-archive).
+> What this document says about that verifier describes the archived code. The proof methods that
+> remain are research code without an external audit, so the conclusions about production use stand.
+
 **Framework:** Cryptographic review of sparq's crypto estate.
 **Bead:** `sq-toze.20` (this framework) under epic `sq-toze`; the ZK/MPC remediation it
 references lives under epic `sq-1s2`.
@@ -46,7 +52,7 @@ consumer actually relies on.
 |---|---|---|
 | **Sigstore build-provenance attestation** | `actions/attest-build-provenance` over every release archive, the CycloneDX SBOM, and the VEX (`.github/workflows/release.yml`); buildkit `provenance: mode=max` on the container image. Verifiable with `gh attestation verify`. | Sigstore (Fulcio/Rekor + Cosign) is an externally-operated, independently-audited transparency-log + keyless-signing system. sparq *consumes* it correctly; it does not roll its own. **This is real and sound.** |
 | **SHA-256 release digests** | `SHA256SUMS` over every release artifact (`release.yml`). | SHA-256 is a FIPS 180-4 approved hash used for integrity, in the standard way. |
-| **RDFC-1.0 (RDFC10) canonicalization** | W3C RDF Dataset Canonicalization via the maintained `rdf-canon` crate, W3C-test-suite-validated (`crates/sparq-zk/src/canon.rs`, `crates/sparq-zk/tests/rdf_canon_suite.rs`). | A published W3C Recommendation algorithm in a maintained, test-suite-conformant implementation. It is a *canonicalization* algorithm (deterministic labeling), not a security primitive on its own — sound for what it is. |
+| **RDFC-1.0 (RDFC10) canonicalization** | W3C RDF Dataset Canonicalization in `crates/sparq-canon`, which vendors the `rdf-canon` crate with sparq's patches (`src/rdfc/SPARQ-PATCHES.md` there). The W3C test suite runs against it (`crates/sparq-canon/tests/rdf_canon_suite.rs`). `crates/sparq-zk/src/canon.rs` re-exports it. | A published W3C Recommendation algorithm in a test-suite-conformant implementation. It is a *canonicalization* algorithm (deterministic labeling), not a security primitive on its own — sound for what it is. |
 | **CSPRNG sourcing** | `getrandom` (OS entropy) for the per-graph salt mint; a ChaCha20 CSPRNG (the RustCrypto `chacha20` crate, RFC 8439-pinned in `sparq-mpc/src/rng.rs`) seeded from OS entropy via `getrandom::fill` for MPC secret-sharing masks (`sparq-zk/src/ingest.rs`, `sparq-mpc/src/rng.rs`). The insecure deterministic PRNG is gated behind an OFF-by-default `insecure-test-rng` feature whose name is the warning. | ChaCha20 is a vetted CSPRNG; OS entropy seeding is the standard pattern. Correct *sourcing* of randomness (a necessary, not sufficient, condition for the Tier-B protocols above it). |
 
 **Containment fact (honesty-positive):** all three bespoke-crypto crates (`sparq-zk`,
@@ -72,8 +78,8 @@ cryptographer's sign-off.**
 ## 2. The canonical public posture (do not contradict)
 
 `SECURITY.md` is sparq's canonical, published security posture. As reconciled with the
-post-remediation re-audit, its ZK heading is now §"`sparq-zk` and `sparq-zk-compose` — ZK
-verifier: remediated, but NOT externally audited" — it records that the **original** audit
+post-remediation re-audit, its ZK heading is now §"`sparq-zk` and `sparq-zk-compose`: research code,
+NOT externally audited" — it records that the **original** audit
 found the v1 verifier BROKEN, that the `sq-1s2` remediation has since **landed** the
 verifier-side binding layer, and that the internal re-audit found the verifier **"SOUND as
 landed for the threat model the prior audit assumed."** Crucially, it still instructs a

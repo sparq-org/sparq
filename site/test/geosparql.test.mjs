@@ -238,3 +238,17 @@ test("the sample grid centres the bounds, keeps north up and separates nearby la
     .map((f) => project(...f.coords[0])[1] + f.labelOffset[1]);
   assert.ok(bigBen - london > 15);
 });
+
+test("map coordinates agree with the actual WKT in both datasets", () => {
+  for (const [features, ttl] of [[CITIES, CITIES_TTL], [FEATURES, FEATURES_TTL]]) {
+    for (const { id, kind, coords } of features) {
+      const name = features === FEATURES ? id + "Geom" : id;
+      const line = ttl.split("\n").find((row) => row.startsWith("ex:" + name + " "));
+      const wkt = line.split('"')[1];
+      assert.ok(wkt.startsWith(kind.toUpperCase() + "("));
+      const points = wkt.replace(/^[A-Z]+\(+|\)+$/g, "").split(",").map((point) =>
+        point.trim().split(/\s+/).map(Number));
+      assert.deepEqual(coords, points, id);
+    }
+  }
+});

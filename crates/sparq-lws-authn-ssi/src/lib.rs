@@ -320,13 +320,13 @@ pub fn cid_method_key(
             "verification method {method_id} is controlled by another identifier"
         ));
     }
-    for bound in ["revoked", "expires"] {
+    for (bound, passed) in [("revoked", "was revoked"), ("expires", "has expired")] {
         if let Some(v) = method.get(bound).filter(|v| !v.is_null()) {
             let at = v.as_str().and_then(parse_datetime).ok_or_else(|| {
                 format!("verification method {method_id} has an unreadable {bound} time")
             })?;
             if now >= at {
-                return Err(format!("verification method {method_id} is {bound}"));
+                return Err(format!("verification method {method_id} {passed}"));
             }
         }
     }
@@ -566,7 +566,7 @@ mod tests {
         // 2001-01-01T00:00:10Z is 978307210: valid just before, expired from then on.
         assert!(cid(&ex, &token, &|| 978_307_209).await.is_ok());
         let err = cid(&ex, &token, &|| 978_307_210).await.unwrap_err();
-        assert!(err.contains("expires"), "{err}");
+        assert!(err.contains("has expired"), "{err}");
     }
 
     fn cid_doc(subject: &str, jwk: Value) -> Value {

@@ -490,19 +490,23 @@
      page on a phone. scripts/scrollable-html.mjs adds the wrappers and makes them focusable. */
   .paper-prose pre,
   .table-scroll,
-  div.math-scroll {
+  .math-scroll {
     overflow-x: auto;
   }
-  /* A formula in a sentence needs a box of its own to scroll, which moves it off the line of the
-     text. It gets one only where the screen is narrow. */
-  @media (width < 40rem) {
-    span.math-scroll {
-      display: inline-block;
-      max-width: 100%;
-      overflow-x: auto;
-      overflow-y: hidden;
-      vertical-align: middle;
-    }
+  .math-scroll {
+    /* Unlike a scrolling inline block, a flex box keeps the formula on the line of the text. */
+    display: inline-flex;
+    max-width: 100%;
+    overflow-y: hidden;
+    /* Room for indices and brackets that reach out of the line, without moving the text. */
+    margin-block: -0.4em;
+    padding-block: 0.4em;
+  }
+  div.math-scroll {
+    display: block;
+  }
+  .math-scroll > math {
+    flex: none;
   }
   .table-scroll {
     margin: 1rem 0;

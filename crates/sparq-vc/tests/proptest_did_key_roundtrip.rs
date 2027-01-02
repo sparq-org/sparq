@@ -69,3 +69,25 @@ fn corrupted_multibase_and_multicodec_fail_closed() {
         Err(DidError::BadKeyMaterial(_))
     ));
 }
+
+/// Another encoding of the multicodec would give one key many DIDs.
+#[test]
+fn a_longer_multicodec_encoding_is_refused() {
+    let key = SigningKey::from_seed(&[0x5a; 32]).verifying_key();
+    let long: [&[u8]; 3] = [
+        &[0xed, 0x81, 0x00],
+        &[0xed, 0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00],
+        // The last byte is beyond 64 bits.
+        &[0xed, 0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02],
+    ];
+    for multicodec in long {
+        let did = did_key_from_payload(&[multicodec, key.as_bytes()].concat());
+        assert!(
+            matches!(
+                DidKeyResolver.resolve_str(&did),
+                Err(DidError::BadKeyMaterial(_))
+            ),
+            "{multicodec:x?}"
+        );
+    }
+}

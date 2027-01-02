@@ -1,0 +1,14 @@
+[[benchmark]]
+id          = "solid-scale"
+crates      = ["sparq-lws-core"]
+name        = "Solid server with many users and documents"
+category    = "serve"
+measures    = "store calls (counted) and latency (µs) of single requests and SPARQL queries, by number of pods and of documents per pod"
+invoke      = "bash bench/solid-scale/run.sh --smoke   # without --smoke: the full grid"
+source      = "bench/solid-scale/{run.sh,README.md}; crates/sparq-lws-core/examples/scale_bench.rs"
+dataset     = "generated: pods with public, shared and private folders"
+quiet_box_sensitive = true
+pinning     = "the generator has no random part; the store calls are the same on every machine"
+records_to  = "git-ignored bench/solid-scale/results/*.json + stdout"
+status      = "ok"
+featured    = false

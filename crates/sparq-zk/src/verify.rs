@@ -46,8 +46,7 @@
 // pattern's slots — already exposed through the `pub` fields of the values this
 // module returns (`fragment_patterns`, `FragmentBranch.patterns`,
 // `PathReach.subject`/`object`). Re-export them so a downstream verifier
-// (`sparq-zk-compose`) can name and MATCH on them (the disclosed-solution term
-// binding) without a direct `sparq-engine` dependency.
+// can name and MATCH on them without a direct `sparq-engine` dependency.
 pub use sparq_engine::zk::{PatternKey, SlotPattern};
 use spargebra::algebra::{Expression, GraphPattern, PropertyPathExpression};
 use spargebra::term::{GroundTerm, NamedNodePattern, TermPattern, TriplePattern, Variable};
@@ -173,9 +172,7 @@ pub fn fragment_patterns(sparql: &str) -> Result<Vec<PatternKey>, VerifyError> {
 /// Peeling the modifier off and proving membership in the UNSLICED answer would
 /// therefore accept a solution the query text itself excludes. Refused instead,
 /// in every extractor, which is the simplest rule that is sound for all of them.
-/// The compose planner already refuses to PLAN a sliced query
-/// (`sparq_zk_compose::planner`), so this closes the verifier side of the same
-/// rule rather than narrowing what a prover can ask for.
+/// The planner (`sparq_zk_compose::planner`) refuses a sliced query too.
 fn slice_refused() -> VerifyError {
     VerifyError::UnsupportedFragment(
         "LIMIT / OFFSET (a solution slice selects an implementation-nondeterministic subset of the answer, and LIMIT 0 empties it, so membership in the unsliced answer does not establish membership in the sliced one)".into(),
@@ -256,15 +253,13 @@ fn expression_has_exists(e: &Expression) -> bool {
 }
 
 // FILTER query-binding (audit #5/#6/#10) — extract the query's
-// FILTER comparisons and the variable→(pattern,slot) map so the compose
+// FILTER comparisons and the variable→(pattern,slot) map so a
 // verifier can require a matching, slot-bound, verdict-gated filter sub-proof.
 
 /// A numeric comparison operator extracted from a query FILTER. Mirrors the
-/// `filter_int` circuit's `OP_*` codes; `sparq-zk-compose`'s `FilterOp` maps
-/// 1:1 to this (the manifest enum lives downstream, so this neutral enum is
-/// what the query parser yields). `code()` is the in-circuit `op` value the
-/// reconstructed public-input vector carries — the compose verifier compares
-/// it against the bound sub-proof's `op`.
+/// `OP_*` codes of `compose_core::filter_int`; `sparq_zk_compose::types::FilterOp`
+/// maps 1:1 to this. `code()` is the `op` value that a circuit takes as a public
+/// input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterCmp {
     Lt,
@@ -276,8 +271,8 @@ pub enum FilterCmp {
 }
 
 impl FilterCmp {
-    /// The `op` public-input value the `filter_int` circuit expects (identical
-    /// to `sparq_zk_compose::manifest::FilterOp::code`).
+    /// The `op` public-input value a comparison circuit expects (identical
+    /// to `sparq_zk_compose::types::FilterOp::code`).
     pub fn code(self) -> u32 {
         match self {
             FilterCmp::Lt => 0,
@@ -569,9 +564,7 @@ pub fn fragment_filters(sparql: &str) -> Result<Vec<QueryFilter>, VerifyError> {
 /// # Honest scope
 /// This is a QUERY-side extraction only. It decides nothing about any proof: it
 /// does not route a filter to a lane, does not encode a constant, and does not
-/// discharge any FILTER obligation. What consumes it is the relying party's
-/// value-lane pin check, whose own gates are CLOSED (see
-/// `sparq_zk_compose::value_pin`).
+/// discharge any FILTER obligation. That is up to the caller.
 pub fn fragment_typed_filters(sparql: &str) -> Result<Vec<TypedQueryFilter>, VerifyError> {
     fragment_filters_as::<TypedQueryFilter>(sparql)
 }
@@ -1250,10 +1243,8 @@ pub fn recheck(
 // circuit family cannot express.
 //
 // The stage-1 entry points above (`fragment_patterns`, `fragment_filters`,
-// `recheck`) are UNCHANGED on purpose: they gate the live stage-1 compose
-// verifier (`sparq-zk-compose`), whose manifest schema and circuit
-// dispatch cannot express these extensions yet. `sq-3kd2g.6` migrates
-// compose onto this gate; until then both gates fail closed on everything
+// `recheck`) are UNCHANGED on purpose: a caller that cannot
+// prove these extensions uses them. Both gates fail closed on everything
 // outside their respective fragments.
 // =========================================================================
 
@@ -1270,9 +1261,9 @@ pub const MAX_FRAGMENT_BRANCHES: usize = 64;
 /// The SPARQL closures `+`/`*` are UNBOUNDED; the circuit family proves the
 /// **bounded** statement of the design record §4: a chain of committed
 /// triples of length `ℓ` with `min_len() ≤ ℓ ≤ k`, where **`k` is a public
-/// input disclosed in the manifest, NOT part of the query text**. Proofs at
-/// different `k` are different statements; the composition verifier
-/// (`sq-3kd2g.6`) must surface `k` to the consumer and reject a claimed
+/// input, NOT part of the query text**. Proofs at
+/// different `k` are different statements; a verifier
+/// must surface `k` to the consumer and reject a claimed
 /// depth beyond the bound circuit member (record §4 requirements 1–3).
 /// A bounded path proof asserts existence only — never absence and never
 /// completeness of the reachable set.
@@ -1300,7 +1291,7 @@ impl PathClosure {
 
     /// The depth bound `k` when the closure itself fixes it (`p?` proves at
     /// most one step, so `k = 1`). `None` for `*`/`+`: their `k` is a public
-    /// manifest input the composition verifier must surface and check.
+    /// input that a verifier must surface and check.
     pub fn fixed_k(self) -> Option<usize> {
         match self {
             PathClosure::ZeroOrOne => Some(1),
@@ -1924,6 +1915,70 @@ mod tests {
         assert_eq!(keys[0].slots[2], SlotPattern::Var("org".into()));
         assert_eq!(keys[1].slots[0], SlotPattern::Var("org".into()));
         assert!(matches!(&keys[0].slots[1], SlotPattern::Term(t) if t.to_string().contains("worksAt")));
+    }
+
+    #[test]
+    fn constants_keep_their_pattern_and_slot() {
+        let keys = fragment_patterns("SELECT * WHERE { ?s <http://ex/p> 7 . <http://ex/a> ?p ?s }").unwrap();
+        let iri = |s: &str| Some(oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked(s)));
+        let seven = Some(oxrdf::Term::Literal(oxrdf::Literal::from(7)));
+        assert_eq!(
+            fragment_pattern_consts(&keys),
+            [[None, iri("http://ex/p"), seven], [iri("http://ex/a"), None, None]]
+        );
+    }
+
+    #[test]
+    fn exists_is_found_in_every_operand() {
+        use Expression as E;
+        let plain = || E::Variable(spargebra::term::Variable::new_unchecked("x"));
+        let exists = || E::Exists(Box::new(GraphPattern::Bgp { patterns: vec![] }));
+        type Build = fn([Expression; 3]) -> Expression;
+        let builds: [(usize, Build); 8] = [
+            (1, |[a, ..]| E::Not(Box::new(a))),
+            (2, |[a, b, _]| E::Or(Box::new(a), Box::new(b))),
+            (2, |[a, b, _]| E::Equal(Box::new(a), Box::new(b))),
+            (2, |[a, b, _]| E::Add(Box::new(a), Box::new(b))),
+            (3, |[a, b, c]| E::In(Box::new(a), vec![b, c])),
+            (3, |[a, b, c]| E::If(Box::new(a), Box::new(b), Box::new(c))),
+            (3, |[a, b, c]| E::Coalesce(vec![a, b, c])),
+            (3, |args| E::FunctionCall(spargebra::algebra::Function::Concat, args.into())),
+        ];
+        for (n, (operands, build)) in builds.into_iter().enumerate() {
+            assert!(!expression_has_exists(&build([plain(), plain(), plain()])), "{n}");
+            for i in 0..operands {
+                let mut args = [plain(), plain(), plain()];
+                args[i] = exists();
+                assert!(expression_has_exists(&build(args)), "{n} {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pattern_has_at_most_its_two_anchors() {
+        for ok in ["", "^", "$", "^$", "ab", "^ab", "ab$", "^ab$"] {
+            assert!(bounded_regex_ok(ok), "{ok:?}");
+        }
+        for bad in ["^^", "$$", "a^b", "a$b", "$^", "a.b", "a|b", "\\", "^a*$"] {
+            assert!(!bounded_regex_ok(bad), "{bad:?}");
+        }
+    }
+
+    // The numbers are public inputs of the FILTER circuits.
+    #[test]
+    fn comparison_codes_are_fixed() {
+        use FilterCmp::*;
+        assert_eq!([Lt, Le, Gt, Ge, Eq, Ne].map(FilterCmp::code), [0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn only_the_one_spelling_of_a_number_is_a_bound() {
+        assert_eq!(canonical_u64("0"), Some(0));
+        assert_eq!(canonical_u64("10"), Some(10));
+        assert_eq!(canonical_u64("18446744073709551615"), Some(u64::MAX));
+        for other in ["", "00", "01", "+1", "-1", "1.0", " 1", "18446744073709551616"] {
+            assert_eq!(canonical_u64(other), None, "{other:?}");
+        }
     }
 
     #[test]
@@ -2627,6 +2682,15 @@ mod tests {
         let pats = &fq.branches[0].patterns;
         assert_eq!(pats[0].slots[0], var("!bnode:0"));
         assert_eq!(pats[1].slots[0], var("!bnode:0"), "shared label, shared variable");
+        // Different nodes, also those between the steps of two paths, stay apart.
+        let fq = fragment_query(
+            "SELECT * WHERE { _:a <http://ex/a>/<http://ex/b> _:b . _:b <http://ex/a>/<http://ex/b> _:a }",
+        )
+        .unwrap();
+        let ends: Vec<_> = fq.branches[0].patterns.iter().map(|p| [&p.slots[0], &p.slots[2]]).collect();
+        let [a, m, b, n] = [ends[0][0], ends[0][1], ends[1][1], ends[2][1]];
+        assert_eq!(ends, [[a, m], [m, b], [b, n], [n, a]]);
+        assert_eq!([a, m, b, n].into_iter().map(|v| format!("{v:?}")).collect::<BTreeSet<_>>().len(), 4);
     }
 
     #[test]
@@ -2658,6 +2722,10 @@ mod tests {
         assert_eq!(
             branch_obligations(b, &attrs(&[&[0], &[0]]), &attrs(&[])),
             Err(VerifyError::ArityMismatch { patterns: 2, attributions: 2 })
+        );
+        assert_eq!(
+            branch_obligations(b, &attrs(&[]), &attrs(&[&[0], &[0], &[0]])),
+            Err(VerifyError::ArityMismatch { patterns: 2, attributions: 3 })
         );
         // Empty attribution sets are rejected (inherited from the stage-1
         // rule; the path obligation occupies the combined index space).
@@ -2711,6 +2779,7 @@ mod tests {
             ("SELECT * WHERE { ?s !(<http://ex/a>) ?o }", "negated property set"),
             // Completeness-claiming forms.
             ("SELECT (COUNT(?s) AS ?c) WHERE { ?s ?p ?o }", "aggregates"),
+            ("SELECT (COUNT(?s) AS ?c) (SUM(?o) AS ?d) WHERE { ?s ?p ?o }", "aggregates"),
             ("SELECT ?o WHERE { ?s ?p ?o } GROUP BY ?o", "aggregates"),
             ("SELECT * WHERE { ?s ?p ?o } ORDER BY ?o", "ORDER BY"),
             // Result forms outside the membership property.
@@ -2846,6 +2915,28 @@ mod tests {
         let alt8 = (0..8).map(|i| format!("<http://ex/a{i}>")).collect::<Vec<_>>().join("|");
         let alt9 = (0..9).map(|i| format!("<http://ex/b{i}>")).collect::<Vec<_>>().join("|");
         let q = format!("SELECT * WHERE {{ ?s ({alt8}) ?m . ?m ({alt9}) ?o }}");
+        assert!(
+            matches!(fragment_query(&q), Err(VerifyError::UnsupportedFragment(m)) if m.contains("exceeds the cap"))
+        );
+    }
+
+    #[test]
+    fn wave1_a_query_may_have_as_many_branches_as_the_cap() {
+        let path = |n: usize, c: char| {
+            (0..n).map(|i| format!("<http://ex/{c}{i}>")).collect::<Vec<_>>().join("|")
+        };
+        let union = |n: usize| {
+            (0..n).map(|i| format!("{{ ?s <http://ex/{i}> ?o }}")).collect::<Vec<_>>().join(" UNION ")
+        };
+        for body in [
+            format!("?s ({}) ?o", path(MAX_FRAGMENT_BRANCHES, 'a')),
+            format!("?s ({}) ?m . ?m ({}) ?o", path(8, 'a'), path(MAX_FRAGMENT_BRANCHES / 8, 'b')),
+            union(MAX_FRAGMENT_BRANCHES),
+        ] {
+            let fq = fragment_query(&format!("SELECT * WHERE {{ {body} }}")).unwrap();
+            assert_eq!(fq.branches.len(), MAX_FRAGMENT_BRANCHES);
+        }
+        let q = format!("SELECT * WHERE {{ {} }}", union(MAX_FRAGMENT_BRANCHES + 1));
         assert!(
             matches!(fragment_query(&q), Err(VerifyError::UnsupportedFragment(m)) if m.contains("exceeds the cap"))
         );

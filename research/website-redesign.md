@@ -1,10 +1,10 @@
 # sparq website redesign — design record (design-for-review)
 
-> Status: **DESIGN-ONLY, for maintainer review.** Nothing here is built yet. This is the
-> synthesis deliverable for the **website-redesign epic** (a sibling of the GUI epic
-> `sq-ixc3`); the decomposed implementation beads it steers are tracked in
-> `.beads/issues.jsonl`. Authored by Claude Opus 4.8 while Fable was unavailable — flagged
-> `[OPUS-4.8]` for later re-review, especially the ZK/MPC honesty framing.
+> Status: **built.** The site has the command palette, `/capabilities` and `/examples` of this
+> record; [`site/`](../site) says what it shows today. The record keeps the reasons and describes
+> the site before the change. It is the synthesis deliverable for the **website-redesign epic** (a
+> sibling of the GUI epic `sq-ixc3`); the decomposed implementation beads it steers are tracked in
+> `.beads/issues.jsonl`.
 >
 > **The reusable method behind this record lives in
 > [`.claude/skills/frontend-design/SKILL.md`](../.claude/skills/frontend-design/SKILL.md);

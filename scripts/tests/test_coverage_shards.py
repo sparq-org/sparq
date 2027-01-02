@@ -14,7 +14,8 @@ import sys
 import tempfile
 import unittest
 
-import yaml
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _yaml_seam import yaml_or_local_skip  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -31,6 +32,7 @@ def crates(**selection):
 class CoverageShards(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        yaml = yaml_or_local_skip(whole_file=False)
         jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
         cls.measure, cls.nightly = jobs["coverage-measure"], jobs["coverage-nightly"]
         cls.tracked = crates()
@@ -54,6 +56,8 @@ class CoverageShards(unittest.TestCase):
             self.assertEqual(env["COVERAGE_SHARD"], "${{ matrix.shard }}")
             self.assertEqual(env.get("COVERAGE_TIER"), tier)
 
+
+class CoverageFloor(unittest.TestCase):
     def test_check_tracked_fails_when_a_crate_loses_its_row(self):
         rows = json.loads((ROOT / "bench/coverage-floor.json").read_text())
         self.assertEqual(self.check_tracked(rows).returncode, 0)

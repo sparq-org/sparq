@@ -5,9 +5,8 @@
 </p>
 
 **Opt-in OWL 2 EL classifier** for the [sparq](../../README.md) RDF engine — a
-consequence-based reasoner that computes the **complete `rdfs:subClassOf` subsumption
-lattice** of an EL ontology, the one thing OWL 2 RL (`sparq-reason`) is **sound but silently
-incomplete** for.
+consequence-based reasoner that computes `rdfs:subClassOf` relationships between
+named classes in the supported fragment. Check `Report::skipped_axioms` for gaps.
 
 RL's rule set is complete only for *assertional* conclusions, so `--reason owl` over a biomedical
 EL ontology (GO, ChEBI, SNOMED-style) silently omits derivable subsumptions — e.g. `B ⊑ D` from
@@ -24,7 +23,7 @@ use sparq_reason_el::classify_graph;
 
 const TTL: &str = "<http://ex/a> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <http://ex/b> .";
 
-// Materialize the COMPLETE subsumption lattice as rdfs:subClassOf triples, in place.
+// Materialize inferred relationships between named classes as rdfs:subClassOf triples.
 let (mut dict, mut triples) = Graph::parse_to_triples(TTL, "turtle")?;
 let report = classify_graph(&mut dict, &mut triples); // emits derived subsumptions
 let g = Graph::from_parts(dict, triples);             // then query as usual
@@ -52,8 +51,10 @@ For a typed view (super-classes, subsumption test, unsatisfiable classes) use
   (an asserted/derived `a r a`) reads off as `∃r.Self ∈ S({a})` (CRs3 — sound: a nominal is a singleton).
   With `rbox` it propagates to `∃s.Self` for `r ⊑* s`; generic `(X,X)` links never trigger either,
   malformed shapes stay counted skips, `abox` self-loops realise as `a r a`.
-- **RBox role automaton + lattice readoff** *(opt-in `rbox` feature, Phases E2/E3)* — `rdfs:subPropertyOf`
-  inclusions (**CR10**), `owl:propertyChainAxiom` + `owl:TransitiveProperty` compositions (**CR11**), incl. the
+- **Domains, ranges, reflexive properties, disjoint class lists** — in every feature state; with
+  `rbox` a domain or range also holds for the properties below.
+- **RBox role automaton + lattice readoff** *(opt-in `rbox` feature, Phases E2/E3)* — `rdfs:subPropertyOf` and
+  `owl:equivalentProperty` inclusions (**CR10**), `owl:propertyChainAxiom` + `owl:TransitiveProperty` compositions (**CR11**), incl. the
   SNOMED-critical right-identity `r ∘ s ⊑ s`; and a **role-lattice readoff**: `classify_graph` also emits the
   NON-REFLEXIVE told-inclusion closure as `rdfs:subPropertyOf` triples (`Report::emitted_role_subsumptions`
   counts the new ones). A told RBox that is NOT regular (a role-dependency cycle through a property-chain constraint — forbidden by the OWL 2 global restrictions) is flagged via
@@ -93,7 +94,8 @@ For a typed view (super-classes, subsumption test, unsatisfiable classes) use
   hierarchy equals a full re-classification on BOTH paths.
 - **Honest fragment reporting** — class axioms outside the active fragment, and axioms over a
   malformed RDF list, are counted in `Report::skipped_axioms`, never silently misapplied. Without `cdomain` that includes ALL
-  concrete-domain shapes; with it, only the unsupported remainder above.
+  concrete-domain shapes; with it, only the unsupported remainder above. Property axioms that are not
+  applied (such as a functional property, a data range, or without `rbox` the hierarchy) count if a class uses the property.
 
 **Scope:** EL+⊥ + safe nominals/CR6 + self-restrictions/CR-Self (E1, default), EL+ role reasoning (E2, `rbox`), transitive
 reduction (E3, `hasse`), exact-numeric concrete domains (CR7–CR9, `cdomain`), ABox realisation +
@@ -102,7 +104,7 @@ default**), incremental-addition classification (E5, `incremental`). Constructs 
 (union / complement / `allValuesFrom` / cardinality / multi-individual `oneOf`) are always skipped.
 Enable with `features = ["rbox", "hasse", "cdomain", "abox", "par", "incremental"]`. The
 `snomed_go_scale_bench` example (`--features rbox,hasse`) is a *relative* (dimensionless, no hard-coded
-ms) end-to-end scaling check confirming normalise + RBox + Hasse compose with no hidden quadratic.
+ms) scaling check on closure and Hasse edge counts.
 
 ## 📚 Learn more
 

@@ -1,6 +1,10 @@
 <!-- [OPUS-4.8] ZK verifier RE-AUDIT (post-remediation, AS LANDED) run + consolidated by Opus 4.8 (Fable 5 unavailable) — re-review when Fable returns. -->
 # ZK verifier re-audit — post-remediation, AS LANDED
 
+> **Archived code.** This document is about the manifest verifier and its circuits, which left sparq
+> on 2 January 2027. They are not sound and must not be used for real proofs. The code is in
+> [sparq-zk-compose-archive](https://github.com/sparq-org/sparq-zk-compose-archive).
+
 Independent adversarial re-audit of the merged sparq ZK verifier (`crates/sparq-zk`,
 `crates/sparq-zk-compose`, `zk/compose`) on `main` **after** all 17 sq-1s2 remediation
 commits, run for bead **sq-gbp4**. The only prior soundness audit
@@ -354,6 +358,15 @@ IRI + snapshot version are disclosed (`verifier.rs:2150-2154`) — linkability h
 weakens soundness (a revoked/forged credential still fails; an untrusted holder still fails).
 **Recommend:** track the issuer-attested holder-binding upgrade and the remaining disclosure
 residuals as privacy beads.
+
+> **Update (2026-12-30), not part of the re-audit.** (a) has closed: `bind_holder_pop` now
+> compares the presented key with the holder digest the issuer signed for that credential,
+> and `crates/sparq-zk-compose/tests/holder_pop_forge.rs` pins the refusal
+> (`HolderKeyMismatch`). A credential issued without a holder binding is still accepted as a
+> bearer credential unless the relying party sets `HolderBindingPolicy::require_binding()`.
+> (b) remains for the clear-index and committed-index paths; an opt-in fully-hidden path
+> exists (`sq-kndw`). The current status is in `compliance/cryptoreview/gap-register.md`
+> (CR-G6). These changes have had no external review (`sq-qhy4`).
 
 ---
 

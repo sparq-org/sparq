@@ -56,7 +56,6 @@ STANDALONE = (
     Path("bench/serve/Cargo.toml"),
     Path("bench/service-fed-loopback/Cargo.toml"),
     Path("bench/trust-graph/Cargo.toml"),
-    Path("bench/zk-compose/family_curve/Cargo.toml"),
     Path("bench/zk-trace/Cargo.toml"),
     Path("bench/zk/Cargo.toml"),
     Path("examples/Cargo.toml"),

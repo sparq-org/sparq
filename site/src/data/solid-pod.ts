@@ -1,19 +1,9 @@
 // [OPUS-4.8] sq-4r4b — the fixture Solid Pod + WAC/ACP grants + (user, app) sessions
 // for the Solid (user, app)-pair flagship (`/showcase/solid-pairs`).
 //
-// HONESTY (load-bearing — mirror this in the page UI): the WAC/ACP *materialization*
-// engine (the real `sparq-solid` crate + its N3 reasoner) runs NATIVELY / at build
-// time, not in the browser. What runs LIVE in your tab is the resulting SPARQL
-// `FROM NAMED <authorized-graphs>` dataset restriction — which is the real engine
-// doing the real restriction. This faithfully mirrors `sparq-solid`'s
-// `query_as_rewrite` path: the per-(agent, client) authorized named-graph set is
-// the materialized decision; the same query rewritten with that set is what the
-// browser evaluates. See research/solid-access-control-design.md + sparq-solid-scope.md.
-//
-// The Pod is modelled exactly as `sparq-solid` models a Pod: ONE NAMED GRAPH PER
-// DOCUMENT, the graph name == the resource IRI. Access control is at the named-graph
-// level; a graph with no applicable grant is INVISIBLE (fail-closed: absence = deny,
-// design decision D4). A non-authorized graph is indistinguishable from an absent one.
+// The fixture lists one named graph per document and a graph set per session.
+// The browser adds FROM NAMED clauses to the shared query. The rule snippets
+// illustrate the grants. The demo does not run the native authorizer.
 
 /** A document in the Pod = one named graph. `iri` is the graph name. */
 export interface PodDoc {
@@ -101,9 +91,7 @@ export const POD_DOCS: PodDoc[] = [
 export const POD_NQUADS: string = POD_DOCS.map((d) => d.quads).join("\n") + "\n";
 
 // ----------------------------------------------------------------------------
-// The access-control rules (WAC / ACP). These are what `sparq-solid` materializes
-// natively at build time into the per-(agent, client) authorized graph set. We
-// surface them in the UI as the WHY behind each result — the grant that produced it.
+// WAC and ACP snippets explain the graph sets below.
 // ----------------------------------------------------------------------------
 
 export type AclSystem = "WAC" | "ACP";
@@ -117,7 +105,7 @@ export interface AclGrant {
   subject: string;
   /** Which app/client origin the grant is scoped to ("any app" = no client restriction). */
   client: string;
-  /** The acl: / acp: modes granted. */
+  /** The acl: modes granted. */
   modes: string[];
   /** The real rule snippet (WAC Turtle / ACP), for the "show me the rule" panel. */
   rule: string;
@@ -156,9 +144,9 @@ export const ACL_GRANTS: AclGrant[] = [
     system: "ACP",
     subject: "Owner only",
     client: "Health Tracker app only",
-    modes: ["acp:Read"],
+    modes: ["acl:Read"],
     rule: `<#health> a acp:Policy ;
-  acp:allow acp:Read ;
+  acp:allow acl:Read ;
   acp:allOf [ a acp:Matcher ;
     acp:agent  <${OWNER}> ;
     acp:client <https://health-tracker.example/clientid> ] .`,
@@ -178,7 +166,7 @@ export const ACL_GRANTS: AclGrant[] = [
 ];
 
 // ----------------------------------------------------------------------------
-// The (user, app) sessions — exactly `sparq-solid`'s Session { agent, client }.
+// These sessions illustrate the agent and client fields of sparq-solid's Session.
 // ----------------------------------------------------------------------------
 
 export interface PodSession {
@@ -192,10 +180,7 @@ export interface PodSession {
   /** Short story for the UI. */
   scenario: string;
   /**
-   * The AUTHORIZED named-graph set for this (agent, client) pair — the materialized
-   * `sparq-solid` decision (`accessible(...)`), computed at build time. The live
-   * in-tab query is restricted to EXACTLY these graphs via FROM NAMED. Fail-closed:
-   * an empty set ⇒ zero rows, indistinguishable from the Pod being empty.
+   * The graphs to add to the shared query with FROM NAMED for this pair.
    */
   authorizedGraphs: string[];
 }
@@ -269,9 +254,8 @@ export const SESSIONS: PodSession[] = [
 
 /** The shared query — the SAME for every session. */
 export const SHARED_QUERY = `# The SAME query for every (user, app) pair.
-# sparq-solid restricts the dataset to the pair's authorized
-# named graphs (FROM NAMED) before evaluation — so the rows
-# that come back differ per requester.
+# The demo adds FROM NAMED for each graph listed for the pair
+# before running the query in this tab.
 SELECT ?graph ?s ?p ?o WHERE {
   GRAPH ?graph { ?s ?p ?o }
 }

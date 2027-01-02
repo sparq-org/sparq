@@ -1,12 +1,11 @@
 //! A focused Notation3 parser — the subset needed for rule reasoning (EYE-style).
 //!
-//! oxttl parses Turtle/N-Triples but NOT N3's rule/formula extensions, so we hand-roll a
-//! recursive-descent parser over the common N3 surface:
+//! This recursive-descent parser supports the following N3 constructs.
 //! - `@prefix`/`@base`, prefixed names, `<iri>`, `a` (= rdf:type)
 //! - literals: `"s"`, `"s"^^<dt>`, `"s"@lang`, integers, decimals, doubles, `true`/`false`
 //! - `_:blank`, `?var` (universally-quantified N3 variables)
 //! - `{ … }` formulae (graph terms), `( … )` collections (RDF lists)
-//! - `<< s p o >>` / `<<( s p o )>>` RDF-star quoted-triple TERMS (nested,
+//! - `<< s p o >>` / `<<( s p o )>>` triple terms in N3 (nested,
 //!   variables anywhere; both spellings are one [`Term::Triple`] value)
 //! - predicate sugar `=>` (log:implies), `<=` (reverse implies), `=` (owl:sameAs),
 //!   `is EXPR of` (inverse predicate) and `has EXPR`
@@ -48,17 +47,17 @@ pub const XSD_BOOLEAN: &str = "http://www.w3.org/2001/XMLSchema#boolean";
 pub(super) const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
 pub(super) const RDF_LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
 
-/// A parsed N3 document: ground/rule statements separated by the caller.
+/// An N3 document split by the parser into facts and rules.
 pub struct Parsed {
-    /// Top-level ground triples (facts).
+    /// Top-level statements other than rules, including duplicates and universal facts.
     pub facts: Vec<[Term; 3]>,
     /// `{ premise } => { conclusion }` forward rules.
     pub rules: Vec<Rule>,
     /// `{ conclusion } <= { premise }` BACKWARD rules — goal-directed, never fired forward.
     /// `{ conclusion } <= true.` is a backward rule with an empty (always-provable) premise.
     pub backward_rules: Vec<Rule>,
-    /// The document's base IRI ("" when none) — log:parsedAsN3/log:semantics
-    /// resolve relative IRIs against it.
+    /// The base supplied by the caller (empty by default). A local `@base` directive
+    /// affects parsing but does not change this field.
     pub base: String,
 }
 
@@ -80,7 +79,7 @@ pub fn parse_turtle_with_base(src: &str, base: &str) -> Result<Parsed, String> {
 
 /// As [`parse`], but resolves relative IRIs (in IRIREFs and `@prefix`/`@base`
 /// directives) against `base` — the document's own location, RFC 3986-style.
-/// An empty `base` keeps relative IRIs as written (the historical behavior).
+/// An empty `base` leaves relative IRIs unchanged until a base is declared.
 pub fn parse_with_base(src: &str, base: &str) -> Result<Parsed, String> {
     parse_with_base_checked(src, base).map_err(|e| match e {
         ParseFailure::Syntax(m) => m,

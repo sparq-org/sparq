@@ -1,7 +1,0 @@
-[package]
-name = "path_reach_d8_k1_n16"
-type = "bin"
-authors = ["sparq"]
-
-[dependencies]
-sparq_zk_compose_core = { path = "../compose_core" }

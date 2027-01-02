@@ -154,9 +154,16 @@ fn with_base(text: &str, base: &str) -> String {
     format!("BASE <{base}>\n{text}")
 }
 
+pub(crate) fn ordered_format(path: &std::path::Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("srx" | "srj" | "tsv")
+    )
+}
+
 /// True when the outermost solution modifiers include ORDER BY (the only case
 /// where the W3C tests demand sequence comparison).
-fn is_ordered(p: &GraphPattern) -> bool {
+pub(crate) fn is_ordered(p: &GraphPattern) -> bool {
     match p {
         GraphPattern::OrderBy { .. } => true,
         GraphPattern::Project { inner, .. }
@@ -336,7 +343,7 @@ pub fn run_query_test_filtered(
     let ordered = is_ordered(pattern);
 
     let Some(result_path) = entry.result_file.clone() else {
-        return Status::Skip("no mf:result".into());
+        return Status::Fail("no mf:result".into());
     };
     let expected = match parse_expected(&result_path) {
         Ok(e) => e,
@@ -414,7 +421,7 @@ pub fn run_query_test_filtered(
 
     // Variable sets must agree (when the expected file declares them).
     let actual_var_set: BTreeSet<&str> = actual_vars.iter().map(|s| s.as_str()).collect();
-    if !exp_vars.is_empty() {
+    if !exp_vars.is_empty() || ordered_format(&result_path) {
         let exp_var_set: BTreeSet<&str> = exp_vars.iter().map(|s| s.as_str()).collect();
         if exp_var_set != actual_var_set {
             return Status::Fail(format!(
@@ -455,15 +462,16 @@ pub fn run_query_test_filtered(
     // Sequence comparison only when the query orders AND the expected encoding
     // preserves order (SRX/SRJ/TSV document order, or rs:index in result-set
     // graphs).
-    let compare_ordered = ordered
-        && (result_path
-            .extension()
-            .is_some_and(|e| e == "srx" || e == "srj" || e == "tsv")
-            || indexed);
+    let compare_ordered = ordered && (ordered_format(&result_path) || indexed);
     match rows_equal(&exp, &act, compare_ordered) {
         Ok(true) => Status::Pass,
         Ok(false) => Status::Fail(format!(
-            "result mismatch: expected {} solution(s), got {}{}{}",
+            "{}: expected {} solution(s), got {}{}{}",
+            if run_lexical_check(&entry.suite, &order, &exp, &act, compare_ordered) {
+                "documented lexical mismatch"
+            } else {
+                "result mismatch"
+            },
             exp.len(),
             act.len(),
             if compare_ordered { " (ordered)" } else { "" },
@@ -471,6 +479,36 @@ pub fn run_query_test_filtered(
         )),
         Err(e) => Status::Fail(e),
     }
+}
+
+/// Check all rows against the lexical differences listed in the report.
+/// The strict comparison still fails and EARL records that failure.
+fn run_lexical_check(
+    suite: &str,
+    vars: &[String],
+    exp: &[Row],
+    act: &[Row],
+    ordered: bool,
+) -> bool {
+    use oxrdf::vocab::xsd;
+    let mut adjusted = exp.to_vec();
+    for row in &mut adjusted {
+        for (var, cell) in vars.iter().zip(row) {
+            let Some(Term::Literal(lit)) = cell else {
+                continue;
+            };
+            let value = match (suite, lit.datatype(), lit.value()) {
+                ("sparql10/expr-ops", xsd::DECIMAL, "1") => "1.0",
+                ("sparql11/aggregates", xsd::DOUBLE, "2100") => "2.1E3",
+                ("sparql11/cast", xsd::DOUBLE | xsd::FLOAT, "0.0") if var == "v" => "0E1",
+                ("sparql11/cast", xsd::DOUBLE | xsd::FLOAT, "1.0") if var == "v" => "1E0",
+                ("sparql11/csv-tsv-res", xsd::DOUBLE, "1.0e6") => "1.0E6",
+                _ => continue,
+            };
+            *lit = oxrdf::Literal::new_typed_literal(value, lit.datatype());
+        }
+    }
+    adjusted != exp && matches!(rows_equal(&adjusted, act, ordered), Ok(true))
 }
 
 /// A compact sample of rows present on only one side (label-sensitive, so it is
@@ -539,7 +577,7 @@ fn run_construct_test(
     data_override: Option<String>,
 ) -> Status {
     let Some(result_path) = entry.result_file.clone() else {
-        return Status::Skip("no mf:result".into());
+        return Status::Fail("no mf:result".into());
     };
     let mut expected: Vec<Row> = match parse_file(&result_path) {
         Ok(triples) => triples
@@ -665,8 +703,23 @@ pub fn run_update_test(entry: &TestEntry) -> Status {
         }
         file_idx += 1;
     }
+    // A name-only row records a declared graph with no statements.
+    for (name, _) in &entry.update_post.graph_data {
+        let name = Term::NamedNode(oxrdf::NamedNode::new_unchecked(name.clone()));
+        if !expected.iter().any(|row| row[3].as_ref() == Some(&name)) {
+            expected.push(vec![None, None, None, Some(name)]);
+        }
+    }
     dedup_rows(&mut expected);
 
+    // Quad files cannot distinguish a retained empty graph from an absent one.
+    let quad_result = entry.update_post.graph_data.is_empty()
+        && entry.update_post.data.iter().any(|path| {
+            matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("trig" | "nq")
+            )
+        });
     let graph_names: Vec<String> = entry
         .update_pre
         .graph_data
@@ -690,6 +743,9 @@ pub fn run_update_test(entry: &TestEntry) -> Status {
             let mut rows: Vec<Row> = Vec::new();
             let mut dump = |g: &sparq_core::Graph, name: Option<&Term>| {
                 let scan = g.store().scan(&[None, None, None]);
+                if !quad_result && scan.rows.is_empty() && name.is_some() {
+                    rows.push(vec![None, None, None, name.cloned()]);
+                }
                 for r in scan.rows.iter() {
                     let [s, p, o] = scan.to_spo(r);
                     rows.push(vec![
@@ -711,9 +767,10 @@ pub fn run_update_test(entry: &TestEntry) -> Status {
     let mut actual = match rx.recv_timeout(TEST_TIMEOUT) {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => {
-            // Operations the engine refuses (named-graph ops, USING, LOAD…) are
-            // explicit "not yet supported" errors — report them as skips.
-            return if e.contains("not yet supported") || e.contains("not supported") {
+            // Parse errors can quote arbitrary fixture text.
+            return if e.starts_with("LOAD source not supported (")
+                || e == "SERVICE with a variable endpoint (`SERVICE ?var { … }`) is not supported"
+            {
                 Status::Skip(format!("engine: {e}"))
             } else {
                 Status::Fail(format!("engine error: {e}"))
@@ -751,4 +808,534 @@ fn dedup_rows(rows: &mut Vec<Row>) {
             .join("\u{1}");
         seen.insert(key)
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::{collect, MF, QT, UT};
+    use crate::syntax_suite::tests::Fixture;
+
+    fn entries(f: &Fixture, body: &str) -> Result<Vec<TestEntry>, String> {
+        let manifest = f.write(
+            "manifest.ttl",
+            format!("@prefix mf: <{MF}> . @prefix qt: <{QT}> . @prefix ut: <{UT}> . {body}"),
+        );
+        let mut out = Vec::new();
+        collect(&manifest, &f.0, &mut out)?;
+        Ok(out)
+    }
+
+    fn query(f: &Fixture, text: &str, result: &str, body: &str) -> Status {
+        f.write("test.rq", text);
+        f.write(result, body);
+        let tests = entries(
+            f,
+            &format!(
+                "<> a mf:Manifest; mf:entries (<#q>). <#q> a mf:QueryEvaluationTest;
+             mf:action [qt:query <test.rq>]; mf:result <{result}>."
+            ),
+        )
+        .unwrap();
+        run_query_test(&tests[0])
+    }
+
+    #[test]
+    fn srx_preserves_empty_rows_and_character_references() {
+        let f = Fixture::new();
+        let path = f.write("answer.srx", r#"<sparql><head><variable name="x"/></head>
+            <results><result/><result><binding name="x"><literal>a&amp;b&#x21;<![CDATA[<]]></literal>
+            </binding></result></results></sparql>"#);
+        let Expected::Bindings { rows, .. } = parse_expected(&path).unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            rows,
+            [
+                vec![],
+                vec![(
+                    "x".into(),
+                    oxrdf::Literal::new_simple_literal("a&b!<").into()
+                )]
+            ]
+        );
+    }
+
+    #[test]
+    fn ask_booleans_use_the_xml_schema_lexical_space() {
+        let f = Fixture::new();
+        let mut wrong = Vec::new();
+        for (lex, value) in [("1", true), ("0", false), ("true", true), ("false", false)] {
+            for (name, body) in [
+                (
+                    "answer.srx",
+                    format!("<sparql><head/><boolean>{lex}</boolean>\n</sparql>"),
+                ),
+                (
+                    "answer.ttl",
+                    format!(
+                        r#"@prefix rs: <http://www.w3.org/2001/sw/DataAccess/tests/result-set#>.
+                    [] a rs:ResultSet; rs:boolean "{lex}"^^<http://www.w3.org/2001/XMLSchema#boolean>."#
+                    ),
+                ),
+            ] {
+                let got = parse_expected(&f.write(name, body)).unwrap();
+                if !matches!(got, Expected::Boolean(v) if v == value) {
+                    wrong.push((name, lex));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    #[test]
+    fn malformed_oracles_are_not_empty_or_false_answers() {
+        let f = Fixture::new();
+        let mut accepted = Vec::new();
+        for (name, body) in [
+            ("bad.srj", "{}"),
+            ("bad.srj", r#"{"head":{"vars":["v"]},"results":{"bindings":[{"v":{"type":"literal","value":"","its:dir":"rtl"}}]}}"#),
+            ("bad.srj", r#"{"head":{"vars":["v"]},"results":{"bindings":[{"v":{"type":"literal"}}]}}"#),
+            ("bad.srj", r#"{"head":{"vars":["v","v"]},"results":{"bindings":[]}}"#),
+            ("bad.srj", r#"{"head":{},"boolean":false,"results":{"bindings":[]}}"#),
+            ("bad.srj", r#"{"head":{"vars":[]},"results":{"bindings":[null]}}"#),
+            ("bad.srj", r#"{"head":{"vars":["v"]},"results":{"bindings":[{"v":{"type":"oops","value":"abc"}}]}}"#),
+            ("bad.srx", "<sparql><head/><boolean>no</boolean></sparql>"),
+            ("bad.srx", "<sparql><head/><results>"),
+            ("bad.srx", "<sparql><head/><results><result><binding name='x'/></result></results></sparql>"),
+            ("bad.ttl", "@prefix rs: <http://www.w3.org/2001/sw/DataAccess/tests/result-set#>. [] a rs:ResultSet; rs:boolean 'oops'."),
+            ("bad.tsv", "?x\n1\t\n"),
+            ("bad.tsv", "?x\t?y\n1\n"),
+        ] {
+            if parse_expected(&f.write(name, body)).is_ok() {
+                accepted.push((name, body));
+            }
+        }
+        assert!(accepted.is_empty(), "{accepted:?}");
+    }
+
+    #[test]
+    fn empty_projection_does_not_match_an_extra_unbound_variable() {
+        let f = Fixture::new();
+        let status = query(
+            &f,
+            "SELECT ?x WHERE {}",
+            "a.srj",
+            r#"{"head":{"vars":[]},"results":{"bindings":[{}]}}"#,
+        );
+        assert!(matches!(status, Status::Fail(_)), "{status:?}");
+    }
+
+    #[test]
+    fn a_missing_query_oracle_fails() {
+        let f = Fixture::new();
+        f.write("q.rq", "ASK {}");
+        let tests = entries(&f, "<> a mf:Manifest; mf:entries (<#q>). <#q> a mf:QueryEvaluationTest; mf:action [qt:query <q.rq>].").unwrap();
+        assert!(matches!(run_query_test(&tests[0]), Status::Fail(_)));
+        f.write("q.rq", "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }");
+        assert!(matches!(run_query_test(&tests[0]), Status::Fail(_)));
+    }
+
+    #[test]
+    fn manifest_walks_all_includes_once_and_resolves_escaped_paths() {
+        let f = Fixture::new();
+        for file in ["one", "two"] {
+            f.write(
+                file,
+                format!(
+                    "<> a <{MF}Manifest>; <{MF}entries> (<#a> <#a>).
+                <#a> a <{MF}NegativeSyntaxTest11>; <{MF}action> <a%20b.rq>."
+                ),
+            );
+        }
+        let tests = entries(&f, "<> a mf:Manifest; mf:include (<one>), (<one> <two>).").unwrap();
+        assert_eq!(tests.len(), 2);
+        assert!(tests[1].id.ends_with("/two#a"));
+        let path = f.write("a b.rq", "ASK {}");
+        assert_eq!(tests[0].action.query.as_ref(), Some(&path));
+        assert!(matches!(
+            run_syntax_test(&tests[0], false, false),
+            Status::Fail(_)
+        ));
+    }
+
+    #[test]
+    fn manifest_errors_do_not_leave_silent_gaps() {
+        let f = Fixture::new();
+        let mut accepted = Vec::new();
+        for body in [
+            "", "<> a mf:Manifest; mf:entries (true).",
+            "<> a mf:Manifest; mf:include (<https://example.org/tests>).",
+            "<> a mf:Manifest; mf:entries [<http://www.w3.org/1999/02/22-rdf-syntax-ns#first> <#a>].",
+            "<> a mf:Manifest; mf:entries (<#u>). <#u> a mf:UpdateEvaluationTest; mf:action [ut:request <u>].",
+            "<> a mf:Manifest; mf:entries (<#q>). <#q> a mf:QueryEvaluationTest; mf:action [qt:query <q>; qt:data 'bad']; mf:result <r>.",
+        ] {
+            if entries(&f, body).is_ok() {
+                accepted.push(body);
+            }
+        }
+        assert!(accepted.is_empty(), "{accepted:?}");
+    }
+
+    #[test]
+    fn quad_results_allow_only_unmentioned_empty_graphs() {
+        let f = Fixture::new();
+        f.write("pre.trig", "<urn:g> { <urn:s> <urn:p> <urn:o> . }");
+        for file in ["post.trig", "post.nq", "empty.ttl"] {
+            f.write(file, "");
+        }
+        let check = |request: &str, post: &str| {
+            f.write("u.ru", request);
+            let tests = entries(
+                &f,
+                &format!(
+                    "<> a mf:Manifest; mf:entries (<#u>). <#u> a mf:UpdateEvaluationTest;
+                mf:action [ut:request <u.ru>; ut:data <pre.trig>]; mf:result [{post}]."
+                ),
+            )
+            .unwrap();
+            run_update_test(&tests[0])
+        };
+        for file in ["post.trig", "post.nq"] {
+            let post = format!("ut:data <{file}>");
+            assert!(matches!(check("CLEAR GRAPH <urn:g>", &post), Status::Pass));
+            assert!(matches!(check("CLEAR DEFAULT", &post), Status::Fail(_)));
+        }
+        let declared = "ut:graphData [ut:graph <empty.ttl>; <http://www.w3.org/2000/01/rdf-schema#label> 'urn:g']";
+        assert!(matches!(
+            check("CLEAR GRAPH <urn:g>", declared),
+            Status::Pass
+        ));
+        assert!(matches!(
+            check("DROP GRAPH <urn:g>", declared),
+            Status::Fail(_)
+        ));
+        assert!(matches!(check("CLEAR GRAPH <urn:g>", ""), Status::Fail(_)));
+        assert!(matches!(check("DROP GRAPH <urn:g>", ""), Status::Pass));
+    }
+
+    #[test]
+    fn update_checks_named_result_resources_and_empty_graphs() {
+        let f = Fixture::new();
+        f.write("update.ru", "CLEAR DEFAULT");
+        f.write("empty.ttl", "");
+        f.write("post.ttl", "<urn:s> <urn:p> <urn:o> .");
+        let mut accepted = Vec::new();
+        for post in ["ut:data <post.ttl>", "ut:graphData [ut:graph <empty.ttl>; <http://www.w3.org/2000/01/rdf-schema#label> 'urn:g']"] {
+            let tests = entries(&f, &format!(
+                "<> a mf:Manifest; mf:entries (<#u>). <#u> a mf:UpdateEvaluationTest;
+                 mf:action [ut:request <update.ru>]; mf:result <#post>. <#post> {post}."
+            )).unwrap();
+            if !matches!(run_update_test(&tests[0]), Status::Fail(_)) {
+                accepted.push(post);
+            }
+        }
+        assert!(accepted.is_empty(), "{accepted:?}");
+    }
+
+    #[test]
+    fn negative_syntax_cannot_pass_on_an_invalid_file_base() {
+        let f = Fixture::new();
+        let mut tests = entries(
+            &f,
+            "<> a mf:Manifest; mf:entries (<#q>). <#q> a mf:NegativeSyntaxTest.",
+        )
+        .unwrap();
+        tests[0].action.query = Some(f.write("valid query.rq", "ASK {}"));
+        assert!(matches!(
+            run_syntax_test(&tests[0], false, false),
+            Status::Fail(_)
+        ));
+    }
+
+    #[test]
+    fn graph_solutions_follow_edges_once_and_preserve_integer_order() {
+        let f = Fixture::new();
+        let path = f.write(
+            "answers.ttl",
+            r#"
+            @prefix rs: <http://www.w3.org/2001/sw/DataAccess/tests/result-set#>.
+            [] a rs:ResultSet; rs:resultVariable "x"; rs:solution _:a, _:b, _:a.
+            _:a rs:index 9007199254740993; rs:binding [rs:variable "x"; rs:value "second"].
+            _:b rs:index 9007199254740992; rs:binding [rs:variable "x"; rs:value "first"].
+        "#,
+        );
+        let Expected::Bindings { rows, indexed, .. } = parse_expected(&path).unwrap() else {
+            panic!()
+        };
+        assert!(indexed);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0][0].1,
+            Term::from(oxrdf::Literal::new_simple_literal("first"))
+        );
+    }
+
+    #[test]
+    fn malformed_graph_solutions_are_not_unbound_rows() {
+        let f = Fixture::new();
+        let mut accepted = Vec::new();
+        for solution in [
+            "true",
+            "[rs:binding [rs:variable 'x']]",
+            "[rs:binding [rs:value 1]]",
+            "[rs:index 1], []",
+            "[rs:index 1], [rs:index 1]",
+        ] {
+            let path = f.write(
+                "answers.ttl",
+                format!(
+                    "@prefix rs: <http://www.w3.org/2001/sw/DataAccess/tests/result-set#>.
+                 [] a rs:ResultSet; rs:solution {solution}."
+                ),
+            );
+            if parse_expected(&path).is_ok() {
+                accepted.push(solution);
+            }
+        }
+        assert!(accepted.is_empty(), "{accepted:?}");
+    }
+
+    #[test]
+    fn lexical_exceptions_require_the_same_rows_and_datatypes() {
+        let vars = ["v".to_string()];
+        use oxrdf::vocab::xsd::{DECIMAL, DOUBLE, FLOAT};
+        for (suite, dt, from, to) in [
+            ("sparql10/expr-ops", DECIMAL, "1", "1.0"),
+            ("sparql11/aggregates", DOUBLE, "2100", "2.1E3"),
+            ("sparql11/cast", DOUBLE, "0.0", "0E1"),
+            ("sparql11/cast", DOUBLE, "1.0", "1E0"),
+            ("sparql11/cast", FLOAT, "0.0", "0E1"),
+            ("sparql11/cast", FLOAT, "1.0", "1E0"),
+            ("sparql11/csv-tsv-res", DOUBLE, "1.0e6", "1.0E6"),
+        ] {
+            let rows = |values: &[&str]| -> Vec<Row> {
+                values
+                    .iter()
+                    .map(|s| vec![Some(oxrdf::Literal::new_typed_literal(*s, dt).into())])
+                    .collect()
+            };
+            let exp = rows(&[from, "2"]);
+            let act = rows(&[to, "2"]);
+            assert!(run_lexical_check(suite, &vars, &exp, &act, true));
+            assert!(!run_lexical_check(
+                suite,
+                &vars,
+                &exp,
+                &rows(&[to, "3"]),
+                true
+            ));
+            assert!(!run_lexical_check(suite, &vars, &exp, &rows(&[to]), true));
+            assert!(!run_lexical_check(
+                suite,
+                &vars,
+                &exp,
+                &rows(&["2", to]),
+                true
+            ));
+            assert!(!run_lexical_check("other", &vars, &exp, &act, true));
+            if suite == "sparql11/cast" {
+                assert!(!run_lexical_check(
+                    suite,
+                    &["other".into()],
+                    &exp,
+                    &act,
+                    true
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn direct_includes_and_empty_include_lists_keep_the_query_dataset() {
+        let f = Fixture::new();
+        f.write(
+            "child.ttl",
+            format!(
+                "@prefix mf: <{MF}>. @prefix qt: <{QT}>.
+            @prefix sd: <http://www.w3.org/ns/sparql-service-description#>.
+            <> a mf:Manifest; mf:entries (<#query>).
+            <#query> a mf:QueryEvaluationTest; mf:action [
+                qt:query <test.rq>; qt:data <default.ttl>; qt:graphData <named.ttl>;
+                sd:entailmentRegime (<urn:r1> <urn:r2>); sd:EntailmentProfile <urn:profile>
+            ]; mf:result <test.srx>."
+            ),
+        );
+        let tests = entries(&f, "<> a mf:Manifest; mf:include <child.ttl>, ().").unwrap();
+        assert_eq!(tests.len(), 1);
+        let action = &tests[0].action;
+        assert_eq!(action.data, [f.0.join("default.ttl")]);
+        let named = f.0.join("named.ttl");
+        assert_eq!(action.graph_data, [(file_iri(&named), named)]);
+        assert_eq!(action.entailment_regimes, ["urn:r1", "urn:r2"]);
+        assert_eq!(action.entailment_profiles, ["urn:profile"]);
+        assert!(matches!(run_query_test(&tests[0]), Status::Skip(_)));
+    }
+
+    #[test]
+    fn syntax_polarity_only_applies_to_the_parser() {
+        let f = Fixture::new();
+        let cases = entries(&f, "<> a mf:Manifest; mf:entries (<#q>). <#q> a mf:NegativeUpdateSyntaxTest11; mf:action <doc>.").unwrap();
+        let case = &cases[0];
+        assert_eq!(
+            case.kind,
+            crate::manifest::EntryKind::NegativeSyntax { update: true }
+        );
+        assert!(matches!(
+            run_syntax_test(case, false, true),
+            Status::Fail(_)
+        ));
+        for (update, valid) in [(true, "CLEAR DEFAULT"), (false, "ASK {}")] {
+            for (doc, parses) in [(valid, true), ("bad", false)] {
+                f.write("doc", doc);
+                assert!(matches!(
+                    run_syntax_test(case, parses, update),
+                    Status::Pass
+                ));
+                assert!(matches!(
+                    run_syntax_test(case, !parses, update),
+                    Status::Fail(_)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn from_documents_and_boolean_verdicts() {
+        let f = Fixture::new();
+        f.write("a.ttl", "<s> <p> <o>.");
+        f.write("b.ttl", "<t> <p> <o>.");
+        let ask =
+            "ASK FROM <a.ttl> FROM NAMED <b.ttl> { <s> <p> <o> . GRAPH <b.ttl> { <t> <p> <o> } }";
+        let answer = query(&f, ask, "a.srj", r#"{"head":{},"boolean":true}"#);
+        assert!(matches!(answer, Status::Pass), "{answer:?}");
+        assert!(matches!(
+            query(&f, ask, "a.srj", r#"{"head":{},"boolean":false}"#),
+            Status::Fail(_)
+        ));
+        assert!(matches!(query(&f, ask, "a.srj", "{}"), Status::Fail(_)));
+        assert!(matches!(query(&f, ask, "a.csv", "true"), Status::Skip(_)));
+    }
+
+    #[test]
+    fn order_requires_both_a_modifier_and_a_sequence() {
+        let f = Fixture::new();
+        let select = "SELECT DISTINCT ?a ?b WHERE { VALUES (?b ?a) { (3 1) (4 2) } }";
+        let ordered = format!("{select} ORDER BY ?a LIMIT 2");
+        let reversed = "?b\t?a\n4\t2\n3\t1\n";
+        let status = query(&f, select, "a.tsv", reversed);
+        assert!(matches!(status, Status::Pass), "{status:?}");
+        assert!(
+            matches!(query(&f, &ordered, "a.tsv", reversed), Status::Fail(reason) if reason.starts_with("result mismatch"))
+        );
+        let ttl = "@prefix rs: <http://www.w3.org/2001/sw/DataAccess/tests/result-set#>.
+            [] a rs:ResultSet; rs:resultVariable 'a', 'b';
+            rs:solution [rs:index 1; rs:binding [rs:variable 'a';rs:value 2], [rs:variable 'b';rs:value 4]],
+                        [rs:index 2; rs:binding [rs:variable 'a';rs:value 1], [rs:variable 'b';rs:value 3]].";
+        assert!(
+            matches!(query(&f, &ordered, "a.ttl", ttl), Status::Fail(reason) if reason.starts_with("result mismatch"))
+        );
+        let unindexed = ttl.replace("rs:index 1;", "").replace("rs:index 2;", "");
+        let status = query(&f, &ordered, "a.ttl", &unindexed);
+        assert!(matches!(status, Status::Pass), "{status:?}");
+    }
+
+    #[test]
+    fn entailment_excludes_only_anonymous_names_and_fresh_nodes() {
+        let f = Fixture::new();
+        let tests = entries(&f, "<> a mf:Manifest; mf:entries (<#q>). <#q> a mf:QueryEvaluationTest; mf:action [qt:query <q.rq>]; mf:result <a.tsv>.").unwrap();
+        f.write("q.rq", "SELECT ?x ?o WHERE { ?x <urn:p> ?o }");
+        let data =
+            "_:old <urn:p> <urn:old> .\n_:new <urn:p> <urn:new> .\n<urn:s> <urn:p> <urn:o> .";
+        let mut filter = EntailmentAnswerFilter {
+            data_bnodes: ["old".to_owned()].into_iter().collect(),
+            name_position_vars: Default::default(),
+        };
+        for expected in [
+            "?x\t?o\n_:keep\t<urn:old>\n<urn:s>\t<urn:o>\n",
+            "?x\t?o\n<urn:s>\t<urn:o>\n",
+        ] {
+            f.write("a.tsv", expected);
+            let result = run_query_test_filtered(&tests[0], Some(data.into()), Some(&filter));
+            assert!(matches!(result, Status::Pass), "{result:?}");
+            filter.name_position_vars.insert("x".into());
+        }
+    }
+
+    #[test]
+    fn update_preserves_blank_scope_and_set_semantics() {
+        let f = Fixture::new();
+        f.write("u.ru", "INSERT DATA { <urn:s> <urn:p> <urn:o> }");
+        for name in ["a.ttl", "b.ttl", "c.ttl", "d.ttl"] {
+            f.write(name, "_:x <urn:p> _:x. <urn:s> <urn:p> <urn:o>. ");
+        }
+        f.write("empty.ttl", "");
+        let state = "ut:data <a.ttl>, <b.ttl>; ut:graphData <c.ttl>, <d.ttl>, <empty.ttl>";
+        let tests = entries(&f, &format!("<> a mf:Manifest; mf:entries (<#u>). <#u> a mf:UpdateEvaluationTest; mf:action [ut:request <u.ru>; {state}]; mf:result [{state}].")).unwrap();
+        let result = run_update_test(&tests[0]);
+        assert!(matches!(result, Status::Pass), "{result:?}");
+        f.write("u.ru", "LOAD <urn:missing>");
+        assert!(matches!(run_update_test(&tests[0]), Status::Skip(_)));
+    }
+
+    #[test]
+    fn unbound_variables_still_count_in_declared_graph_headers() {
+        let f = Fixture::new();
+        let graph = "@prefix rs: <http://www.w3.org/2001/sw/DataAccess/tests/result-set#>.
+            [] a rs:ResultSet; rs:resultVariable 'y'; rs:solution [].";
+        let status = query(&f, "SELECT ?x WHERE {}", "a.ttl", graph);
+        assert!(matches!(status, Status::Fail(reason) if reason.starts_with("variables mismatch")));
+    }
+
+    #[test]
+    fn nonlocal_data_is_an_error_in_each_dataset() {
+        let f = Fixture::new();
+        for entry in [
+            "a mf:QueryEvaluationTest; mf:action [qt:query <q>; qt:data <urn:remote>]; mf:result <r>",
+            "a mf:UpdateEvaluationTest; mf:action [ut:request <u>; ut:data <urn:remote>]; mf:result []",
+            "a mf:UpdateEvaluationTest; mf:action [ut:request <u>]; mf:result [ut:data <urn:remote>]",
+        ] {
+            let body = format!("<> a mf:Manifest; mf:entries (<#t>). <#t> {entry}.");
+            let error = entries(&f, &body).unwrap_err();
+            assert!(error.contains("urn:remote"), "{error}");
+        }
+    }
+
+    #[test]
+    fn load_parse_errors_cannot_become_skips() {
+        let f = Fixture::new();
+        let tests = entries(
+            &f,
+            "<> a mf:Manifest; mf:entries (<#u>).
+            <#u> a mf:UpdateEvaluationTest; mf:action [ut:request <update.ru>]; mf:result [].",
+        )
+        .unwrap();
+        f.write("update.ru", "LOAD <bad.ttl>");
+        for text in ["not supported", "not yet supported"] {
+            f.write("bad.ttl", format!(r#""{text}" <urn:p> <urn:o> ."#));
+            let status = run_update_test(&tests[0]);
+            assert!(matches!(status, Status::Fail(_)), "{status:?}");
+        }
+    }
+
+    #[cfg(feature = "service-loopback")]
+    #[test]
+    fn unsupported_variable_service_in_update_is_visible_as_a_skip() {
+        let f = Fixture::new();
+        let tests = entries(
+            &f,
+            "<> a mf:Manifest; mf:entries (<#u>).
+            <#u> a mf:UpdateEvaluationTest; mf:action [ut:request <update.ru>]; mf:result [].",
+        )
+        .unwrap();
+        f.write(
+            "update.ru",
+            "INSERT { ?s ?p ?o } WHERE { SERVICE ?ep { ?s ?p ?o } }",
+        );
+        let status = run_update_test(&tests[0]);
+        assert!(
+            matches!(&status, Status::Skip(reason) if reason.contains("variable endpoint")),
+            "{status:?}"
+        );
+    }
 }

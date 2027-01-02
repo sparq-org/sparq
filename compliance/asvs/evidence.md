@@ -151,6 +151,8 @@ cargo deny check advisories bans sources licenses
   — enforced on the **resolved** address (no DNS-rebinding TOCTOU).
 - **Tests.** `crates/sparq-server/tests/service_allowlist.rs` (empty allowlist refuses SERVICE
   **before any dial**); `is_forbidden_ip` unit tests in `crates/sparq-core/src/net.rs`.
+- **`LOAD <http://…>`** (feature `load-http`, off by default): the same resolver, and a list of its own that is empty by default
+  (`--load-allow` / `SPARQ_LOAD_ALLOW`). Tests: `crates/sparq-server/tests/load_http.rs`.
 - **No static-file serving sink.** `grep -rn "ServeDir\|ServeFile\|fs::read.*req\|\.\./" crates/sparq-server/src` returns no path-traversal sink; routes are SPARQL + Graph-Store protocol only.
 
 ## V13 — API & web service
@@ -167,12 +169,10 @@ cargo deny check advisories bans sources licenses
   `docker-smoke` job (CIS-Docker depth in `compliance/cis/`).
 - **`.well-known/security.txt` (RFC 9116).** `cat .well-known/security.txt` — Contact/Expires/
   Policy/Canonical; referenced from `CONTRIBUTING.md` + `SECURITY.md`. (GX-3 ✓.)
-- **No CORS / no security headers (the two GAPs).**
-  `grep -rn "CorsLayer\|Access-Control-Allow\|nosniff\|Content-Security-Policy\|X-Frame-Options" crates/`
-  returns **nothing** — V14.4 (ASVS-G1, bead `sq-cmvh`) and V14.5.3 (ASVS-G2, bead `sq-o7o0`).
-  (Note: the header-specific `Access-Control-Allow` is the load-bearing token — a bare
-  `Access-Control` over-matches the Solid WAC English phrase "access control" with ~18
-  non-header hits in `sparq-solid`, none of them an emitted HTTP response header.)
+- **Security headers and CORS (ASVS-G1, ASVS-G2, both resolved).** The `security_headers_*` tests
+  in `crates/sparq-server/tests/hardening.rs` cover the headers on every kind of response (V14.4,
+  bead `sq-cmvh`). `crates/sparq-server/tests/cors.rs` covers the origin allowlist, which is empty
+  by default (V14.5.3, bead `sq-o7o0`).
 
 ---
 

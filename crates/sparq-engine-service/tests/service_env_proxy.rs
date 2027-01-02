@@ -1,4 +1,4 @@
-//! The SERVICE transport ignores proxy environment variables. Through a proxy, the proxy
+//! The SERVICE transport and the client for LOAD ignore proxy environment variables. Through a proxy, the proxy
 //! resolves and dials the destination, so the SSRF resolver would vet the proxy's address
 //! instead of the destination's. With `HTTP_PROXY` and friends pointing at a local listener
 //! (allowlisted, so a proxied request would reach it), a private destination must still be
@@ -11,6 +11,7 @@
 //! its cases in sequence.
 #![cfg(all(feature = "service", not(target_arch = "wasm32")))]
 
+use sparq_engine_service::document::{DocumentClient, DocumentError};
 use sparq_engine_service::service::{
     with_service_egress_allow, HttpTransport, Transport, SERVICE_EGRESS_REFUSED_MARKER,
 };
@@ -58,6 +59,12 @@ fn assert_proxy_ignored(case: &str, vars: &[&str], no_proxy: Option<&str>, dest:
     assert!(
         err.contains(SERVICE_EGRESS_REFUSED_MARKER) && err.contains(&refused),
         "{case}: the resolver must refuse the destination itself, got: {err}"
+    );
+    let client = DocumentClient::new(false, &[proxy_addr.to_string()]);
+    let error = client.get(dest, "*/*", Duration::from_secs(5), 1000).unwrap_err();
+    assert!(
+        matches!(&error, DocumentError::Refused(text) if text.contains(&format!("10.0.0.1:{port} has only private"))),
+        "{case}: {error:?}"
     );
     assert!(
         proxy.accept().is_err(),

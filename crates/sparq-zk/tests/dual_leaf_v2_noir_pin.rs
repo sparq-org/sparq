@@ -16,10 +16,9 @@
 //! circuit would constrain against — not merely the host function — is the one
 //! shown to be out of band.
 //!
-//! The pin changes no proving path. `compose_core` now depends on that library
-//! for the V2 term recompute (`dual_leaf_v2_leaf.nr`, pinned at the end of this
-//! file), but only the NEW `scan_v2dl_*` / `join_eq_v2dl_*` members reach it, so
-//! nothing here changes which previously issued proofs verify. Research-grade,
+//! `compose_core` depends on that library for the V2 term recompute
+//! (`dual_leaf_v2_leaf.nr`, pinned at the end of this file). No compiled circuit
+//! uses it. Research-grade,
 //! NOT externally audited (sq-qhy4); the value lanes carry the documented INV-VL
 //! downgrade (#769 accepted, CR-G8).
 #![cfg(feature = "dual-leaf")]

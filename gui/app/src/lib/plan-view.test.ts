@@ -153,3 +153,16 @@ test("formatQError – precision steps with magnitude", () => {
   assert.equal(formatQError(12.34), "12.3×");
   assert.equal(formatQError(4000), "4000×");
 });
+
+test("invalid times have no display value", () => {
+  const root = node({ operator: "root", nanos: Infinity, qError: NaN, children: [TREE] });
+  assert.equal(formatNanos(root.nanos), "—");
+});
+
+test("only measured operators are jump targets", () => {
+  assert.deepEqual(hotOperatorPath({ ...TREE, nanos: Infinity }), [0]);
+});
+
+test("an invalid q-error does not hide a measured one", () => {
+  assert.equal(maxQError({ ...TREE, qError: NaN }), 20);
+});

@@ -139,4 +139,17 @@ mod tests {
         }
         assert_eq!(Position::parse("graph"), None);
     }
+
+    #[test]
+    fn only_quotes_and_triple_terms_hide_a_space() {
+        let split = |line| split_pairs(line).collect::<Vec<_>>();
+        // A backslash escapes the next character inside quotes only.
+        assert_eq!(split(r"s=a\ o=<b>"), [r"s=a\", "o=<b>"]);
+        // The end of a triple term that never began.
+        assert_eq!(split("s=a)>> o=<b>"), ["s=a)>>", "o=<b>"]);
+        assert_eq!(
+            split("s=<<( _:a )>>)>> o=<b>"),
+            ["s=<<( _:a )>>)>>", "o=<b>"]
+        );
+    }
 }

@@ -8,7 +8,7 @@
 # ODRL policy graphs + built-in by-construction decision oracles for WAC/ACP/ODRL; see
 # `research/ac-query-benchmark.md` (§2–§3) for the full design.
 #
-# DETERMINISM INVARIANT (tested — `tests/determinism.rs`): identical `GenParams` →
+# DETERMINISM INVARIANT (tested — `tests/corpus.rs`): identical `GenParams` →
 # byte-identical N-Quads output, decisions, and intent tables on every run, platform, and
 # rustc version. This is the benchmark's central credibility guarantee.
 [package]
@@ -20,15 +20,14 @@ publish = false
 description = "Parameterised deterministic generator + by-construction oracle for the WAC/ACP/ODRL access-controlled-query benchmark (sq-i6du2)."
 
 [dependencies]
-# Deterministic seeded PRNG — SplitMix64 (repo convention, matches sparq-metamorph).
-# No dependency on thread_rng / rand::Rng so the output is deterministic across all
-# call-sites (no per-call entropy injection possible by accident).
-rand = { version = "0.8", default-features = false, features = ["small_rng"] }
+# No `rand`: the seeded numbers come from `src/rng.rs`, the same on every platform.
 # RDF term model for N-Quads output — same family used across the workspace.
 oxrdf = { version = "0.3", features = ["rdf-12"] }
 oxttl = { version = "0.2", features = ["rdf-12"] }
 
 [dev-dependencies]
-# Hex hashing for the golden-hash determinism tests.
+# An engine that isn't sparq answers the queries of the generators (tests/queries.rs).
+oxigraph = { version = "0.5", default-features = false, features = ["rdf-12"] }
+# The pinned hashes of the generated corpora (tests/corpus.rs).
 sha2 = "0.10"
 hex = "0.4"
