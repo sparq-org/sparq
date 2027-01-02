@@ -555,8 +555,9 @@ mod tests {
             ("true", "boolean", LiteralKind::Boolean),
             ("1.5", "decimal", LiteralKind::Numeric),
             ("text", "string", LiteralKind::String),
-            ("2024", "gYear", LiteralKind::Other),
+            ("2024", "gYear", LiteralKind::OtherTime),
             // Not in the lexical space of the datatype.
+            ("yesterday", "gYear", LiteralKind::Other),
             ("yesterday", "dateTime", LiteralKind::Other),
             ("2024-03-14T10:00:00", "dateTimeStamp", LiteralKind::Other),
             ("yesterday", "date", LiteralKind::Other),
