@@ -1,0 +1,470 @@
+{
+ "head": {
+  "vars": [
+   "finding",
+   "confidence",
+   "source",
+   "title"
+  ]
+ },
+ "results": {
+  "bindings": [
+   {
+    "finding": {
+     "type": "uri",
+     "value": "urn:example:finding:0"
+    },
+    "confidence": {
+     "type": "literal",
+     "datatype": "http://www.w3.org/2001/XMLSchema#decimal",
+     "value": "0.95"
+    },
+    "source": {
+     "type": "literal",
+     "value": "urn:example:source:0"
+    },
+    "title": {
+     "type": "literal",
+     "value": "Made-up finding 0"
+    }
+   },
+   {
+    "finding": {
+     "type": "uri",
+     "value": "urn:example:finding:1"
+    },
+    "confidence": {
+     "type": "literal",
+     "datatype": "http://www.w3.org/2001/XMLSchema#decimal",
+     "value": "0.7"
+    },
+    "source": {
+     "type": "literal",
+     "value": "urn:example:source:1"
+    },
+    "title": {
+     "type": "literal",
+     "value": "Made-up finding 1"
+    }
+   },
+   {
+    "finding": {
+     "type": "uri",
+     "value": "urn:example:finding:2"
+    },
+    "confidence": {
+     "type": "literal",
+     "datatype": "http://www.w3.org/2001/XMLSchema#decimal",
+     "value": "0.5"
+    },
+    "source": {
+     "type": "literal",
+     "value": "urn:example:source:2"
+    },
+    "title": {
+     "type": "literal",
+     "value": "Made-up finding 2"
+    }
+   },
+   {
+    "finding": {
+     "type": "uri",
+     "value": "urn:example:finding:3"
+    },
+    "confidence": {
+     "type": "literal",
+     "datatype": "http://www.w3.org/2001/XMLSchema#decimal",
+     "value": "0.95"
+    },
+    "source": {
+     "type": "literal",
+     "value": "urn:example:source:3"
+    },
+    "title": {
+     "type": "literal",
+     "value": "Made-up finding 3"
+    }
+   },
+   {
+    "finding": {
+     "type": "uri",
+     "value": "urn:example:finding:4"
+    },
+    "confidence": {
+     "type": "literal",
+     "datatype": "http://www.w3.org/2001/XMLSchema#decimal",
+     "value": "0.7"
+    },
+    "source": {
+     "type": "literal",
+     "value": "urn:example:source:4"
+    },
+    "title": {
+     "type": "literal",
+     "value": "Made-up finding 4"
+    }
+   },
+   {
+    "finding": {
+     "type": "uri",
+     "value": "urn:example:finding:5"
+    },
+    "confidence": {
+     "type": "literal",
+     "datatype": "http://www.w3.org/2001/XMLSchema#decimal",
+     "value": "0.5"
+    },
+    "source": {
+     "type": "literal",
+     "value": "urn:example:source:5"
+    },
+    "title": {
+     "type": "literal",
+     "value": "Made-up finding 5"
+    }
+   },
+   {
+    "finding": {
+     "type": "uri",
+     "value": "urn:example:finding:6"
+    },
+    "confidence": {
+     "type": "literal",
+     "datatype": "http://www.w3.org/2001/XMLSchema#decimal",
+     "value": "0.95"
+    },
+    "source": {
+     "type": "literal",
+     "value": "urn:example:source:6"
+    },
+    "title": {
+     "type": "literal",
+     "value": "Made-up finding 6"
+    }
+   },
+   {
+    "finding": {
+     "type": "uri",
+     "value": "urn:example:finding:7"
+    },
+    "confidence": {
+     "type": "literal",
+     "datatype": "http://www.w3.org/2001/XMLSchema#decimal",
+     "value": "0.7"
+    },
+    "source": {
+     "type": "literal",
+     "value": "urn:example:source:7"
+    },
+    "title": {
+     "type": "literal",
+     "value": "Made-up finding 7"
+    }
+   },
+   {
+    "finding": {
+     "type": "uri",
+     "value": "urn:example:finding:8"
+    },
+    "confidence": {
+     "type": "literal",
+     "datatype": "http://www.w3.org/2001/XMLSchema#decimal",
+     "value": "0.5"
+    },
+    "source": {
+     "type": "literal",
+     "value": "urn:example:source:0"
+    },
+    "title": {
+     "type": "literal",
+     "value": "Made-up finding 8"
+    }
+   },
+   {
+    "finding": {
+     "type": "uri",
+     "value": "urn:example:finding:9"
+    },
+    "confidence": {
+     "type": "literal",
+     "datatype": "http://www.w3.org/2001/XMLSchema#decimal",
+     "value": "0.95"
+    },
+    "source": {
+     "type": "literal",
+     "value": "urn:example:source:1"
+    },
+    "title": {
+     "type": "literal",
+     "value": "Made-up finding 9"
+    }
+   },
+   {
+    "finding": {
+     "type": "uri",
+     "value": "urn:example:finding:10"
+    },
+    "confidence": {
+     "type": "literal",
+     "datatype": "http://www.w3.org/2001/XMLSchema#decimal",
+     "value": "0.7"
+    },
+    "source": {
+     "type": "literal",
+     "value": "urn:example:source:2"
+    },
+    "title": {
+     "type": "literal",
+     "value": "Made-up finding 10"
+    }
+   },
+   {
+    "finding": {
+     "type": "uri",
+     "value": "urn:example:finding:11"
+    },
+    "confidence": {
+     "type": "literal",
+     "datatype": "http://www.w3.org/2001/XMLSchema#decimal",
+     "value": "0.5"
+    },
+    "source": {
+     "type": "literal",
+     "value": "urn:example:source:3"
+    },
+    "title": {
+     "type": "literal",
+     "value": "Made-up finding 11"
+    }
+   },
+   {
+    "finding": {
+     "type": "uri",
+     "value": "urn:example:finding:12"
+    },
+    "confidence": {
+     "type": "literal",
+     "datatype": "http://www.w3.org/2001/XMLSchema#decimal",
+     "value": "0.95"
+    },
+    "source": {
+     "type": "literal",
+     "value": "urn:example:source:4"
+    },
+    "title": {
+     "type": "literal",
+     "value": "Made-up finding 12"
+    }
+   },
+   {
+    "finding": {
+     "type": "uri",
+     "value": "urn:example:finding:13"
+    },
+    "confidence": {
+     "type": "literal",
+     "datatype": "http://www.w3.org/2001/XMLSchema#decimal",
+     "value": "0.7"
+    },
+    "source": {
+     "type": "literal",
+     "value": "urn:example:source:5"
+    },
+    "title": {
+     "type": "literal",
+     "value": "Made-up finding 13"
+    }
+   },
+   {
+    "finding": {
+     "type": "uri",
+     "value": "urn:example:finding:14"
+    },
+    "confidence": {
+     "type": "literal",
+     "datatype": "http://www.w3.org/2001/XMLSchema#decimal",
+     "value": "0.5"
+    },
+    "source": {
+     "type": "literal",
+     "value": "urn:example:source:6"
+    },
+    "title": {
+     "type": "literal",
+     "value": "Made-up finding 14"
+    }
+   },
+   {
+    "finding": {
+     "type": "uri",
+     "value": "urn:example:finding:15"
+    },
+    "confidence": {
+     "type": "literal",
+     "datatype": "http://www.w3.org/2001/XMLSchema#decimal",
+     "value": "0.95"
+    },
+    "source": {
+     "type": "literal",
+     "value": "urn:example:source:7"
+    },
+    "title": {
+     "type": "literal",
+     "value": "Made-up finding 15"
+    }
+   },
+   {
+    "finding": {
+     "type": "uri",
+     "value": "urn:example:finding:16"
+    },
+    "confidence": {
+     "type": "literal",
+     "datatype": "http://www.w3.org/2001/XMLSchema#decimal",
+     "value": "0.7"
+    },
+    "source": {
+     "type": "literal",
+     "value": "urn:example:source:0"
+    },
+    "title": {
+     "type": "literal",
+     "value": "Made-up finding 16"
+    }
+   },
+   {
+    "finding": {
+     "type": "uri",
+     "value": "urn:example:finding:17"
+    },
+    "confidence": {
+     "type": "literal",
+     "datatype": "http://www.w3.org/2001/XMLSchema#decimal",
+     "value": "0.5"
+    },
+    "source": {
+     "type": "literal",
+     "value": "urn:example:source:1"
+    },
+    "title": {
+     "type": "literal",
+     "value": "Made-up finding 17"
+    }
+   },
+   {
+    "finding": {
+     "type": "uri",
+     "value": "urn:example:finding:18"
+    },
+    "confidence": {
+     "type": "literal",
+     "datatype": "http://www.w3.org/2001/XMLSchema#decimal",
+     "value": "0.95"
+    },
+    "source": {
+     "type": "literal",
+     "value": "urn:example:source:2"
+    },
+    "title": {
+     "type": "literal",
+     "value": "Made-up finding 18"
+    }
+   },
+   {
+    "finding": {
+     "type": "uri",
+     "value": "urn:example:finding:19"
+    },
+    "confidence": {
+     "type": "literal",
+     "datatype": "http://www.w3.org/2001/XMLSchema#decimal",
+     "value": "0.7"
+    },
+    "source": {
+     "type": "literal",
+     "value": "urn:example:source:3"
+    },
+    "title": {
+     "type": "literal",
+     "value": "Made-up finding 19"
+    }
+   },
+   {
+    "finding": {
+     "type": "uri",
+     "value": "urn:example:finding:20"
+    },
+    "confidence": {
+     "type": "literal",
+     "datatype": "http://www.w3.org/2001/XMLSchema#decimal",
+     "value": "0.5"
+    },
+    "source": {
+     "type": "literal",
+     "value": "urn:example:source:4"
+    },
+    "title": {
+     "type": "literal",
+     "value": "Made-up finding 20"
+    }
+   },
+   {
+    "finding": {
+     "type": "uri",
+     "value": "urn:example:finding:21"
+    },
+    "confidence": {
+     "type": "literal",
+     "datatype": "http://www.w3.org/2001/XMLSchema#decimal",
+     "value": "0.95"
+    },
+    "source": {
+     "type": "literal",
+     "value": "urn:example:source:5"
+    },
+    "title": {
+     "type": "literal",
+     "value": "Made-up finding 21"
+    }
+   },
+   {
+    "finding": {
+     "type": "uri",
+     "value": "urn:example:finding:22"
+    },
+    "confidence": {
+     "type": "literal",
+     "datatype": "http://www.w3.org/2001/XMLSchema#decimal",
+     "value": "0.7"
+    },
+    "source": {
+     "type": "literal",
+     "value": "urn:example:source:6"
+    },
+    "title": {
+     "type": "literal",
+     "value": "Made-up finding 22"
+    }
+   },
+   {
+    "finding": {
+     "type": "uri",
+     "value": "urn:example:finding:23"
+    },
+    "confidence": {
+     "type": "literal",
+     "datatype": "http://www.w3.org/2001/XMLSchema#decimal",
+     "value": "0.5"
+    },
+    "source": {
+     "type": "literal",
+     "value": "urn:example:source:7"
+    },
+    "title": {
+     "type": "literal",
+     "value": "Made-up finding 23"
+    }
+   }
+  ]
+ }
+}

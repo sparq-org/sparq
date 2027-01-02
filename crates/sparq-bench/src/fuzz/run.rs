@@ -1,16 +1,20 @@
 //! Command line, native cross-checks and the deterministic seed loop.
 
+use std::collections::HashMap;
+use std::ops::ControlFlow;
+use std::time::{Duration, Instant};
+
 use sparq_core::Graph;
-use sparq_difftest::answer::Answer;
+use sparq_difftest::answer::{Answer, Table};
 use sparq_difftest::multiset::rdf_multiset_equal;
 use sparq_difftest::{parse_results_json, QueryResults};
 
-use super::jena::Jena;
+use super::jena::{fold, Jena};
 use super::oracle::{Oracle, OracleError, Oxigraph};
 use super::review::DivergenceAllowlist;
 use super::summary::Summary;
-use super::triage::{assess, Verdict};
-use super::{case, graphs, sparq_answer, CATEGORIES};
+use super::triage::{assess, compare, Verdict};
+use super::{case, graphs, neutral_triple, query_form, sparq_answer, Form, CATEGORIES};
 
 pub(crate) fn run(args: &[String]) -> Result<bool, String> {
     let mut jena = false;
@@ -169,6 +173,10 @@ fn evaluate(
             summary.full_mismatch += 1;
             errors.push(reason);
         }
+        if let Err(reason) = check_window(&g, query, t) {
+            summary.full_mismatch += 1;
+            errors.push(reason);
+        }
         if let Ok(c) = sparq_engine::count(&g, query) {
             if c != t.rows.len() {
                 summary.count_mismatch += 1;
@@ -178,6 +186,16 @@ fn evaluate(
                 ));
             }
         }
+    }
+    let served = served_answer(&g, query).and_then(|answer| {
+        if let Answer::Solutions(t) = &answer {
+            check_window(&g, query, t)?;
+        }
+        compare(&sparq, &answer, query)
+    });
+    if let Err(reason) = served {
+        summary.full_mismatch += 1;
+        errors.push(format!("sparq differs with a deadline: {reason}"));
     }
     if errors.is_empty() {
         return None;
@@ -193,6 +211,63 @@ fn evaluate(
         detail.push_str(&format!("\n{name}: {result:?}"));
     }
     Some(detail)
+}
+
+/// The answer in the way of `sparq-server`: with a deadline, for which the engine takes other
+/// paths, and as a stream of JSON.
+fn served_answer(g: &Graph, query: &str) -> Result<Answer, String> {
+    let budget = sparq_engine::QueryBudget {
+        deadline: Some(Instant::now() + Duration::from_secs(600)),
+        ..Default::default()
+    };
+    if query_form(query) == Form::Graph {
+        let triples = sparq_engine::construct_or_describe_with_budget(g, query, &budget)?;
+        return Ok(Answer::Graph(triples.iter().map(neutral_triple).collect()));
+    }
+    let mut json = String::new();
+    sparq_engine::query_json_stream_with_budget(g, query, &budget, |chunk| {
+        json.push_str(&chunk);
+        ControlFlow::Continue(())
+    })?;
+    match parse_results_json(&json).map_err(|e| e.to_string())? {
+        QueryResults::Boolean(answer) => Ok(Answer::Boolean(answer)),
+        QueryResults::Solutions {
+            vars,
+            mut solutions,
+        } => {
+            let terms = solutions.iter_mut().flat_map(|row| row.values_mut());
+            terms.for_each(fold);
+            Ok(Answer::Solutions(Table {
+                vars,
+                rows: solutions,
+            }))
+        }
+    }
+}
+
+/// A window without an order may have any rows, so the references only confirm their number.
+/// But each row has to be one of the whole answer.
+fn check_window(g: &Graph, query: &str, window: &Table) -> Result<(), String> {
+    let Some((whole, _)) = query.rsplit_once(" LIMIT ") else {
+        return Ok(());
+    };
+    if query.contains("ORDER BY") {
+        return Ok(());
+    }
+    let Answer::Solutions(whole) = sparq_answer(g, whole)? else {
+        return Err("a window of an answer without rows".into());
+    };
+    let mut left: HashMap<_, usize> = HashMap::new();
+    for row in &whole.rows {
+        *left.entry(format!("{row:?}")).or_default() += 1;
+    }
+    for row in &window.rows {
+        match left.get_mut(&format!("{row:?}")) {
+            Some(n) if *n > 0 => *n -= 1,
+            _ => return Err(format!("the whole answer has no such row: {row:?}")),
+        }
+    }
+    Ok(())
 }
 
 fn check_json(g: &Graph, query: &str) -> Result<(), String> {
@@ -262,4 +337,45 @@ fn storage(g: Graph) -> Graph {
         g
     };
     g
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_answer_of_the_server_is_read_in_every_form() {
+        let g = graphs::load(
+            "@prefix ex: <http://ex/> . @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+             ex:a ex:p ex:b , \"7\"^^xsd:int , \"x\"@en . ex:b ex:p ex:a .",
+        )
+        .unwrap();
+        for query in [
+            "SELECT * WHERE { ?s ?p ?o }",
+            "SELECT ?o ?none WHERE { ?s ?p ?o } ORDER BY ?o LIMIT 2",
+            "SELECT (STRLANGDIR(\"a\", \"en\", \"rtl\") AS ?x) WHERE { }",
+            "ASK { ?s ?p ?o }",
+            "ASK { ?s ?s ?o }",
+            "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }",
+            "DESCRIBE <http://ex/a>",
+        ] {
+            let plain = sparq_answer(&g, query).unwrap();
+            let served = served_answer(&g, query).unwrap();
+            compare(&plain, &served, query).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_window_only_has_rows_of_the_whole_answer() {
+        let g = graphs::load("<a:a> <a:p> 1 , 2 , 3 .").unwrap();
+        let query = "SELECT ?o WHERE { ?s ?p ?o } LIMIT 2 OFFSET 1";
+        let Answer::Solutions(mut window) = sparq_answer(&g, query).unwrap() else {
+            panic!("no rows");
+        };
+        assert_eq!(window.rows.len(), 2);
+        check_window(&g, query, &window).unwrap();
+        window.rows[1] = window.rows[0].clone();
+        check_window(&g, query, &window).unwrap_err();
+        check_window(&g, &query.replace("LIMIT", "ORDER BY ?o LIMIT"), &window).unwrap();
+    }
 }

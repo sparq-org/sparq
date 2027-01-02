@@ -1,8 +1,6 @@
 // [OPUS-4.8] sq-5q63 — Playwright config for the site's headless browser smoke tests.
 //
-// Scope: the ZK car-hire prover pre-warm smoke test (e2e/zk-prewarm.spec.ts). The test
-// drives a REAL browser against a REAL Next.js server so the "first proof pays no cold
-// start" claim is verified by an automated run, not just by code reasoning.
+// The tests drive a REAL browser against a REAL Next.js server.
 //
 // [OPUS-4.8] sq-ymr2e.1 — this config is now also the base for the shared E2E foundation
 // (e2e/support/**): a determinism harness (frozen clock, seeded random, animations-off,
@@ -11,9 +9,8 @@
 // e2e/support/fixtures.ts. Design of record: research/web-gui-test-program.md §1.
 //
 // The server is `next dev` unless SPARQ_E2E_EXPORT=1, which tests the static exports instead (see
-// SPARQ_E2E_EXPORT below). Under `next dev` the ZK route is fully functional: it dynamic-imports
-// @noir-lang/noir_js + @aztec/bb.js (real deps) and fetches the committed circuit from public/zk/,
-// none of which need the wasm-REPL/Typst prebuild artifacts, so a local run needs no build.
+// SPARQ_E2E_EXPORT below). The specs that need the wasm bundles skip without them, so a local run
+// needs no build.
 //
 // Run locally:  npx playwright install chromium && npm run test:e2e
 import { existsSync } from "node:fs";
@@ -88,15 +85,12 @@ const serveExport = (dir: string, port: number) => ({
 
 export default defineConfig({
   testDir: "./e2e",
-  // Real ZK proving in a single-thread browser is the slow step; give it room. The
-  // assertion is correctness (cold-start count), never a timing threshold — wall-clock
-  // here is non-canonical (work-box / CI-runner), so we never gate on a duration.
+  // A bound, never a timing threshold: wall-clock here is non-canonical (work-box / CI-runner),
+  // so we never gate on a duration.
   timeout: 120_000,
-  // A flaky network/instantiate cold start is the prover's documented self-reset path,
-  // not a product bug; one retry absorbs that without masking a real regression (a true
-  // second cold start fails deterministically on every attempt).
+  // One retry in CI, as telemetry: a pass on retry is a defect to fix (e2e/support/README.md).
   retries: process.env.CI ? 1 : 0,
-  // `next dev` compiles routes on the same CPUs as the CPU-bound proving, so it runs serially.
+  // `next dev` compiles routes on the same CPUs, so it runs serially.
   workers: SPARQ_E2E_EXPORT ? "100%" : 1,
   fullyParallel: SPARQ_E2E_EXPORT,
   forbidOnly: !!process.env.CI,
@@ -219,11 +213,11 @@ export default defineConfig({
     ? [serveExport("out", PORT), serveExport("out-dev-react", PORT + 1)]
     : {
         // The local Next binary serves the dev route under /sparq; bypass the `dev` npm
-        // script (which runs sync-wasm/Typst prebuild steps the ZK route does not need).
+        // script (which runs the sync-wasm/Typst prebuild steps).
         // `--webpack`: Next 16 defaults to Turbopack, which does not honour next.config.ts's
         // webpack hook (the `.js`→`.ts` extensionAlias + `@sparq/client` alias).
         command: `npx next dev --webpack -p ${PORT}`,
-        url: BASE_URL + "showcase/zk-car-hire/",
+        url: BASE_URL,
         reuseExistingServer: !process.env.CI,
         timeout: 120_000,
       },

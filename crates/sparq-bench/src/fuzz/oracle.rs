@@ -61,9 +61,13 @@ impl Oxigraph {
         store: &'a Store,
         query: &str,
     ) -> Result<QueryResults<'a>, OracleError> {
-        // The optimizer of Oxigraph 0.5 gives wrong answers for some nested patterns.
-        let prepared = SparqlEvaluator::new()
-            .without_optimizations()
+        // The optimizer of Oxigraph 0.5 gives wrong answers for some nested patterns. Without
+        // it, a join compares all pairs of rows, which takes too long for the data of `large`.
+        let mut evaluator = SparqlEvaluator::new();
+        if store.iter().nth(1200).is_none() {
+            evaluator = evaluator.without_optimizations();
+        }
+        let prepared = evaluator
             .parse_query(query)
             .map_err(|e| OracleError::Unsupported(e.to_string()))?;
         Ok(prepared.on_store(store).execute()?)

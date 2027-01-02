@@ -18,7 +18,7 @@ use super::{query_form, Form};
 const STARTUP: Duration = Duration::from_secs(30);
 const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RESTARTS: u8 = 2;
-const MAX_REPLY: u64 = 16 * 1024 * 1024;
+const MAX_REPLY: u64 = 64 * 1024 * 1024;
 
 pub(super) struct Jena {
     command: Command,
@@ -251,7 +251,8 @@ fn decode(line: &[u8], id: u64, form: Form) -> Evaluation {
     )))
 }
 
-fn fold(term: &mut Term) {
+/// The integer datatype fold of `neutral`, for a term that was read from JSON.
+pub(super) fn fold(term: &mut Term) {
     match term {
         Term::Literal { datatype, .. } => {
             let folded = fold_derived_integer(datatype);

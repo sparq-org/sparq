@@ -1,6 +1,6 @@
 // Real corpus adapter deliberately reaches private witnesses after honest preparation.
 use super::*;
-use crate::verifier::InMemorySeenNonces;
+use crate::nonce::InMemorySeenNonces;
 use sha2::{Digest, Sha256};
 use sparq_zk::{commit::commit_triples, field::Fr, sig::SecretKey};
 use std::{

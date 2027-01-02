@@ -372,7 +372,7 @@ fn projected_joins_charge_each_scan_and_join() {
         ),
         (
             &subjects,
-            "SELECT DISTINCT ?v WHERE { ?s a :T ; :a ?v ; :b ?w }",
+            "SELECT DISTINCT ?s ?v ?w WHERE { ?s a :T ; :a ?v ; :b ?w }",
             4000,
             3,
         ),

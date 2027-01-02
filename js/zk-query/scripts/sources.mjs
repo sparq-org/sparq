@@ -12,6 +12,8 @@ const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const slash = path => path.split(sep).join('/');
 
 export function snapshotSources() {
+  // nargo selects Git dependencies by tag. The lock fixes the commit of each tag.
+  const locked = JSON.parse(readFileSync(join(root, 'zk/noir-query/dependencies.lock.json'), 'utf8'));
   const files = {}, seen = new Map(), origins = [{ source: realpathSync(root), target: '' }], revisions = {};
   function targetFor(source) {
     const origin = origins.filter(p => source === p.source || source.startsWith(p.source + sep)).sort((a,b) => b.source.length - a.source.length)[0];
@@ -33,6 +35,7 @@ export function snapshotSources() {
     source = realpathSync(source);
     execFileSync('git', ['-C', source, 'diff', '--quiet', 'HEAD', '--']);
     const revision = execFileSync('git', ['-C', source, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+    if (locked[url]?.tag !== tag || locked[url].commit !== revision) throw new Error('Noir dependency differs from its lock');
     const target = slash(join('noir-deps', owner, repository, tag));
     if (!origins.some(o => o.source === source)) origins.push({ source, target });
     revisions[`${url}@${tag}`] = revision;

@@ -470,7 +470,7 @@ class LedgerVerification(unittest.TestCase):
             proc = run_script("--verify-ledger", str(p), "--root", str(root))
             self.assertEqual(proc.returncode, 1)
             self.assertIn("left no ledger entry", proc.stderr)
-            self.assertIn("crates/sparq-zk-compose/tests/e2e.rs:", proc.stderr)
+            self.assertIn("crates/sparq-zk-compose/tests/holder_once.rs:", proc.stderr)
             self.assertIn("crates/sparq-zk-compose/src/result.rs:", proc.stderr)
             self.assertNotIn(first + " ", proc.stderr)
 
@@ -835,55 +835,6 @@ class GateIsTheOnlyPath(unittest.TestCase):
         self.assertNotIn("Command::new(", self.text)
 
 
-class DriverRouteSuites(unittest.TestCase):
-    """The structural driver-route suites must fail on a spawn failure by themselves.
-
-    `holder_pop_forge.rs` builds a `CircuitProver` and calls `verify_manifest`, but it
-    is STRUCTURAL: every arm it accepts names a specific `CheckError` variant and its
-    wildcard arms panic, so a missing tool produces a different variant and the test
-    FAILS. That is why it is not gated — gating it would move 12 trusted-holder-gap
-    tests out of ci.yml's per-PR run, where they pass today in about a second without
-    any toolchain, into the nightly lane only. CHECK C1 enforces the property that
-    makes that safe, instead of an annotation asserting it.
-    """
-
-    HOLDER = "crates/sparq-zk-compose/tests/holder_pop_forge.rs"
-
-    def setUp(self):
-        self.text = (REPO / self.HOLDER).read_text(encoding="utf-8")
-
-    def test_it_carries_no_allow_annotation(self):
-        self.assertNotIn("zk-toolchain-gate: allow", self.text)
-
-    def test_every_accepting_arm_names_a_specific_variant(self):
-        import re
-
-        accepting = re.findall(r"^\s*(?:\|\s*)?(.+?)\s*=>\s*\{\}\s*$", self.text, re.M)
-        self.assertGreater(len(accepting), 10, "the forge arms moved")
-        for arm in accepting:
-            self.assertRegex(
-                arm,
-                r"Err\(CheckError::[A-Z]",
-                f"an accepting arm that does not name a variant would let a spawn "
-                f"failure pass: {arm!r}",
-            )
-
-    def test_an_unnamed_error_arm_in_it_turns_the_check_red(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = copy_tree(tmp)
-            p = root / self.HOLDER
-            p.write_text(
-                p.read_text(encoding="utf-8").replace(
-                    "Err(CheckError::HolderKeyMismatch) => {}", "Err(_) => {}", 1
-                ),
-                encoding="utf-8",
-            )
-            proc = run_script("--check", "--root", str(root))
-            self.assertEqual(proc.returncode, 1, proc.stdout)
-            self.assertIn("[C1]", proc.stderr)
-            self.assertIn("holder_pop_forge.rs", proc.stderr)
-
-
 class SourceReader(unittest.TestCase):
     """The two readers the `src` region scan rests on."""
 
@@ -904,7 +855,7 @@ class SourceReader(unittest.TestCase):
     def test_every_test_function_is_found(self):
         """Each `#[test]` in a real file falls inside some span, or C1 and the
         helper fixpoint silently skip it."""
-        for rel in (POSEIDON, "crates/sparq-zk-compose/tests/holder_pop_forge.rs",
+        for rel in (POSEIDON, "crates/sparq-zk-compose/tests/holder_once.rs",
                     SRC_GATED[2]):
             text = (REPO / rel).read_text(encoding="utf-8")
             lines = text.splitlines()

@@ -5,7 +5,7 @@
       "suite": "bbs-2023"
     },
     "circuit": {
-      "method": "urn:sparq:vcq:method:noir-query:v1",
+      "method": "urn:sparq:vcq:method:noir-query:v2",
       "suite": "schnorr-poseidon2-merkle-2026"
     },
     "ecdsa-sd": {

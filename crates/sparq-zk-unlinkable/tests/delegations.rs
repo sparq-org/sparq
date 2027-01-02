@@ -5,7 +5,7 @@ use sparq_zk::delegation::verifier_name;
 use sparq_zk::field::Fr;
 use sparq_zk::nullifier::{credential_nullifier, epoch, nullifier};
 use sparq_zk::sig::SecretKey;
-use sparq_zk_compose::verifier::InMemorySeenNonces;
+use sparq_zk_compose::nonce::InMemorySeenNonces;
 use sparq_zk_unlinkable::delegated::{admit, inputs, public_inputs, Delegation, Request, Terms};
 use sparq_zk_unlinkable::{Error, Presentation, Refusal};
 

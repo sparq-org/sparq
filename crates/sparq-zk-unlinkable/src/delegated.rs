@@ -8,8 +8,8 @@
 //! ```
 //! use oxrdf::{Literal, NamedNode, Triple};
 //! use sparq_zk::{commit::commit_triples, field::Fr, sig::SecretKey};
-//! use sparq_zk_compose::manifest::StatusListSnapshot;
-//! use sparq_zk_compose::verifier::InMemorySeenNonces;
+//! use sparq_zk_compose::types::StatusListSnapshot;
+//! use sparq_zk_compose::nonce::InMemorySeenNonces;
 //! use sparq_zk_unlinkable::delegated::{admit, inputs, Delegation, Request, Terms};
 //! use sparq_zk_unlinkable::{Credential, Error, Place, Policy};
 //!
@@ -76,7 +76,7 @@ use sparq_zk::sig::{
     self, holder_key_digest, in_circuit_holder_witness, in_circuit_witness, sign_deterministic,
     signature_from_hex, signature_to_hex, PublicKey, SecretKey,
 };
-use sparq_zk_compose::verifier::SeenNonces;
+use sparq_zk_compose::nonce::SeenNonces;
 
 use crate::{
     admit_once, at_most, encode, encoded, Credential, Error, Policy, Presentation, Refusal, Toml,

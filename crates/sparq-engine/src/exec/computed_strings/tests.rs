@@ -844,11 +844,13 @@ fn many_medium_strings_are_refused_together() {
     let rows = |n: usize| (0..n).map(|i| i.to_string()).collect::<Vec<_>>().join(" ");
     let column = format!("BIND('{medium}' AS ?x) VALUES ?i {{ {} }}", rows(400));
     let binds = (0..10).map(|c| format!("BIND(CONCAT(?x, STR(?i), '-{c}') AS ?c{c}) ")).collect::<String>();
+    // Something has to read the values, or they are not computed.
+    let bound = (0..10).map(|c| format!("BOUND(?c{c}) && ")).collect::<String>();
     let keys = (0..10).map(|c| format!("CONCAT(?x, STR(?i), '-{c}') ")).collect::<String>();
     let maxes = (0..10).map(|c| format!("(MAX(CONCAT(?x, STR(?i), '-{c}')) AS ?m{c})")).collect::<String>();
     let copies = (0..10).map(|c| format!("(?x AS ?c{c})")).collect::<String>();
     for (q, kib) in [
-        (format!("SELECT (COUNT(*) AS ?n) {{ VALUES ?i {{ {} }} BIND('{medium}' AS ?x) {binds} }}", rows(40)), 300),
+        (format!("SELECT (COUNT(*) AS ?n) {{ VALUES ?i {{ {} }} BIND('{medium}' AS ?x) {binds} FILTER({bound} true) }}", rows(40)), 300),
         (format!("SELECT ?i {{ {column} }} ORDER BY {keys}"), 1000),
         (format!("SELECT ?i {{ {column} BIND(CONCAT(?x, STR(?i)) AS ?y) }} ORDER BY ENCODE_FOR_URI(?y)"), 900),
         (format!("SELECT (COUNT(ENCODE_FOR_URI(CONCAT(?x, STR(?i)))) AS ?n) {{ {column} }}"), 200),

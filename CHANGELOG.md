@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`LOAD` keeps named graphs**, as SPARQL 1.2 Update says: without `INTO GRAPH`, the graphs of a
+  TriG, N-Quads or JSON-LD document go to the graphs of the same names. With `INTO GRAPH`, a
+  document that has named graphs is now an error. Before, the triples of all its graphs went to one
+  graph (#8158).
+- **sparq-engine:** a streamed SELECT with `ORDER BY` skips the sort if the last join already
+  gives the solutions in that order. The first solutions leave earlier, and `LIMIT` ends the
+  join early (#2811).
 - **sparq-serve, sparq-server:** a full backup (feature `backup`) is written in pieces. It no longer
   holds every triple and the whole text in memory first. A store with a triple that could not be
   restored, such as one with a literal as predicate, gives an error instead of a panic.
@@ -17,6 +24,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   incremental backup, no longer write both states of the dataset out as text to find what changed.
   They compare the pending changes, or the triples as numbers after a compaction. In Rust,
   `Graph::changes_since` of `sparq-core` gives the changes.
+
+- **sparq-core:** dropping a named graph during journal replay avoids checking every other
+  graph for writes. Later positions still shift, and the name index periodically renumbers
+  its entries. (#7274)
+
+### Fixed
+
+- **sparq-reason (N3):** the parser reads a literal with a base direction, `"x"@ar--rtl`, as the
+  Turtle loader does. Before, one such literal made the whole document an error. `log:langlit` makes
+  one from the language `"ar--rtl"`. (#2874)
+- **sparq-reason (N3):** the parser no longer gives a node without a label (`[ ]`, a step of a
+  path, an IRI under `@forSome`) a label that the document uses itself, which made two nodes one.
+  `@forSome` declares another node in each formula, and for each IRI with the same local name. A
+  comment ends at a lone carriage return. The parser rejects an unclosed `[`, a line break
+  in a short string, a sign in `\u+123`, `?` without a name and `_a:b`. In an implication
+  premise, only the boolean `true` can stand for an empty formula. (#2874)
+
+- **sparq-reason:** the RIF/XML importer reads the superclass of a `<Subclass>` formula from
+  `<super>`, as the recommendation has it. Before, it refused such a document and wanted
+  `<sup>`. The strict Turtle reader no longer takes N3's `@true` and `@false`.
+
+- **sparq-shacl:** an annotation on one constraint, such as
+  `sh:minCount 1 {| sh:severity sh:Info |}`, now works for every kind of constraint. Before,
+  counts, lengths, ranges, patterns, lists, comparisons, `sh:closed`, queries and custom
+  components ignored its severity, its messages and `sh:deactivated true`.
 
 ## [0.2.2] - 2027-01-01
 

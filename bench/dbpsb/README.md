@@ -24,7 +24,7 @@ DBPSB is to run realistic queries over *real* DBpedia. Registry entry: `dbpsb` i
 | **sha256** | `1cd51b2f3673196764f356943627e087f949eb24d7f7494a391a7f8154f7ad7b` |
 | **bytes (compressed)** | `119919822` (~120 MB bzip2) |
 | **account / group / artifact / version** | `dbpedia` / `mappings` / `mappingbased-objects` / `2019.09.01` (English) |
-| **full triple count** | ~11.8M object-property triples (EC2/nightly tier) |
+| **full triple count** | ~11.8M object-property triples (manual EC2 tier) |
 | **per-commit cut** | deterministic **head of 750,000 triples** (`fetch.sh 750000`) |
 
 **Format note (load-bearing).** Despite the `.ttl.bz2` extension the file is plain
@@ -52,12 +52,14 @@ and would not support that breadth.
 
 ## Layout
 
-```
+```text
 bench/dbpsb/
 ├── fetch.sh             download + sha256-verify ONE pinned slice; emit a deterministic cut
+├── run-ec2.py           full-file runner with a deadline per query
+├── expected-counts-ec2.tsv  full-file reference counts
 ├── expected-rows.tsv    deterministic per-commit solution counts (correctness diff)
 ├── queries/            13 per-commit-safe FEASIBLE/DBPSB queries (sub-second at 750k)
-└── queries-heavy/       3 intentionally-unselective queries → EC2/nightly tier
+└── queries-heavy/       3 intentionally-unselective queries → manual EC2 tier
 ```
 
 ### Per-commit queries (all confirmed non-empty + deterministic on the 750k cut)
@@ -80,6 +82,35 @@ bench/dbpsb/
 
 (`rows` is the count-mode **solution count** — q10 is `1` because it is a single scalar row;
 its `COUNT(*)` value is 50394.)
+
+## Full DBPSB on demand
+
+Choose `dbpsb` in the manual EC2 benchmark workflow. The workflow and the
+`BENCH_DBPSB_EC2=1` path in `scripts/ec2-bench.sh` both check the reference
+counts before provisioning. The default and full-suite lanes keep the per-commit cut.
+
+The full reference counts are unknown. The runner fails until
+`expected-counts-ec2.tsv` contains a tab-separated query name and independently
+verified count for each query on the pinned file. Use the scalar `COUNT(*)` for
+h01 (co-birthplace pairs) and h02 (three-pattern chain). Use the number of distinct
+rows for h03 (place self-join).
+
+```sh
+python3 bench/dbpsb/run-ec2.py --check-references
+python3 bench/dbpsb/run-ec2.py
+```
+
+`fetch.sh --full` returns the verified compressed file. Each query runs in isolation
+with `bench` in N-Triples count mode. For h01 and h02 a second invocation reads the
+aggregate value. The same deadline covers both invocations, including loads.
+`DBPSB_QUERY_TIMEOUT_SECONDS` defaults to 300. The runner prints the metric name,
+checked count and query time in microseconds only after all checks pass.
+The workflow logs the `dbpsb_full_<query>_count_us` metrics.
+
+For a local compressed fixture, pass both `--data sample.nt.bz2` and
+`--expected sample.tsv`. Set `DBPSB_CLI` to override `target/release/sparq-cli`.
+Run `python3 bench/dbpsb/test_ec2.py` after building the development CLI to try
+the fixture and failure cases offline.
 
 ## Run it
 

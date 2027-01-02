@@ -105,6 +105,11 @@ export QUIET_BOX=true
 run_suite_http() {
   # $1 suite  $2 corpus  $3 fmt(ttl|nt)  $4 qdir  $5 expected-rows  $6 scale-label  $7 gather-idx
   local suite="$1" corpus="$2" fmt="$3" qdir="$4" exp="$5" scale="$6" gidx="$7"
+  if [[ $suite == sp2b && ${SP2B_Q04_COMPUTE:-0} == 1 ]]; then
+    suite=sp2b-compute
+    sed 's/^q04\t/q04_count\t/' "$exp" > /root/work/sp2b-compute.tsv
+    exp=/root/work/sp2b-compute.tsv
+  fi
   local W="/root/work/${suite}-http-g${gidx}"; mkdir -p "$W"
   step "[$suite-http g$gidx] corpus=$corpus fmt=$fmt"
   [ -n "$corpus" ] && [ -f "$corpus" ] || { step "[$suite-http g$gidx] NO CORPUS — skipping"; return 0; }

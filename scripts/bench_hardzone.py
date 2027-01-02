@@ -2034,7 +2034,7 @@ def self_test() -> int:
           and not is_deterministic("bsbm_query01_count_us", "us")
           and not is_deterministic("rsp_persistentdict_triples_per_s", "triples_per_s")
           and not is_deterministic("vectors_hnsw_recall_at10", "milli")
-          and is_deterministic("zk_compose_filter_f64_gates", ""),
+          and is_deterministic("zk_compose_result_v1_k1_n16_p3_r4_f0_gates", ""),
           "deterministic classification: unit-first, anchored-name fallback only when unit absent")
 
     # 14. NOISE FLOOR — sub-floor "us" timing metric at 3.0x median: watch-only, NEVER a hard

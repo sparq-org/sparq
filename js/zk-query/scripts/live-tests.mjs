@@ -1,4 +1,5 @@
 // Research grade and not externally audited. Invoked only through the live gate.
+// Compiler agreement over the corpus programs runs in compiler-agreement-part.mjs.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
@@ -30,6 +31,7 @@ for (const [index, sample] of profiles.entries()) {
   const entryHash = profile ? sha256(JSON.stringify([profile.acirSha256, profile.vkSha256, table.sourceBundleSha256])) : '';
   if (existsSync(path)) { const cached = JSON.parse(readFileSync(path)); if (cached.verified && cached.runtimeHash === runtimeHash && cached.entryHash === entryHash) { const checked = await verify({ request: cached.request, presentation: cached.presentation, seenNonces: new Set() }); assert.equal(checked.verified, true, checked.reason); continue; } }
   if (sample.planHash && !table.entries.some(e => e.planHash === sample.planHash)) {
+    assert(table.notYetCatalogued.some(c => c.case === sample.name), `${sample.name} names a plan that the catalogue does not have`);
     assert.throws(() => request({ query: sample.query, policy: { bounds: sample.bounds, trustedIssuers: [issuer.publicKey], trustMembers: trustMembers(issuer), audience: 'urn:sparq:test:missing' }, nonce: '09'.repeat(32) }), /missing catalogue plan/);
     pending.push({ case: sample.name, status: 'not-yet-catalogued', reason: table.notYetCatalogued.find(c => c.case === sample.name)?.reason });
     continue;

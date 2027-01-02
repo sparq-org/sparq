@@ -7,8 +7,8 @@ mod fixtures;
 mod support;
 
 use fixtures::{
-    assert_digest_refused, assert_engine, assert_execution_refused, assert_result_refused,
-    dataset, iri, FixtureEncoder, Workspace,
+    assert_engine, assert_execution_refused, assert_result_refused, dataset, iri, FixtureEncoder,
+    Workspace,
 };
 use sparq_zk_compose::driver::ProgramProver;
 use sparq_zk_query::{
@@ -49,6 +49,10 @@ const CASES: &[(&str, &str, usize)] = &[
     ),
     ("SELECT ?o { <urn:a> (<urn:p>|<urn:p>)+ ?o }", CYCLE, 2),
     ("SELECT ?s { ?s <urn:p>+ ?s }", CYCLE, 2),
+    ("SELECT ?s ?o { ?s (<urn:p>+)? ?o }", LITERAL, 4),
+    ("SELECT ?o { <urn:a> ((<urn:p>+)?)? ?o }", DIAMOND, 3),
+    ("SELECT ?o { <urn:a> (<urn:p>+)? ?o }", LITERAL, 2),
+    ("SELECT ?o { <urn:absent> (<urn:p>+)? ?o }", "", 1),
     ("SELECT ?o { <urn:missing> <urn:p>* ?o }", "", 1),
     ("SELECT ?s { ?s <urn:p>? <urn:missing> }", CYCLE, 1),
     ("SELECT ?s ?o { ?s <urn:p>? ?o }", LITERAL, 4),
@@ -57,7 +61,16 @@ const CASES: &[(&str, &str, usize)] = &[
 ];
 
 fn fixture(query: &str, rdf: &str, count: usize) -> (Plan, Vec<CredentialCells>, Trace) {
-    let plan = lower(query, B).unwrap();
+    fixture_at(query, rdf, count, B)
+}
+
+fn fixture_at(
+    query: &str,
+    rdf: &str,
+    count: usize,
+    bounds: Bounds,
+) -> (Plan, Vec<CredentialCells>, Trace) {
+    let plan = lower(query, bounds).unwrap_or_else(|e| panic!("{query}: {e}"));
     let (data, _) = dataset(rdf);
     let trace = evaluate(&plan, &data, &FixtureEncoder).unwrap();
     assert_engine(query, rdf, &trace.result);
@@ -103,7 +116,42 @@ fn property_path_endpoint_bags_and_sets_match_engine() {
 }
 
 #[test]
-fn reachability_refuses_oversized_closure_even_if_result_fits() {
+fn nullable_sequences_keep_midpoint_multiplicity_and_endpoint_roles() {
+    let chain = "<urn:a> <urn:p> <urn:b> .\n<urn:b> <urn:q> <urn:c> .\n\
+                 <urn:c> <urn:q> <urn:d> .\n";
+    for (query, count) in [
+        ("SELECT ?y { <urn:a> <urn:p>*/<urn:q>* ?y }", 4),
+        ("SELECT ?y { <urn:b> <urn:q>*/<urn:q>* ?y }", 6),
+        ("SELECT ?y { <urn:a> <urn:p>?/<urn:q>? ?y }", 3),
+        ("SELECT ?x { ?x <urn:p>?/<urn:q>* <urn:d> }", 4),
+        ("SELECT ?x { ?x <urn:p>?/<urn:q>? ?x }", 4),
+        ("SELECT ?y { <urn:x> <urn:p>*/<urn:q>* ?y }", 0),
+        ("SELECT ?y { <urn:p> <urn:p>*/<urn:q>* ?y }", 0),
+        ("SELECT ?y { <urn:x> (<urn:p>?|<urn:q>)+ ?y }", 1),
+        ("SELECT ?y { <urn:x> (<urn:p>?/<urn:q>?)+ ?y }", 0),
+        ("SELECT ?y { <urn:a> (<urn:p>?/<urn:q>?)+ ?y }", 4),
+    ] {
+        let bounds = Bounds {
+            rows_per_table: 8,
+            ..B
+        };
+        fixture_at(query, chain, count, bounds);
+    }
+    // The unconnected cycle contributes four other q* pairs. They must
+    // never consume private suffix capacity for this one-row answer.
+    fixture_at(
+        "SELECT ?s ?o { ?s <urn:p>/<urn:q>* ?o }",
+        "<urn:a> <urn:p> <urn:b> .\n<urn:c> <urn:q> <urn:d> .\n<urn:d> <urn:q> <urn:c> .\n",
+        1,
+        Bounds {
+            rows_per_table: 1,
+            ..B
+        },
+    );
+}
+
+#[test]
+fn endpoint_filtering_checks_the_full_private_closure() {
     let rdf = "<urn:a> <urn:p> <urn:b> .\n<urn:b> <urn:p> <urn:c> .\n<urn:c> <urn:p> <urn:d> .\n";
     let (data, _) = dataset(rdf);
     for (bounds, query) in [
@@ -117,11 +165,101 @@ fn reachability_refuses_oversized_closure_even_if_result_fits() {
         ),
     ] {
         let plan = lower(query, bounds).unwrap();
-        assert_eq!(
-            evaluate(&plan, &data, &FixtureEncoder).unwrap_err(),
-            Error::Capacity("property path reachability table".into()),
-        );
+        let trace = evaluate(&plan, &data, &FixtureEncoder).unwrap();
+        assert_engine(query, rdf, &trace.result);
+        assert!(trace
+            .tables
+            .iter()
+            .any(|t| t.rows.len() > bounds.rows_per_table as usize));
     }
+}
+
+#[test]
+fn unseeded_paths_keep_all_pairs_before_a_private_slice() {
+    let chain = "<urn:a> <urn:p> <urn:b> .\n<urn:b> <urn:p> <urn:c> .\n";
+    let separate = "<urn:a> <urn:p> <urn:b> .\n<urn:c> <urn:p> <urn:d> .\n";
+    let bounds = Bounds {
+        rows_per_table: 2,
+        quads_per_credential: 2,
+        ..B
+    };
+    for (path, rdf, pairs) in [
+        ("<urn:p>+", CYCLE, 4),
+        ("<urn:p>*", chain, 6),
+        ("(<urn:p>?)+", chain, 6),
+        ("<urn:p>?", separate, 6),
+        ("(<urn:p>|^<urn:p>)+", chain, 9),
+    ] {
+        let query = format!("SELECT ?o {{ ?s {path} ?o }} ORDER BY ?s ?o LIMIT 2 OFFSET 2");
+        let (data, vocabulary) = dataset(rdf);
+        let plan = lower(&query, bounds).unwrap();
+        let buckets = vec![2; plan.nodes().len()];
+        let explicit = with_row_bounds(plan.clone(), bounds, &buckets).unwrap();
+        for p in [&plan, &explicit] {
+            let mut trace =
+                evaluate(p, &data, &FixtureEncoder).unwrap_or_else(|e| panic!("{query}: {e}"));
+            let answer = trace.release(p, &vocabulary, &FixtureEncoder).unwrap();
+            fixtures::assert_engine_sequence(&query, rdf, &answer);
+            assert_eq!(p.result_schema().capacity, 2);
+            assert!(trace.tables.iter().any(|t| t.rows.len() == pairs));
+        }
+        let ask = format!("ASK {{ ?s {path} ?o }}");
+        let plan = lower(&ask, bounds).unwrap();
+        let trace = evaluate(&plan, &data, &FixtureEncoder).unwrap();
+        assert_engine(&ask, rdf, &trace.result);
+    }
+}
+
+#[test]
+fn check_path_capacity() {
+    let query = "SELECT ?s { ?s <urn:p>+ ?o } ORDER BY ?o ?s LIMIT 1";
+    let bounds = Bounds {
+        credentials: 4,
+        quads_per_credential: 256,
+        rows_per_table: 16,
+    };
+    let wide = lower(query, bounds).unwrap();
+    let refused = Error::Capacity("path closure relation".into());
+    assert_eq!(generate_enveloped(&wide).unwrap_err(), refused);
+    assert_eq!(evaluate(&wide, &[], &FixtureEncoder).unwrap_err(), refused);
+    let narrow = wide.with_credential_quad_bounds(&[1, 1, 1, 1]).unwrap();
+    generate_enveloped(&narrow).unwrap();
+    let pair_capacity = |plan: &Plan| {
+        plan.nodes()
+            .iter()
+            .find(|n| {
+                matches!(
+                    n.operator,
+                    Operator::Closed(ClosedOperator::PathReach { .. })
+                )
+            })
+            .unwrap()
+            .output
+            .capacity
+    };
+    assert_eq!(pair_capacity(&narrow), 16);
+    let unequal = narrow
+        .clone()
+        .with_credential_quad_bounds(&[1, 2, 1, 1])
+        .unwrap();
+    assert_eq!(pair_capacity(&unequal), 32);
+    assert_ne!(unequal.hash(), narrow.hash());
+    let restored = unequal.with_credential_quad_bounds(&[1; 4]).unwrap();
+    assert_eq!(restored.hash(), narrow.hash());
+    assert_eq!(
+        restored.with_credential_quad_bounds(&[256; 4]).unwrap_err(),
+        refused
+    );
+    let mut data = vec![];
+    let mut rdf = String::new();
+    for (start, end) in [('a', 'b'), ('b', 'c'), ('c', 'd'), ('d', 'a')] {
+        let triple = format!("<urn:{start}> <urn:p> <urn:{end}> .\n");
+        data.extend(dataset(&triple).0);
+        rdf.push_str(&triple);
+    }
+    let trace = evaluate(&narrow, &data, &FixtureEncoder).unwrap();
+    assert_engine(query, &rdf, &trace.result);
+    assert!(trace.tables.iter().any(|table| table.rows.len() == 16));
 }
 
 #[test]
@@ -166,8 +304,10 @@ fn property_path_wiring_is_committed_by_the_plan_hash() {
         .hash(),
     );
     assert_eq!(
-        lower("ASK { _:ordinary <urn:p>/<urn:q> ?o }", B).unwrap_err(),
-        Error::Unsupported("query blank node".into()),
+        lower("ASK { _:ordinary <urn:p>/<urn:q> ?o }", B)
+            .unwrap()
+            .hash(),
+        lower("ASK { [] <urn:p>/<urn:q> ?o }", B).unwrap().hash(),
     );
 }
 
@@ -204,13 +344,48 @@ fn row_ceiling_does_not_change_equal_path_programs() {
     assert_eq!(default.hash(), exact.hash());
     let independent = with_row_bounds(
         default.clone(),
-        Bounds { rows_per_table: 8, ..B },
+        Bounds {
+            rows_per_table: 8,
+            ..B
+        },
         &rows,
-    ).unwrap();
+    )
+    .unwrap();
     assert_ne!(default.hash(), independent.hash());
-    let rounded = lower(STAR, Bounds { rows_per_table: 3, ..B }).unwrap();
+    let rounded = lower(
+        STAR,
+        Bounds {
+            quads_per_credential: 3,
+            rows_per_table: 3,
+            ..B
+        },
+    )
+    .unwrap();
     assert_eq!(rounded.hash(), independent.hash());
-    assert_eq!(generate_enveloped(&rounded).unwrap(), generate_enveloped(&independent).unwrap());
+    assert_eq!(
+        generate_enveloped(&rounded).unwrap(),
+        generate_enveloped(&independent).unwrap()
+    );
+
+    // Four possible input edges need a different bound check even though
+    // both tables round to the same bucket.
+    let expanded = lower(
+        STAR,
+        Bounds {
+            rows_per_table: 3,
+            ..B
+        },
+    )
+    .unwrap();
+    assert_ne!(expanded.hash(), independent.hash());
+    assert_ne!(
+        generate_enveloped(&expanded).unwrap(),
+        generate_enveloped(&independent).unwrap()
+    );
+    let rdf = "<urn:a> <urn:p> <urn:b> .\n<urn:c> <urn:p> <urn:d> .\n\
+               <urn:d> <urn:p> <urn:e> .\n<urn:e> <urn:p> <urn:f> .";
+    let trace = evaluate(&expanded, &dataset(rdf).0, &FixtureEncoder).unwrap();
+    assert_engine(STAR, rdf, &trace.result);
 }
 
 #[test]
@@ -370,13 +545,16 @@ fn execute(plan: &Plan, data: &[CredentialCells], mut trace: Trace) {
     let input = render(&trace);
     prover.execute(&input, "path").unwrap();
     assert_result_refused(&prover, &trace, render);
-    let alternate = evaluate_cells_for_request(plan, data, &FixtureEncoder, [8; 32]).unwrap();
-    assert_digest_refused(&prover, &input, &render_at(&alternate, [8; 32]));
     assert!(trace.tables[plan.result_node() as usize]
         .rows
         .pop()
         .is_some());
-    assert_execution_refused(&prover, &render(&trace), "missing_table_row", "operator length");
+    assert_execution_refused(
+        &prover,
+        &render(&trace),
+        "missing_table_row",
+        "operator length",
+    );
 }
 
 #[test]
@@ -421,7 +599,6 @@ fn authenticated_path_endpoints_feed_the_checked_value_read() {
     let input = render(&trace);
     prover.execute(&input, "authenticated_path").unwrap();
     assert_result_refused(&prover, &trace, render);
-    assert_digest_refused(&prover, &input, &render_at(&trace, [8; 32]));
     let read = input
         .lines()
         .find(|line| line.starts_with("closed_reads_"))
@@ -532,10 +709,6 @@ fn authenticated_paths_use_the_reserved_issuer_graph_only_in_graph_scope() {
         let input = render(&trace);
         prover.execute(&input, "issuer_scope").unwrap();
         assert_result_refused(&prover, &trace, render);
-        let alternate =
-            assemble_issuer_dataset(&credentials, &policy.trust_members, [8; 32]).unwrap();
-        let alternate = evaluate_dataset(&plan, &alternate, &SuiteEncoder).unwrap();
-        assert_digest_refused(&prover, &input, &render_at(&alternate, [8; 32]));
 
         let (i, node) = plan
             .nodes()
@@ -559,4 +732,58 @@ fn authenticated_paths_use_the_reserved_issuer_graph_only_in_graph_scope() {
             .is_err());
     }
     support::complete(gate);
+}
+
+#[test]
+fn eight_step_path_does_not_cap_dead_ends_at_the_answer_size() {
+    use sparq_zk_query::capacity::OpeningProfile;
+    use std::fmt::Write;
+    let bounds = Bounds {
+        credentials: 4,
+        quads_per_credential: 256,
+        rows_per_table: 64,
+    };
+    let query = "SELECT ?end { <urn:start> <urn:p>/<urn:q>/<urn:r>/<urn:s>/<urn:t>/<urn:u>/<urn:v>/<urn:w> ?end }";
+    let plan = lower(query, bounds)
+        .unwrap()
+        .with_opening_profile(OpeningProfile::Wide);
+    let mut rdf = "<urn:start> <urn:p> <urn:next> .\n".to_string();
+    for n in 0..=bounds.rows_per_table {
+        writeln!(rdf, "<urn:next> <urn:q> <urn:branch{n}> .").unwrap();
+    }
+    rdf.push_str(
+        "<urn:branch0> <urn:r> <urn:3> .\n<urn:3> <urn:s> <urn:4> .\n\
+         <urn:4> <urn:t> <urn:5> .\n<urn:5> <urn:u> <urn:6> .\n\
+         <urn:6> <urn:v> <urn:7> .\n<urn:7> <urn:w> <urn:8> .\n",
+    );
+    let (data, _) = dataset(&rdf);
+    let trace = evaluate(&plan, &data, &FixtureEncoder).unwrap();
+    assert_engine(query, &rdf, &trace.result);
+    assert_eq!(trace.tables[plan.result_node() as usize].rows.len(), 1);
+    generate_enveloped(&plan).unwrap();
+    prover_toml(&plan, &data, &FixtureEncoder, &trace, [7; 32], [3; 32]).unwrap();
+}
+
+#[test]
+fn fixed_path_existence_keeps_endpoint_correlations() {
+    let rdf = "<urn:a> <urn:p> <urn:b> .\n<urn:b> <urn:q> <urn:c> .\n\
+               <urn:c> <urn:r> <urn:d> .\n";
+    let (data, _) = dataset(rdf);
+    for (query, expected) in [
+        ("ASK { <urn:a> <urn:p>/<urn:q>/<urn:r> ?end }", true),
+        ("ASK { ?x <urn:p>/<urn:q>/<urn:r> ?x }", false),
+        (
+            "ASK { <urn:a> <urn:p>/<urn:q>/<urn:r> ?end FILTER(?end = <urn:d>) }",
+            true,
+        ),
+        (
+            "ASK { <urn:a> <urn:p>/<urn:q>/<urn:r> ?end FILTER(?end = <urn:a>) }",
+            false,
+        ),
+    ] {
+        let plan = lower(query, B).unwrap();
+        let result = evaluate(&plan, &data, &FixtureEncoder).unwrap().result;
+        assert_eq!(result, ResultValue::Ask(expected), "{query}");
+        assert_engine(query, rdf, &result);
+    }
 }

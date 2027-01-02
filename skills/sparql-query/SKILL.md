@@ -313,7 +313,8 @@ SELECT/ASK entry points (each has `_prepared`, `_with_budget`, and `_view` varia
   SELECT can emit solutions while its last hash, merge or index probe join runs.
   Projection, row filters, DISTINCT, REDUCED, OFFSET and LIMIT can run across blocks
   and UNION branches. The native engine preserves the chosen plan's solution order.
-  Use `ORDER BY` to specify the order across plans. Sorting and grouping stay buffered.
+  Use `ORDER BY` to specify the order across plans. It streams too if the last join reads
+  its rows in that order already. Other sorting and grouping stay buffered.
   Returning `std::ops::ControlFlow::Break(())` stops delivery and further probe work.
   A budget failure returns `Err` and leaves any partial document unclosed. A plan
   that might be retried under a cap finishes evaluation before it sends a chunk.
@@ -362,12 +363,13 @@ An empty pair of templates prints as `INSERT { }` before `WHERE` or `USING`.
   algebra it checked. `reads: Option<&Arc<FxHashSet<Term>>>` evaluates every WHERE under a read view
   of those graphs (empty default graph). `authorize: Option<&mut WriteAuthorizer>` is called per
   `DELETE`/`INSERT … WHERE` with the graphs its instantiated templates delete from and insert into,
-  before that operation is applied; an `Err` aborts, leaving earlier operations applied.
+  and per `LOAD` with the graphs that the document adds to, before that operation is applied; an
+  `Err` aborts, leaving earlier operations applied.
 - `update_graph_scope(&spargebra::Update) -> Option<Vec<Term>>` — analyze the exact parsed
   request before effect capture. `Some(names)` permits `Graph::fork_scoped(&names)`;
   the default graph is always copied. Concrete template, WHERE, USING/WITH and operation
-  graph names are included across the whole request. Variable graphs, NAMED/ALL targets
-  and SERVICE return `None` and require `Graph::fork()`. So do `BNODE()` and `BNODE(str)`
+  graph names are included across the whole request. Variable graphs, NAMED/ALL targets, `LOAD`
+  without `INTO GRAPH` and SERVICE return `None` and require `Graph::fork()`. So do `BNODE()` and `BNODE(str)`
   anywhere in the request, including nested expressions. They reserve labels against
   the whole destination store even when USING, WITH or a read view narrows WHERE. Use
   `update_in_place_algebra_capturing` on that same algebra, then apply the effects to the
@@ -1079,6 +1081,10 @@ SPARQL Update `USING` identity behavior.
   with_load_http(policy, || update_in_place(&mut g, "LOAD <https://data.example.org/people.ttl>"))?;
   ```
 
+  - A TriG, N-Quads or JSON-LD document can have named graphs. `LOAD <doc>` adds each to the graph of
+    the same name (one that a blank node names gets a new name). `LOAD <doc> INTO GRAPH <g>` is an
+    error for such a document, also if its default graph is empty. A named graph without triples
+    (`<g> {}`) is not noticed: the parsers report triples only.
   - The entries and address checks are those of `SERVICE` below, for redirects too, but permission
     for one is none for the other. With `false` instead of `true`, every other host with a public
     address is allowed too.
@@ -1091,9 +1097,8 @@ SPARQL Update `USING` identity behavior.
   - `max_bytes` (64 MiB) and `timeout` (30 seconds, or less with the deadline of the `QueryBudget`)
     hold for all documents of an update together. The loaded triples count for `max_rows` and
     `max_bytes` of the budget.
-  - `Content-Type` decides the format, then the extension, and otherwise it is Turtle. RDF/XML and
-    JSON-LD need the features `rdfxml` and `jsonld` of `sparq-core`. Named graphs in a document are
-    merged, as for a file.
+  - `Content-Type` decides the format, then the extension (for `file://` only the extension), and
+    otherwise it is Turtle. RDF/XML and JSON-LD need the features `rdfxml` and `jsonld` of `sparq-core`.
   - If updates run one at a time, read before it is their turn: `policy.read_documents(sparql,
     &budget)?` gives `Some(documents)`, or `None` if the update names none, and
     `with_loaded_documents(&documents, || update_in_place(...))` fetches nothing.

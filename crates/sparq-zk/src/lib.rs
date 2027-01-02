@@ -88,9 +88,7 @@ pub mod dual_leaf_datetime;
 // BLAKE3's key-derivation mode over length-framed `(datatype, params)`, and a
 // no-value sentinel asserted outside the reachable value-handle band (the
 // `research/zk-field-native-encoding.md` §14.1 reserved-tag requirement, on the
-// HOST side; the in-circuit half is enforced by the component-witnessed
-// `scan_v2dl_*` / `join_eq_v2dl_*` members selected by dedicated V2 ids).
-// Same
+// HOST side; no compiled program enforces the in-circuit half). Same
 // OFF-by-default `dual-leaf` gate, same INV-VL downgrade + CR-G8 / sq-qhy4 audit
 // obligation as `dual_leaf`, whose V1 surface is unchanged.
 #[cfg(feature = "dual-leaf")]

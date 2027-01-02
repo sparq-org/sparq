@@ -9,19 +9,20 @@
 //!   [`sparq_zk::sig::key_set_leaf`], internal nodes = `h2` =
 //!   `poseidon2::hash(&[l, r])` — bit-identical to the circuit's `h2` and to the
 //!   revocation tree's nodes). The RELYING PARTY computes this root over its OWN
-//!   authoritative KeySet (the trust anchor, exactly like
+//!   authoritative key set (the trust anchor, exactly like
 //!   `revocation::merkle_root` does for the status root); the proof's public
 //!   `key_set_root` must byte-equal it.
 //! - [`key_membership_witness`] builds the prover's private authentication path
 //!   (sibling at each level, bottom-up) for the signing key's index in K.
 //! - [`HiddenIssuerWitness`] bundles the Schnorr witness
 //!   ([`sparq_zk::sig::InCircuitSchnorrWitness`]) with the membership path — the
-//!   complete private input to the `hidden_issuer_d{depth}` member.
-//! - [`hidden_issuer_prover_toml`] renders the `Prover.toml`.
+//!   complete private input of `issuer.nr::hidden_issuer_attestation`.
+//! - [`hidden_issuer_prover_toml`] renders them as a `Prover.toml`, for the experiment in
+//!   `proof-methods/vole`.
 //!
 //! # Leaf / tree layout (MUST match `issuer.nr`)
 //! - Leaves are the `2^D` key-set slots; leaf `i` = `key_set_leaf(K[i])`. The set
-//!   is committed in the verifier's chosen, fixed slot order (the RP's KeySet
+//!   is committed in the verifier's chosen, fixed slot order (the RP's
 //!   iteration order). Slots past `K.len()` are padded with a fixed sentinel leaf
 //!   (`Fr::from(0)`) so a tree of any `2^D >= K.len()` is well-defined. That no key
 //!   proves membership at a padding slot rests on Poseidon2: such a key needs
@@ -47,7 +48,7 @@
 //! digest that depends only on the level, not on data. The circuit relation
 //! (`key_set_membership::<D>`) is depth-generic and folds the path identically
 //! whichever host builder produced it — only the dense builder bounded the
-//! registry size. The compiled members are `d4` (16 slots) and `d10` (1024 slots).
+//! registry size.
 
 use sparq_zk::field::{field_to_hex, Fr};
 use sparq_zk::poseidon2;
@@ -88,7 +89,7 @@ fn key_leaves(keys: &[PublicKey], depth: u32) -> Option<Vec<Fr>> {
 
 /// Commit the trusted issuer key set K as a depth-`depth` Poseidon2 Merkle tree
 /// and return the root. This is what the RELYING PARTY computes over its OWN
-/// authoritative KeySet (the trust anchor the proof's public `key_set_root` is
+/// authoritative key set (the trust anchor the proof's public `key_set_root` is
 /// checked against) and what the PROVER computes over the same set. Returns
 /// `None` if `depth > 31`, the set overflows the tree, or any key is the
 /// identity (fail-closed).
@@ -131,7 +132,7 @@ pub fn key_membership_witness(keys: &[PublicKey], depth: u32, index: u64) -> Opt
 // authentication path in `O(n·depth)` (`n = keys.len()`) by never materialising
 // the padding slots. The circuit relation is unchanged and depth-generic — only
 // the *host* builder bounded the size — so a sparse-built witness verifies under
-// exactly the same `hidden_issuer_d{depth}` / `key_set_membership::<D>` member.
+// exactly the same `key_set_membership::<D>` relation.
 //
 // The leaf-taking core (`empty_subtree_roots` / `sparse_fold_leaves` /
 // `sparse_root_from_leaves` / `sparse_witness_from_leaves`) is `pub(crate)` so the
@@ -315,8 +316,8 @@ pub struct HiddenIssuerWitness {
     pub siblings: Vec<Fr>,
 }
 
-/// Render the `Prover.toml` body for the `hidden_issuer_d{depth}` member. Order
-/// MUST match `hidden_issuer_d{depth}/src/main.nr`:
+/// Render the `Prover.toml` body for `issuer.nr::hidden_issuer_attestation`
+/// with a challenge:
 /// PUBLIC: challenge, m, key_set_root;
 /// PRIVATE: pk_x, pk_y, r_x, r_y, s, e, e_k, index, siblings.
 pub fn hidden_issuer_prover_toml(
@@ -680,7 +681,7 @@ mod tests {
     // Honest scope: this is SELF-CONSISTENCY, not a dense cross-check. The dense
     // builder would need `2^31` leaves, so no independent oracle exists here; the
     // cross-checks against the dense builder stop at depth 6 / 12 (see
-    // `sparse_root_matches_dense_for_all_sizes` and the `verifier.rs` anchor test).
+    // `sparse_root_matches_dense_for_all_sizes`).
     #[test]
     fn sparse_valid_depth_31_root_and_path_are_defined() {
         let depth = 31u32;

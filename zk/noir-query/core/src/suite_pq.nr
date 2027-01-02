@@ -22,11 +22,10 @@ use std::collections::bounded_vec::BoundedVec;
 use compose::hashes::h3;
 use compose::hbs::{HbsPublicKey, SuiteSignature, suite_verify};
 use compose::holder::holder_preimage_pok;
-use crate::envelope::{Membership, PublicPolicy, check_credential, confidence_predicate, contains, required_property, set_merkle_root, trust_leaf};
-use crate::ops_core_envelope::{CredentialEvidence, select_policy, status_evidence};
-use crate::ops_core_profile::{QuadOpening, ResourceOpening};
-use crate::suite_entry::BoundedTermOpening;
-use crate::suite_metadata::OpenedCredential;
+use crate::envelope::{Membership, PublicPolicy, check_credential, confidence_predicate, contains, required_property};
+use crate::ops_core_envelope::{CredentialEvidence, created_text, select_policy, status_evidence};
+use crate::ops_core_profile::{ObjectDigestOpening, QuadOpening, ResourceDigestOpening, optional_digest, optional_object};
+use crate::suite_metadata::{OpenedCredential, multibase_cell};
 use crate::term::{TermCell, same_term};
 use crate::suite_constants::{HBS_SUITE_ID, MLDSA_SUITE_ID};
 /// Unsigned varints of the private-use multicodecs 0x300002 and 0x300004.
@@ -36,8 +35,8 @@ fn mldsa_prefix() -> [u8; 4] { [0x84, 0x80, 0xc0, 0x01] }
 
 pub struct HbsCredentialProof<let N: u32> {
     pub salt: Field, pub salts: [Field; N], pub config: [u128; 2],
-    pub created: BoundedTermOpening<32, 41, 1>,
-    pub method: ResourceOpening<128>,
+    pub created: ObjectDigestOpening,
+    pub method: ResourceDigestOpening,
     pub pk: HbsPublicKey, pub sig: SuiteSignature,
     pub issuer_index: Field, pub issuer_siblings: [Field; 4],
 }
@@ -45,8 +44,8 @@ pub struct HbsCredentialProof<let N: u32> {
 /// Out-of-circuit member: `key` is the field digest of the ML-DSA-44 public key.
 pub struct MlDsaCredentialProof<let N: u32> {
     pub salt: Field, pub salts: [Field; N], pub config: [u128; 2],
-    pub created: BoundedTermOpening<32, 41, 1>,
-    pub method: ResourceOpening<128>,
+    pub created: ObjectDigestOpening,
+    pub method: ResourceDigestOpening,
     pub key: Field,
     pub issuer_index: Field, pub issuer_siblings: [Field; 4],
 }
@@ -58,49 +57,16 @@ pub struct HashHolderEvidence {
     pub secret: Field,
 }
 
-fn hex_digit(nibble: u8) -> u8 { if nibble < 10 { 48 + nibble } else { 87 + nibble } }
-
-/// Lower-case base16 Multibase string literal; key class as the Baby Jubjub Multikey.
-fn multikey_text<let B: u32, let T: u32>(binary: [u8; B]) -> TermCell {
-    std::static_assert(T == 2 * B + 1, "multikey length");
-    let mut lexical: [u8; T] = [0; T];
-    lexical[0] = 102;
-    for i in 0..B {
-        lexical[2 * i + 1] = hex_digit(binary[i] / 16);
-        lexical[2 * i + 2] = hex_digit(binary[i] % 16);
-    }
-    let mut key: [u8; 31] = [0; 31];
-    key[0] = crate::suite_constants::CLASS_STRING_PREFIX;
-    for i in 0..30 { key[i + 1] = lexical[i]; }
-    crate::term::open_term(3, BoundedVec::<u8, T>::from_array(lexical),
-        BoundedVec::<u8, 64>::from_array("http://www.w3.org/2001/XMLSchema#string".as_bytes()),
-        BoundedVec::<u8, 1>::new(), key, 0)
-}
-
 /// Issuer key Multikey: varint(0x300002) || identifier (32 bytes) || root.
 pub fn issuer_key_cell(pk: HbsPublicKey) -> TermCell {
-    let mut binary: [u8; 68] = [0; 68];
-    let prefix = issuer_prefix();
-    for i in 0..4 { binary[i] = prefix[i]; }
-    let id = (pk.id as Field).to_be_bytes::<32>();
-    let root = pk.root.to_be_bytes::<32>();
-    for i in 0..32 { binary[i + 4] = id[i]; binary[i + 36] = root[i]; }
-    multikey_text::<68, 137>(binary)
-}
-
-fn short_key_cell(prefix: [u8; 4], key: Field) -> TermCell {
-    let mut binary: [u8; 36] = [0; 36];
-    for i in 0..4 { binary[i] = prefix[i]; }
-    let bytes = key.to_be_bytes::<32>();
-    for i in 0..32 { binary[i + 4] = bytes[i]; }
-    multikey_text::<36, 73>(binary)
+    multibase_cell::<4, 2, 137>(issuer_prefix(), [pk.id as Field, pk.root])
 }
 
 /// Holder hash-key literal: `f` + hex(hash key, 32 bytes), 65 bytes.
-pub fn holder_key_cell(key: Field) -> TermCell { multikey_text::<32, 65>(key.to_be_bytes::<32>()) }
+pub fn holder_key_cell(key: Field) -> TermCell { multibase_cell::<0, 1, 65>([], [key]) }
 
 /// ML-DSA-44 key-digest Multikey: varint(0x300004) || key digest (32 bytes).
-pub fn mldsa_key_cell(key: Field) -> TermCell { short_key_cell(mldsa_prefix(), key) }
+pub fn mldsa_key_cell(key: Field) -> TermCell { multibase_cell::<4, 1, 73>(mldsa_prefix(), [key]) }
 
 /// Trust-set key word, mirrored by `sparq_merkle_suite::hbs::key_word`.
 pub fn key_word(pk: HbsPublicKey) -> Field { h3(HBS_SUITE_ID, pk.id as Field, pk.root) }
@@ -113,8 +79,8 @@ fn same_key(cell: TermCell, expected: TermCell) -> bool {
 }
 
 /// Complete opening plus the in-circuit hash-based signature check.
-pub fn authenticate<let N: u32, let R: u32, let L: u32, let M: u32>(
-    credentials: [QuadOpening<R, L>; N], proof: HbsCredentialProof<N>,
+pub fn authenticate<let N: u32>(
+    credentials: [QuadOpening; N], proof: HbsCredentialProof<N>, created: Option<BoundedVec<u8, 32>>,
     count: u32, quad_bound: u32, credential_index: u32, mode: u8,
     revealed: crate::ops_core_suite::RevealedWords,
 ) -> OpenedCredential<N> {
@@ -123,7 +89,7 @@ pub fn authenticate<let N: u32, let R: u32, let L: u32, let M: u32>(
     crate::ops_core_suite::check_limits::<N>(count, quad_bound);
     let raw = crate::ops_core_profile::normalize(credentials, count);
     let opened = crate::suite_metadata::open_digest_credential_keyed(raw, proof.salts, proof.salt, count,
-        proof.config, proof.created, crate::ops_core_profile::method::<M>(proof.method),
+        proof.config, optional_object(proof.created), optional_digest(proof.method), created,
         issuer_key_cell(proof.pk), HBS_SUITE_ID, credential_index);
     suite_verify(proof.pk, proof.sig, opened.message());
     opened
@@ -131,8 +97,8 @@ pub fn authenticate<let N: u32, let R: u32, let L: u32, let M: u32>(
 
 /// Complete opening that releases the signed message, key and method encodings; the
 /// verifier checks the ML-DSA-44 signature on that message outside the proof.
-pub fn authenticate_released<let N: u32, let R: u32, let L: u32, let M: u32>(
-    credentials: [QuadOpening<R, L>; N], proof: MlDsaCredentialProof<N>,
+pub fn authenticate_released<let N: u32>(
+    credentials: [QuadOpening; N], proof: MlDsaCredentialProof<N>, created: Option<BoundedVec<u8, 32>>,
     count: u32, quad_bound: u32, credential_index: u32, mode: u8,
     revealed: crate::ops_core_suite::RevealedWords,
 ) -> OpenedCredential<N> {
@@ -140,23 +106,10 @@ pub fn authenticate_released<let N: u32, let R: u32, let L: u32, let M: u32>(
     crate::ops_core_suite::check_limits::<N>(count, quad_bound);
     let raw = crate::ops_core_profile::normalize(credentials, count);
     let opened = crate::suite_metadata::open_digest_credential_keyed(raw, proof.salts, proof.salt, count,
-        proof.config, proof.created, crate::ops_core_profile::method::<M>(proof.method),
+        proof.config, optional_object(proof.created), optional_digest(proof.method), created,
         mldsa_key_cell(proof.key), MLDSA_SUITE_ID, credential_index);
     crate::ops_core_suite::assert_revealed(opened, revealed);
     opened
-}
-
-/// Signed issuer, method and key must be a member of the public trust set.
-pub fn check_issuer<let N: u32, let K: u32>(c: OpenedCredential<N>, issuer_root: Field,
-    issuer_depth: u32, key_cell: TermCell, key_word: Field, membership: Membership<K>) -> TermCell {
-    check_credential(c);
-    let issuer = required_property(c, c.credential_subject(), crate::term::iri_issuer());
-    let method = c.verification_method();
-    assert((issuer.kind() == 1) & method.bound() & (method.kind() == 1), "issuer identity kind");
-    assert(same_key(c.verification_key(), key_cell), "verification key opening differs");
-    assert(set_merkle_root(trust_leaf(issuer, method, key_word), membership, issuer_depth) == issuer_root,
-        "issuer authorization set");
-    issuer
 }
 
 /// The credential subject's confirmation key must be the attested hash key.
@@ -188,24 +141,24 @@ pub fn check_selected_holders<let H: u32, let C: u32>(used: [bool; C], evidence:
     }
 }
 
-fn check_inactive_quads<let N: u32, let R: u32, let L: u32>(credentials: [QuadOpening<R, L>; N],
-    created: BoundedTermOpening<32, 41, 1>, method: ResourceOpening<128>, count: u32, credential_index: u32) {
+fn check_inactive_quads<let N: u32>(credentials: [QuadOpening; N],
+    created: ObjectDigestOpening, method: ResourceDigestOpening, count: u32, credential_index: u32) {
     assert(count == 0, "credential padding count");
     assert(credential_index < 0xffffffff, "credential scope capacity");
     let quads = crate::suite_entry::open_credential_digest_quads(crate::ops_core_profile::normalize(credentials, 0), credential_index + 1);
     for n in 0..N { for p in 0..4 { quads[n][p].assert_padding(); } }
-    crate::suite_entry::open_bounded_cell(created, 0).assert_padding();
-    crate::suite_entry::open_bounded_cell(crate::ops_core_profile::optional_resource(method), 0).assert_padding();
+    crate::ops_core_profile::assert_absent_metadata(created, method);
 }
 
 /// Envelope consumers after a member-specific opening; as in `ops_core_envelope`.
-fn consume<let N: u32, let R: u32, let L: u32, let C: u32, let H: u32, let S: u32, let V: u32, let F: u32>(
-    c: OpenedCredential<N>, raw: [QuadOpening<R, L>; N], credential_index: u32, digest: [u8; 32],
-    policy: PublicPolicy, key_cell: TermCell, key_word: Field, membership: Membership<4>,
+/// `key_word` stands for the key under which the member opened the credential.
+fn consume<let N: u32, let C: u32, let H: u32, let S: u32, let V: u32, let F: u32>(
+    c: OpenedCredential<N>, credential_index: u32, digest: [u8; 32],
+    policy: PublicPolicy, key_word: Field, membership: Membership<4>,
     evidence: CredentialEvidence<N>, holders: [HashHolderEvidence; C],
 ) -> (crate::ops_core_suite::OpenedCredential<N>, TermCell, [bool; C]) {
     let mut used = [false; C];
-    let issuer = check_issuer(c, policy.issuer_root, policy.issuer_depth, key_cell, key_word, membership);
+    let issuer = crate::envelope::authorize_issuer(c, policy.issuer_root, policy.issuer_depth, key_word, membership);
     if (H == 1) & crate::envelope::holder_applies(issuer, policy) {
         assert(evidence.holder_slot < C, "holder evidence slot");
         check_holder_key(c, holders[evidence.holder_slot].key);
@@ -221,13 +174,13 @@ fn consume<let N: u32, let R: u32, let L: u32, let C: u32, let H: u32, let S: u3
             until: BoundedVec::from_parts_unchecked(evidence.validity.until, evidence.validity.until_len) });
     }
     if F == 1 { crate::envelope::check_freshness(c, policy.freshness_required, policy.earliest_created); }
-    (crate::ops_core_suite::from_authenticated_bounded::<N, R, L, 0>(c, raw, credential_index, digest), issuer, used)
+    (crate::ops_core_suite::convert_authenticated(c, credential_index, digest), issuer, used)
 }
 
 /// In-circuit member: the counterpart of `ops_core_envelope::open_slot_selected`.
-pub fn open_slot_selected<let N: u32, let R: u32, let L: u32, let M: u32, let C: u32,
+pub fn open_slot_selected<let N: u32, let C: u32,
     let H: u32, let S: u32, let V: u32, let F: u32>(
-    raw: [QuadOpening<R, L>; N], proof: HbsCredentialProof<N>,
+    raw: [QuadOpening; N], proof: HbsCredentialProof<N>,
     count: u32, active: bool, quad_bound: u32, credential_index: u32,
     digest: [u8; 32], mode: u8, revealed: crate::ops_core_suite::RevealedWords,
     policy: PublicPolicy, evidence: CredentialEvidence<N>, holders: [HashHolderEvidence; C],
@@ -236,9 +189,10 @@ pub fn open_slot_selected<let N: u32, let R: u32, let L: u32, let M: u32, let C:
     crate::ops_core_suite::check_limits::<N>(count, quad_bound);
     let mut result = (crate::ops_core_suite::empty_view::<N>(), crate::term::padding(), [false; C]);
     if active {
-        let c = authenticate::<N, R, L, M>(raw, proof, count, quad_bound, credential_index, mode, revealed);
-        result = consume::<N, R, L, C, H, S, V, F>(c, raw, credential_index, digest, policy,
-            issuer_key_cell(proof.pk), key_word(proof.pk),
+        let c = authenticate(raw, proof, created_text::<N, V, F>(evidence), count, quad_bound, credential_index, mode,
+            revealed);
+        result = consume::<N, C, H, S, V, F>(c, credential_index, digest, policy,
+            key_word(proof.pk),
             Membership { index: proof.issuer_index, siblings: proof.issuer_siblings }, evidence, holders);
     } else {
         assert(mode == 1, "hash-based suite signature mode");
@@ -253,9 +207,9 @@ pub fn open_slot_selected<let N: u32, let R: u32, let L: u32, let M: u32, let C:
 }
 
 /// Out-of-circuit member: the same envelope with released message, key, method and issuer words.
-pub fn open_released_slot_selected<let N: u32, let R: u32, let L: u32, let M: u32, let C: u32,
+pub fn open_released_slot_selected<let N: u32, let C: u32,
     let H: u32, let S: u32, let V: u32, let F: u32>(
-    raw: [QuadOpening<R, L>; N], proof: MlDsaCredentialProof<N>,
+    raw: [QuadOpening; N], proof: MlDsaCredentialProof<N>,
     count: u32, active: bool, quad_bound: u32, credential_index: u32,
     digest: [u8; 32], mode: u8, revealed: crate::ops_core_suite::RevealedWords,
     policy: PublicPolicy, evidence: CredentialEvidence<N>, holders: [HashHolderEvidence; C],
@@ -264,9 +218,10 @@ pub fn open_released_slot_selected<let N: u32, let R: u32, let L: u32, let M: u3
     crate::ops_core_suite::check_limits::<N>(count, quad_bound);
     let mut result = (crate::ops_core_suite::empty_view::<N>(), crate::term::padding(), [false; C]);
     if active {
-        let c = authenticate_released::<N, R, L, M>(raw, proof, count, quad_bound, credential_index, mode, revealed);
-        result = consume::<N, R, L, C, H, S, V, F>(c, raw, credential_index, digest, policy,
-            mldsa_key_cell(proof.key), mldsa_key_word(proof.key),
+        let c = authenticate_released(raw, proof, created_text::<N, V, F>(evidence), count, quad_bound, credential_index, mode,
+            revealed);
+        result = consume::<N, C, H, S, V, F>(c, credential_index, digest, policy,
+            mldsa_key_word(proof.key),
             Membership { index: proof.issuer_index, siblings: proof.issuer_siblings }, evidence, holders);
         crate::ops_core_suite::check_revealed_issuer(mode, active, result.1.enc(), revealed[3]);
     } else {
@@ -288,13 +243,13 @@ fn multikeys_have_the_member_lengths() {
 }
 #[test(should_fail_with = "hash-based suite signature mode")]
 fn revealed_mode_is_refused() {
-    let raw: [QuadOpening<4, 32>; 1] = std::mem::zeroed();
-    let _c = authenticate::<1, 4, 32, 128>(raw, std::mem::zeroed(), 1, 1, 0, 0, [0; 4]);
+    let raw: [QuadOpening; 1] = std::mem::zeroed();
+    let _c = authenticate(raw, std::mem::zeroed(), Option::none(), 1, 1, 0, 0, [0; 4]);
 }
 #[test(should_fail_with = "ML-DSA suite signature mode")]
 fn hidden_mode_is_refused_for_the_released_member() {
-    let raw: [QuadOpening<4, 32>; 1] = std::mem::zeroed();
-    let _c = authenticate_released::<1, 4, 32, 128>(raw, std::mem::zeroed(), 1, 1, 0, 1, [0; 4]);
+    let raw: [QuadOpening; 1] = std::mem::zeroed();
+    let _c = authenticate_released(raw, std::mem::zeroed(), Option::none(), 1, 1, 0, 1, [0; 4]);
 }
 #[test]
 fn member_key_cells_differ() {

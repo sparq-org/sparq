@@ -1183,6 +1183,21 @@ mod tests {
         assert_eq!(rules.n_facts(), 1);
     }
 
+    /// `log:uri` reads a side that is written in the rule as well as a bound one.
+    #[test]
+    fn log_uri_of_a_constant_matches_reason_n3() {
+        let rules = "@prefix : <http://ex/> . @prefix log: <http://www.w3.org/2000/10/swap/log#> .\n\
+             { ?x :p ?y . :named log:uri ?text } => { ?x :text ?text } .\n\
+             { ?x :p ?y . ?iri log:uri \"http://ex/spelled\" } => { ?x :iri ?iri } .\n\
+             { ?x :p ?y . :named log:uri \"http://ex/named\" } => { ?x :holds ?y } .\n\
+             { ?x :p ?y . :named log:uri \"http://ex/other\" } => { ?x :wrong ?y } .";
+        let s = assert_equivalent("@prefix : <http://ex/> . :a :p :b .", rules);
+        assert!(has(&s, "http://ex/a", "http://ex/iri", "http://ex/spelled"));
+        assert!(has(&s, "http://ex/a", "http://ex/holds", "http://ex/b"));
+        assert!(s.contains("<http://ex/a> <http://ex/text> \"http://ex/named\""));
+        assert_eq!(s.len(), 4);
+    }
+
     #[test]
     fn simple_rule_matches_reason_n3() {
         let s = assert_equivalent(

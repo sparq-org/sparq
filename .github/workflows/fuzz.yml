@@ -308,7 +308,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # Build distinctly so a compile error is reported separately from a mismatch.
       - name: Build the differential fuzzer
-        run: cargo build -p sparq-bench --profile release-fast
+        run: cargo build -p sparq-bench --features value-join --profile release-fast
       - name: Run the fixed differential regression windows
         run: |
           set -euo pipefail

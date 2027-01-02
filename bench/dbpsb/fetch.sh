@@ -74,6 +74,12 @@ if [ ! -f "$SLICE" ] || ! echo "$SLICE_SHA256  $SLICE" | sha256sum -c --status -
   echo "[dbpsb] cached + verified: $SLICE" >&2
 fi
 
+# The full tier reads the verified compressed file directly.
+if [ "$TRIPLES" = --full ]; then
+  echo "$SLICE"
+  exit 0
+fi
+
 # ---- 2. emit the deterministic head cut (streaming; never materialise the full decompress) -
 if [ ! -s "$OUT" ]; then
   echo "[dbpsb] cutting first $TRIPLES triples -> $OUT (deterministic head of the pinned slice)" >&2
