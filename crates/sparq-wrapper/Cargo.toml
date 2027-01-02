@@ -40,6 +40,8 @@ proposed-json = []
 proposed-observe = []
 # sq-1rg2q.2: typed focus kinds + bound node factories (rdfjs/wrapper #83-#87).
 proposed-typed-focus = []
+# What the code of `sparq-wrapper-gen` (Rust types from SHACL shapes) needs at run time (#2659).
+shape-models = ["proposed-codecs"]
 
 [dependencies]
 sparq-core = { path = "../sparq-core", version = "0.2.2", default-features = false }

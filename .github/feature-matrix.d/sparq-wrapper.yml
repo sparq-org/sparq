@@ -78,3 +78,10 @@
   crate: "sparq-wrapper"
   features: "proposed-json"
   test: true
+
+# The Rust types that sparq-wrapper-shacl generates use this module, and that crate's tests
+# test it. This leg compiles it without the other features.
+- name: "sparq-wrapper (shape-models)"
+  crate: "sparq-wrapper"
+  features: "shape-models"
+  test: false

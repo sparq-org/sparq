@@ -2,6 +2,8 @@
 
 // sq-1rg2q M1: a small, opt-in object view over sparq-core's real Graph.
 
+#[cfg(feature = "shape-models")]
+pub mod model;
 pub mod proposed;
 
 use oxrdf::vocab::{rdf, xsd};

@@ -321,6 +321,9 @@
     "sparq-wrapper": {
       "floor": 89
     },
+    "sparq-wrapper-shacl": {
+      "floor": 96
+    },
     "sparq-zk": {
       "floor": 94,
       "note": "Measured with the features that scripts/coverage.sh names (#3975): the dual-leaf encoding, the value-only commitment, the W3C bridge and the annotations of the methods."

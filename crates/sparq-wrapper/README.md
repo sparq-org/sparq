@@ -86,6 +86,8 @@ hatch.
   graph scope's projected union change: add at the first in-scope copy, delete
   at the last. This proposal follows rdfjs/wrapper draft PR #96.
   <!-- sq-1rg2q.7 -->
+- `shape-models` adds `model`, which the Rust types generated from SHACL shapes
+  use to load a node, check its constraints and save changes.
 - All crate features are off by default, and the dependency on `sparq-core`
   disables its default features to keep this capability isolated.
 
@@ -98,8 +100,8 @@ hatch.
 - [rdfjs/wrapper](https://github.com/rdfjs/wrapper) — object-mapping prior art.
 - [Grapoi](https://github.com/rdf-ext/grapoi) and
   [Clownface](https://github.com/zazuko/clownface) — traversal ergonomics.
-- SHACL-to-Rust object generation is decomposed after M1; `sparq-shacl` and
-  `sparq-forms` provide the in-repo shape model and derivation precedents.
+- [`sparq-wrapper-shacl`](../sparq-wrapper-shacl/README.md) — generates the
+  Rust types for a shapes graph.
 
 ## License
 

@@ -1,0 +1,35 @@
+@prefix ex: <http://example.org/> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+ex:PersonShape a sh:NodeShape ;
+  sh:targetClass ex:Person ;
+  sh:nodeKind sh:IRI ;
+  sh:closed true ;
+  sh:ignoredProperties ( rdf:type ) ;
+  sh:property
+    [ sh:path ex:name ; sh:datatype xsd:string ; sh:minCount 1 ; sh:maxCount 1 ] ,
+    [ sh:path ex:age ; sh:datatype xsd:unsignedByte ; sh:maxCount 1 ] ,
+    [ sh:path ex:friend ; sh:class ex:Person ] ,
+    [ sh:path ex:employer ; sh:class ex:Organization ; sh:maxCount 1 ] ,
+    [ sh:path ex:address ; sh:node ex:AddressShape ; sh:maxCount 2 ] ,
+    [ sh:path ex:birth ; sh:maxCount 1 ;
+      sh:property [ sh:path ex:place ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] ,
+                  [ sh:path ex:date ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:date ] ] ,
+    [ sh:path ex:motto ; sh:datatype rdf:langString ; sh:minCount 1 ] ,
+    [ sh:path ex:type ; sh:maxCount 1 ; sh:in ( "guest" "member" ) ; sh:defaultValue "guest" ] ,
+    [ sh:path ex:role ; sh:minCount 1 ; sh:maxCount 3 ; sh:hasValue ex:reader ] ,
+    [ sh:path ex:score ; sh:maxCount 1 ; sh:datatype ( xsd:decimal xsd:integer ) ] ,
+    [ sh:path ex:retired ; sh:maxCount 0 ] .
+
+ex:AddressShape a sh:NodeShape ;
+  sh:closed true ;
+  sh:and ( ex:LocatedShape ) ;
+  sh:ignoredProperties ( ex:country ) ;
+  sh:property
+    [ sh:path ex:street ; sh:datatype xsd:string ; sh:minCount 1 ; sh:maxCount 1 ] ,
+    [ sh:path ex:city ; sh:datatype xsd:string ; sh:minCount 1 ; sh:maxCount 1 ] .
+
+ex:LocatedShape a sh:NodeShape ;
+  sh:property [ sh:path ex:country ; sh:nodeKind sh:IRI ; sh:maxCount 1 ] .

@@ -1,0 +1,28 @@
+[package]
+name = "sparq-wrapper-shacl"
+# Not in the crates.io publish set (release-plz.toml), like sparq-wrapper itself.
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Rust types for sparq-wrapper, generated from the node shapes of a SHACL shapes graph"
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
+
+[dependencies]
+oxrdf.workspace = true
+sparq-core = { path = "../sparq-core", version = "0.2.0", default-features = false }
+sparq-shacl = { path = "../sparq-shacl", version = "0.2.0" }
+# The generated code uses its `shape-models` feature. This crate needs only `TermKind`.
+sparq-wrapper = { path = "../sparq-wrapper", version = "0.2.0" }
+
+[dev-dependencies]
+sparq-wrapper = { path = "../sparq-wrapper", version = "0.2.0", features = ["proposed-cardinality", "proposed-codecs", "proposed-graph-scope", "proposed-json", "proposed-observe", "shape-models"] }
+
+[[bin]]
+name = "sparq-wrapper-gen"
+path = "src/main.rs"
