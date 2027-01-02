@@ -16,12 +16,15 @@ disposition 2).
 
 ```bash
 bash bench/ac/odre/run.sh --setup      # ONE networked step: install the pinned pyodre
-bash bench/ac/odre/run.sh --smoke      # the per-commit tier — offline from here on
+bash bench/ac/odre/run.sh --smoke      # default run with cached Rust dependencies
 bash bench/ac/odre/run.sh --sf 10      # a larger nightly/EC2 corpus, same protocol
 bash bench/ac/odre/run.sh --self-test  # prove the gate can fail, no corpus needed
 ```
 
-Artifacts land in `out/` (git-ignored): `cases.json`, `odre-decisions.json`, and
+The exporter samples up to `--max-cases` per use case (default 24). Smoke fixes
+`--sf` at 1 and caps the sample at 24. Set `ODRE_PYTHON` to select the interpreter.
+
+Artifacts land in `out/` (override with an absolute `ODRE_OUT` path): `cases.json`, `odre-decisions.json`, and
 `agreement-report.json`. The report is a **run record**, not a committed number — keeping
 it out of the tree is what stops a stale figure from being cited as current.
 
@@ -59,7 +62,8 @@ once — or that carries every encoding key but a result behind one that records
 that ran). Key coverage is not verdict coverage. Those are input errors, not a batch of
 skips inside a `complete` report.
 
-`run.sh` runs `agreement.py --self-test` on every invocation: synthetic scenarios drive
+A schema failure exits 5 before the report is written. Each scoring run executes
+`agreement.py --self-test` first. Synthetic scenarios drive
 the real classifier, the real gate and the real input checks, and the unexplained
 divergence, the truncated decision file and the unpinned-version run **must** all come back
 red. A gate that cannot fail would make the lane's green meaningless.
@@ -72,8 +76,8 @@ Restating the bead's invariant, because it is the point of this lane:
   actually ran over a non-empty comparable set; otherwise it is `null` and the report says
   why. No default, no carry-forward.
 - **Every divergence is classified**, or the run fails.
-- **No unqualified correctness claim for either system.** A PASS means "agreed on the
-  comparable cases at the pinned instant under the declared harness interventions". It is
+- **No unqualified correctness claim for either system.** A scored run can pass with
+  disagreements if the ledger explains each one. It is
   not a conformance, soundness or security statement about sparq or about ODRE, and the
   report repeats this in its own `claims` block.
 - **Every deviation from feeding both systems identical bytes is recorded** as a

@@ -340,4 +340,53 @@ mod tests {
         let r = super::super::query(&g(), "PREFIX ex: <http://ex/> SELECT ?s WHERE { ?s ex:never ?o }").unwrap();
         assert_eq!(r.solutions().count(), 0);
     }
+
+    /// A row counts its bound cells, whatever their number.
+    #[test]
+    fn a_row_without_a_bound_cell_is_empty() {
+        let vars = ["a", "b", "c"].map(Variable::new_unchecked);
+        let term = Term::NamedNode(oxrdf::NamedNode::new_unchecked("http://ex/a"));
+        let row = |cells: [bool; 3]| cells.map(|bound| bound.then(|| term.clone())).to_vec();
+        for (cells, len) in [([false; 3], 0), ([false, true, false], 1), ([true; 3], 3)] {
+            let row = row(cells);
+            let sol = QuerySolution {
+                vars: &vars,
+                row: &row,
+            };
+            assert_eq!((sol.len(), sol.is_empty()), (len, len == 0), "{cells:?}");
+            assert_eq!(sol.iter().count(), len);
+        }
+    }
+
+    /// The iterator knows at each step how many rows remain.
+    #[test]
+    fn the_solutions_left_are_counted_down() {
+        let r = super::super::query(&g(), "SELECT ?s ?o WHERE { ?s ?p ?o }").unwrap();
+        let mut solutions = r.solutions();
+        for left in (0..r.rows.len()).rev() {
+            assert!(solutions.next().is_some());
+            assert_eq!(solutions.size_hint(), (left, Some(left)));
+        }
+        assert!(solutions.next().is_none());
+    }
+
+    /// Each kind of key gives the column in the header, or nothing.
+    #[test]
+    fn a_key_resolves_to_its_column() {
+        let vars = ["a", "b"].map(Variable::new_unchecked);
+        assert_eq!(
+            [0, 1, 2].map(|i: usize| i.position(&vars)),
+            [Some(0), Some(1), None]
+        );
+        assert_eq!(
+            ["a", "?b", "c"].map(|name| name.position(&vars)),
+            [Some(0), Some(1), None]
+        );
+        let other = Variable::new_unchecked("c");
+        assert_eq!(
+            [&vars[0], &vars[1], &other].map(|v| v.position(&vars)),
+            [Some(0), Some(1), None]
+        );
+        assert_eq!(vars[1].as_ref().position(&vars), Some(1));
+    }
 }

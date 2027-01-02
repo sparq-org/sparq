@@ -50,8 +50,7 @@ bytes did not move, and proofs already issued against them keep verifying.
 `ResultPolicy::admit_unbound_legacy` is the explicit opt-in that acts on
 method-unbound material and issues through those members; by default they are
 refused with a named error identifying the method-unbound legacy presentation and
-`ResultPolicy::admit_unbound_legacy`. It has the same shape and the same written-down
-meaning as `MethodPolicy::admit_unbound`: under it the commitment method rests on
+`ResultPolicy::admit_unbound_legacy`. Under it the commitment method rests on
 trusted-issuer honesty instead of an issuer attestation the circuit recomputes.
 Method-bound hidden-integer members use the full unsigned range at every admitted
 status depth, in both credential-capacity shapes. This keeps the exact decimal

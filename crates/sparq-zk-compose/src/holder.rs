@@ -1,32 +1,10 @@
-// sq-xqfg (HolderPoP T5): in-circuit holder-PoK host-side helpers.
-//! Host-side witness + `Prover.toml` machinery for the in-circuit **holder
-//! Proof-of-Possession** proof (sq-xqfg, design `research/zk-holder-pop-design.md`
-//! §2.B/B2, §3.4). The in-circuit relation is
-//! `zk/compose/compose_core/src/holder.nr` (the `holder_pok` member); this module
-//! is its Rust mirror — the analogue of [`crate::issuer`] for the hidden-issuer
-//! member.
+//! What a holder needs to prove that it has the key that an issuer named, and that this key is
+//! in a set, without showing the key. The relation is `zk/compose/compose_core/src/holder.nr`.
 //!
-//! The B2 tier proves, in zero knowledge, knowledge of a holder secret `hsk`
-//! whose public key `hpk = hsk·G` matches the issuer-attested holder-key digest
-//! `holder_pk_digest = Poseidon2([ZKSIG_HK, hpk.x, hpk.y])`
-//! ([`sparq_zk::sig::holder_key_digest`]) — WITHOUT disclosing `hsk` or `hpk`
-//! (only the digest is public). It is ONE Baby-JubJub scalar-mul + a Poseidon2
-//! digest, strictly cheaper than the hidden-issuer member's two scalar-muls.
-//!
-//! # Single source of truth (SECURITY-critical, design §4.3)
-//! The witness ([`sparq_zk::sig::in_circuit_holder_witness`]) computes
-//! `holder_pk_digest` via [`sparq_zk::sig::holder_key_digest`], which is the SAME
-//! value the issuer folded into `commitment_message_with_holder` at mint and the
-//! SAME value the in-circuit `holder::holder_key_digest` recomputes. So the host
-//! digest, the issuer-attested digest, and the in-circuit digest are bit-identical
-//! by construction — the cross-check the verifier gate (T6/sq-i1dt) relies on.
-//!
-//! # Scope
-//! This module is the circuit-member WIRING only (witness + `Prover.toml`): the
-//! [`CircuitId::HolderPok`](crate::CircuitId::HolderPok) member is buildable and
-//! known. The verifier binding gate (`bind_holder_pok` — reconstruct + byte-equal
-//! the public inputs, bind `holder_pk_digest` to the issuer attestation, `bb
-//! verify`) is T6/sq-i1dt and is NOT implemented here.
+//! [`holder_pok_witness`] gives the key `hpk = hsk·G` of a secret with its digest
+//! [`sparq_zk::sig::holder_key_digest`], the value that the issuer signed and that the circuit
+//! computes again. [`holder_set_root`] and [`holder_set_membership_witness`] commit to a set of
+//! holders. Not externally audited (sq-qhy4).
 
 use sparq_zk::field::{field_to_hex, Fr};
 use sparq_zk::poseidon2;
@@ -37,53 +15,28 @@ use sparq_zk::sig::{
 /// The complete private witness for one holder Proof-of-Possession: the holder
 /// secret `hsk` (base-field embedding) and the holder public key `hpk = hsk·G`
 /// affine coordinates, plus the issuer-attested `holder_pk_digest` (the PUBLIC
-/// input). A re-export of [`InCircuitHolderPokWitness`] so callers stay within the
-/// `sparq_zk_compose` surface, mirroring how [`crate::HiddenIssuerWitness`] bundles
-/// the hidden-issuer member's witness.
+/// input). A re-export of [`InCircuitHolderPokWitness`] so callers need
+/// this crate alone.
 pub type HolderPokWitness = InCircuitHolderPokWitness;
 
 /// Build the [`HolderPokWitness`] for a holder key pair from its secret `hsk`
-/// (the prover-side input to the `holder_pok` member). Returns `None` if the
+/// (a private input of `holder.nr`). Returns `None` if the
 /// derived public key is the identity (no affine coordinates) — which the
 /// in-circuit gadget rejects anyway (fail-closed). Thin re-export of
-/// [`sparq_zk::sig::in_circuit_holder_witness`] so the host wiring lives on the
-/// `sparq_zk_compose` surface alongside the member registration.
+/// [`sparq_zk::sig::in_circuit_holder_witness`].
 pub fn holder_pok_witness(hsk: &SecretKey) -> Option<HolderPokWitness> {
     in_circuit_holder_witness(hsk)
 }
 
-/// Render the `Prover.toml` body for the `holder_pok` member. Order MUST match
-/// `holder_pok/src/main.nr`:
-/// PUBLIC: challenge, holder_pk_digest;
-/// PRIVATE: hsk, hpk_x, hpk_y.
-///
-/// `challenge` is the verifier's fresh nonce (the public-input field-0 convention
-/// the whole circuit family shares); `holder_pk_digest` is the issuer-attested
-/// digest [`HolderPokWitness::holder_pk_digest`], which the verifier (T6) binds to
-/// the issuer attestation. `hsk`, `hpk_x`, `hpk_y` are the private witness.
-pub fn holder_pok_prover_toml(challenge: &Fr, witness: &HolderPokWitness) -> String {
-    let mut s = String::new();
-    s.push_str(&format!("challenge = \"{}\"\n", field_to_hex(challenge)));
-    s.push_str(&format!(
-        "holder_pk_digest = \"{}\"\n",
-        field_to_hex(&witness.holder_pk_digest)
-    ));
-    s.push_str(&format!("hsk = \"{}\"\n", field_to_hex(&witness.hsk)));
-    s.push_str(&format!("hpk_x = \"{}\"\n", field_to_hex(&witness.hpk_x)));
-    s.push_str(&format!("hpk_y = \"{}\"\n", field_to_hex(&witness.hpk_y)));
-    s
-}
-
 // ===========================================================================
-// sq-3c00 (HolderPoP hidden-holder-SET tier): host-side Merkle
-// commitment + membership witness for the `holder_set_d{depth}` member. The
-// in-circuit relation is `holder.nr::hidden_holder_set`; this is its Rust mirror,
+// sq-3c00: host-side Merkle commitment + membership witness for a hidden
+// holder of a set. The in-circuit relation is `holder.nr::hidden_holder_set`; this is its Rust mirror,
 // the analogue of [`crate::issuer`]'s `key_set_root` / `key_membership_witness`
 // for the hidden-issuer member.
 //
 // The holder SET is committed as a depth-`D` Poseidon2 Merkle tree whose leaf for
 // holder `H` is `holder_key_digest(hpk_H)` (the canonical attested holder
-// identity, the SAME value `holder_pok` makes public in the clear-digest tier and
+// identity, the value that
 // the issuer folds into `commitment_message_with_holder`). The RELYING PARTY
 // commits this root over its OWN authoritative holder registry (the trust anchor);
 // the proof's PUBLIC `holder_set_root` must byte-equal it. WHICH holder is hidden;
@@ -102,10 +55,9 @@ fn h2(a: Fr, b: Fr) -> Fr {
 }
 
 /// The padding leaf for holder-set slots past the set size: `Fr::from(0)`. A
-/// genuine holder leaf is `holder_key_digest(hpk)` (a domain-separated Poseidon2
-/// digest, never `0` in practice for a non-identity key); the membership proof
-/// additionally binds the index, so a padding slot is never a usable member. Same
-/// discipline as `issuer::padding_leaf`.
+/// genuine holder leaf is a Poseidon2 digest, so only a key whose digest is zero
+/// could use a padding slot. This rests on Poseidon2, no code checks it, the same
+/// as for `issuer::padding_leaf` (see the module docs of [`crate::issuer`]).
 fn padding_leaf() -> Fr {
     Fr::from(0u64)
 }
@@ -188,7 +140,7 @@ pub fn holder_set_membership_witness(
 // bit-identical). The in-circuit relation (`hidden_holder_set` /
 // `key_set_membership::<D>`) is depth-generic and UNCHANGED — only the host build
 // is no longer size-bounded — so a sparse-built witness verifies under exactly the
-// same `holder_set_d{depth}` member.
+// same circuit.
 //
 // NOT-yet-sound (sq-qhy4 / sq-9hrn; remediation epic sq-1s2); opt-in. This is a
 // host-side scaling change ONLY: it asserts NO new soundness / ZK-privacy property.
@@ -227,7 +179,7 @@ pub fn holder_set_root_sparse(holders: &[PublicKey], depth: u32) -> Option<Fr> {
 /// authentication path (sibling per level, BOTTOM-UP) for `index`, in `O(n·depth)`.
 /// The path folds to [`holder_set_root_sparse`] (== [`holder_set_root`]) under the
 /// circuit's fold, so it is a drop-in replacement for the dense witness in the
-/// depth-generic `holder_set_d{depth}` member. `None` if `index >= 2^depth` or
+/// depth-generic circuit. `None` if `index >= 2^depth` or
 /// under the dense builder's fail-closed conditions.
 pub fn holder_set_membership_witness_sparse(
     holders: &[PublicKey],
@@ -245,9 +197,9 @@ pub fn holder_set_membership_witness_sparse(
 /// The complete private witness for one hidden-holder-SET proof: the holder PoK
 /// witness ([`HolderPokWitness`], carrying `hsk` + the `hpk` coords) plus the
 /// holder-set membership path. Mirrors the private inputs of
-/// `holder_set_d{depth}::main` (the analogue of [`crate::HiddenIssuerWitness`]).
+/// `holder.nr::hidden_holder_set`.
 /// The `holder_pk_digest` field of the inner [`HolderPokWitness`] is NOT a public
-/// input of this member (the hidden-holder upgrade hides it); it is retained only
+/// input of this relation, which hides it; it is retained only
 /// as the host-side leaf cross-check.
 #[derive(Debug, Clone)]
 pub struct HolderSetWitness {
@@ -262,8 +214,9 @@ pub struct HolderSetWitness {
     pub siblings: Vec<Fr>,
 }
 
-/// Render the `Prover.toml` body for the `holder_set_d{depth}` member. Order MUST
-/// match `holder_set_d{depth}/src/main.nr`:
+/// Render the `Prover.toml` inputs of `holder.nr::hidden_holder_set` with a
+/// challenge. `holder_set_once_d{depth}` takes them too, after its `epoch` and
+/// `nullifier`:
 /// PUBLIC: challenge, holder_set_root;
 /// PRIVATE: hsk, hpk_x, hpk_y, index, siblings.
 ///
@@ -300,15 +253,7 @@ pub fn holder_set_prover_toml(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::CircuitId;
     use sparq_zk::sig::holder_key_digest;
-
-    // The `holder_pok` CircuitId maps to the on-disk package directory, so the
-    // verifier (T6) and the driver resolve the same compiled member.
-    #[test]
-    fn holder_pok_circuit_id_package_name() {
-        assert_eq!(CircuitId::HolderPok.package().unwrap(), "holder_pok");
-    }
 
     // The witness is assembled directly from a holder secret; its digest is
     // EXACTLY `holder_key_digest(hpk)` (the single-source-of-truth the verifier
@@ -327,7 +272,7 @@ mod tests {
         assert_eq!(
             w.holder_pk_digest,
             holder_key_digest(&hpk).expect("non-identity holder key digests"),
-            "witness digest must equal holder_key_digest(hpk) — the T6 cross-check anchor"
+            "witness digest must equal holder_key_digest(hpk) — the value that the issuer signed"
         );
     }
 
@@ -345,7 +290,7 @@ mod tests {
     // exact hex constants the Noir `tests.nr` `holder_key_digest_cross_vector` /
     // `holder_pok_accepts_valid_possession` tests assert. If the host digest or the
     // scalar/coordinate embedding ever drifts from the in-circuit gadget, this pin
-    // (and its Noir twin) fails -- the T6 verifier cross-check rests on them agreeing
+    // (and its Noir twin) fails -- the check of the issuer's digest rests on them agreeing
     // bit-for-bit.
     #[test]
     fn holder_pok_witness_matches_noir_cross_vector() {
@@ -368,42 +313,17 @@ mod tests {
         );
     }
 
-    // The Prover.toml renders all five fields in main's declaration order
-    // (PUBLIC challenge, holder_pk_digest; PRIVATE hsk, hpk_x, hpk_y).
-    #[test]
-    fn holder_pok_prover_toml_renders_all_fields() {
-        let hsk = SecretKey::from_seed(303);
-        let w = holder_pok_witness(&hsk).unwrap();
-        let toml = holder_pok_prover_toml(&Fr::from(0x2au64), &w);
-        for field in ["challenge", "holder_pk_digest", "hsk", "hpk_x", "hpk_y"] {
-            assert!(toml.contains(field), "toml must render {field}");
-        }
-        // The PUBLIC inputs come first (the verifier reconstructs them in order).
-        let challenge_pos = toml.find("challenge").unwrap();
-        let digest_pos = toml.find("holder_pk_digest").unwrap();
-        let hsk_pos = toml.find("hsk").unwrap();
-        assert!(challenge_pos < digest_pos && digest_pos < hsk_pos);
-    }
-
     // ----- sq-3c00: hidden-holder-SET host helpers -----
 
     fn holder_set(seeds: &[u64]) -> Vec<PublicKey> {
         seeds.iter().map(|s| SecretKey::from_seed(*s).public_key()).collect()
     }
 
-    // The `holder_set_d{depth}` CircuitId maps to the on-disk package directory, so
-    // the verifier (bind_holder_set) and the driver resolve the same compiled member.
-    #[test]
-    fn holder_set_circuit_id_package_name() {
-        assert_eq!(CircuitId::HolderSet { depth: 4 }.package().unwrap(), "holder_set_d4");
-        assert_eq!(CircuitId::HolderSet { depth: 2 }.package().unwrap(), "holder_set_d2");
-    }
-
     // The holder-set LEAF is the holder-key digest (NOT the issuer h2(x,y) shape):
     // a depth-2 tree (4 holders) built by hand from holder_key_digest leaves
     // matches `holder_set_root`, and the membership witness for each index re-folds
     // to the root (the circuit's fold). This is the single-source-of-truth pin the
-    // bind_holder_set anchor rests on.
+    // verifier's anchor rests on.
     #[test]
     fn holder_set_root_and_witness_recompute() {
         let holders = holder_set(&[100, 101, 102, 103]);
@@ -509,7 +429,7 @@ mod tests {
     // sq-8k3h: SPARSE holder-set builder cross-checks.
     // The sparse builders MUST produce a root + authentication path BIT-IDENTICAL
     // to the dense holder-set builders, so a sparse-built witness verifies under the
-    // same depth-generic `holder_set_d{depth}` member — the soundness contract for
+    // same depth-generic circuit — the soundness contract for
     // the scaling path. Any drift from the dense layout fails here.
     // ============================================================
 
@@ -559,7 +479,7 @@ mod tests {
     // built by the sparse path WITHOUT materialising 2^depth slots (the dense
     // builder is infeasible at this depth), and a member's path still re-folds to
     // the sparse root under the circuit's bottom-up fold (directions = LSB-first
-    // index bits) — bit-for-bit the `holder_set_d{depth}` relation.
+    // index bits) — bit-for-bit the relation of `holder.nr`.
     #[test]
     fn sparse_holder_deep_tree_witness_refolds_to_root() {
         let depth = 30u32; // 2^30 ≈ 1.07e9 dense slots — only the sparse builder is feasible

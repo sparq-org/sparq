@@ -1,6 +1,10 @@
 <!-- [OPUS-4.8] Design-for-review authored by Opus 4.8 (Fable 5 unavailable) — re-review when Fable returns. -->
 # In-circuit hidden cross-credential JOIN (shared join key never disclosed)
 
+> **Archived code.** This document is about the manifest verifier and its circuits, which left sparq
+> on 2 January 2027. They are not sound and must not be used for real proofs. The code is in
+> [sparq-zk-compose-archive](https://github.com/sparq-org/sparq-zk-compose-archive).
+
 Design record for bead **sq-bwwl** (`area:sparq-zk-compose`, `security`, `zk`):
 prove that two scan sub-proofs share a value at a chosen pair of slots —
 `row_a[slot_i] == row_b[slot_j]` — **without disclosing the joined term
@@ -626,8 +630,10 @@ soundness-of-claims violation, not just an estimate.
   (step 5, one `h3`) are negligible (~one permutation). So `join_eq` lands in the
   **same cost class as the scan members it consumes** — it re-pays the per-graph
   commitment fold, plus epsilon. It is **far cheaper than `hidden_issuer_d{D}`**,
-  whose two ~251-bit Baby-JubJub scalar-muls dominate (`issuer.nr:267-273`); there
-  are **no scalar-muls, no foreign-field emulation, no pairings** in `join_eq`.
+  whose four ~251-bit Baby-JubJub scalar-muls dominate (`schnorr_verify` in
+  `issuer.nr`: two for the verification equation, two for the prime-order-subgroup
+  checks on `pk` and `R`, added by `sq-l15mi`); there are **no scalar-muls, no
+  foreign-field emulation, no pairings** in `join_eq`.
 - **Optimisation lever (measure first).** The re-commit is the only plausibly heavy
   part. If it dominates, Alt-A (§2.6 — scan exposes per-row hiding commitments,
   `join_eq` becomes a tiny open-and-compare with NO re-commit) removes it, at the
@@ -657,8 +663,8 @@ soundness-of-claims violation, not just an estimate.
   lands the probe methodology plus a regression-gated `_comment_sq_uii0` snapshot
   entry; the verdict is written then, from that artifact. Whichever way it lands,
   Alt-A re-touches the audit-#1 public-input reconstruction, the empirical `bb`
-  anchors (`verifier.rs:3582-3614`) and every `scan_k…` member, so it is a planned
-  re-audit and never a drive-by.
+  anchors (the `reconstruct_*_matches_real_bb_public_inputs` tests in `verifier.rs`) and
+  every `scan_k…` member, so it is a planned re-audit and never a drive-by.
 - **Cardinality-hiding tier (`join_eq_rN`).** Proving R pairs in one member
   amortises the per-graph re-commit across R joins (the fold is paid once per
   graph regardless of R) and hides exact N up to R — likely the *better* shape for
@@ -667,9 +673,11 @@ soundness-of-claims violation, not just an estimate.
 - **Feasibility verdict: HIGH.** Every primitive (`commit_fold`, `h3`, `h2`,
   present-in-graph sweep, equality) is **already in-tree and compiled** in
   `scan.nr`. `join_eq` is assembled entirely from reused, already-benchmarked
-  gadgets — no new cryptography. The actual `bb gates` figure MUST be measured and
-  regression-gated (`gate_count.rs` + `gate_count_snapshot.json` precedent) before
-  any number is published.
+  gadgets — no new cryptography. The `bb gates` figures of all four compiled
+  `join_eq_na{16,64}_nb{16,64}` members are measured: the baselines are in
+  [`gate_count_snapshot.json`](../crates/sparq-zk-compose/tests/gate_count_snapshot.json),
+  and `crates/sparq-zk-compose/tests/gate_count.rs` fails when a member drifts from
+  its baseline. Cite that file; do not copy its numbers.
 
 ---
 
@@ -759,8 +767,11 @@ listed with their step.
   scope (and arguably contradicts presenting a query the verifier reads).
 - **FILTER-over-joined-column is v2** (§3.4): v1 joins hide the join column and
   filters operate on other columns. A `filter_committed` member is the follow-up.
-- **Gate count is unmeasured** by policy: §5 gives only a cost *class*; the figure
-  must come from `bb gates` (step 6) before publication.
+- **Gate counts live in the snapshot, not here.** Step 6 has landed: the four compiled
+  `join_eq_na{16,64}_nb{16,64}` members are baselined and regression-gated in
+  [`gate_count_snapshot.json`](../crates/sparq-zk-compose/tests/gate_count_snapshot.json).
+  §5 gives only the cost *class*. What stays unmeasured in this tree is the Alt-A trade
+  (`sq-uii0`, §5) and the fixed-R member (step 7), which is not built.
 - **Bnodes are not valid cross-credential join keys** (§2.5) by the audit-#9 salt
   separation — the verifier rejects a cross-graph join on a bnode-typed slot. The
   global-IRI convention (`join.rs:14-23`) is the intended join-key domain.

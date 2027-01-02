@@ -356,3 +356,15 @@ test("a database connection that fails or closes is opened again", async (t) => 
   await store.inWorkspace("w1");
   assert.equal(opened, 3);
 });
+
+test("a reread keeps graphs, directions and escaped text distinct", async () => {
+  const { load, pick, reread, quads } = setUp();
+  const triple = '<urn:s> <urn:p> "abc\\n𐐀"@en--';
+  const shared = triple + "ltr <urn:g> .";
+  const disk = new FakeDisk("data.nq", [shared, triple + "rtl <urn:g> .", triple + "ltr <urn:h> ."].join("\n"));
+  const id = await pick(disk);
+  await load(shared);
+  disk.content = "";
+  assert.deepEqual(await reread(id), { added: 0, removed: 2 });
+  assert.deepEqual(quads(), [shared]);
+});

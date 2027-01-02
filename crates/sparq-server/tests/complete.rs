@@ -137,6 +137,40 @@ async fn optional_parameters_change_the_answer() {
 }
 
 #[tokio::test]
+async fn a_named_graph_is_completed_by_itself() {
+    let base = spawn(true).await;
+    update(
+        &base,
+        &format!(
+            "INSERT DATA {{ GRAPH <http://ex/g> {{ <http://ex/alfred> <{RDFS_LABEL}> \"Fred\" }} \
+             GRAPH <http://ex/h> {{ <http://ex/alma> <{RDFS_LABEL}> \"Alma\" }} }}"
+        ),
+    )
+    .await;
+    let distinct = ("distinct", "true");
+    for (graph, expected) in [
+        ("http://ex/g", vec!["http://ex/alfred"]),
+        ("http://ex/h", vec!["http://ex/alma"]),
+        ("http://ex/missing", vec![]),
+    ] {
+        let params = [("q", "al"), ("graph", graph), distinct];
+        assert_eq!(iris(&base, &params).await, expected, "{graph}");
+    }
+    assert_eq!(
+        iris(&base, &[("q", "al"), distinct]).await,
+        ["http://ex/alice"]
+    );
+    let label = rows(&base, &[("q", "fred"), ("graph", "http://ex/g")]).await;
+    assert_eq!(label[0]["label"], "Fred");
+
+    update(&base, "DELETE WHERE { GRAPH <http://ex/g> { ?s ?p ?o } }").await;
+    assert_eq!(
+        iris(&base, &[("q", "al"), ("graph", "http://ex/g")]).await,
+        [""; 0]
+    );
+}
+
+#[tokio::test]
 async fn answers_follow_updates_including_deletions() {
     let base = spawn(true).await;
     // Fill the cache first, so that a stale one would show.
@@ -154,7 +188,7 @@ async fn answers_follow_updates_including_deletions() {
 }
 
 #[tokio::test]
-async fn only_the_default_graph_is_covered() {
+async fn without_a_graph_only_the_default_graph_is_covered() {
     let base = spawn(true).await;
     update(
         &base,
@@ -184,6 +218,10 @@ async fn malformed_parameters_are_400() {
         (
             &[("q", "a"), ("distinct", "maybe")],
             "malformed 'distinct' parameter: expected true or false",
+        ),
+        (
+            &[("q", "a"), ("graph", "")],
+            "malformed 'graph' parameter: expected an IRI",
         ),
     ] {
         let response = get(&base, params).await;

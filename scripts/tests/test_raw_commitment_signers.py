@@ -15,10 +15,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import yaml
-
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _side_checks  # noqa: E402
+from _yaml_seam import yaml_or_local_skip  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 SCRIPT = REPO_ROOT / "scripts" / "check-raw-commitment-signers.py"
@@ -86,6 +85,11 @@ class TestTokenizer(unittest.TestCase):
                     f"#[{attr}] fn shared() {{ key.sign_commitment(&c); }}"
                 ).calls, [(1, "sign_commitment", "& c")])
 
+    def test_raw_identifiers(self):
+        for receiver in ("key.", "SecretKey::"):
+            self.assertEqual(inventory.scan(receiver + "r#sign_commitment(&c)").calls,
+                             [(1, "sign_commitment", "& c")])
+
     def test_unclosed_call_fails(self):
         with self.assertRaisesRegex(ValueError, "unclosed"):
             inventory.scan("key.sign_commitment(&c;")
@@ -102,6 +106,8 @@ class TestInventory(unittest.TestCase):
         self.write("sparq-trust/examples/admission_cost.rs",
                    "fn f() { key.sign_commitment(&certification_message(&cert)); "
                    "key.sign_commitment(&certification_message(&cert)); }")
+        self.write("sparq-zk-compose/examples/hidden_issuer_inputs.rs",
+                   "fn main() { key.sign_commitment(&commitment); }")
 
     def write(self, path, source):
         file = self.root / "crates" / path
@@ -175,6 +181,14 @@ class TestInventory(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.write(path, "")
 
+    def test_nested_module_does_not_exempt_a_sibling(self):
+        self.write("fixture/src/helper.rs", "#[cfg(test)] mod local;")
+        self.write("fixture/src/local.rs", "fn f() { key.sign_commitment(&c); }")
+        self.assertIn("fixture/src/local.rs:1:", self.run_script().stderr)
+        self.write("fixture/src/local.rs", "")
+        self.write("fixture/src/helper/local.rs", "fn f() { key.sign_commitment(&c); }")
+        self.assertEqual(self.run_script().returncode, 0)
+
     def test_real_tree_passes(self):
         result = subprocess.run([sys.executable, str(SCRIPT)], capture_output=True,
                                 text=True, check=False, cwd=self.root)
@@ -184,6 +198,7 @@ class TestInventory(unittest.TestCase):
 
 class TestWorkflow(unittest.TestCase):
     def test_audit_and_self_test_run_on_every_pr(self):
+        yaml = yaml_or_local_skip(whole_file=False)
         workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/docs-quality.yml").read_text())
         for command in ("python3 scripts/check-raw-commitment-signers.py",
                         "python3 scripts/tests/test_raw_commitment_signers.py"):

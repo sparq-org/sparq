@@ -3,6 +3,12 @@
 
 # Cryptographic review — evidence pack
 
+> **Archived, 2 January 2027.** The manifest verifier (`verify_manifest`), its circuits and its
+> tests are no longer in this repository. They are not sound, must not be used for real proofs, and
+> are in [sparq-zk-compose-archive](https://github.com/sparq-org/sparq-zk-compose-archive).
+> What this document says about that verifier describes the archived code. The proof methods that
+> remain are research code without an external audit, so the conclusions about production use stand.
+
 Per-control verification for [`controls.md`](./controls.md). Every claim cites a
 repo-relative path (and, where it pins a fact, a line range or test name). Re-verifiable on
 `main` at the time of writing; line numbers may drift — the symbol names are the durable
@@ -38,7 +44,7 @@ Standard primitives inventory: see CR-11.
 Assurance statement (verbatim, line 8): *"v1 verifier soundness is BROKEN. verify_manifest
 provides NO meaningful soundness guarantee to a relying party."* 12 confirmed issues, 5
 CRITICAL. This **original** verdict is preserved as history in the `SECURITY.md` §"`sparq-zk`
-and `sparq-zk-compose` — ZK verifier: remediated, but NOT externally audited" caveat block (its
+and `sparq-zk-compose`: research code, NOT externally audited" caveat block (its
 "**Status — what changed**" paragraph records the predated-BROKEN finding, then the landed
 `sq-1s2` remediation, then the re-audit verdict). **The original verdict is on the record and
 the regression map for its now-closed findings is bead `sq-1gir`.** [OPUS-4.8]
@@ -83,7 +89,7 @@ soundness certificate — it would be dishonest to present it as one. The publis
   lines 385-398 (e.g. #1 → `PublicInputMismatch`; #2 → bb verify vs canonical vk; #3 →
   `UnattestedCommitment`/`IssuerKeyNotInKeySet`; #4 → `NonceReplay`/`NonceBindingMismatch`).
   These are *internal* closure dispositions, not external certification. The `SECURITY.md`
-  §"`sparq-zk` and `sparq-zk-compose` — ZK verifier: remediated, but NOT externally audited"
+  §"`sparq-zk` and `sparq-zk-compose`: research code, NOT externally audited"
   caveat block governs the relying-party stance: do **not** present a "verified" result as a
   production-grade guarantee until the external cryptographer audit (`sq-qhy4`) completes. [OPUS-4.8]
 - **MPC (CR-5):** `crates/sparq-mpc/Cargo.toml` header documents M0–M3 (honest-majority
@@ -152,9 +158,10 @@ soundness certificate — it would be dishonest to present it as one. The publis
   sound** — sparq consumes Sigstore (Fulcio/Rekor + Cosign) in the standard keyless way.
 - **SHA-256 digests:** `release.yml` line ~176 `sha256sum -- * > SHA256SUMS` over every
   archive + SBOM + VEX. FIPS 180-4 hash, used for integrity.
-- **RDFC10:** `crates/sparq-zk/src/canon.rs` (module doc: "W3C RDF Dataset Canonicalization
-  via the maintained zkp-ld `rdf-canon` crate, W3C-test-suite-validated"); conformance test
-  `crates/sparq-zk/tests/rdf_canon_suite.rs` (incl. SHA-384 parameterized cases, test075).
+- **RDFC10:** `crates/sparq-canon`, which vendors the zkp-ld `rdf-canon` crate as a private
+  module with sparq's patches (`src/rdfc/SPARQ-PATCHES.md`). `crates/sparq-zk/src/canon.rs`
+  re-exports it. Conformance test `crates/sparq-canon/tests/rdf_canon_suite.rs` (incl. SHA-384
+  parameterized cases, test075).
   Fail-closed on the HNDQ poison-graph limit (`CanonError::Canonicalization`).
 - **CSPRNG:** `crates/sparq-zk/src/ingest.rs` `SaltMint::mint` draws 32 `getrandom::fill` bytes
   per graph; `crates/sparq-mpc/src/rng.rs` `SecureRng::from_os` seeds ChaCha20 (the
@@ -230,13 +237,23 @@ docs — these crates have no README). `SECURITY.md` was **not** edited (governa
 
 ## CR-16 — Residual privacy gaps tracked
 
-From `research/zk-verifier-reaudit.md` NEW-1/NEW-2, all on the books as beads:
-- `sq-hyhj` — in-circuit salt binding + remaining revocation-disclosure privacy residuals.
-- `sq-93h` — per-graph salt disclosed in the clear on the hidden-only attestation path
-  (cross-presentation linkability assessment).
-- `sq-i1dt` — `bind_holder_pok` hidden-key gate / credential-bound HolderPop (today a trusted
-  holder A could present trusted holder B's credential — narrows "who may present at all," not
-  "whose credential").
+From `research/zk-verifier-reaudit.md` NEW-1/NEW-2, all on the books as beads. Open:
+- `sq-hyhj` — in-circuit salt binding.
+- `sq-6qe` — status-list IRI + version disclosed on the clear-index and committed-index
+  revocation paths. The opt-in fully-hidden path (`sq-kndw`) discloses neither.
+
+Assessed, disclosure accepted:
+- `sq-93h` — per-graph salt disclosed in the clear on the hidden-only attestation path.
+  Verdict NO-BUILD ([record](../../research/zk-hidden-path-salt-disclosure.md)): under the
+  record's issuance assumption the salt links nothing that the clear commitment `C(G)` does
+  not already link, so hiding the salt alone is not the remedy. The salt is still disclosed.
+
+Closed since the re-audit:
+- `sq-z8s7`, `sq-c2ql`, `sq-i1dt`, `sq-42e3` — credential-bound `HolderPop`. The test file
+  `crates/sparq-zk-compose/tests/holder_pop_forge.rs` pins that trusted holder A is refused
+  with trusted holder B's credential (`HolderKeyMismatch`). A credential issued without a
+  holder binding stays a bearer credential under the default policy
+  (`HolderBindingPolicy::require_binding()` refuses it).
 
 These are **privacy/binding** residuals, **not** soundness breaks (a revoked/forged credential
 still fails; an untrusted holder still fails). They are recorded as CR-G6, not as a soundness

@@ -1,11 +1,10 @@
 # sparq feature-showcase website — design (bead sq-4r4b)
 
-> Status: DESIGN / deep-research-first (design-for-review). This document specifies a
-> comprehensive, **live-interactive** feature-demonstration website for sparq, the honest
-> per-surface live-vs-fallback feasibility, the three flagship demos in detail, the
-> Next.js + Pages hosting plan, and a buildable bead graph. **It does not build the site** —
-> that is the work the child beads track. Authored by Claude Opus 4.8 while Fable was
-> unavailable — flagged `[OPUS-4.8]` for later re-review (esp. the ZK/MPC honesty claims).
+> Status: **built.** The site and its three demos (`/showcase`) exist in [`site/`](../site), with
+> the page structure that [`website-redesign.md`](website-redesign.md) chose later. This document
+> specifies a comprehensive, **live-interactive** feature-demonstration website for sparq, the
+> honest per-surface live-vs-fallback feasibility, the three flagship demos in detail, the Next.js +
+> Pages hosting plan, and the plan of work.
 
 Non-canonical timing: any latency figure here is an order-of-magnitude estimate from public
 anchors or non-canonical local runs, never a measured-and-baked number.

@@ -374,6 +374,128 @@ fn forward_backward_rules_and_sameas_sugar() {
     );
 }
 
+// ---------- names, numbers and keywords ----------
+
+#[test]
+fn the_usual_prefixes_need_no_declaration() {
+    for (prefix, namespace) in [
+        ("rdf", "http://www.w3.org/1999/02/22-rdf-syntax-ns#"),
+        ("rdfs", "http://www.w3.org/2000/01/rdf-schema#"),
+        ("owl", "http://www.w3.org/2002/07/owl#"),
+        ("xsd", XSD),
+        ("log", "http://www.w3.org/2000/10/swap/log#"),
+        ("math", "http://www.w3.org/2000/10/swap/math#"),
+        ("string", "http://www.w3.org/2000/10/swap/string#"),
+        ("list", "http://www.w3.org/2000/10/swap/list#"),
+        ("time", "http://www.w3.org/2000/10/swap/time#"),
+    ] {
+        let src = format!("<http://ex/s> <http://ex/p> {prefix}:x .");
+        let p = parse(&src).unwrap_or_else(|e| panic!("{src}: {e}"));
+        assert_eq!(p.facts[0][2], iri(&format!("{namespace}x")));
+        assert!(parse_turtle_with_base(&src, "").is_err(), "{src} is not Turtle");
+        // A declaration wins.
+        let p = parse(&format!("@prefix {prefix}: <http://own/> . {src}")).unwrap();
+        assert_eq!(p.facts[0][2], iri("http://own/x"));
+    }
+}
+
+#[test]
+fn a_document_that_names_its_keywords_may_drop_the_colon_elsewhere() {
+    let p = parse("@prefix : <http://ex/> . @keywords a, is, of . x a y . x p z .").unwrap();
+    let ex = |s: &str| iri(&format!("http://ex/{s}"));
+    assert_eq!(
+        p.facts,
+        [[ex("x"), iri(RDF_TYPE), ex("y")], [ex("x"), ex("p"), ex("z")]]
+    );
+    for src in ["x a y .", "@keywords a, of . x p of .", "@keywords a . x p ."] {
+        let src = format!("@prefix : <http://ex/> . {src}");
+        assert!(parse(&src).is_err(), "{src}");
+    }
+}
+
+#[test]
+fn the_explicit_keyword_forms_are_n3_only() {
+    let boolean = |s: &str| Term::Lit(s.into(), format!("{XSD}boolean"), None);
+    // They are keywords whatever `@keywords` lists.
+    for keywords in ["", "@keywords of ."] {
+        let src = format!("@prefix : <http://ex/> . {keywords} :s :p @true , @false ; @a :C .");
+        let p = parse(&src).unwrap_or_else(|e| panic!("{src}: {e}"));
+        let objects: Vec<_> = p.facts.iter().map(|t| t[2].clone()).collect();
+        assert_eq!(objects, [boolean("true"), boolean("false"), iri("http://ex/C")]);
+        assert_eq!(p.facts[2][1], iri(RDF_TYPE));
+    }
+    for src in [":s :p @true .", ":s :p @false .", ":s @a :C ."] {
+        let src = format!("@prefix : <http://ex/> . {src}");
+        assert!(parse_turtle_with_base(&src, "").is_err(), "{src}");
+    }
+}
+
+#[test]
+fn names_outside_ascii_are_read_whole() {
+    let read = |o: &str| {
+        let src = format!("{{ <http://ex/s> <http://ex/p> {o} . <http://ex/s> <http://ex/q> 1 }} => {{ :a :b :c }} .");
+        let p = parse(&src).unwrap_or_else(|e| panic!("{src}: {e}"));
+        p.rules[0].premise[0][2].clone()
+    };
+    for name in ["é", "naïve", "日本", "x𝒳y"] {
+        assert_eq!(read(&format!("?{name}")), Term::Var(name.into()));
+    }
+    for label in ["é", "b.é", "b._c", "b.-c", "b.1", "日.本"] {
+        let p = parse(&format!("<http://ex/s> <http://ex/p> _:{label} .")).unwrap();
+        assert_eq!(p.facts[0][2], Term::Blank(label.into()));
+    }
+}
+
+#[test]
+fn a_number_ends_before_what_can_not_continue_it() {
+    let object = |o: &str| parse(&format!("<http://ex/s> <http://ex/p> {o}")).map(|p| p.facts);
+    let number = |lex: &str, dt: &str| Term::Lit(lex.into(), format!("{XSD}{dt}"), None);
+    for (src, lex, dt) in [
+        ("1e5. <http://ex/s> <http://ex/q> 2 .", "1e5", "double"),
+        ("1.5. <http://ex/s> <http://ex/q> 2 .", "1.5", "decimal"),
+        ("1. <http://ex/s> <http://ex/q> 2 .", "1", "integer"),
+        ("1. 2 <http://ex/q> 3 .", "1", "integer"),
+        ("-1.5E+3 . <http://ex/s> <http://ex/q> 2 .", "-1.5E+3", "double"),
+    ] {
+        let facts = object(src).unwrap_or_else(|e| panic!("{src}: {e}"));
+        assert_eq!(facts.len(), 2, "{src}");
+        assert_eq!(facts[0][2], number(lex, dt), "{src}");
+    }
+    // An exponent needs a digit before it.
+    for src in ["+e5 .", "-e5 .", ".e5 ."] {
+        assert!(object(src).is_err(), "{src}");
+    }
+}
+
+#[test]
+fn an_absolute_iri_is_kept_as_written() {
+    for absolute in ["http://ex/a/../b", "urn:x:y", "mailto:a@b", "x+y-z.1:p"] {
+        let p = parse_with_base(&format!("<s> <p> <{absolute}> ."), "http://base/d/").unwrap();
+        assert_eq!(p.facts[0][0], iri("http://base/d/s"));
+        assert_eq!(p.facts[0][2], iri(absolute));
+    }
+}
+
+#[test]
+fn a_blank_in_a_premise_list_is_the_rules_variable() {
+    let p = parse(
+        "@prefix : <http://ex/> . { :a :p ( _:b ( _:b ) ) . _:b :q :c } => { :r :is ( _:b _:new ) } .",
+    )
+    .unwrap();
+    let rule = &p.rules[0];
+    let var = rule.premise[1][0].clone();
+    assert!(matches!(var, Term::Var(_)), "{var:?}");
+    assert_eq!(
+        rule.premise[0][2],
+        Term::List(vec![var.clone(), Term::List(vec![var.clone()])])
+    );
+    // A blank that only the conclusion mentions stays one.
+    assert_eq!(
+        rule.conclusion[0][2],
+        Term::List(vec![var, Term::Blank("new".into())])
+    );
+}
+
 // ---------- generic malformed input ----------
 
 #[test]
@@ -421,4 +543,215 @@ fn pname_with_char_containing_0x85_continuation_byte_does_not_panic() {
     let _ = parse("@prefix p\u{0085}: <http://example.org/> . p\u{0085}:s p\u{0085}:p p\u{0085}:o .");
     // And in subject position via a prefixed-name token.
     let _ = parse("@prefix e: <http://example.org/> . e:a\u{0460}b e:p e:o .");
+}
+
+// ---------- where one token ends and the next one starts ----------
+
+const PREFIXES: &str = "@prefix : <http://ex/> . @prefix a.b: <http://ex/ab/> . @prefix base: <http://ex/base/> . \
+                        @prefix Prefix: <http://ex/prefix/> . @prefix true.z: <http://ex/tz/> . \
+                        @prefix xsd: <http://www.w3.org/2001/XMLSchema#> . ";
+
+/// `src` and `spaced` read as the same statements, as N3 and, with `turtle`, as Turtle too.
+fn same(turtle: bool, src: &str, spaced: &str) {
+    let base = "http://ex/doc";
+    let read = |s: &str| {
+        let s = format!("{PREFIXES}{s}");
+        let n3 = parse_with_base(&s, base).unwrap_or_else(|e| panic!("{s}: {e}"));
+        let ttl = turtle.then(|| {
+            parse_turtle_with_base(&s, base)
+                .unwrap_or_else(|e| panic!("{s}: {e}"))
+                .facts
+        });
+        (
+            n3.facts,
+            format!("{:?}{:?}", n3.rules, n3.backward_rules),
+            ttl,
+        )
+    };
+    let got = read(src);
+    assert_eq!(got, read(spaced), "{src} against {spaced}");
+    assert!(
+        !got.0.is_empty() || got.1.len() > "[][]".len(),
+        "{src} states something"
+    );
+}
+
+fn refused(src: &str) {
+    let got = parse_with_base(&format!("{PREFIXES}{src}"), "http://ex/doc");
+    assert!(
+        got.is_err(),
+        "{src} was read as {:?}",
+        got.map(|p| p.facts).unwrap()
+    );
+}
+
+#[test]
+fn a_string_keeps_its_datatype_and_language_across_white_space() {
+    same(
+        true,
+        ":s :p \"1\" ^^ xsd:integer .",
+        ":s :p \"1\"^^xsd:integer .",
+    );
+    same(
+        true,
+        ":s :p '1' # c\n^^<x> , '''x''' \n @en .",
+        ":s :p '1'^^<x> , '''x'''@en .",
+    );
+    let p = parse(&format!("{PREFIXES}:s :p \"1\" ^^ xsd:integer .")).unwrap();
+    assert_eq!(
+        p.facts[0][2],
+        Term::Lit("1".into(), format!("{XSD}integer"), None)
+    );
+}
+
+#[test]
+fn a_literal_takes_one_datatype_or_language() {
+    refused(":s :p \"1\"@en^^xsd:integer .");
+    refused(":s :p \"1\"^^xsd:integer^^xsd:string .");
+    refused(":s :p 1^^xsd:string .");
+    refused("{?x@de_:b :p :o} => {:s :p :o}.");
+    // The cast on a variable is old N3; its datatype is not used.
+    same(
+        false,
+        "{?x^^xsd:integer :p ?y@de} => {?x a :C}.",
+        "{?x :p ?y} => {?x a :C}.",
+    );
+    same(
+        false,
+        "{?x@a :C} => {?x @is :p of :s}.",
+        "{?x a :C} => {:s :p ?x}.",
+    );
+}
+
+#[test]
+fn a_name_ends_where_another_token_starts() {
+    same(true, ":s :p\"o\".", ":s :p \"o\" .");
+    same(true, ":s :p'o';:q<o>.", ":s :p 'o' ; :q <o> .");
+    same(
+        true,
+        ":s<p>(:a\"b\":c'd'<e>:f+1).",
+        ":s <p> ( :a \"b\" :c 'd' <e> :f +1 ) .",
+    );
+    same(
+        false,
+        "{?x:p?y}=>{?x:q?y}.",
+        "{ ?x :p ?y } => { ?x :q ?y } .",
+    );
+    same(
+        false,
+        ":a=:b. <<:s :p :o>>:q@true.",
+        ":a = :b . << :s :p :o >> :q @true .",
+    );
+}
+
+#[test]
+fn dots_are_part_of_a_name_only_between_its_characters() {
+    same(true, ":s :p :.:x :y :z.", ":s :p : . :x :y :z .");
+    same(
+        true,
+        ":s :p :a.b..c .:x :y _:b..c.",
+        ":s :p <http://ex/a.b..c> . :x :y _:b..c .",
+    );
+    same(true, ":s :p a.b:.", ":s :p <http://ex/ab/> .");
+    same(
+        true,
+        ":s :p :a:.b , :a:-b .",
+        ":s :p <http://ex/a:.b> , <http://ex/a:-b> .",
+    );
+    let p = parse(&format!("{PREFIXES}:s :p _:b..c .")).unwrap();
+    assert_eq!(p.facts[0][2], Term::Blank("b..c".into()));
+    refused(":s :p :a.. ");
+    refused(":s :p _:-b .");
+    // Nor can a local name start with `-`, but a number can.
+    refused(":s :p :-b .");
+    same(
+        true,
+        ":s :p (:-2 a.b:-.5e1) .",
+        ":s :p ( : -2 a.b: -.5e1 ) .",
+    );
+    refused(":s :p _:.b .");
+}
+
+#[test]
+fn a_keyword_needs_no_white_space_after_it() {
+    same(true, ":s a[:p(true)].", ":s a [ :p ( true ) ] .");
+    same(
+        true,
+        ":s a<C>,:D;:p true,false.",
+        ":s a <C> , :D ; :p true , false .",
+    );
+    same(
+        false,
+        ":s is<p>of[:q true];has(:r):o.",
+        ":s is <p> of [ :q true ] ; has ( :r ) :o .",
+    );
+    same(false, ":s @a[id<x>:p :o].", ":s @a [ id <x> :p :o ] .");
+}
+
+#[test]
+fn a_prefix_may_start_like_a_keyword() {
+    same(
+        true,
+        "base:s Prefix:p true.z:o .",
+        "<http://ex/base/s> <http://ex/prefix/p> <http://ex/tz/o> .",
+    );
+    same(
+        true,
+        "Prefix:s a a.b:o .",
+        "<http://ex/prefix/s> a <http://ex/ab/o> .",
+    );
+    same(
+        true,
+        ":s a.b:p true.:x :y :z .",
+        ":s <http://ex/ab/p> true . :x :y :z .",
+    );
+    same(
+        true,
+        "BASE<http://n/>PREFIX :<m/> :s :p <o> .",
+        "<http://n/m/s> <http://n/m/p> <http://n/o> .",
+    );
+}
+
+#[test]
+fn an_iri_is_told_from_an_arrow() {
+    same(true, ":s <=p> <-o> .", ":s <http://ex/=p> <http://ex/-o> .");
+    same(
+        false,
+        "{:a :b ?x}<={?x:p<o>}.",
+        "{ :a :b ?x } <= { ?x :p <o> } .",
+    );
+    same(
+        false,
+        "{?x<-:p(1)}=>{?x a :C}.",
+        "{ ( 1 ) :p ?x } => { ?x a :C } .",
+    );
+    same(false, r":s <=\u0041> :o .", ":s <http://ex/=A> :o .");
+}
+
+#[test]
+fn a_formula_takes_both_spellings_of_a_directive() {
+    same(
+        false,
+        "{PREFIX p: <http://p/> BASE <http://b/> p:s p:p <o>} => {:a :b :c}.",
+        "{@prefix p: <http://p/> . @base <http://b/> . p:s p:p <o>} => {:a :b :c}.",
+    );
+}
+
+#[test]
+fn a_number_keeps_its_dot() {
+    // `.5` is a longer token than the dot that ends a statement or a directive. N3 lets
+    // that dot go missing, and a SPARQL-style directive has none.
+    let half = Term::Lit(".5".into(), format!("{XSD}decimal"), None);
+    for (src, position) in [
+        ("PREFIX p: <http://p/> .5 p:p 1 .", 0),
+        ("BASE <http://b/> .5 <p> 1 .", 0),
+        ("@forAll <v> .5 <p> 1 .", 0),
+        ("<a> <b> <c> .5 <p> 1 .", 0),
+        ("<a> <b> 'c' .5 <p> 1 .", 0),
+        ("<s> .5 1 .", 1),
+        ("<s> <p> 1 ; .5 2 .", 1),
+    ] {
+        let p = parse(src).unwrap_or_else(|e| panic!("{src}: {e}"));
+        assert_eq!(p.facts.last().unwrap()[position], half, "{src}");
+    }
 }

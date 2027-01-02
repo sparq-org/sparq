@@ -4,12 +4,12 @@
 # OWASP ASVS L1/L2 — control table
 
 One row per **applicable** requirement, scoped to `sparq-server` + the parsers (see
-[`README.md`](./README.md) for chapter applicability and the B3 boundary). Status:
+[`README.md`](../README.md) for chapter applicability and the B3 boundary). Status:
 **PASS** (implemented & verified) / **AUDIT-READY** / **GAP** / **N/A (reason)**.
 Evidence paths are repo-relative; `crates/<crate>/src/…` enforces, `crates/<crate>/tests/…`
 or an in-module `#[test]` regresses, `.github/workflows/<wf>.yml` gates. Full re-run commands
-+ line ranges are in [`evidence.md`](./evidence.md); open items are in
-[`gap-register.md`](./gap-register.md). Owner = **sparq** unless marked **operator**.
++ line ranges are in [`evidence.md`](../evidence.md); open items are in
+[`gap-register.md`](../gap-register.md). Owner = **sparq** unless marked **operator**.
 
 > ASVS requirement IDs reference v4.0.3. Where a chapter is largely N/A, the table records
 > the *applicable residual* requirements and the N/A rationale for the rest.
@@ -64,7 +64,7 @@ or an in-module `#[test]` regresses, `.github/workflows/<wf>.yml` gates. Full re
 | ASVS | Control | Status | Evidence | Owner |
 |---|---|---|---|---|
 | V6.2.x | Constant-time comparison for secret material | **PASS** | `constant_time_eq()` (`http.rs:543`) for the auth token. | sparq |
-| V6.* (key management, approved algorithms, at-rest encryption) | Application cryptography | **N/A / operator** | sparq-server stores no secrets at rest and manages no key material; at-rest encryption of the loaded dataset is the operator's storage concern. **ZK/MPC crypto is EXCLUDED** — not a delivered control: remediated but NOT externally audited, external sign-off `sq-qhy4` PENDING, no production guarantee (`SECURITY.md` §"`sparq-zk` and `sparq-zk-compose` — ZK verifier: remediated, but NOT externally audited"; `research/zk-soundness-audit.md`; `research/zk-verifier-reaudit.md`). <!-- [OPUS-4.8] reconciled with post-remediation re-audit (sq-gbp4); see ZK-verdict cross-ref sweep --> | operator |
+| V6.* (key management, approved algorithms, at-rest encryption) | Application cryptography | **N/A / operator** | sparq-server stores no secrets at rest and manages no key material; at-rest encryption of the loaded dataset is the operator's storage concern. **ZK/MPC crypto is EXCLUDED** — not a delivered control: remediated but NOT externally audited, external sign-off `sq-qhy4` PENDING, no production guarantee (`SECURITY.md` §"`sparq-zk` and `sparq-zk-compose`: research code, NOT externally audited"; `research/zk-soundness-audit.md`; `research/zk-verifier-reaudit.md`). <!-- [OPUS-4.8] reconciled with post-remediation re-audit (sq-gbp4); see ZK-verdict cross-ref sweep --> | operator |
 
 ## V7 — Error Handling & Logging (core)
 
@@ -111,7 +111,7 @@ or an in-module `#[test]` regresses, `.github/workflows/<wf>.yml` gates. Full re
 |---|---|---|---|---|
 | V12.3.x | No untrusted file-path / file-serving sink | **PASS** | sparq-server serves **no static files** (no path-traversal sink); routes are the SPARQL protocol + Graph-Store protocol only (`http.rs` routing, 405 on unlisted methods). | sparq |
 | V12.4.x | Files/archives from untrusted sources size-bounded (no zip/decompression bomb) | **PASS** | Decompression cap: decompressed output bounded by `min(ratio×compressed_len, max_body_bytes)`, refuses 413 (`http.rs` `decode_gzip_bounded` `:2546`); `--max-decompress-ratio` knob (`main.rs:145`). | sparq |
-| V12.6.1 | **SSRF defense** — server-side requests to untrusted URLs are restricted | **PASS** | SPARQL `SERVICE` federation is **default DENY-ALL**; operator opts hosts in via `--service-allow` / `SPARQ_SERVICE_ALLOW` (`crates/sparq-server/src/service_config.rs`). The engine **also** blocks loopback/private/link-local + cloud-metadata `169.254.169.254` on the **resolved** IP (`is_forbidden_ip` in `crates/sparq-core/src/net.rs`, re-exported by `crates/sparq-engine-service/src/service.rs`; `EgressFilterResolver` enforces on the resolved address — no DNS-rebinding TOCTOU). *Trust model:* an explicitly **allowlisted** host deliberately bypasses `is_forbidden_ip` (an allowlist entry = the operator vouching for that host, even one resolving to a private/metadata IP), so the resolved-IP filter hardens the **not-explicitly-allowlisted** path; the empty-allowlist default denies every host before any dial, so default-deny stays sound. Tests: empty allowlist refuses SERVICE **before any dial** (`tests/service_allowlist.rs` `empty_allowlist_refuses_service_before_any_network_call`); `is_forbidden_ip` unit tests (`crates/sparq-core/src/net.rs`). | sparq |
+| V12.6.1 | **SSRF defense** — server-side requests to untrusted URLs are restricted | **PASS** | SPARQL `SERVICE` federation is **default DENY-ALL**; operator opts hosts in via `--service-allow` / `SPARQ_SERVICE_ALLOW` (`crates/sparq-server/src/service_config.rs`). The engine **also** blocks loopback/private/link-local + cloud-metadata `169.254.169.254` on the **resolved** IP (`is_forbidden_ip` in `crates/sparq-core/src/net.rs`, re-exported by `crates/sparq-engine-service/src/service.rs`; `EgressFilterResolver` enforces on the resolved address — no DNS-rebinding TOCTOU). *Trust model:* an explicitly **allowlisted** host deliberately bypasses `is_forbidden_ip` (an allowlist entry = the operator vouching for that host, even one resolving to a private/metadata IP), so the resolved-IP filter hardens the **not-explicitly-allowlisted** path; the empty-allowlist default denies every host before any dial, so default-deny stays sound. `LOAD <http://…>` (feature `load-http`, off by default) goes through the same resolver with a list of its own, `--load-allow` / `SPARQ_LOAD_ALLOW`, also empty by default (`crates/sparq-engine-service/src/document.rs`; `tests/load_http.rs`). Tests: empty allowlist refuses SERVICE **before any dial** (`tests/service_allowlist.rs` `empty_allowlist_refuses_service_before_any_network_call`); `is_forbidden_ip` unit tests (`crates/sparq-core/src/net.rs`). | sparq |
 
 ## V13 — API & Web Service (core)
 
@@ -132,7 +132,7 @@ or an in-module `#[test]` regresses, `.github/workflows/<wf>.yml` gates. Full re
 | V14.3.x | No secrets/credentials in source or config; secure defaults | **PASS** | Auth token + service allowlist come from env/flags, never source. **Secure defaults:** loopback bind, deny-all federation, 1 MiB body cap, all DoS caps on. | sparq |
 | V14.4.x | Security headers on HTTP responses (nosniff, frame-options, CSP) | **GAP** | No `X-Content-Type-Options: nosniff` / `X-Frame-Options` / CSP / HSTS set anywhere in `crates/`. For a JSON API the residual risk is low (no HTML sink), but ASVS V14.4 expects at least `nosniff`. Tracked **GAP ASVS-G1** + bead. | sparq |
 | V14.5.1 | HTTP method/verb tampering rejected | **PASS** | 405 on unlisted methods (V13.1.3). | sparq |
-| V14.5.3 | CORS configured to a trusted origin allowlist (not `*`) | **PASS (by absence) / operator** | **No CORS layer** is present (no `Access-Control-Allow-Origin` emitted), so the browser same-origin policy applies and no cross-origin reads are granted. If the operator needs browser cross-origin access, CORS is configured at the fronting gateway. Documented as an explicit decision, **GAP ASVS-G2** if a first-party allowlist is later wanted. | sparq + operator |
+| V14.5.3 | CORS configured to a trusted origin allowlist (not `*`) | **PASS** | By default the server emits no CORS header, so the browser same-origin policy applies. `--cors-allow-origin` allowlists exact origins; a listed one is reflected (never `*`, never with credentials) — `crates/sparq-server/src/cors_config.rs`, `crates/sparq-server/tests/cors.rs` (ASVS-G2, `sq-o7o0`, resolved). The operator chooses the list. | sparq + operator |
 | V14.* (machine-discoverable disclosure pointer) | RFC 9116 `security.txt` | **PASS** | `.well-known/security.txt` (RFC 9116; Contact/Expires/Policy/Canonical) — `/.well-known/security.txt`, also referenced from `CONTRIBUTING.md` + `SECURITY.md`. | sparq |
 
 ## ASVS-control regression coverage (the "ASVS test job")
@@ -162,8 +162,7 @@ The ASVS input-validation / DoS-limit / auth / SSRF / error-hygiene controls abo
 - **N/A (operator gateway, B3):** the V2/V3/V4 authentication-session-access-control
   lifecycle, V6/V8 stored-crypto/data-classification — assigned to the operator with
   rationale.
-- **GAP:** V14.5.3 first-party CORS allowlist (ASVS-G2, a documented safe-default decision).
-  ASVS-G1 (V14.4 security headers, sq-cmvh), ASVS-G3 (V7.1.1 engine-error-string leakage
-  verification — [OPUS-4.8] sq-kfel) and ASVS-G4 (V5.5.2 parse-depth bound, sq-53s1) are now
-  **Resolved**. All in [`gap-register.md`](./gap-register.md) with beads.
+- **GAP:** none open. ASVS-G1 (V14.4 security headers, sq-cmvh), ASVS-G2 (V14.5.3 first-party
+  CORS allowlist, sq-o7o0), ASVS-G3 (V7.1.1 engine-error-string leakage verification —
+  [OPUS-4.8] sq-kfel) and ASVS-G4 (V5.5.2 parse-depth bound, sq-53s1) are **Resolved**. All in [`gap-register.md`](../gap-register.md) with beads.
 - **EXCLUDED (not a control):** the ZK/MPC estate — **remediated but NOT externally audited**, no production guarantee until external sign-off (`sq-qhy4`), per `SECURITY.md`. <!-- [OPUS-4.8] reconciled with post-remediation re-audit (sq-gbp4); see ZK-verdict cross-ref sweep -->

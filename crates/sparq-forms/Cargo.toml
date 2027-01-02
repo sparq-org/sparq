@@ -29,12 +29,12 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 # `version` alongside `path`: cargo uses the path locally and the version on crates.io.
-sparq-core = { path = "../sparq-core", version = "0.2.0", default-features = false }
+sparq-core = { path = "../sparq-core", version = "0.2.2", default-features = false }
 # Bound validation and computed fields without pulling in the validation service.
-sparq-shacl = { path = "../sparq-shacl", features = ["query-budget"], version = "0.2.0", default-features = false }
+sparq-shacl = { path = "../sparq-shacl", features = ["query-budget"], version = "0.2.2", default-features = false }
 # Evaluates DASH suggestions, and checks that a written update does exactly what the
 # review showed. Already in the graph through sparq-shacl.
-sparq-engine = { path = "../sparq-engine", version = "0.2.0", default-features = false }
+sparq-engine = { path = "../sparq-engine", version = "0.2.2", default-features = false }
 oxrdf.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", optional = true }

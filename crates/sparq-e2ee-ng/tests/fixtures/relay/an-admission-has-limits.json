@@ -1,0 +1,28 @@
+{
+  "id": "relay/an-admission-has-limits",
+  "requirements": ["RL-2"],
+  "why": "An admission is for one topic and for a time. Alice may write to t0 from 10 to 20, and to t1 not at all. The clock is that of the relay.",
+  "topics": {"t0": 0, "t1": 0},
+  "admissions": [
+    {"of": "alice", "to": "t0", "from": 10, "until": 20},
+    {"of": "carol", "to": "t1"}
+  ],
+  "blocks": [{"name": "a", "text": "a"}, {"name": "b", "text": "b"}, {"name": "c", "text": "c"}],
+  "steps": [
+    {"clock": 9},
+    {"store": {"by": "alice", "in": "t0", "blocks": ["a"], "expect": "refused"}},
+    {"announce": {"by": "alice", "in": "t0", "commit": "a", "expect": "refused"}},
+    {"clock": 10},
+    {"store": {"by": "alice", "in": "t0", "blocks": ["a", "b"], "expect": "accepted"}},
+    {"announce": {"by": "alice", "in": "t0", "commit": "a", "expect": "accepted"}},
+    {"store": {"by": "carol", "in": "t1", "blocks": ["a", "b"], "expect": "accepted"}},
+    {"announce": {"by": "alice", "in": "t1", "commit": "b", "expect": "refused"}},
+    {"clock": 20},
+    {"announce": {"by": "alice", "in": "t0", "commit": "b", "expect": "accepted"}},
+    {"clock": 21},
+    {"store": {"by": "alice", "in": "t0", "blocks": ["c"], "expect": "refused"}},
+    {"announce": {"by": "alice", "in": "t0", "commit": "c", "expect": "refused"}},
+    {"list": {"in": "t0", "announced": ["a", "b"]}},
+    {"list": {"in": "t1", "announced": []}}
+  ]
+}

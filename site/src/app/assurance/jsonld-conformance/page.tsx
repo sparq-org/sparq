@@ -36,9 +36,9 @@ export default function JsonLdConformancePage() {
           including {jsonLdEarlReport.toRdfPassed}/{jsonLdEarlReport.toRdfTotal} toRdf cases.
         </p>
         <p>
-          A store loads JSON-LD through the same conversion. Each toRdf case
-          must also load into a <strong>sparq-core Graph</strong> just as the processor converts
-          it without options.
+          A store loads JSON-LD through the same conversion. For each executed toRdf case,
+          loading a <strong>sparq-core Graph</strong> must match the processor&apos;s
+          dataset or error code with the same base IRI, default options and no remote contexts.
         </p>
       </div>
 

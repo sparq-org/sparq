@@ -76,19 +76,13 @@
 //! - **No completeness, in either direction.** This is SOUNDNESS of derivation
 //!   ("every disclosed derived row IS entailed by the committed rules").
 //!   COMPLETENESS under entailment ("no entailed answer is MISSING") is the
-//!   distinct `sq-rsd3v.7` obligation and is UNBUILT — see
-//!   [`crate::derivation::COMPLETENESS_UNDER_ENTAILMENT_UNBUILT`]. A rule this
-//!   subset refuses is not thereby shown unsound; it is shown unprovable HERE.
-//! - **No cost claim.** The in-circuit relation's cost has NOT been measured
-//!   (`bb gates` has not been run over a compiled monomorphisation) and repo
-//!   policy forbids an unmeasured figure.
+//!   distinct `sq-rsd3v.7` obligation and is UNBUILT. A rule this subset
+//!   refuses is not thereby shown unsound; it is shown unprovable HERE.
 //! - **Status.** Research-grade, NOT externally audited (`sq-qhy4`); it
 //!   inherits every soundness caveat of `sq-rsd3v.2`. This module is the host
-//!   MIRROR + commitment builder: no `ProofManifest` schema, [`crate::CircuitId`]
-//!   or `verify_manifest` dispatch binds an N3 proof yet, no compiled
-//!   `n3_k{K}_n{N}_r{R}_m{M}` bin package exists, and the off-circuit witness
-//!   generator that maps `sparq-reason`'s `reason_n3_proof` / `n3_proof_tree`
-//!   `ProofStep`s onto these slots is a follow-up.
+//!   MIRROR + commitment builder. The crate
+//!   `sparq-zk-inference` turns a proof of `sparq-reason` into the inputs of the
+//!   compiled `n3_*` packages, and `tests/inference_circuits.rs` proves and verifies them.
 
 use std::collections::BTreeSet;
 
@@ -96,7 +90,7 @@ use serde::{Deserialize, Serialize};
 use sparq_zk::field::Fr;
 use sparq_zk::poseidon2;
 
-use crate::manifest::FieldHex;
+use crate::types::FieldHex;
 
 /// The SWAP `math:` namespace — the only builtin namespace with whitelisted
 /// members in v1.

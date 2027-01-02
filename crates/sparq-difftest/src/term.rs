@@ -36,6 +36,11 @@ pub enum Term {
     Triple(Box<[Term; 3]>),
 }
 
+/// XSD collapses only XML whitespace around a value.
+pub(crate) fn trim_xsd(s: &str) -> &str {
+    s.trim_matches([' ', '\t', '\r', '\n'])
+}
+
 /// The effective datatype of a literal: `rdf:langString` if language-tagged, else `xsd:string` for an
 /// empty datatype (the simple-literal ≡ `xsd:string` fold), else the datatype as given.
 pub(crate) fn effective_datatype<'a>(datatype: &'a str, lang: &Option<String>) -> &'a str {
@@ -162,11 +167,18 @@ pub(crate) fn canonical_lexical(lexical: &str, dt: &str) -> String {
         return d.canonical_key();
     }
     if dt == XSD_BOOLEAN {
-        match lexical.trim() {
+        match trim_xsd(lexical) {
             "true" | "1" => return "true".to_string(),
             "false" | "0" => return "false".to_string(),
             _ => {}
         }
+    }
+    // An invalid lexical can itself spell a canonical value such as Z0 or 1E-8.
+    if matches!(
+        dt.strip_prefix(XSD),
+        Some("date" | "dateTime" | "duration" | "dayTimeDuration" | "yearMonthDuration" | "decimal")
+    ) {
+        return format!("!{lexical}");
     }
     // Strings, IRIs-as-literal, and any unknown datatype: exact lexical (no canonicalisation).
     lexical.to_string()

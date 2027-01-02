@@ -131,6 +131,19 @@ fn read_only_pod_server_advertises_read_tools_only() {
     );
 }
 
+/// A client takes a tool without this hint for one that may delete data.
+#[test]
+fn only_the_tools_that_change_the_pod_are_not_marked_as_reading() {
+    let mut s = server_for(ALICE, true);
+    let list = rpc(&mut s, r#"{"jsonrpc":"2.0","id":9,"method":"tools/list"}"#);
+    let reading = tool_names(&mut server_for(ALICE, false));
+    for tool in list["result"]["tools"].as_array().unwrap() {
+        let name = tool["name"].as_str().unwrap().to_string();
+        let hint = &tool["annotations"]["readOnlyHint"];
+        assert_eq!(hint.as_bool(), Some(reading.contains(&name)), "{name}");
+    }
+}
+
 /// They count or list over the whole store, so a session could learn about documents that it
 /// may not read.
 #[test]
@@ -1024,6 +1037,167 @@ fn container_create_creates_a_typed_linked_empty_container() {
         json!({"url": "https://pod.ex/projects/"}),
     );
     assert!(is_err && text.contains("already exists"), "{text}");
+}
+
+/// Put a Turtle document.
+fn put_turtle(server: &mut SolidMcpServer, url: &str, content: &str) -> (String, bool) {
+    let args = json!({"url": url, "content": content, "content_type": "text/turtle"});
+    tool(server, "resource_put", args)
+}
+
+/// Every one of these would be stored under a name that no request for it can reach, or beside
+/// a resource that the Solid Protocol says cannot exist at the same time.
+#[test]
+fn a_name_that_cannot_be_a_resource_is_not_created() {
+    let mut s = server_for(ALICE, true);
+    for (url, reason) in [
+        ("https://pod.ex/doc#it", "it has a fragment"),
+        ("https://pod.ex/x/../y", "it has a `.` or `..` segment"),
+        ("https://pod.ex/x/.", "it has a `.` or `..` segment"),
+        ("https://pod.ex/%2E%2e/y", "it has a `.` or `..` segment"),
+        ("https://pod.ex/notes", "<https://pod.ex/notes/> exists"),
+        // It would need the container notes/n1/.
+        (
+            "https://pod.ex/notes/n1/part",
+            "<https://pod.ex/notes/n1> exists",
+        ),
+    ] {
+        let (text, is_err) = put_turtle(&mut s, url, "<#it> <http://ex/p> 1 .");
+        assert!(is_err, "{url}: {text}");
+        assert!(
+            text.starts_with(&format!("<{url}> cannot be created: ")),
+            "{text}"
+        );
+        assert!(text.contains(reason), "{text}");
+    }
+    let url = "https://pod.ex/notes/n1/";
+    let (text, is_err) = tool(&mut s, "container_create", json!({"url": url}));
+    assert!(
+        is_err && text.contains("<https://pod.ex/notes/n1> exists"),
+        "{text}"
+    );
+    let (root, _) = tool(&mut s, "container_list", json!({"url": "https://pod.ex/"}));
+    let root = parse(&root);
+    assert_eq!(root["members"].as_array().unwrap().len(), 1, "{root}");
+    // Dots inside a name, and a slash in a query, are nothing special.
+    for url in [
+        "https://pod.ex/v1..2/.hidden",
+        "https://pod.ex/q?path=../notes",
+    ] {
+        let (text, is_err) = put_turtle(&mut s, url, "<#it> <http://ex/p> 1 .");
+        assert!(!is_err, "{url}: {text}");
+    }
+}
+
+/// The refusal must not tell that a resource exists which the session cannot read.
+#[test]
+fn an_unreadable_twin_answers_like_a_missing_resource() {
+    let nq = format!(
+        "{POD_NQ}
+<https://pod.ex/hidden#it> <https://ex.dev/ns#title> \"x\" <https://pod.ex/hidden> .
+<https://pod.ex/hidden.acl#a> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/ns/auth/acl#Authorization> <https://pod.ex/hidden.acl> .
+<https://pod.ex/hidden.acl#a> <http://www.w3.org/ns/auth/acl#accessTo> <https://pod.ex/hidden> <https://pod.ex/hidden.acl> .
+<https://pod.ex/hidden.acl#a> <http://www.w3.org/ns/auth/acl#agent> <https://bob.ex/card#me> <https://pod.ex/hidden.acl> .
+<https://pod.ex/hidden.acl#a> <http://www.w3.org/ns/auth/acl#mode> <http://www.w3.org/ns/auth/acl#Read> <https://pod.ex/hidden.acl> .
+"
+    );
+    let config = SolidServerConfig {
+        agent: Some(ALICE.to_string()),
+        allow_update: true,
+        ..SolidServerConfig::default()
+    };
+    let store = PodStore::new(Graph::load_dataset(&nq, "nquads").expect("fixture parses"));
+    let mut s = SolidMcpServer::with_config(store, config).expect("materializes");
+    let url = "https://pod.ex/hidden/";
+    let (text, is_err) = tool(&mut s, "container_create", json!({"url": url}));
+    assert!(is_err, "{text}");
+    assert_eq!(text, format!("resource not found: <{url}>"));
+}
+
+/// The same label in two documents means two nodes, in queries over both as well.
+#[test]
+fn documents_do_not_share_blank_nodes() {
+    let mut s = server_for(ALICE, true);
+    let content = "_:x a <http://ex/T> ; <http://ex/in> <> . \
+                   <> <http://ex/says> <<( _:x <http://ex/in> <> )>> .";
+    for url in ["https://pod.ex/one", "https://pod.ex/two"] {
+        let (text, is_err) = put_turtle(&mut s, url, content);
+        assert!(!is_err, "{text}");
+    }
+    let mut count = |sparql: &str| {
+        let (text, is_err) = tool(&mut s, "query", json!({"sparql": sparql}));
+        assert!(!is_err, "{text}");
+        parse(&text)["results"]["bindings"][0]["n"]["value"].take()
+    };
+    let nodes = "SELECT (COUNT(DISTINCT ?x) AS ?n) { GRAPH ?g { ?x a <http://ex/T> } }";
+    assert_eq!(count(nodes), "2");
+    // Within one document, a triple term still names the same node.
+    let same = "SELECT (COUNT(*) AS ?n) { GRAPH ?g { ?x a <http://ex/T> . \
+                ?doc <http://ex/says> <<( ?x <http://ex/in> ?doc )>> } }";
+    assert_eq!(count(same), "2");
+}
+
+/// Writing the same content again must not look like a change to the subscribers.
+#[test]
+fn the_same_content_with_blank_nodes_is_no_change() {
+    let mut s = server_for(ALICE, true);
+    let url = "https://pod.ex/notes/n1";
+    let content = "[] a <http://ex/T> . _:x <http://ex/p> [ <http://ex/q> _:x ] .";
+    put_turtle(&mut s, url, content);
+    let subscribe = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "resources/subscribe", "params": {"uri": url}
+    });
+    rpc(&mut s, &subscribe.to_string());
+    let (text, is_err) = put_turtle(&mut s, url, content);
+    assert!(!is_err, "{text}");
+    assert_eq!(s.take_notifications(), Vec::<String>::new());
+}
+
+/// A resource is one graph. The names of the others would be lost.
+#[cfg(feature = "jsonld")]
+#[test]
+fn a_document_with_named_graphs_is_refused() {
+    let mut s = server_for(ALICE, true);
+    let content = r#"{"@id": "http://ex/g", "@graph": [{"@id": "http://ex/a", "http://ex/p": 1}]}"#;
+    let url = "https://pod.ex/dataset";
+    let args = json!({"url": url, "content": content, "content_type": "application/ld+json"});
+    let (text, is_err) = tool(&mut s, "resource_put", args);
+    assert!(is_err && text.contains("has named graphs"), "{text}");
+    let (text, _) = tool(&mut s, "resource_get", json!({"url": url}));
+    assert_eq!(text, format!("resource not found: <{url}>"));
+}
+
+/// An option of the wrong kind is an error, not the default.
+#[test]
+fn arguments_that_do_not_fit_the_schema_are_refused() {
+    let mut s = server_for(ALICE, true);
+    let url = "https://pod.ex/notes/n1";
+    for (name, args, message) in [
+        (
+            "resource_get",
+            json!({"url": url, "accept": 5}),
+            "argument `accept` must be a string",
+        ),
+        (
+            "resource_get",
+            json!({"url": url, "acept": "x"}),
+            "`resource_get` has no argument `acept`",
+        ),
+        (
+            "introspect",
+            json!({"format": 5}),
+            "argument `format` must be a string",
+        ),
+        (
+            "stats",
+            json!("x"),
+            "the `arguments` of a tool must be an object",
+        ),
+    ] {
+        let (text, is_err) = tool(&mut s, name, args);
+        assert!(is_err, "{text}");
+        assert_eq!(text, message);
+    }
 }
 
 #[test]
@@ -2739,7 +2913,7 @@ fn write_names_observe_store_caps_before_content_or_containment() {
     }
     for url in [
         format!("https://pod.ex/{}/", "x".repeat(80)),
-        "https://pod.ex/a/b/c/d/e/f/".into(),
+        "https://pod.ex/a/b/c/d/e/g/".into(),
     ] {
         let (text, error) = tool(&mut server, "container_create", json!({"url": url}));
         assert!(!error, "at-cap container accepted: {text}");

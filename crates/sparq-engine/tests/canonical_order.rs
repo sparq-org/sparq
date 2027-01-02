@@ -215,3 +215,42 @@ fn calendar_validity_and_timezones_across_wide_year_boundaries() {
         assert_eq!(by_value(&malformed, &lang("a", "en")), Greater);
     }
 }
+
+#[test]
+fn years_of_any_length_are_in_the_order_of_time() {
+    let years = [
+        "-200000000000",
+        "-120000000000",
+        "-110000000000",
+        "-20000000000",
+        "-12000000000",
+        "-11999999999",
+        "-1000000000",
+        "-999999999",
+        "-0001",
+        "0000",
+        "0001",
+        "999999999",
+        "1000000000",
+        "1000001970",
+        "11999999999",
+        "12000000000",
+        "20000000000",
+        "110000000000",
+        "120000000000",
+        "200000000000",
+    ];
+    for (i, a) in years.iter().enumerate() {
+        for (j, b) in years.iter().enumerate() {
+            for datatype in [xsd::DATE, xsd::DATE_TIME] {
+                let time = if datatype == xsd::DATE {
+                    ""
+                } else {
+                    "T00:00:00Z"
+                };
+                let of = |year: &str| typed(&format!("{year}-01-01{time}"), datatype);
+                assert_eq!(by_value(&of(a), &of(b)), i.cmp(&j), "{a} {b}");
+            }
+        }
+    }
+}

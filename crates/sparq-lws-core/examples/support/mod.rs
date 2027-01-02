@@ -320,8 +320,8 @@ pub async fn seed_public_read_acl(store: &BenchStore, resource_iri: &str) {
 
 /// Assemble the router with the verified-token cache ENABLED over the real verifier (production
 /// posture). `cache_capacity` sizes the token cache. The `store` is moved into the LDP state.
-pub fn assemble_app(
-    store: BenchStore,
+pub fn assemble_app<S: Store + 'static>(
+    store: S,
     issuer_key: &BenchKey,
     cache_capacity: usize,
 ) -> axum::Router {

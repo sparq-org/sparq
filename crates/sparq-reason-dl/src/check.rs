@@ -30,9 +30,9 @@
 //! depth). With the feature OFF, extraction refuses transitivity before dispatch, exactly
 //! as before.
 //!
-//! The first branch whose profile test matches OWNS the verdict. Every verdict carries the
-//! [`Branch`] that produced it (the traceability invariant), and every guard fails CLOSED:
-//! uncertainty is [`UnknownReason`], never a guessed `Consistent`/`Inconsistent`.
+//! The first matching profile gets the first attempt. If it abstains, a tableau
+//! can supply the verdict. [`Branch`] identifies the deciding branch or the
+//! source of the reported [`UnknownReason`].
 //!
 //! ## Graphs that are not OWL 2 DL ontologies (#7691)
 //!
@@ -133,31 +133,29 @@
 //!   graph). A punning violation abstains BOTH verdicts (the theorem does not cover the input;
 //!   the tableau then decides it, rule 3 above).
 //! - `Consistent` ("no clash") additionally needs rule-set *completeness*, which sparq's RL
-//!   does not globally have — 13 documented divergences (`DOCUMENTED_DIVERGENCES` in
+//!   does not globally have (see `DOCUMENTED_DIVERGENCES` in
 //!   sparq-conformance's `owl_suite.rs`). The **divergence guard** abstains when the model
 //!   touches any implicated construct reachable through the L1∩RL funnel:
 //!   `owl:complementOf` (DisjointClasses-001/-003, New-Feature-ObjectQCR-002),
 //!   `owl:unionOf` (WebOnt-I5.5-005), and `owl:disjointWith` (DisjointClasses-001/-003) —
-//!   a deliberate over-approximation (fail-closed). The other ten entries implicate
-//!   constructs (property chains/transitivity, maxQC, `differentFrom`/`AllDifferent`,
-//!   functional/inverse-functional/reflexive/disjoint properties, datatype ranges) that L1
-//!   extraction already refuses, so they cannot reach this branch.
+//!   a deliberate over-approximation. Other cases involve constructs outside the
+//!   fragment or handled by another branch, such as transitivity with `dl_transitive`.
 //!
 //! ## EL branch soundness
 //!
 //! `Classifier::classify` is a TBox classifier: it applies `subClassOf` /
-//! `equivalentClass` / `disjointWith` axioms only, counting out-of-fragment class
-//! expressions in `Report::skipped_axioms`; ABox assertions, `rdfs:subPropertyOf`,
-//! `rdfs:domain`, and `rdfs:range` are neither applied nor counted, and it does NOT track
-//! the satisfiability of ⊤ (verified empirically: `owl:Thing rdfs:subClassOf owl:Nothing`
-//! yields an empty unsatisfiable-class list). Three guards therefore protect the verdict:
-//! skipped axioms abstain ([`UnknownReason::ElSkippedAxioms`], per the record); axiom kinds
-//! the classifier does not apply abstain ([`UnknownReason::ElUnappliedAxioms`]); any
+//! `equivalentClass` / `disjointWith` axioms, `rdfs:domain` and `rdfs:range`, and counts
+//! what it leaves out in `Report::skipped_axioms`. It does not apply ABox assertions, or
+//! `rdfs:subPropertyOf` without its `rbox` feature, which `dispatch` leaves off, and its list
+//! of unsatisfiable classes leaves out ⊤. Three guards therefore protect the verdict:
+//! axiom kinds the classifier does not apply abstain ([`UnknownReason::ElUnappliedAxioms`]);
+//! skipped axioms abstain ([`UnknownReason::ElSkippedAxioms`], per the record); any
 //! occurrence of `owl:Thing` abstains ([`UnknownReason::ElTopGuard`]). Past all three the
 //! input is a pure EL+⊥ TBox not mentioning ⊤, and `Consistent` is sound by a direct model
 //! construction: interpret every named class and role as empty over a one-element domain —
 //! by induction every ⊤-free EL class expression (named class, ⊥, ⊓, ∃) denotes ∅, so every
-//! GCI/equivalence/disjointness holds. This branch never returns `Inconsistent` (a pure
+//! GCI/equivalence/disjointness holds, and so does every domain and range, since no role
+//! relates anything. This branch never returns `Inconsistent` (a pure
 //! ⊤-free EL+⊥ TBox is always consistent; anything else is guarded away).
 //!
 //! ## QL branch soundness (opt-in `dispatch_ql`, sq-fj8lj)
@@ -376,7 +374,7 @@ use sparq_reason_el::Classifier;
 /// is written in the module docs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Branch {
-    /// The fail-closed L1 extraction itself (the graph never reached a reasoner).
+    /// The ALCH extraction failed and the OWL 2 DL fallback gave no verdict.
     Extraction,
     /// OWL 2 RL materialization + clash scan (`sparq-reason`), PR1-checked.
     RlMaterialization,
@@ -418,7 +416,7 @@ pub enum UnknownReason {
     /// skipped axiom could be the inconsistency.
     ElSkippedAxioms(usize),
     /// The model contains an axiom kind the EL classifier does not apply (ABox assertions,
-    /// `rdfs:subPropertyOf`, `rdfs:domain`, `rdfs:range`) — and does not count as skipped.
+    /// `rdfs:subPropertyOf`).
     ElUnappliedAxioms(String),
     /// The model mentions `owl:Thing`: the EL classifier does not track ⊤'s
     /// satisfiability (empirically verified), so a ⊤-involving verdict is withheld.
@@ -586,11 +584,11 @@ impl DirectChecker {
     /// fragment dispatch (module docs table).
     ///
     /// `dict` is mutable because the RL branch materializes (interning vocabulary /
-    /// derived terms); existing ids are never changed. The dispatch order is RL → EL →
-    /// QL → ALCH; extraction failure short-circuits to
-    /// [`UnknownReason::OutOfFragment`]. Every guard fails closed. An abstaining profile
-    /// branch falls through to the ALCH tableau and keeps its own abstention if that adds
-    /// nothing (module docs §"Guard-abstention tableau fall-through").
+    /// derived terms). Existing ids are unchanged. The usual order is RL → EL → QL,
+    /// with the ALCH tableau used if no profile matches or the selected branch abstains.
+    /// Rewritten bottom properties and enabled transitive roles go straight to the tableau.
+    /// If extraction fails, the checker tries OWL 2 DL before returning
+    /// [`UnknownReason::OutOfFragment`].
     ///
     /// What the ALCH layers abstain on is asked of the OWL 2 DL hypertableau
     /// ([`Branch::OwlDlHypertableau`], module docs §"OWL 2 DL fall-through").
@@ -703,11 +701,11 @@ impl DirectChecker {
     /// triples over the SAME `dict`), by per-axiom refutation on the ALCH tableau
     /// (module docs).
     ///
-    /// `dict` is mutable only to mint the fresh `urn:` individual/class names the
-    /// encodings need; existing ids are never changed. `Entailed` requires every
+    /// The checker may intern fresh names, blank nodes and vocabulary in `dict`.
+    /// Existing ids are unchanged. `Entailed` requires every
     /// conclusion axiom entailed; the first definitively-not-entailed axiom returns
-    /// `NotEntailed`; otherwise any abstention returns `Unknown` (fail-closed). An empty
-    /// conclusion is trivially `Entailed`.
+    /// `NotEntailed`. An empty conclusion is `Entailed` once the input is accepted.
+    /// Unloaded imports can leave the result `Unknown`.
     ///
     /// What the ALCH layers abstain on is asked of [`owl2dl::entails`], as for
     /// [`consistency`](Self::consistency).
@@ -1327,16 +1325,16 @@ fn el_branch(dict: &Dict, triples: &[[Id; 3]], onto: &Ontology) -> ConsistencyOu
         verdict,
         branch: Branch::ElClassification,
     };
+    if let Some(kind) = el_unapplied_kind(onto) {
+        return out(ConsistencyVerdict::Unknown(
+            UnknownReason::ElUnappliedAxioms(kind),
+        ));
+    }
     let report = Classifier::classify(dict, triples).report();
     if report.skipped_axioms > 0 {
         return out(ConsistencyVerdict::Unknown(UnknownReason::ElSkippedAxioms(
             report.skipped_axioms,
         )));
-    }
-    if let Some(kind) = el_unapplied_kind(onto) {
-        return out(ConsistencyVerdict::Unknown(
-            UnknownReason::ElUnappliedAxioms(kind),
-        ));
     }
     if onto
         .axioms()
@@ -1350,15 +1348,15 @@ fn el_branch(dict: &Dict, triples: &[[Id; 3]], onto: &Ontology) -> ConsistencyOu
     out(ConsistencyVerdict::Consistent)
 }
 
-/// The first axiom kind the EL classifier neither applies nor counts, if any.
+/// The first axiom of a kind the EL classifier does not apply, if any.
 fn el_unapplied_kind(onto: &Ontology) -> Option<String> {
     onto.axioms().iter().find_map(|axiom| match axiom {
         Axiom::SubClassOf { .. }
         | Axiom::EquivalentClasses(_, _)
-        | Axiom::DisjointClasses(_, _) => None,
+        | Axiom::DisjointClasses(_, _)
+        | Axiom::ObjectPropertyDomain { .. }
+        | Axiom::ObjectPropertyRange { .. } => None,
         Axiom::SubObjectPropertyOf { .. } => Some("SubObjectPropertyOf".to_string()),
-        Axiom::ObjectPropertyDomain { .. } => Some("ObjectPropertyDomain".to_string()),
-        Axiom::ObjectPropertyRange { .. } => Some("ObjectPropertyRange".to_string()),
         Axiom::ClassAssertion { .. } => Some("ClassAssertion".to_string()),
         Axiom::ObjectPropertyAssertion { .. } => Some("ObjectPropertyAssertion".to_string()),
         // sq-zfwzq: the EL classifier does not apply transitivity — abstain

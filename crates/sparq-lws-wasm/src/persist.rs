@@ -33,23 +33,27 @@
 //! the record set as it arrives, so the journal converges on a description of the pod's *current*
 //! contents:
 //!
-//! - a `PUT` over an existing resource **supersedes** the earlier write of that IRI, so
-//!   overwriting one resource a thousand times keeps one body, not a thousand;
+//! - a `Write` replaces the body in the earlier `Write` or `CreateInContainer` for that IRI,
+//!   preserving container membership. Inserted lines are added to that body as a read shows them.
 //! - a `DELETE` **removes** the records that created the resource, so a created-then-deleted
 //!   resource leaves nothing behind.
 //!
-//! Both folds are refused (and the record kept verbatim) when some other record still names the
-//! IRI as its container or parent, because replay applies records in order and
-//! `create_in_container` fails with 404 against a container that does not exist yet. That is the
-//! container dependency between records; inserted lines retain their target ordering.
+//! The record of a resource stays where the resource was created. Replay applies records in
+//! order, and `create_in_container` fails with 404 against a container that does not exist yet,
+//! so a container has to stay ahead of its members. For the same reason a `DELETE` is kept
+//! verbatim while some other record still names the IRI as its container or parent.
+//!
+//! Every body in the journal is one that a read of the pod returns, so a replay needs no more
+//! room than the pod did, but for a line break between a body and the lines inserted after it.
+//! A pod that is nearly full can therefore be restored within the same limits.
 //!
 //! # What restart does not preserve
 //!
 //! Replay re-runs the writes, so each resource's `Last-Modified` becomes the replay instant rather
 //! than that of the original write, and it is backed by a freshly minted blob key. The `ETag` is
-//! unchanged for full writes because it is derived from their body. Replayed inserts
-//! receive fresh opaque ETags, so their pre-restart validators cause a fresh response.
-//! A client holding `If-Modified-Since` also re-fetches its representation.
+//! unchanged for full writes because it is derived from the media type and body. A resource with
+//! inserted lines loses its opaque ETag and gets one derived from the media type and folded body.
+//! A client holding the old ETag or `If-Modified-Since` re-fetches its representation.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -121,7 +125,8 @@ impl Mutation {
         }
     }
 
-    /// The IRI this record requires to already exist when it is replayed, if any.
+    /// The container for a creation or the optional parent for a deletion.
+    /// Writes and appends return `None`.
     ///
     /// This is the container ordering dependency that the folding
     /// rules have to protect (see the module documentation).
@@ -182,7 +187,7 @@ impl Mutation {
 pub enum DecodeError {
     /// The bytes do not begin with the journal magic.
     NotAJournal,
-    /// The journal was written by a newer format version.
+    /// The version byte is neither 1 nor 2.
     UnsupportedVersion(u8),
     /// The bytes end in the middle of a field.
     Truncated,
@@ -294,8 +299,8 @@ impl Journal {
 
 /// Read back bytes produced by [`Journal::encode`].
 ///
-/// Every length is checked against the bytes that remain, so a truncated or corrupt snapshot is an
-/// error rather than a panic or an over-large allocation.
+/// Accepts versions 1 and 2. Returns records in encoded order. Rejects malformed fields,
+/// truncation and trailing bytes. Replay checks whether the store accepts the operations.
 pub fn decode(bytes: &[u8]) -> Result<Vec<Mutation>, DecodeError> {
     let mut reader = Reader { bytes, pos: 0 };
     if reader.take(MAGIC.len())? != MAGIC {
@@ -318,27 +323,74 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<Mutation>, DecodeError> {
 
 /// Fold `mutation` into `records`, preserving replay fidelity.
 ///
-/// See the module documentation for the two folds and the container guard that gates them.
+/// See the module documentation for the folds and the container guard that gates a delete.
 fn fold(records: &mut Vec<Mutation>, mutation: Mutation) {
-    match &mutation {
-        Mutation::Write { iri, .. } => {
-            if is_unreferenced(records, iri) {
-                records.retain(
-                    |record| !matches!(record, Mutation::Write { iri: earlier, .. } | Mutation::Append { iri: earlier, .. } if earlier == iri),
-                );
-            }
+    if let Mutation::Delete { iri, .. } = &mutation {
+        if is_unreferenced(records, iri) {
+            // Replay starts from an empty pod, so dropping every record that created this IRI
+            // leaves the delete with nothing to do: it is dropped too, rather than kept.
+            records.retain(|record| record.target() != iri);
+        } else {
             records.push(mutation);
         }
-        Mutation::CreateInContainer { .. } | Mutation::Append { .. } => records.push(mutation),
-        Mutation::Delete { iri, .. } => {
-            if is_unreferenced(records, iri) {
-                // Replay starts from an empty pod, so dropping every record that created this IRI
-                // leaves the delete with nothing to do: it is dropped too, rather than kept.
-                records.retain(|record| record.target() != iri);
-            } else {
-                records.push(mutation);
-            }
+        return;
+    }
+    // The record that made the resource what it is, unless it was deleted afterwards.
+    let latest = records
+        .iter_mut()
+        .rfind(|record| record.target() == mutation.target());
+    match (latest, mutation) {
+        (
+            Some(
+                Mutation::Write {
+                    content_type, body, ..
+                }
+                | Mutation::CreateInContainer {
+                    content_type, body, ..
+                },
+            ),
+            Mutation::Write {
+                content_type: new_type,
+                body: new_body,
+                ..
+            },
+        ) => {
+            *content_type = new_type;
+            *body = new_body;
         }
+        // The store replaces a member that is there already.
+        (
+            Some(Mutation::CreateInContainer {
+                container,
+                content_type,
+                body,
+                ..
+            }),
+            Mutation::CreateInContainer {
+                container: new_container,
+                content_type: new_type,
+                body: new_body,
+                ..
+            },
+        ) if *container == new_container => {
+            *content_type = new_type;
+            *body = new_body;
+        }
+        (
+            Some(
+                Mutation::Write { body, .. }
+                | Mutation::CreateInContainer { body, .. }
+                | Mutation::Append { ntriples: body, .. },
+            ),
+            Mutation::Append { ntriples, .. },
+        ) => {
+            // As `CompositeStore` joins them when it reads the resource.
+            if !body.is_empty() && !body.ends_with(b"\n") {
+                body.push(b'\n');
+            }
+            body.extend_from_slice(&ntriples);
+        }
+        (_, mutation) => records.push(mutation),
     }
 }
 
@@ -442,7 +494,7 @@ mod wasm_store {
     };
     use sparq_lws_core::ServerResult;
 
-    use super::{Journal, Mutation};
+    use super::{fold, Journal, Mutation};
 
     /// A [`Store`] that forwards to `inner` and records every mutation it completes.
     ///
@@ -629,7 +681,7 @@ mod wasm_store {
     /// Why a snapshot could not be applied to a fresh pod.
     #[derive(Debug)]
     pub struct ReplayError {
-        /// Index of the record that failed, in the decoded order.
+        /// Index of the record that failed, among the folded records.
         pub record: usize,
         /// The store error it failed with.
         pub cause: String,
@@ -647,14 +699,19 @@ mod wasm_store {
 
     impl std::error::Error for ReplayError {}
 
-    /// Apply `records` to `store`, in order.
+    /// Apply `records` to `store`, in order, after folding them as a [`Journal`] does: a snapshot
+    /// from an earlier version can still hold superseded bodies, which may not fit in the pod.
     ///
-    /// Fails on the first record the store refuses rather than skipping it: a snapshot that only
-    /// partly applies would silently lose data, and the host can still choose to start fresh.
+    /// Stops at the first record the store refuses. Earlier records remain applied.
+    /// The error gives the zero-based record index and the store error.
     /// Driving this through a [`PersistentStore`] rebuilds the journal as a side effect, so the
     /// restored pod is immediately snapshottable again.
     pub async fn replay<S: Store>(store: &S, records: Vec<Mutation>) -> Result<(), ReplayError> {
-        for (index, record) in records.into_iter().enumerate() {
+        let mut folded = Vec::new();
+        for record in records {
+            fold(&mut folded, record);
+        }
+        for (index, record) in folded.into_iter().enumerate() {
             let outcome = match record {
                 Mutation::Write {
                     iri,
@@ -741,6 +798,134 @@ mod tests {
         assert_eq!(restored.list_children(parent).await.unwrap().len(), 1);
     }
 
+    /// Random requests against a small pod, through the store calls that the LDP handler makes.
+    /// Whatever the pod holds, its snapshot restores it, within the same limits.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_snapshot_of_a_small_pod_always_restores_it() {
+        use axum::body::Bytes;
+        use sparq_lws_core::store::{
+            CompositeStore, InMemoryBlobStore, InMemorySparqClient, InMemoryStoreLimits, Store,
+        };
+        use std::sync::Arc;
+
+        const ROOT: &str = "https://pod.example/";
+        let limits = InMemoryStoreLimits {
+            max_total_bytes: 400,
+            max_resource_count: 12,
+            ..InMemoryStoreLimits::default()
+        };
+        let new_store = || {
+            CompositeStore::new(
+                InMemorySparqClient::with_limits(limits),
+                InMemoryBlobStore::with_limits(limits),
+            )
+        };
+        let names = [
+            "a", "b", "c/", "c/a", "c/b", "c/d/", "c/d/a", "c/.acl", "c/a.acl", ".acl",
+        ];
+        for seed in 1..=300_u64 {
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut random = |below: usize| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 33) as usize % below
+            };
+            let journal = Arc::new(Journal::new());
+            let store = PersistentStore::new(new_store(), journal.clone());
+            store
+                .write(ROOT, Bytes::new(), "text/turtle")
+                .await
+                .unwrap();
+            for step in 0..60 {
+                let name = names[random(names.len())];
+                let iri = format!("{ROOT}{name}");
+                let cut = iri.trim_end_matches('/').rfind('/').unwrap() + 1;
+                let parent = (!name.ends_with(".acl")).then(|| iri[..cut].to_owned());
+                let kind = ["text/turtle", "text/plain"][random(2)];
+                let body = Bytes::from(format!("{step}{}\n", "x".repeat(random(120))));
+                let exists = store.exists(&iri).await.unwrap();
+                // A pod that is full refuses a request, which is no change.
+                match (random(10), &parent) {
+                    (0..=5, Some(parent)) if !exists || random(4) == 0 => {
+                        if store.exists(parent).await.unwrap() {
+                            let _ = store.create_in_container(parent, &iri, body, kind).await;
+                        }
+                    }
+                    (0..=5, _) => {
+                        let _ = store.write(&iri, body, kind).await;
+                    }
+                    (6..=7, _) => {
+                        let _ = store.append(&iri, body).await;
+                    }
+                    _ => {
+                        let _ = store
+                            .delete_with_rules(&iri, parent.as_deref(), &format!("{iri}.acl"))
+                            .await;
+                    }
+                }
+                let restored = new_store();
+                if let Err(error) = replay(&restored, decode(&journal.encode()).unwrap()).await {
+                    panic!("seed {seed}, step {step}: {error}\n{:?}", journal.records());
+                }
+                for iri in names.map(|name| format!("{ROOT}{name}")).iter() {
+                    let read = |r: sparq_lws_core::store::Resource| (r.body, r.meta.content_type);
+                    assert_eq!(
+                        restored.read(iri).await.map(read).ok(),
+                        store.read(iri).await.map(read).ok(),
+                        "seed {seed}, step {step}: {iri}"
+                    );
+                }
+                for container in ["", "c/", "c/d/"].map(|name| format!("{ROOT}{name}")) {
+                    let mut listed = Vec::new();
+                    for pod in [&restored as &dyn Store, &store] {
+                        let children = pod.list_children(&container).await.unwrap();
+                        let mut children: Vec<_> =
+                            children.iter().map(|c| c.as_str().to_owned()).collect();
+                        children.sort();
+                        listed.push(children);
+                    }
+                    assert_eq!(
+                        listed[0], listed[1],
+                        "seed {seed}, step {step}: {container}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Snapshots of earlier versions kept the body that a resource was created with.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn superseded_bodies_in_an_older_snapshot_need_no_room() {
+        use sparq_lws_core::store::{
+            CompositeStore, InMemoryBlobStore, InMemorySparqClient, InMemoryStoreLimits, Store,
+        };
+
+        let limits = InMemoryStoreLimits {
+            max_total_bytes: 100,
+            ..InMemoryStoreLimits::default()
+        };
+        let pod = CompositeStore::new(
+            InMemorySparqClient::with_limits(limits),
+            InMemoryBlobStore::with_limits(limits),
+        );
+        let (root, large) = ("https://pod.example/", "x".repeat(60));
+        let records = vec![
+            write(root, ""),
+            create(root, "https://pod.example/a", &large),
+            create(root, "https://pod.example/b", &large),
+            write("https://pod.example/a", "small"),
+        ];
+        replay(&pod, records).await.unwrap();
+        assert_eq!(
+            pod.read("https://pod.example/a").await.unwrap().body,
+            "small"
+        );
+        assert_eq!(pod.read("https://pod.example/b").await.unwrap().body, large);
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[tokio::test]
     async fn stored_inserts_survive_journal_replay_and_fold_with_replacement() {
@@ -766,10 +951,7 @@ mod tests {
         let before = store.read(iri).await.unwrap();
         let expected = before.body;
         assert_eq!(expected, "old\ninsert\n");
-        assert!(matches!(
-            journal.records().last(),
-            Some(Mutation::Append { .. })
-        ));
+        assert_eq!(journal.len(), 1, "the lines join the body");
         let restored = CompositeStore::new(InMemorySparqClient::new(), InMemoryBlobStore::new());
         replay(&restored, decode(&journal.encode()).unwrap())
             .await
@@ -778,17 +960,13 @@ mod tests {
         assert_eq!(after.body, expected);
         assert_ne!(
             after.meta.etag, before.meta.etag,
-            "replayed inserts issue fresh validators"
+            "the opaque validator of the inserts is not reused"
         );
         store
             .write(iri, Bytes::from_static(b"new"), "text/turtle")
             .await
             .unwrap();
         assert_eq!(journal.len(), 1);
-        assert!(!journal
-            .records()
-            .iter()
-            .any(|r| matches!(r, Mutation::Append { .. })));
         let restored = CompositeStore::new(InMemorySparqClient::new(), InMemoryBlobStore::new());
         replay(&restored, decode(&journal.encode()).unwrap())
             .await
@@ -1021,8 +1199,8 @@ mod tests {
         assert_eq!(
             journal.records(),
             vec![
-                write("https://pod.example/other", "x"),
                 write("https://pod.example/card", "v3"),
+                write("https://pod.example/other", "x"),
             ],
             "repeated PUTs of one IRI must not grow the journal"
         );
@@ -1045,18 +1223,94 @@ mod tests {
     }
 
     #[test]
-    fn a_write_is_not_folded_away_while_a_record_still_needs_it_as_a_container() {
+    fn a_new_body_goes_where_the_resource_was_created() {
+        let mut new_type = write("https://pod.example/box/1", "two");
+        if let Mutation::Write { content_type, .. } = &mut new_type {
+            *content_type = "text/plain".to_owned();
+        }
         let journal = journal_of([
             write("https://pod.example/box/", "container v1"),
             create("https://pod.example/box/", "https://pod.example/box/1", "one"),
             write("https://pod.example/box/", "container v2"),
+            new_type,
         ]);
         assert_eq!(
-            journal.records().len(),
-            3,
-            "dropping the first write would make the child's replay hit a missing container"
+            journal.records(),
+            vec![
+                write("https://pod.example/box/", "container v2"),
+                Mutation::CreateInContainer {
+                    container: "https://pod.example/box/".to_owned(),
+                    child: "https://pod.example/box/1".to_owned(),
+                    content_type: "text/plain".to_owned(),
+                    body: b"two".to_vec(),
+                },
+            ],
+            "the container stays ahead of its member, and neither old body is left"
         );
-        assert_eq!(journal.records()[0], write("https://pod.example/box/", "container v1"));
+    }
+
+    #[test]
+    fn a_member_created_twice_keeps_the_later_body() {
+        let member = |container: &str, body| create(container, "https://pod.example/a/1", body);
+        let (one, two) = ("https://pod.example/a/", "https://pod.example/b/");
+        assert_eq!(
+            journal_of([member(one, "one"), member(one, "two")]).records(),
+            [member(one, "two")]
+        );
+        let elsewhere = [member(one, "one"), member(two, "two")];
+        assert_eq!(journal_of(elsewhere.clone()).records(), elsewhere);
+    }
+
+    #[test]
+    fn a_resource_created_again_after_a_kept_delete_gets_a_record_of_its_own() {
+        let records = [
+            write("https://pod.example/box/", "container"),
+            create(
+                "https://pod.example/box/",
+                "https://pod.example/box/1",
+                "one",
+            ),
+            delete("https://pod.example/box/", None),
+            write("https://pod.example/box/", "again"),
+        ];
+        assert_eq!(journal_of(records.clone()).records(), records);
+    }
+
+    #[test]
+    fn inserted_lines_join_the_body_as_a_read_shows_them() {
+        let insert = |lines: &str| Mutation::Append {
+            iri: "https://pod.example/card".to_owned(),
+            ntriples: lines.as_bytes().to_vec(),
+        };
+        for (body, joined) in [("", "1\n2\n"), ("a", "a\n1\n2\n"), ("a\n", "a\n1\n2\n")] {
+            let journal = journal_of([
+                write("https://pod.example/card", body),
+                insert("1\n"),
+                insert("2\n"),
+            ]);
+            assert_eq!(
+                journal.records(),
+                [write("https://pod.example/card", joined)]
+            );
+        }
+        let mut created = journal_of([
+            create("https://pod.example/", "https://pod.example/card", "a"),
+            insert("1\n"),
+        ])
+        .records();
+        assert_eq!(
+            created.pop(),
+            Some(create(
+                "https://pod.example/",
+                "https://pod.example/card",
+                "a\n1\n"
+            ))
+        );
+        // Only in a journal without the record that created the resource.
+        assert_eq!(
+            journal_of([insert("1"), insert("2")]).records(),
+            [insert("1\n2")]
+        );
     }
 
     #[test]

@@ -195,12 +195,10 @@ impl DirectHierarchy {
 }
 
 /// Classifies the EL+⊥ TBox in `triples` and MATERIALIZES only the DIRECT-subsumer Hasse diagram
-/// in place — appends each `(C rdfs:subClassOf D)` for a *direct* super-class D not already
-/// present, and one `(C owl:equivalentClass D)` per equivalent pair (each unordered pair once,
-/// `C < D` by dict id). This is the COMPACT taxonomy emission: on a deep ontology it adds O(N)
-/// Hasse edges instead of the O(N²) full closure [`crate::classify_graph`] emits, while the
-/// transitive closure of the emitted `rdfs:subClassOf` edges (chased by the RL `rdfs11` rule, or
-/// by a property-path query) re-derives the complete subsumption relation.
+/// in place. It appends missing `rdfs:subClassOf` edges between representatives, then
+/// `owl:equivalentClass` edges from the smallest ID in each group to each other member.
+/// Both groups of new triples are sorted by subject and object ID. To recover the full
+/// hierarchy, follow equivalence edges in both directions as well as subclass edges.
 ///
 /// Returns `(direct_subsumptions_emitted, equivalences_emitted)` — the counts of NEW triples
 /// added of each kind. Idempotent: a second call adds nothing. Behind the `hasse` feature.

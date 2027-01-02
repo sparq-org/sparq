@@ -94,11 +94,9 @@ pub enum CommitmentMethod {
     /// key-derivation mode over length-framed `(datatype, params)`, a no-value
     /// sentinel asserted outside the reachable value-handle band (the
     /// `research/zk-field-native-encoding.md` §14.1 reserved-tag requirement, on
-    /// the HOST side; the in-circuit half has shipped as the `zk/dual-leaf-v2` Noir
-    /// library plus the band and `LANG_NONE` checks applied at the witnessed
-    /// component sites of the `scan_v2dl_*` / `join_eq_v2dl_*` members, selected
-    /// by dedicated `CircuitId` variants only for this method),
-    /// and a bit-domain boolean member. The dual-leaf method a NEW issuance
+    /// the HOST side; the in-circuit half is the `zk/dual-leaf-v2` Noir
+    /// library, which no compiled program uses),
+    /// and a bit-domain boolean lane. The dual-leaf method a NEW issuance
     /// selects ([`Self::is_production_selectable`] is `true` only for this one,
     /// of the two dual-leaf versions). It carries exactly the same INV-VL
     /// downgrade as [`Self::DualLeafV1`] — the versioning changes constant
