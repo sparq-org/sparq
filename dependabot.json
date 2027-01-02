@@ -15,21 +15,21 @@
   "7798": {
    "cargo": true,
    "failed": {
-    "at": "2027-01-02T13:55:29.738443+00:00",
+    "at": "2027-01-02T16:57:55.730129+00:00",
     "note": "ci-fast ended as failure"
    },
    "message": "This updates itertools.\n",
-   "note": "it could not be read: git merge-base:",
+   "note": "ci-fast ended as failure",
    "reason": "",
-   "rules": "b7ba30b841b8dfccbfe33a718e33c7e1c180f5bb5342e6cd3f3c606e6af2f772",
+   "rules": "dbf61cfd0abf205f8c1abbcaf0ba18a2bc5babc68a9eda078cd93f259d00c2f0",
    "sha": "6d2c4b66c2a3f14073371fb32064d0f552dfc562"
   },
   "7799": {
    "cargo": true,
    "message": "This updates axum-server.\n",
-   "note": "it could not be read: git merge-base:",
+   "note": "it could not be read: cannot verify the docs-quality job",
    "reason": "",
-   "rules": "b7ba30b841b8dfccbfe33a718e33c7e1c180f5bb5342e6cd3f3c606e6af2f772",
+   "rules": "dbf61cfd0abf205f8c1abbcaf0ba18a2bc5babc68a9eda078cd93f259d00c2f0",
    "sha": "8b889fc6d9054654581f467916ce254c02322d0a"
   },
   "7800": {
