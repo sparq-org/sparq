@@ -2,11 +2,8 @@
 //! shaped works batch into normalised, DOI-keyed [`SourceStub`]s. NO network — the input
 //! is a committed JSON string ([`super::FIXTURE_OPENALEX_BATCH`]).
 //!
-//! sq-2489d.5. The live connector (a real OpenAlex/S2 HTTP client) is the
-//! gated Phase-6 work; this adapter reads the *same record shape* off a fixture so the
-//! downstream pipeline is exercised identically whether the records came from a tape or a
-//! live pull. The DOI is the content-addressed join key (§4.2): the same paper from two
-//! sources stitches to one `pkg:Source` IRI.
+//! The CORE connector also produces these stubs. Equal normalised DOIs give the
+//! same source IRI, even when several records have that DOI.
 
 use serde_json::Value;
 
@@ -26,8 +23,8 @@ pub struct SourceStub {
     pub abstract_text: String,
     /// The publication year, when present.
     pub year: Option<i64>,
-    /// The source's redistribution licence, captured verbatim from the record when it
-    /// carries one (e.g. `cc-by`, `cc-by-nc`), else `None` for an UNKNOWN/absent licence.
+    /// The source's redistribution licence with surrounding whitespace removed,
+    /// or `None` for a missing or blank value.
     ///
     /// This field drives the downstream dump tiering and is **fail-closed**: `None`
     /// (unknown) is treated as NON-REDISTRIBUTABLE by the tier partition (`sq-tzars.7`),
@@ -40,25 +37,30 @@ pub struct SourceStub {
 }
 
 impl SourceStub {
-    /// The content-addressed `pkg:Source` IRI for this stub: the DOI, percent-safe, under
-    /// the project `doi:` resolver namespace. Same DOI ⇒ same IRI ⇒ one node (§4.2 dedup).
+    /// Append the DOI to `https://doi.org/` verbatim, without validation or percent encoding.
     pub fn source_iri(&self) -> String {
-        format!("https://doi.org/{}", self.doi)
+        use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+        const PATH: &AsciiSet = &NON_ALPHANUMERIC
+            .remove(b'/').remove(b'-').remove(b'.').remove(b'_').remove(b'~')
+            .remove(b':').remove(b';').remove(b'(').remove(b')').remove(b',');
+        format!("https://doi.org/{}", utf8_percent_encode(&self.doi, PATH))
     }
 }
 
-/// Normalise the `https://doi.org/` (or `doi:`/`DOI:`) prefix off a raw DOI string,
-/// lower-casing the DOI (DOIs are case-insensitive). Returns `None` for an empty/whitespace
-/// DOI — a record with no DOI cannot be content-addressed, so the adapter skips it.
+/// Trim whitespace, strip one `https://doi.org/`, `http://doi.org/`, `doi:` or `DOI:`
+/// prefix, trim again and lowercase ASCII letters. Returns `None` for an empty remainder.
 pub fn normalise_doi(raw: &str) -> Option<String> {
-    let t = raw.trim();
-    let stripped = t
+    let t = raw.trim().to_ascii_lowercase();
+    let decoded;
+    let stripped = if let Some(path) = t
         .strip_prefix("https://doi.org/")
         .or_else(|| t.strip_prefix("http://doi.org/"))
-        .or_else(|| t.strip_prefix("doi:"))
-        .or_else(|| t.strip_prefix("DOI:"))
-        .unwrap_or(t)
-        .trim();
+    {
+        decoded = percent_encoding::percent_decode_str(path).decode_utf8().ok()?;
+        decoded.trim()
+    } else {
+        t.strip_prefix("doi:").unwrap_or(&t).trim()
+    };
     if stripped.is_empty() {
         return None;
     }
@@ -70,7 +72,11 @@ pub fn normalise_doi(raw: &str) -> Option<String> {
 /// no title are skipped (they cannot be content-addressed / catalogued); the count of
 /// skipped records is returned alongside so the caller can report it (never silently lost).
 ///
-/// Pure + deterministic; reads the committed JSON string only — NO network.
+/// Keeps input order and duplicate DOIs.
+///
+/// # Errors
+///
+/// Returns an error for invalid JSON or a missing or non-array `results` field.
 pub fn parse_openalex_batch(json: &str) -> Result<(Vec<SourceStub>, usize), String> {
     let root: Value = serde_json::from_str(json).map_err(|e| format!("connector JSON: {}", e))?;
     let results = root
@@ -109,6 +115,13 @@ pub fn parse_openalex_batch(json: &str) -> Result<(Vec<SourceStub>, usize), Stri
             license,
         });
     }
+    // The pilot converts CORE records after the CORE parser has already skipped some.
+    if let Some(n) = root.get("core_skipped") {
+        skipped = n.as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .and_then(|n| skipped.checked_add(n))
+            .ok_or("connector JSON: invalid CORE skip count")?;
+    }
     Ok((stubs, skipped))
 }
 
@@ -119,18 +132,22 @@ pub fn parse_openalex_batch(json: &str) -> Result<(Vec<SourceStub>, usize), Stri
 /// `best_oa_location.license` and finally a top-level `license`. A blank string is treated
 /// as absent. `None` (the common case) is captured as an UNKNOWN licence and treated as
 /// non-redistributable downstream. sq-tzars.1
-fn openalex_license(rec: &Value) -> Option<String> {
+pub(super) fn openalex_license(rec: &Value) -> Option<String> {
     let from = |key: &str| {
         rec.get(key)
             .and_then(|loc| loc.get("license"))
             .and_then(Value::as_str)
     };
-    from("primary_location")
-        .or_else(|| from("best_oa_location"))
-        .or_else(|| rec.get("license").and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    [
+        from("primary_location"),
+        from("best_oa_location"),
+        rec.get("license").and_then(Value::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|s| !s.is_empty())
+    .map(str::to_string)
 }
 
 #[cfg(test)]

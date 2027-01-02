@@ -1,5 +1,9 @@
 # ZK verifier `bind_*` composition review — search for a satisfying-but-false aggregate manifest
 
+> **Archived code.** This document is about the manifest verifier and its circuits, which left sparq
+> on 2 January 2027. They are not sound and must not be used for real proofs. The code is in
+> [sparq-zk-compose-archive](https://github.com/sparq-org/sparq-zk-compose-archive).
+
 Bead: **sq-1s2.6** (epic sq-1s2). Reviewer: **Claude Opus 4.8** `[OPUS-4.8]` — dispatched as
 Fable but downgraded to Opus 4.8 mid-run by the dual-use safety classifier (only ~2 of ~88 turns
 ran on Fable before the downgrade on the adversarial-crypto content); see the Fable-safeguard note.

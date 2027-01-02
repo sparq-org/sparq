@@ -1,15 +1,15 @@
 # sparq-fedplan
 
-**Cost-based federated source selection** and **bind-vs-hash join planning** over
+**Cost-based federated source selection** and **join planning** over
 already-fetched source descriptors — a small, opt-in, **pure and deterministic**
 planner with no network I/O (epic sq-3183). From a SPARQL BGP and a set of
 `SourceDescriptor`s (VoID property/class partitions + mined `scs:` characteristic
 sets) it prunes sources per pattern (HiBISCuS-style **recall-safe**), estimates
 cardinality (CostFed skew-aware + characteristic-set star joins), and builds a join
 order. An opt-in `adaptive-replan` feature adds stage-boundary re-planning, and the
-`StreamJoin` operator gives a memory-bounded non-blocking join with spill.
+`StreamJoin` operator spills partitions when its in-memory tables exceed a tuple budget.
 
-> **Opt-in** (`fedplan` / `adaptive-replan` features, OFF by default). The lean
+> **Opt-in** (`fedplan` / `adaptive-replan` / `foldhash-maps`, OFF by default). The lean
 > `sparq-core` / `sparq-engine` build and the WASM artifact are byte-identical
 > without this crate. Timings observed on this work box are **non-canonical**.
 
@@ -36,8 +36,8 @@ let src = SourceDescriptor::builder(SourceId::new("https://a.example/sparql"))
     })
     .build();
 
-// 2. Select sources for a BGP (recall-safe — a source is only pruned when the
-//    descriptor proves it holds no matching triple).
+// 2. Supply complete predicate partitions and, if listed, complete class partitions.
+//    Missing entries can prune a source.
 let bgp = Bgp::new(vec![
     TriplePattern::new(
         Term::Var(Var::new("s")),
@@ -49,7 +49,7 @@ let sources = [src];
 // Class partitions also cover rdf:type when it has no property partition.
 let selection = select_sources(&bgp, &sources);
 
-// 3. Plan the join (bind vs hash, greedy selectivity-first order).
+// 3. Plan the join (greedy selectivity-first order).
 let plan = plan_bgp(&bgp, &selection, &sources, &PlanOptions::default()).unwrap();
 let _order: Vec<usize> = plan.join_order();
 ```
@@ -57,10 +57,13 @@ let _order: Vec<usize> = plan.join_order();
 ## ✨ Features
 
 - **`fedplan`** (off by default) — `select_sources` (HiBISCuS recall-safe pruning +
-  CostFed skew-aware cardinality) and `plan_bgp` (greedy bind-vs-hash join planner
-  using characteristic-set star-join cardinality). Also exposes `StreamJoin`, an
+  CostFed skew-aware cardinality) and `plan_bgp` (greedy join planning using
+  characteristic-set star-join cardinality). The planner chooses `Bind` or `Hash`
+  by cost and switches `Hash` to `Streaming` when the combined input estimate
+  exceeds `stream_threshold`. Also exposes `StreamJoin`, an
   ANAPSID-style non-blocking symmetric hash join with bounded operator spill, for
   streaming execution of large joins without materialising a full side up front.
+- **`foldhash-maps`** (implies `fedplan`) — uses foldhash for descriptor maps and sets.
 - **`adaptive-replan`** (off by default; implies `fedplan`) — `AdaptiveExecutor`:
   mid-execution plan switching at stage boundaries when observed cardinalities or
   source latencies diverge from estimates past a policy factor, with hysteresis to

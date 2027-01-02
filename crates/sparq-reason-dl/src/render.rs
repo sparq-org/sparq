@@ -102,14 +102,9 @@ fn rdfs(dict: &mut Dict, local: &str) -> Id {
 ///
 /// # Caveats
 ///
-/// - The renderer emits `rdf:type owl:ObjectProperty` declaration triples for every named
-///   object property that appears ONLY in `ObjectPropertyAssertion` axioms (i.e. is used
-///   solely as a role-assertion predicate). The extractor requires such a declaration to
-///   classify the predicate as a role assertion rather than treating it as `Unclassifiable`.
-///   Properties in `SubObjectPropertyOf`, `ObjectPropertyDomain`, or `ObjectPropertyRange`
-///   axioms are classified via usage-based typing by the extractor without needing an
-///   explicit declaration, but the renderer emits a declaration for those too for uniformity
-///   and to ensure the round-trip is closed even if the ordering of axiom triples changes.
+/// - The renderer emits `rdf:type owl:ObjectProperty` declarations before the axioms.
+///   It declares each property collected from property axioms, assertions and class
+///   expressions once. This includes predicates used only in role assertions.
 /// - `EquivalentClasses(Class(A), expr)` is ALWAYS emitted in the explicit-triple shape
 ///   (`A owl:equivalentClass _:b` with the backbone on a fresh blank node), NEVER as an
 ///   inline backbone on `A` itself. The two shapes extract differently: an inline backbone

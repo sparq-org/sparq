@@ -95,7 +95,9 @@ test("questions that cannot be proved say why", async () => {
   const run = (question: string) => exchange(api, { facts, question });
   await assert.rejects(run("SELECT (MAX(?age) AS ?m) WHERE { ?p <http://xmlns.com/foaf/0.1/age> ?age }"), /does not support/);
   await assert.rejects(run(`PREFIX foaf: <http://xmlns.com/foaf/0.1/>
-    SELECT * WHERE { ?a foaf:knows ?b . ?b foaf:knows ?c . ?c foaf:knows ?d }`), /too big: work/);
+    SELECT * WHERE { ?a foaf:knows ?b . ?b foaf:knows ?c . ?c foaf:knows ?d }`), /within certain limits \(few-rows\)/);
+  // The limits are about predicates that the question names.
+  await assert.rejects(run("SELECT * WHERE { ?a ?p ?b . ?b ?q ?c . ?c ?r ?d }"), /too big: work/);
   // Four cities, and two columns that could both be blank nodes leave room for two rows.
   await assert.rejects(run("SELECT ?p ?city WHERE { ?p <http://example.org/city> ?city }"), /room for 2\./);
 });

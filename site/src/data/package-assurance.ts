@@ -850,12 +850,12 @@ export const PACKAGE_GROUPS: PackageGroup[] = [
       {
         name: "sparq-zk-compose",
         also: ["sparq-zk-result-wasm"],
-        does: "Combines small proofs into the proof of an answer, and checks it.",
-        why: "Small random queries are proved and compared with the plain answer. An internal review found weaknesses, which were repaired. Permanent tests rebuild nearly all of those attacks, and each must be refused.",
+        does: "Proves the answer of a small query over signed credentials with one circuit, and checks it.",
+        why: "Real proofs must be accepted, and changed answers, statements or signatures must be refused. Tests compare the signed message that the circuit rebuilds with the one the issuer signs.",
         gap: NOT_AUDITED,
         evidence: [
-          e("simple", "Proofs against plain answers", "crates/sparq-zk-compose/tests/differential_fuzz.rs"),
-          e("hostile", "Known attacks, one by one", "crates/sparq-zk-compose/tests/audit_forge_map.rs"),
+          e("compare", "Signed message, circuit against issuer", "crates/sparq-zk-compose/tests/result_scheme_pin.rs"),
+          e("hostile", "Changed proofs and statements", "crates/sparq-zk-compose/src/result/proof_bindings.rs"),
         ],
       },
       {

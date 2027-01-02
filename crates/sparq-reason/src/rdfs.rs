@@ -667,6 +667,7 @@ pub(crate) fn prop_orientation_closure(
 }
 
 /// Expand `triples` in place with the RDFS closure. Returns the number of NEW triples added.
+/// The distinct input triples come first, then the new triples, each group sorted by ID.
 pub fn materialize_rdfs(dict: &mut Dict, triples: &mut Vec<[Id; 3]>) -> usize {
     materialize_rdfs_traced(dict, triples, &mut Trace::off())
 }

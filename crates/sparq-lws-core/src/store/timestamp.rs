@@ -245,6 +245,27 @@ mod tests {
         }
     }
 
+    /// Every part of the fixed-width form is needed, each by itself.
+    #[test]
+    fn a_single_wrong_character_or_part_is_refused() {
+        let good = "2026-07-05T12:34:56Z";
+        for at in 0..19 {
+            for wrong in ["x", " ", "/"] {
+                let mut bad = good.to_owned();
+                bad.replace_range(at..=at, wrong);
+                assert_eq!(from_xsd_datetime(&bad), None, "{bad:?}");
+            }
+        }
+        for bad in [
+            "2026-00-05T12:34:56Z",
+            "2026-07-00T12:34:56Z",
+            "2026-07-32T12:34:56Z",
+            "2026-06-31T12:34:56Z",
+        ] {
+            assert_eq!(from_xsd_datetime(bad), None, "{bad:?}");
+        }
+    }
+
     #[test]
     fn rejects_timezone_offsets_beyond_the_xsd_14h_cap() {
         // `+14:00` is the largest valid XSD offset ⇒ accepted; anything beyond ⇒ None (fail open).
@@ -253,6 +274,14 @@ mod tests {
         assert_eq!(from_xsd_datetime("2026-07-05T12:34:56+14:01"), None);
         assert_eq!(from_xsd_datetime("2026-07-05T12:34:56-14:01"), None);
         assert_eq!(from_xsd_datetime("2026-07-05T12:34:56+23:59"), None);
+        assert_eq!(
+            from_xsd_datetime("2026-07-05T18:33:56+05:59"),
+            Some(known())
+        );
+        for bad in ["+02:60", "+02x00", "+02:000", "+02:0", "*02:00"] {
+            let bad = format!("2026-07-05T12:34:56{bad}");
+            assert_eq!(from_xsd_datetime(&bad), None, "{bad:?}");
+        }
     }
 
     #[test]

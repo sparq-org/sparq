@@ -179,7 +179,13 @@ pub fn send(addr: SocketAddr, req: &HttpRequest) -> Result<HttpResponse, String>
     let mut raw = Vec::new();
     // Request line + the mandatory Host header (HTTP/1.1).
     raw.extend_from_slice(format!("{} {} HTTP/1.1\r\n", req.method, req.target).as_bytes());
-    raw.extend_from_slice(format!("Host: {addr}\r\n").as_bytes());
+    if !req
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("host"))
+    {
+        raw.extend_from_slice(format!("Host: {addr}\r\n").as_bytes());
+    }
     raw.extend_from_slice(b"Connection: close\r\n");
     for (k, v) in &req.headers {
         raw.extend_from_slice(format!("{}: {}\r\n", k, v).as_bytes());
@@ -234,12 +240,43 @@ pub fn parse_response(raw: &[u8]) -> Result<HttpResponse, String> {
         }
     }
 
-    let body = String::from_utf8_lossy(body_bytes).into_owned();
+    let chunked = headers
+        .iter()
+        .any(|(k, v)| k == "transfer-encoding" && v.eq_ignore_ascii_case("chunked"));
+    let body = if chunked {
+        String::from_utf8_lossy(&join_chunks(body_bytes)?).into_owned()
+    } else {
+        String::from_utf8_lossy(body_bytes).into_owned()
+    };
     Ok(HttpResponse {
         status,
         headers,
         body,
     })
+}
+
+/// The content of a `Transfer-Encoding: chunked` body, without the chunk sizes.
+fn join_chunks(mut rest: &[u8]) -> Result<Vec<u8>, String> {
+    let mut content = Vec::new();
+    while !rest.is_empty() {
+        let line = rest
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or("a chunk without a size line")?;
+        let size = std::str::from_utf8(&rest[..line])
+            .ok()
+            .and_then(|size| usize::from_str_radix(size.trim(), 16).ok())
+            .ok_or("a chunk size that is not a hexadecimal number")?;
+        if size == 0 {
+            return Ok(content);
+        }
+        let chunk = rest
+            .get(line + 2..line + 2 + size)
+            .ok_or("a chunk shorter than its size")?;
+        content.extend_from_slice(chunk);
+        rest = rest.get(line + 4 + size..).unwrap_or_default();
+    }
+    Err("a chunked body without its last chunk".into())
 }
 
 /// The outcome of one protocol assertion.
@@ -331,12 +368,15 @@ pub fn json_boolean_is(body: &str, expected: bool) -> bool {
         == Some(expected)
 }
 
-/// Whether `content_type` starts with `expected` (a `Content-Type` may carry a `; charset=…`
-/// parameter, so a prefix match is the right comparison).
+/// Compare the media type without its parameters.
 pub fn content_type_is(content_type: Option<&str>, expected: &str) -> bool {
-    content_type
-        .map(|ct| ct.starts_with(expected))
-        .unwrap_or(false)
+    content_type.is_some_and(|ct| {
+        ct.split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .eq_ignore_ascii_case(expected)
+    })
 }
 
 /// Run the whole W3C SPARQL 1.1 Protocol conformance suite against a fresh in-process loopback
@@ -366,7 +406,7 @@ pub fn run_protocol_suite() -> SuiteReport {
             .header("Accept", "application/sparql-results+json"),
         200,
         "application/sparql-results+json",
-        Some(1),
+        ("d", "in_default"),
     );
 
     // --- Operation: query via POST url-encoded (§2.1.2) ---
@@ -381,7 +421,7 @@ pub fn run_protocol_suite() -> SuiteReport {
             .body(form_body.clone()),
         200,
         "application/sparql-results+json",
-        Some(1),
+        ("d", "in_default"),
     );
 
     // --- Operation: query via POST direct (application/sparql-query, §2.1.3) ---
@@ -395,7 +435,7 @@ pub fn run_protocol_suite() -> SuiteReport {
             .body(select_all),
         200,
         "application/sparql-results+json",
-        Some(1),
+        ("d", "in_default"),
     );
 
     // --- Operation: the HTTP QUERY method (#1304 / w3c/sparql-protocol#40) ---
@@ -409,7 +449,7 @@ pub fn run_protocol_suite() -> SuiteReport {
             .body(select_all),
         200,
         "application/sparql-results+json",
-        Some(1),
+        ("d", "in_default"),
     );
 
     // QUERY is query-ONLY: an application/sparql-update body is 415, an update= form is 400.
@@ -477,13 +517,13 @@ pub fn run_protocol_suite() -> SuiteReport {
         "application/sparql-results+json",
         true,
     );
-    assert_status_ct(
+    assert_ask(
         &mut report,
         "ASK Accept application/sparql-results+xml → 200 + SRX",
         addr,
         &select_get(&ask_get, "application/sparql-results+xml"),
-        200,
         "application/sparql-results+xml",
+        true,
     );
 
     // --- Dataset overrides (§2.1.4) — re-scope the active dataset from the URL ---
@@ -498,7 +538,7 @@ pub fn run_protocol_suite() -> SuiteReport {
         &HttpRequest::new("GET", &select_g).header("Accept", "application/sparql-results+json"),
         200,
         "application/sparql-results+json",
-        Some(1),
+        ("a", "in_g1"),
     );
     let named_q = "SELECT ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } }";
     let named_g = format!(
@@ -512,7 +552,7 @@ pub fn run_protocol_suite() -> SuiteReport {
         &HttpRequest::new("GET", &named_g).header("Accept", "application/sparql-results+json"),
         200,
         "application/sparql-results+json",
-        Some(1),
+        ("a", "in_g1"),
     );
 
     // --- Update via POST (§2.2.3): INSERT DATA, then prove the triple is visible ---
@@ -691,7 +731,7 @@ fn assert_status(
     }
 }
 
-/// Assert status + a `Content-Type` prefix.
+/// Check the status and response media type.
 fn assert_status_ct(
     report: &mut SuiteReport,
     label: &str,
@@ -717,7 +757,7 @@ fn assert_status_ct(
     }
 }
 
-/// Assert status + a `Content-Type` prefix + an exact SELECT row count (when `rows` is `Some`).
+/// Each SELECT must return the single triple from the requested fixture graph.
 fn assert_status_ct_rows(
     report: &mut SuiteReport,
     label: &str,
@@ -725,11 +765,11 @@ fn assert_status_ct_rows(
     req: &HttpRequest,
     status: u16,
     ct: &str,
-    rows: Option<usize>,
+    expected: (&str, &str),
 ) {
     match send(addr, req) {
         Ok(resp) => {
-            if !status_ok(resp.status, status) {
+            if resp.status != status {
                 report.record(
                     label,
                     Outcome::Fail(format!("expected status {}, got {}", status, resp.status)),
@@ -746,15 +786,26 @@ fn assert_status_ct_rows(
                 );
                 return;
             }
-            if let Some(want) = rows {
-                let got = json_binding_count(&resp.body);
-                if got != want {
-                    report.record(
-                        label,
-                        Outcome::Fail(format!("expected {want} rows, got {got}: {}", resp.body)),
-                    );
-                    return;
-                }
+            let iri = |value: &str| {
+                oxrdf::Term::from(oxrdf::NamedNode::new_unchecked(format!(
+                    "http://ex/{value}"
+                )))
+            };
+            let want = [
+                ("s".to_owned(), iri(expected.0)),
+                ("p".to_owned(), iri("p")),
+                ("o".to_owned(), iri(expected.1)),
+            ];
+            if !matches!(crate::results::parse_srj_text(&resp.body),
+                Ok(crate::results::Expected::Bindings { rows, vars, .. })
+                if rows.len() == 1 && rows[0].len() == 3 && vars.len() == 3
+                && want.iter().all(|pair| rows[0].contains(pair) && vars.contains(&pair.0)))
+            {
+                report.record(
+                    label,
+                    Outcome::Fail(format!("expected {want:?}, got {}", resp.body)),
+                );
+                return;
             }
             report.record(label, Outcome::Pass);
         }
@@ -762,7 +813,7 @@ fn assert_status_ct_rows(
     }
 }
 
-/// Assert an ASK response: 200 + the given `Content-Type` + a JSON boolean equal to `expected`.
+/// Check the ASK result in the requested encoding.
 fn assert_ask(
     report: &mut SuiteReport,
     label: &str,
@@ -775,7 +826,11 @@ fn assert_ask(
         Ok(resp)
             if resp.status == 200
                 && content_type_is(resp.content_type(), ct)
-                && (ct.contains("xml") || json_boolean_is(&resp.body, expected)) =>
+                && if ct == "application/sparql-results+xml" {
+                    matches!(crate::results::parse_srx_text(&resp.body), Ok(crate::results::Expected::Boolean(b)) if b == expected)
+                } else {
+                    json_boolean_is(&resp.body, expected)
+                } =>
         {
             report.record(label, Outcome::Pass)
         }
@@ -866,6 +921,62 @@ mod tests {
         ));
         assert!(!content_type_is(Some("text/plain"), "text/csv"));
         assert!(!content_type_is(None, "text/csv"));
+    }
+
+    #[test]
+    fn protocol_checks_the_selected_graph_and_xml_boolean() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for (ct, body) in [
+                (
+                    "application/sparql-results+xml",
+                    "<sparql><head/><boolean>false</boolean></sparql>",
+                ),
+                (
+                    "application/sparql-results+json",
+                    r#"{"head":{"vars":["s","p","o"]},"results":{"bindings":[{"s":{"type":"uri","value":"http://ex/d"},"p":{"type":"uri","value":"http://ex/p"},"o":{"type":"uri","value":"http://ex/in_default"}}]}}"#,
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0; 1024];
+                assert!(stream.read(&mut buf).unwrap() > 0);
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let mut report = SuiteReport::default();
+        let xml = "application/sparql-results+xml";
+        let json = "application/sparql-results+json";
+        assert_ask(
+            &mut report,
+            "wrong answer",
+            addr,
+            &select_get("/", xml),
+            xml,
+            true,
+        );
+        assert_status_ct_rows(
+            &mut report,
+            "wrong graph",
+            addr,
+            &select_get("/sparql?default-graph-uri=http://ex/g1", json),
+            200,
+            json,
+            ("a", "in_g1"),
+        );
+        server.join().unwrap();
+        assert_eq!(report.failures().len(), 2, "{report:?}");
+    }
+
+    #[test]
+    fn media_types_match_complete_tokens() {
+        assert!(!content_type_is(Some("text/csvx"), "text/csv"));
+        assert!(content_type_is(Some("Text/CSV; charset=utf-8"), "text/csv"));
     }
 
     #[test]

@@ -189,6 +189,15 @@ fn endpoint_error_envelope_surfaces() {
     assert!(err.contains("404"), "got: {err}");
 }
 
+/// A wrong base URL often gives a page that is not JSON: the error still has the status.
+#[test]
+fn a_reply_that_is_not_json_is_reported_with_its_status() {
+    let (base, _cap) = serve_stub_status("not found".into(), "404 Not Found", 1);
+    let llm = EndpointLlm::new(EndpointConfig::new(base, "m")).unwrap();
+    let err = llm.complete("ping").unwrap_err();
+    assert!(err.contains("(404 Not Found) was not JSON"), "got: {err}");
+}
+
 /// A 200 with no assistant content is an error (never a silent empty answer).
 #[test]
 fn empty_content_is_an_error() {

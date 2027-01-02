@@ -757,9 +757,10 @@ def build():
     # The metric STEMS here MUST match what scripts/ci-bench.sh emits (criterion path tokens)
     # so the gen-metric-labels --check drift gate stays green.
     ZK_GATE_MEMBERS = [
-        "scan_k1_n16_r4", "scan_k2_n16_r8", "scan_k2_n64_r8",
-        "filter_int_d1", "filter_int_d2", "filter_int_d4", "filter_f64",
-        "join_eq_na16_nb16",
+        "result_v1_k1_n16_p3_r4_f0", "result_v2_k1_n16_p3_r4_f2_i64_d20",
+        "derivation_k1_n16_m4", "n3_k1_n16_r4_p3_c1_m8_v4", "sameas_k1_n16_u8",
+        "holder_set_once_d10", "unlinkable_claims_n16_c4_i4_d10_a4",
+        "unlinkable_delegated_n16_c4_i4_d10_a4",
     ]
     ZK_GATES_DS = "compiled Noir circuits (zk/compose, nargo compile --workspace); bb gates -s ultra_honk"
     for m in ZK_GATE_MEMBERS:

@@ -36,7 +36,6 @@ import {
 import { toast } from "sonner";
 import { onTablistKeyDown, rovingTabIndex } from "@sparq/client";
 
-import { Link } from "@/components/link";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -884,18 +883,20 @@ function HonestyNote() {
           gate count there is an indicative engineering number, not an audited cryptographic
           guarantee, and external accredited-cryptographer sign-off is pending (
           <code className="font-mono">sq-qhy4</code>). Treat any future &ldquo;verified&rdquo;
-          affordance accordingly. See the{" "}
+          affordance accordingly. See{" "}
           {/* [FABLE-5] sq-mcsbp — persistent underline (not hover-only): this link sits inline
               inside a muted card paragraph where its --primary teal is only ~1.03:1 against the
               surrounding muted text, so axe's link-in-text-block (serious) requires a non-colour
               distinguisher. */}
-          <Link
+          <a
             className="text-primary underline underline-offset-4"
-            href="/showcase/zk-car-hire"
+            href="https://github.com/sparq-org/sparq/blob/main/skills/zk-query-proofs/SKILL.md"
+            target="_blank"
+            rel="noopener noreferrer"
           >
-            ZK car-hire demo
-          </Link>{" "}
-          for a real (research-grade) zero-knowledge proof over credential data.
+            how to prove a query over credentials
+          </a>
+          .
         </p>
       </CardContent>
     </Card>

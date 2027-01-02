@@ -85,8 +85,8 @@ mapped as **implemented & verified**.
 
 <!-- [OPUS-4.8] reconciled with post-remediation re-audit (sq-gbp4); see ZK-verdict cross-ref sweep -->
 - **The ZK/MPC crypto estate** (`sparq-zk`, `sparq-zk-compose`, `sparq-mpc`). Per
-  `SECURITY.md` (§"`sparq-zk` and `sparq-zk-compose` — ZK verifier: remediated, but NOT
-  externally audited") and `research/zk-soundness-audit.md` + `research/zk-verifier-reaudit.md`,
+  `SECURITY.md` (§"`sparq-zk` and `sparq-zk-compose`: research code,
+  NOT externally audited") and `research/zk-soundness-audit.md` + `research/zk-verifier-reaudit.md`,
   the ZK verifier was originally found unsound, the `sq-1s2` binding layer has landed, and the
   internal re-audit found it "sound as landed for the assumed threat model" — **but** external
   cryptographer sign-off is still PENDING (`sq-qhy4`, P0), there is **no production guarantee**,

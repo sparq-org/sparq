@@ -7,7 +7,7 @@
 //! Every committed generation emits ONE ordered, monotonically-sequenced **change
 //! record**: a `(seq, generation, timestamp, inserts[], deletes[])` tuple persisted to
 //! a segmented, fsync'd append-only log. A consumer polls the log by sequence number
-//! and **replays from any offset after a restart** ([`open`](ChangeLog::open) re-reads the
+//! and **replays from any retained offset after a restart** ([`open`](ChangeLog::open) reads the
 //! segments from disk and resumes mid-stream) — unlike the in-process WebSocket SELECT-diff
 //! subscriptions path, which is ephemeral (a disconnect misses every change) and per-query
 //! rather than a raw durable cross-service change log.
@@ -21,12 +21,12 @@
 //! This is the **opt-in `change-stream` feature** (default OFF). The serving core (ring +
 //! sequenced writer) builds, clips, and tests byte-identically without it; turning it on
 //! pulls only `sparq-engine/serialize-rdf` (the N-Quads serialiser already used by
-//! [`backup`](crate::backup)) — no new external dependency, no HTTP, no async runtime
+//! `backup`) — no new external dependency, no HTTP, no async runtime
 //! (library-first §6.1).
 //!
 //! ## Where the change-set comes from (same-lineage quad diff)
 //!
-//! A change record is computed exactly like a [`backup_delta`](crate::backup_delta):
+//! A change record is computed exactly like a `backup_delta`:
 //! the **quad-set difference** of two consecutive same-lineage generations' N-Quads
 //! serialisations — a quad in `to` but not `from` is an insert, a quad in `from` but not
 //! `to` is a delete. This is correct precisely because the two generations share a writer
@@ -38,9 +38,8 @@
 //!
 //! ## Durability + ordering contract (Neptune-Streams shape)
 //!
-//! - **Ordered, gapless, monotonic.** Sequence numbers start at the first recorded
-//!   generation and increase by exactly one per record; a record's `generation` equals its
-//!   `seq` for a single-writer ring (recorded explicitly so the two never silently drift).
+//! - **Ordered, gapless, monotonic.** A new log starts at sequence number zero.
+//!   Each record advances the sequence by one, independently of the ring generation.
 //!   [`record_commit`](ChangeLog::record_commit) rejects a non-forward or out-of-order
 //!   commit (fail-closed).
 //! - **Durable.** Each appended record is followed by an `fsync` of the active segment file
@@ -61,12 +60,10 @@
 //! - **Replayable after restart.** [`ChangeLog::open`] re-reads every segment in order,
 //!   validates each record's framing + digest (fail-closed on a torn tail — a half-written
 //!   trailing record is truncated, not silently replayed), and resumes appending at the next
-//!   seq. [`ChangeLog::poll`] streams records from any `from_seq` onward.
-//! - **Re-baseline (honest gap).** (sq-r2cu1) A BROKEN stream — a dropped record
-//!   after a recording I/O failure (see [`into_commit_hook`](ChangeLog::into_commit_hook)'s
-//!   error policy), or a `Writer::restore` (new lineage; the commit hook deliberately never
-//!   fires) — fail-closes every later [`record_commit`](ChangeLog::record_commit) via the
-//!   discontinuity check. [`ChangeLog::rebase_to`] is the explicit operator resync: it
+//!   seq. [`ChangeLog::poll`] collects records from a retained offset onward.
+//! - **Re-baseline.** Once the log has a record, a missed commit or restore can
+//!   leave the next commit out of sequence. [`ChangeLog::record_commit`] rejects
+//!   a predecessor that differs from the last recorded generation. [`ChangeLog::rebase_to`]
 //!   appends a **gap record** ([`ChangeRecord::rebase`] `= true`, no changes) honestly
 //!   marking the uncaptured span and re-arms recording from the given generation — the log
 //!   is never wiped, and a consumer replaying past the gap record KNOWS the stream is not a
@@ -79,7 +76,7 @@
 //! ## Fail-closed, same digest family as backup
 //!
 //! Each record is length-framed and carries the SAME non-cryptographic FNV-1a body digest
-//! the [`backup`](crate::backup) family uses: it detects truncation/corruption/version
+//! the `backup` family uses: it detects truncation/corruption/version
 //! mismatch, NOT tampering. At-rest **encryption + cryptographic authenticity are out of
 //! scope** (a separate concern), exactly as for backup. A consumer that needs an authentic
 //! cross-service feed must wrap its own signing around the records.
@@ -152,9 +149,7 @@ pub struct ChangeRecord {
     /// The record's monotonic sequence number — the poll offset. Increases by exactly one
     /// per record across the whole log (gapless), so `poll(from_seq)` resumes deterministically.
     pub seq: u64,
-    /// The generation/writer-seq this record captures the commit TO (its predecessor is the
-    /// previous recorded generation). Recorded explicitly so `seq` and `generation` never
-    /// silently drift (they are equal for a single-writer ring).
+    /// The committed generation or rebase target. It can differ from the log offset `seq`.
     pub generation: u64,
     /// Commit timestamp in nanoseconds since the Unix epoch (wall clock at
     /// [`record_commit`](ChangeLog::record_commit) time). Advisory ordering metadata only —
@@ -374,8 +369,7 @@ impl ChangeLog {
         })
     }
 
-    /// The seq the NEXT [`record_commit`](Self::record_commit) will assign — i.e. the count
-    /// of records already in the log, and the resume offset after a restart.
+    /// The next record offset. It includes records removed by retention.
     pub fn next_seq(&self) -> u64 {
         self.next_seq
     }
@@ -567,19 +561,15 @@ impl ChangeLog {
         Ok(record)
     }
 
-    /// (sq-r2cu1) **Explicit operator re-base** — the resync primitive for a
-    /// BROKEN stream. Once a record is dropped (a recording I/O failure inside
-    /// [`into_commit_hook`](Self::into_commit_hook)) or a `Writer::restore` replaces the
-    /// lineage (the hook deliberately never fires for a restore publish),
-    /// [`last_generation`](Self::last_generation) stops matching the writer's next commit
-    /// and the discontinuity check fail-closes EVERY later
-    /// [`record_commit`](Self::record_commit). This appends an honest **gap record**
+    /// Resumes recording after a gap. Once the log has a record, a missed commit or
+    /// restore can cause the next commit to fail the predecessor check in
+    /// [`Self::record_commit`]. This appends a **gap record**
     /// ([`ChangeRecord::rebase`] `= true`, empty changes, `generation` = the new baseline)
     /// and re-arms recording: the next `record_commit` must start `from` exactly
     /// `generation`. The log is never wiped — everything already recorded stays replayable,
     /// and a consumer replaying past the gap record knows the span
     /// `(previous generation, generation]` was NOT captured (re-bootstrap from a
-    /// [`backup`](crate::backup) at or after `generation`, then resume).
+    /// `backup` at or after `generation`, then resume).
     ///
     /// `generation` is the generation the stream re-baselines TO — typically the ring's
     /// CURRENT generation number at the moment the operator resyncs (the next commits will
@@ -723,7 +713,7 @@ impl ChangeLog {
     /// segments were dropped by [`apply_retention`](Self::apply_retention)), the poll
     /// **fails closed** with [`BackupError::Format`] rather than silently skipping the
     /// dropped records — a consumer that cannot tolerate the gap must handle it explicitly
-    /// (e.g. re-bootstrap from a [`backup`](crate::backup), then resume from
+    /// (e.g. re-bootstrap from a `backup`, then resume from
     /// [`first_seq`](Self::first_seq)).
     pub fn poll(&self, from_seq: u64) -> Result<Vec<ChangeRecord>, BackupError> {
         read_from(&self.dir, from_seq)
@@ -743,11 +733,10 @@ impl ChangeLog {
     /// hook runs, the commit is already published (and, for a durable applier, already
     /// durably sealed) — so a recording failure must not reject or roll back the write.
     /// The failed append is DROPPED and reported to `on_error` (surface it to the
-    /// operator's log). Fail-closed honesty is preserved downstream: the log's
-    /// [`last_generation`](Self::last_generation) does not advance on a dropped record,
-    /// so the NEXT [`record_commit`](Self::record_commit) fails its discontinuity check
-    /// (and every later one, until the log is re-based) rather than silently papering
-    /// over the gap — `on_error` keeps firing, never a quietly incomplete stream.
+    /// operator’s log). Once the log has a record, a dropped commit leaves
+    /// [`Self::last_generation`] behind and subsequent commits fail the continuity
+    /// check. An empty log accepts any starting generation, so the caller must
+    /// track an initial failure through `on_error`.
     /// Re-baselining a broken stream (as after a [`Writer::restore`](crate::Writer::restore),
     /// which also breaks lineage and deliberately never fires the hook) is a separate,
     /// explicit operator action: stop the recorder, re-open the log directory, and

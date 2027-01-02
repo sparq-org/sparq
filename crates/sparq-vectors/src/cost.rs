@@ -26,9 +26,8 @@
 //! under-fill `k` unless the mask itself admits fewer than `k` stored-and-embedded vectors — in
 //! which case **both** strategies return the same short list (the pre-filter scan of the mask is
 //! also short). So there is no over-fetch recall boundary for the exact-scan backend: post-filter
-//! over a full ranking is answer-complete by construction. (The over-fetch *boundary* only bites an
-//! **approximate** index that returns a bounded candidate list; see [`overfetch_target`] and the
-//! honest caveat there — that path is a documented follow-up, not the exact backend used here.)
+//! over a full ranking is answer-complete by construction. For bounded candidate lists,
+//! see [`crate::backend::nearest_filtered_overfetch`].
 //!
 //! # The cost the mask itself carries
 //!
@@ -57,9 +56,7 @@
 //! sequential scan. With the default penalty that is `m ≤ n / 2` — pre-filter for a mask admitting up
 //! to half the store, post-filter for a broader one. `k` and `dim` cancel out of the *exact-scan*
 //! comparison (both strategies do `dim`-width distance work per touched row and both then take `k`),
-//! so they do not enter this crossover; they are surfaced in [`CostEstimate`] for callers wiring an
-//! approximate backend (where `k`/over-fetch *do* matter) and to keep the estimate honest about what
-//! it did and did not model.
+//! so neither enters this crossover. [`CostEstimate`] records `k` only.
 //!
 //! This is a **heuristic over a cost *estimate***, not a proven optimum: `scatter_penalty` is a
 //! single modelled constant, real cache/SIMD behaviour is hardware-dependent, and the sub-BGP
@@ -171,6 +168,10 @@ impl CostModel {
 ///
 /// An empty mask, or an all-zero query, returns no results — the same degenerate-case contract as
 /// [`nearest_exact_filtered`].
+///
+/// # Panics
+///
+/// Panics if `query` has the wrong dimension when a vector is scored.
 pub fn postfilter_exact(
     store: &VectorStore,
     query: &[f32],
@@ -196,6 +197,10 @@ pub fn postfilter_exact(
 ///
 /// This is the seam the `vec:` rewrite uses when both `vec-predicate` and `filtered-ann` are on: it
 /// already derived the `mask` (it must, to stay answer-safe), and this decides how to *use* it.
+///
+/// # Panics
+///
+/// Panics if `query` has the wrong dimension when a vector is scored.
 pub fn nearest_filtered_costed(
     store: &VectorStore,
     query: &[f32],
@@ -233,6 +238,10 @@ pub fn nearest_filtered_costed(
 /// term containing a blank node (whose document-local label has no cross-implementation
 /// tie-break key) is an `Err` wherever its term — rather than its score alone — decides
 /// membership: admitted into the top-k, or a member of the boundary tie group.
+///
+/// # Panics
+///
+/// Panics if `query` has the wrong dimension when a vector is scored.
 pub fn nearest_filtered_costed_tiebreak(
     store: &VectorStore,
     graph: &Graph,
@@ -278,7 +287,7 @@ pub fn nearest_filtered_costed_tiebreak(
 /// (sq-ip3a) That iterative over-fetch path now exists:
 /// [`nearest_filtered_overfetch`](crate::backend::nearest_filtered_overfetch) over the pluggable
 /// [`AnnBackend`](crate::backend::AnnBackend) seam (exact default; approximate
-/// [`ApproxBackend`](crate::backend::ApproxBackend) behind `approx-ann`). This function sizes its
+/// `ApproxBackend` behind `approx-ann`). This function sizes its
 /// FIRST fetch. Honesty unchanged: the approximate backend's recall is `< 1.0` — over-fetch fixes
 /// under-fill, not the index's inherent misses.
 pub fn overfetch_target(k: usize, mask_len: usize, store_len: usize) -> usize {

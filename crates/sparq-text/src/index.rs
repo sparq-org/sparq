@@ -13,7 +13,7 @@
 //! subjects/predicates is the store's ordinary permutation-index work, not
 //! the text index's.
 //!
-//! Named graphs keep their own dictionaries (`Graph::named`), so an index is
+//! Named graphs have their own dictionaries ([`Graph::named_graph`]), so an index is
 //! per-graph: build one over `graph` for the default graph, or over a named
 //! graph's `Graph` for that graph (ids are dictionary-local).
 //!
@@ -48,9 +48,7 @@
 //!
 //! With positions on, [`phrase`](TextIndex::phrase) answers ordered-adjacency
 //! queries: `"foo bar"` matches a document only where `foo` is immediately
-//! followed by `bar` (consecutive positions, in order). It honours the SAME
-//! analyzer (UAX #29 segmentation + Unicode casefolding) as indexing, so phrase
-//! tokens match exactly how the literals were tokenized.
+//! followed by `bar` (consecutive positions, in order). It uses the same analyzer as indexing.
 //!
 //! [`phrase_near`](TextIndex::phrase_near) is the proximity/slop generalisation
 //! over the same positional postings: tokens still in order, but spread over a
@@ -65,7 +63,7 @@
 //! batch: inserted triples whose object is a not-yet-indexed string literal
 //! are tokenized and added (O(batch), independent of index size). Deletions
 //! are deliberately a **no-op**: the dictionary retains terms after triple
-//! deletion (only `Graph::compact` rebuilds it), so a rebuilt index would
+//! deletion and in-process compaction, so a rebuilt index would
 //! contain the same documents — the incremental index stays EXACTLY equal to
 //! a rebuild (the differential property `tests/delta.rs` pins). An orphaned
 //! literal id is harmless downstream: joining it back to triples through the
@@ -96,13 +94,9 @@
 //!    batches to hand for [`apply_delta`](TextIndex::apply_delta). After it
 //!    returns, the index equals a fresh [`build`](TextIndex::build).
 //! 3. **Staleness self-check:**
-//!    [`is_consistent_with`](TextIndex::is_consistent_with) reports whether the
-//!    index has seen every dictionary term the graph now holds (cheap — one
-//!    `usize` compare), and [`needs_rebuild`](TextIndex::needs_rebuild) reports
-//!    the one case reconcile canNOT repair incrementally: the graph's dictionary
-//!    is **shorter** than what the index indexed, so dense ids must have been
-//!    reassigned to *different* terms — the id→document mapping is stale and a
-//!    full [`build`](TextIndex::build) is mandatory.
+//!    [`is_consistent_with`](TextIndex::is_consistent_with) compares dictionary lengths.
+//!    [`needs_rebuild`](TextIndex::needs_rebuild) reports a shorter dictionary. Neither
+//!    check detects reassigned ids in a dictionary of the same or greater length.
 //!
 //! The generation marker these methods pin to is
 //! [`indexed_dict_len`](TextIndex::indexed_dict_len): the dictionary length
@@ -139,12 +133,12 @@ const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
 /// in that doc, ascending (see [`TextIndex::positions`]).
 type Positions = BTreeMap<Box<str>, FxHashMap<Id, Vec<u32>>>;
 
-/// One search hit: the matching literal's dictionary id and its BM25 score.
+/// One search hit with the matching literal’s dictionary id and relevance score.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Hit {
     /// The matching literal's dictionary term id (its document id).
     pub id: Id,
-    /// BM25 relevance (higher is better; comparable within one query only).
+    /// BM25 for token search or `1 / (1 + gap)` for proximity search. Higher is better.
     pub score: f32,
 }
 
@@ -550,15 +544,9 @@ impl TextIndex {
         self.indexed_dict_len
     }
 
-    /// Whether this index reflects every term the `graph`'s dictionary now holds
-    /// — i.e. it has indexed up to the graph's current length. A cheap `usize`
-    /// compare; `false` means [`reconcile`](Self::reconcile) (dict grew) or a
-    /// full [`build`](Self::build) (dict shrank — see
-    /// [`needs_rebuild`](Self::needs_rebuild)) is required to make it current.
-    ///
-    /// Pass the SAME graph the index was built/reconciled against. Cross-graph
-    /// or post-[`Graph::compact`](sparq_core::Graph::compact) comparisons are
-    /// only meaningful through [`needs_rebuild`](Self::needs_rebuild).
+    /// Whether the recorded dictionary length equals `graph.dict().len()`. This assumes
+    /// the same graph and stable ids. It cannot detect replacement terms or missed inserts
+    /// once the marker has advanced.
     pub fn is_consistent_with(&self, graph: &Graph) -> bool {
         self.indexed_dict_len == graph.dict().len()
     }
@@ -659,12 +647,13 @@ impl TextIndex {
     /// Literals containing EVERY query token (`*`-suffixed tokens match as
     /// prefixes), BM25-ranked best-first (ties by id). An empty query — or
     /// any token with no matches — returns no hits.
+    /// Repeated query tokens count once. Prefix and exact tokens are distinct.
     pub fn search(&self, query: &str) -> Vec<Hit> {
         self.run(query, true)
     }
 
     /// Literals containing AT LEAST ONE query token, BM25-ranked best-first
-    /// (scores sum over the tokens present).
+    /// with ties by ascending id. Scores sum over distinct matching query tokens.
     pub fn search_any(&self, query: &str) -> Vec<Hit> {
         self.run(query, false)
     }
@@ -678,6 +667,12 @@ impl TextIndex {
     ///
     /// At `max_distance == 0`, this returns exactly the same hit set and BM25
     /// scores as [`search`](Self::search) for the same single-token query.
+    /// Only the best matching term per literal is returned.
+    ///
+    /// # Errors
+    ///
+    /// Rejects distances above two, prefix tokens and queries that do not produce
+    /// exactly one token.
     #[cfg(feature = "fuzzy")]
     pub fn fuzzy(
         &self,
@@ -753,9 +748,7 @@ impl TextIndex {
     /// (`"foo bar"` ≠ `"bar foo"`). Returns the matching literal ids ascending
     /// (a phrase match is boolean adjacency, not a BM25 ranking).
     ///
-    /// The query is analyzed by the SAME pipeline as the indexed text (UAX #29
-    /// segmentation + Unicode casefolding, via [`tokenize`](crate::tokenize::tokenize)), so the phrase
-    /// tokens match exactly how the literals were tokenized. A trailing `*` is
+    /// The query uses the index analyzer via [`crate::tokenize::tokenize_with`]. A trailing `*` is
     /// NOT a prefix marker here — it is segmentation punctuation, as in any
     /// document text. An empty phrase (no word tokens) matches nothing.
     ///
@@ -843,9 +836,8 @@ impl TextIndex {
     /// (highest score), ties broken by ascending id — the same ordering
     /// [`search`](Self::search) uses.
     ///
-    /// The query is analyzed by the SAME pipeline as the indexed text (UAX #29
-    /// segmentation + Unicode casefolding, via [`tokenize`](crate::tokenize::tokenize)); a trailing `*` is
-    /// NOT a prefix marker (it is segmentation punctuation). An empty phrase (no
+    /// The query uses the index analyzer via [`crate::tokenize::tokenize_with`]. A trailing
+    /// `*` is punctuation, not a prefix marker. An empty phrase (no
     /// word tokens) returns no hits. A single-token phrase is presence (gap 0,
     /// score 1.0) for any `slop`.
     ///

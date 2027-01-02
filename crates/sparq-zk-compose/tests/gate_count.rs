@@ -1,4 +1,3 @@
-// written while Fable 5 unavailable — re-review when Fable returns.
 //! sq-c5f: gate-count regression gate.
 //!
 //! Records the ACIR/UltraHonk gate count (`bb gates -s ultra_honk` →
@@ -10,13 +9,11 @@
 //! refactor that quietly doubles a relation's constraints).
 //!
 //! Tolerance (3%, in the snapshot) absorbs the small cross-platform/build
-//! variance in bb's gate counts — measured ~0.5–0.75% on the scan members
-//! between the darwin-arm64 baseline and this box's linux-x86_64 build, and 0%
-//! on the filter members — while still tripping on real growth (a relation that
+//! variance in bb's gate counts — measured below 1% between
+//! darwin-arm64 and linux-x86_64 — while still tripping on real growth (a relation that
 //! grows typically moves tens of percent, far outside 3%).
 //!
-//! Toolchain-gated: needs `nargo` + `bb`. Skips cleanly when absent (like the
-//! e2e full-prove tests), so default CI without the toolchain stays green. It is
+//! Toolchain-gated: needs `nargo` + `bb`. Skips cleanly when absent, so default CI without the toolchain stays green. It is
 //! NOT `#[ignore]`d — gate counts are cheap (compile + `bb gates`, no proving),
 //! so the regression gate runs in the normal suite when the toolchain is
 //! present.
@@ -24,10 +21,8 @@
 //! sq-7pifo: because it is non-`#[ignore]`d it is SKIPPED by the
 //! zk-toolchain lane's `cargo test -- --ignored` step, and the default ci.yml
 //! lanes have no `nargo`/`bb` so it skipped there — i.e. it ran in NO CI lane
-//! and its baselines went silently stale (the sq-25mgo fix grew filter_f64 well
-//! past the checked-in regression tolerance untripped). The zk-toolchain lane now runs the
-//! non-ignored `gate_count` + `sparql_catalog` binaries in a dedicated step (WITH
-//! the toolchain present) so an intentional circuit change must re-baseline in
+//! and its baselines went silently stale. The zk-toolchain lane now runs the
+//! `gate_count` binary in a dedicated step (WITH the toolchain present) so an intentional circuit change must re-baseline in
 //! the same PR — see `.github/workflows/zk-toolchain.yml`.
 //!
 //! Re-baseline after an INTENTIONAL circuit change: run
@@ -356,8 +351,7 @@ fn snapshot_covers_every_member() {
 ///
 /// This is the regression guard for the silent-drop bug sq-ifur closed: the bench
 /// script's member list was a HAND-MAINTAINED array that had fallen behind the
-/// snapshot (no `holder_pok`, no `hidden_issuer_d4`, no join/scan-lattice members),
-/// so the bench JSON's `holder_pok` baseline was simply never published. The script
+/// snapshot, so some baselines were simply never published. The script
 /// now derives its members FROM this snapshot, and this test makes any future
 /// divergence a hard failure. Runs WITHOUT the toolchain — it only parses the two
 /// checked-in JSONs.

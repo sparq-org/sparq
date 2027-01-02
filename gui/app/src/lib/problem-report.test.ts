@@ -111,3 +111,20 @@ test("the desktop shell accepts the links built here", () => {
   assert.ok(form && url.startsWith(form));
   assert.match(url.slice(form.length), /^[A-Za-z0-9*\-._+%&=]*$/);
 });
+
+test("an edited version cannot take the whole issue link", () => {
+  const text = "App version: " + "😀".repeat(200) + "\nError";
+  const { url, truncated } = issueUrl("bug", text, 2000);
+  assert.ok(truncated);
+  assert.ok(url.length <= 2000);
+  const logs = new URL(url).searchParams.get("logs")!;
+  assert.ok(logs.endsWith(TRUNCATION_NOTE));
+  assert.ok(text.startsWith(logs.slice(0, -TRUNCATION_NOTE.length)));
+});
+
+test("an exact fit keeps the full report", () => {
+  const text = "a".repeat(500);
+  const full = issueUrl("bug", text, 2000);
+  assert.deepEqual(issueUrl("bug", text, full.url.length), full);
+  assert.ok(issueUrl("bug", text, full.url.length - 1).truncated);
+});

@@ -313,7 +313,7 @@ pub fn admissible(
 
     // Default-deny: the method must satisfy EVERY constraint of the policy, and a
     // recorded violation wins over a `satisfies` drawn from contradictory annotations.
-    let unsatisfied: Vec<String> = constraint_iris
+    let mut unsatisfied: Vec<String> = constraint_iris
         .iter()
         .filter(|c| {
             !satisfied.contains(*c)
@@ -323,6 +323,8 @@ pub fn admissible(
         .map(|c| (*c).to_string())
         .collect();
 
+    unsatisfied.sort_unstable();
+    unsatisfied.dedup();
     Ok(Admissibility { admissible: unsatisfied.is_empty(), unsatisfied })
 }
 

@@ -213,6 +213,9 @@ pub struct Suite {
 ///   method, dataset overrides, SRJ/SRX/CSV/TSV negotiation, 200/400/405/406/415; the
 ///   present-but-unsatisfiable Accept now 406 (Oxigraph parity, sq-406acc); the
 ///   absent/`*/*` Accept JSON default + ASK-in-CSV are documented divergences, NOT summed in).
+/// * SPARQL 1.1 Protocol and Graph Store manifests 42 — `sparq-conformance`
+///   `tests/http_protocol_suite.rs` `PROTOCOL_MANIFEST_FLOOR = 42` (opt-in `http-protocol`
+///   feature; the W3C's own tests; a read of an absent graph is a documented divergence).
 /// * SPARQL 1.1 Service Description + Graph Store Protocol 40 — `sparq-conformance`
 ///   `tests/sd_gsp_suite.rs` `SD_GSP_FLOOR = 40` (sq-1uuxz; opt-in
 ///   `federation-descriptors` feature; the `GET /sparql` (no query) Service-Description
@@ -1033,6 +1036,24 @@ pub const SUITES: &[Suite] = &[
                HTTP against the in-process loopback server; a present-but-unsatisfiable Accept \
                now returns 406 (Oxigraph parity, sq-406acc); the absent/*/* Accept JSON default + \
                ASK-in-CSV are documented divergences, NOT summed into the floor",
+    },
+    // The W3C's own test manifests for the two HTTP protocols, sent to the loopback server as the
+    // manifests write the requests (`src/protocol_manifests.rs`).
+    Suite {
+        label: "W3C SPARQL 1.1 Protocol and Graph Store manifests",
+        family: "W3C SPARQL",
+        runner: Runner::FeatureGatedCrateTest {
+            krate: "sparq-conformance",
+            target: "http_protocol_suite",
+            feature: "http-protocol",
+        },
+        ci_job: "service-federation-conformance",
+        ratchet_floor: 42,
+        floor_basis: "pass",
+        note: "the tests of w3c/rdf-tests sparql11/protocol and graph-store-protocol (indirect \
+               and direct); three Graph Store tests that expect 404 for a read of a graph that \
+               does not exist, where the server answers 200 with no triples, are documented \
+               divergences, NOT summed in",
     },
     // sq-1uuxz (epic sq-my8wd) — the SPARQL 1.1 SERVICE-DESCRIPTION + GRAPH-STORE
     // PROTOCOL conformance ratchet. Where the sibling http-protocol row above covers the

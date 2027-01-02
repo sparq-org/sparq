@@ -78,3 +78,41 @@ fn full_width_value_cannot_detach_from_committed_token() {
 fn maximum_does_not_satisfy_strict_upper_bound() {
     full_u64_check(encoded_token("18446744073709551615".as_bytes()), 0, 18446744073709551615, 18446744073709551615);
 }
+
+// Every operator that holds for a value below, equal to or above its bound.
+fn accepts(value: u64, bound: u64, operators: [u32; 3]) {
+    let operand = h2(TYPE_CODE_LITERAL, integer_literal_hs(value, false));
+    for i in 0..3 { full_u64_check(operand, operators[i], bound, value); }
+}
+
+#[test]
+fn every_operator_accepts_what_holds() {
+    accepts(17, 18, [OP_LT, OP_LE, OP_NE]);
+    accepts(18, 18, [OP_LE, OP_GE, OP_EQ]);
+    accepts(19, 18, [OP_GT, OP_GE, OP_NE]);
+}
+
+fn rejects(value: u64, op: u32) {
+    full_u64_check(h2(TYPE_CODE_LITERAL, integer_literal_hs(value, false)), op, 18, value);
+}
+
+#[test(should_fail_with = "filter verdict mismatch")]
+fn larger_is_not_smaller_or_equal() { rejects(19, OP_LE); }
+
+#[test(should_fail_with = "filter verdict mismatch")]
+fn equal_is_not_larger() { rejects(18, OP_GT); }
+
+#[test(should_fail_with = "filter verdict mismatch")]
+fn smaller_is_not_larger() { rejects(17, OP_GT); }
+
+#[test(should_fail_with = "filter verdict mismatch")]
+fn smaller_is_not_larger_or_equal() { rejects(17, OP_GE); }
+
+#[test(should_fail_with = "filter verdict mismatch")]
+fn different_is_not_equal() { rejects(17, OP_EQ); }
+
+#[test(should_fail_with = "filter verdict mismatch")]
+fn equal_is_not_different() { rejects(18, OP_NE); }
+
+#[test(should_fail_with = "unknown comparison operator")]
+fn a_seventh_operator_is_refused() { rejects(17, 6); }

@@ -59,7 +59,7 @@ use sparq_core::Graph;
 use sparq_engine::QueryBudget;
 
 use crate::exec::{prepare, PrepareError, QueryForm};
-use crate::http::{make_budget, AppState, ServerConfig, TIMEOUT_GRACE};
+use crate::http::{engine_error_response, json_error, make_budget, AppState, ServerConfig, TIMEOUT_GRACE};
 
 // ---------------------------------------------------------------------------
 // Global bookkeeping
@@ -122,9 +122,7 @@ impl ConnSlots {
 
 impl Drop for ConnSlots {
     fn drop(&mut self) {
-        if self.held > 0 {
-            self.counters.active.fetch_sub(self.held, Ordering::AcqRel);
-        }
+        self.counters.active.fetch_sub(self.held, Ordering::AcqRel);
     }
 }
 
@@ -316,14 +314,10 @@ pub(crate) struct NewSubscription {
 /// semantics ([`crate::http::engine_error_response`]):
 ///
 ///   * malformed / non-SELECT query → **400** (the client's request is wrong);
-///   * the initial evaluation overflowing `--max-results` / `--max-query-rows` (the row cap)
-///     → **413** PAYLOAD_TOO_LARGE — EXACTLY as `/sparql` maps `query budget exceeded
-///     (max-rows)`, instead of the previous blanket 503;
-///   * the initial evaluation timing out, OR subscription-slot exhaustion (per-connection /
-///     server-wide cap) → **503** SERVICE_UNAVAILABLE — genuine capacity / overload, mirroring
-///     `/sparql`'s timeout 503;
-///   * any other engine error (e.g. a denied SERVICE) → **500**, mirroring `/sparql`'s
-///     `execution_error`.
+///   * subscription-slot exhaustion (per-connection / server-wide cap) → **503**
+///     SERVICE_UNAVAILABLE;
+///   * a failed initial evaluation → what [`crate::http::engine_error_response`] gives: a memory
+///     or result limit **413**, a timeout **503**, a denied SERVICE **403**, else **500**.
 ///
 /// The WebSocket transport ignores `status` (it has no HTTP response, only the `error` frame);
 /// only the SSE GET, which must set a real status BEFORE the stream opens, consults it.
@@ -346,8 +340,7 @@ pub(crate) async fn subscribe_init(
     alias: Option<String>,
 ) -> Result<NewSubscription, Refusal> {
     // sq-bxog (Copilot #120): carry the HTTP status alongside the `error` JSON so the
-    // SSE transport surfaces the SAME status `/sparql` would (400 client / 413 row-cap / 503
-    // capacity-or-timeout / 500 other) — see [`Refusal`].
+    // SSE transport surfaces the SAME status `/sparql` would — see [`Refusal`].
     let refuse = |msg: String, status: StatusCode| Refusal { error: error_msg(&msg, None, alias.as_deref()), status };
 
     // Only SELECT is subscribable: the diff is defined over solution bindings. A wrong-form or
@@ -373,14 +366,13 @@ pub(crate) async fn subscribe_init(
         return Err(refuse(format!("server-wide subscription limit reached ({max}); retry later or raise --max-subscriptions"), StatusCode::SERVICE_UNAVAILABLE));
     }
 
-    // Initial evaluation. Failure refuses the subscription with the SAME status `/sparql` would
-    // give the equivalent engine error: a row-cap overflow (`--max-results` / `--max-query-rows`)
-    // is a 413 (mirroring `crate::http::engine_error_response`), a timeout is a 503, else a 500.
+    // Initial evaluation. Failure refuses the subscription with the SAME status and message
+    // `/sparql` would give.
     let (vars, rows) = match evaluate(state, query.to_string()).await {
         Ok(r) => r,
         Err(e) => {
             slots.release_one();
-            return Err(refuse(format!("initial evaluation failed: {}", e.message), e.status()));
+            return Err(refuse(format!("initial evaluation failed: {}", e.message), e.status));
         }
     };
 
@@ -482,36 +474,19 @@ async fn reevaluate_all(
 // Evaluation + diff primitives
 // ---------------------------------------------------------------------------
 
-/// sq-bxog (Copilot #120): a categorised initial-evaluation failure — the
-/// human-readable `message` (named after the same limits a `/sparql` 413/503 would name) plus a
-/// [`RefuseKind`] so the refusal status mirrors the HTTP surface
-/// ([`crate::http::engine_error_response`]) instead of collapsing everything into 503.
+/// A failed evaluation, with the message and the status that `/sparql` gives for it.
 struct EvalError {
     message: String,
-    kind: RefuseKind,
-}
-
-/// sq-bxog (Copilot #120): the cause of an initial-evaluation failure, classified from
-/// the engine's budget-violation string EXACTLY as [`crate::http::engine_error_response`] does, so
-/// the SSE status is consistent with `/sparql`.
-enum RefuseKind {
-    /// `query budget exceeded (timeout)` → 503 (genuine overload), matching `/sparql`'s timeout.
-    Timeout,
-    /// `query budget exceeded (max-rows)` → 413 (the result is too large, NOT a capacity problem).
-    RowCap,
-    /// Any other engine error (a denied SERVICE, a worker panic) → 500, like `execution_error`.
-    Other,
+    status: StatusCode,
 }
 
 impl EvalError {
-    /// The HTTP status the SSE transport surfaces for this failure — the SAME mapping
-    /// [`crate::http::engine_error_response`] applies on `/sparql`.
-    fn status(&self) -> StatusCode {
-        match self.kind {
-            RefuseKind::Timeout => StatusCode::SERVICE_UNAVAILABLE,
-            RefuseKind::RowCap => StatusCode::PAYLOAD_TOO_LARGE,
-            RefuseKind::Other => StatusCode::INTERNAL_SERVER_ERROR,
-        }
+    async fn from_response(response: Response) -> Self {
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap_or_default();
+        let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+        let message = body["error"].as_str().unwrap_or("query execution failed").to_owned();
+        Self { message, status }
     }
 }
 
@@ -531,30 +506,15 @@ async fn evaluate(state: &AppState, query: String) -> Result<(Vec<String>, HashM
     let joined = match config.query_timeout {
         Some(t) => tokio::time::timeout(t + TIMEOUT_GRACE, task)
             .await
-            .map_err(|_| budget_error("query budget exceeded (timeout)", &config))?,
+            .unwrap_or_else(|_| Ok(Err("query budget exceeded (timeout)".to_owned()))),
         None => task.await,
     };
-    match joined {
-        Ok(Ok(r)) => Ok(r),
-        Ok(Err(e)) => Err(budget_error(&e, &config)),
-        Err(_) => Err(EvalError { message: "query worker panicked".into(), kind: RefuseKind::Other }),
-    }
-}
-
-/// Maps the engine's budget-violation strings onto the messages the HTTP layer uses (so a refused
-/// subscription names the same limits as a 503/413 would) AND classifies the cause ([`RefuseKind`])
-/// so the SSE status matches `/sparql` ([`crate::http::engine_error_response`]): timeout → 503,
-/// row cap → 413, else → 500.
-fn budget_error(e: &str, config: &ServerConfig) -> EvalError {
-    if e.contains("query budget exceeded (timeout)") {
-        let secs = config.query_timeout.map(|t| t.as_secs()).unwrap_or(0);
-        return EvalError { message: format!("query timed out (server limit: {secs}s)"), kind: RefuseKind::Timeout };
-    }
-    if e.contains("query budget exceeded (max-rows)") {
-        let max = config.max_results.unwrap_or(0);
-        return EvalError { message: format!("result exceeds the server's max-results limit ({max} rows)"), kind: RefuseKind::RowCap };
-    }
-    EvalError { message: e.to_string(), kind: RefuseKind::Other }
+    let failure = match joined {
+        Ok(Ok(r)) => return Ok(r),
+        Ok(Err(e)) => engine_error_response(&e, &config, true),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "query worker panicked"),
+    };
+    Err(EvalError::from_response(failure).await)
 }
 
 /// Evaluates the SELECT and canonicalises each solution row to its SPARQL-JSON binding
@@ -582,7 +542,7 @@ fn eval_rows(graph: &Graph, query: &str, budget: &QueryBudget, config: &ServerCo
 
 /// SPARQL 1.1 JSON results encoding of an RDF term — same conventions as the engine's
 /// `query_json` (no `datatype` member for plain `xsd:string`; the SPARQL 1.2
-/// `{"type":"triple"}` encoding for RDF 1.2 triple terms).
+/// `{"type":"triple"}` encoding for RDF 1.2 triple terms and `its:dir` for a base direction).
 fn term_json(t: &oxrdf::Term) -> Value {
     match t {
         oxrdf::Term::NamedNode(n) => json!({ "type": "uri", "value": n.as_str() }),
@@ -593,6 +553,9 @@ fn term_json(t: &oxrdf::Term) -> Value {
             obj.insert("value".into(), l.value().into());
             if let Some(lang) = l.language() {
                 obj.insert("xml:lang".into(), lang.into());
+                if let Some(direction) = l.direction() {
+                    obj.insert("its:dir".into(), direction.to_string().into());
+                }
             } else {
                 let dt = l.datatype();
                 if dt.as_str() != "http://www.w3.org/2001/XMLSchema#string" {
@@ -747,7 +710,8 @@ pub mod sse {
     /// opens — SSE cannot set a status once the stream is flowing — classified to match the
     /// `/sparql` endpoint (`crate::http::engine_error_response`): missing/non-SELECT/malformed
     /// query → **400**; the initial evaluation over the row cap (`--max-results` /
-    /// `--max-query-rows`) → **413**; the initial evaluation timing out, or subscription-slot
+    /// `--max-query-rows`) or `--max-query-bytes` → **413**; a `SERVICE` that the egress allowlist
+    /// refuses → **403**; the initial evaluation timing out, or subscription-slot
     /// exhaustion → **503**; any other engine error → **500**. The status is carried on the
     /// `super::Refusal`. On success the response is `text/event-stream` and the first two
     /// frames are the `subscribed` ack and the full initial result.
@@ -765,23 +729,21 @@ pub mod sse {
         };
         let alias = params.get("alias").cloned();
 
+        // Taken before the first evaluation: an update that commits while that runs is not in the
+        // initial frame, so the stream has to evaluate again for it.
+        let commits = state.subscribe_commits();
         let mut slots = ConnSlots::new(state.subs.clone());
         // One subscription per SSE stream, so the per-connection count starts at 0.
         let new = match subscribe_init(&state, &mut slots, 0, query, alias).await {
             Ok(n) => n,
             Err(refusal) => {
                 // sq-bxog (Copilot #120): the refusal already carries the HTTP status,
-                // classified at the point of refusal to match the `/sparql` endpoint (400 client /
-                // 413 row-cap / 503 capacity-or-timeout / 500 other) — see [`super::Refusal`].
+                // classified at the point of refusal to match the `/sparql` endpoint — see
+                // [`super::Refusal`].
                 let msg = refusal.error["error"]["message"].as_str().unwrap_or("subscription refused").to_string();
                 return crate::http::json_error(refusal.status, &msg);
             }
         };
-
-        // Drop generations committed before this stream existed: the initial frame already
-        // reflects the current graph (same `mark_unchanged` discipline as the WS task).
-        let mut commits = state.subscribe_commits();
-        commits.mark_unchanged();
 
         let mut pending = std::collections::VecDeque::with_capacity(2);
         pending.push_back(json_event("subscribed", &new.subscribed));
@@ -904,6 +866,11 @@ mod tests {
         assert_eq!(plain, json!({"type": "literal", "value": "hi"}));
         let lang = term_json(&Term::Literal(Literal::new_language_tagged_literal("hi", "en").unwrap()));
         assert_eq!(lang, json!({"type": "literal", "value": "hi", "xml:lang": "en"}));
+        let rtl = Literal::new_directional_language_tagged_literal("hi", "ar", oxrdf::BaseDirection::Rtl);
+        assert_eq!(
+            term_json(&Term::Literal(rtl.unwrap())),
+            json!({"type": "literal", "value": "hi", "xml:lang": "ar", "its:dir": "rtl"})
+        );
         let typed = term_json(&Term::Literal(Literal::new_typed_literal(
             "1",
             NamedNode::new("http://www.w3.org/2001/XMLSchema#integer").unwrap(),
@@ -996,25 +963,80 @@ mod tests {
         assert_eq!(v["value"]["subject"], json!({"type": "bnode", "value": "b1"}));
     }
 
+    /// A live query fails with the status and the words of `/sparql`.
+    #[tokio::test]
+    async fn a_failed_evaluation_is_told_like_a_failed_query() {
+        use axum::extract::Query;
+        let limited = |config: ServerConfig| AppState::with_config(graph(
+            "@prefix ex: <http://ex/> . ex:a ex:p ex:b . ex:c ex:p ex:d . ex:e ex:p ex:f .",
+        ), config);
+        let all = "SELECT ?s WHERE { ?s ?p ?o }";
+        let cases = [
+            (ServerConfig { max_results: Some(2), ..Default::default() }, all, 413, "(2 rows, --max-results)"),
+            (ServerConfig { max_query_rows: Some(2), ..Default::default() }, all, 413, "(2 rows, --max-query-rows"),
+            (ServerConfig { max_query_bytes: Some(8), ..Default::default() }, all, 413, "(8 bytes, --max-query-bytes"),
+            (ServerConfig { query_timeout: Some(std::time::Duration::ZERO), ..Default::default() }, all, 503, "server limit: 0s"),
+            #[cfg(feature = "service")]
+            (
+                ServerConfig::default(),
+                "SELECT ?s WHERE { SERVICE <http://127.0.0.1:1/> { ?s ?p ?o } }",
+                403,
+                "SERVICE federation refused",
+            ),
+        ];
+        for (config, query, status, message) in cases {
+            let state = limited(config);
+            let params = HashMap::from([("query".to_owned(), query.to_owned())]);
+            let response = sse::sse_endpoint(State(state.clone()), HeaderMap::new(), Query(params)).await;
+            assert_eq!(response.status(), status, "{message}");
+            let error = EvalError::from_response(response).await.message;
+            assert!(error.contains(message), "{error}");
+
+            let plain = engine_error_response(
+                &eval_rows(state.current().snapshot(), query, &make_budget(state.config(), true), state.config()).unwrap_err(),
+                state.config(),
+                true,
+            );
+            assert_eq!(plain.status(), status);
+            let plain = EvalError::from_response(plain).await.message;
+            assert_eq!(error, format!("initial evaluation failed: {plain}"));
+        }
+    }
+
+    /// A restored store counts its generations from the start, while writes to the one before it may
+    /// still be acknowledged.
+    #[cfg(feature = "backup")]
     #[test]
-    fn budget_error_classifies_engine_strings_into_sse_statuses() {
-        let cfg = ServerConfig {
-            query_timeout: Some(std::time::Duration::from_secs(7)),
-            max_results: Some(99),
-            ..ServerConfig::default()
-        };
-        // Timeout → 503, and the message names the configured limit in seconds.
-        let timeout = budget_error("query budget exceeded (timeout)", &cfg);
-        assert_eq!(timeout.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert!(timeout.message.contains("7s"), "msg: {}", timeout.message);
-        // Row cap → 413, and the message names the configured max-results.
-        let rowcap = budget_error("query budget exceeded (max-rows)", &cfg);
-        assert_eq!(rowcap.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        assert!(rowcap.message.contains("99"), "msg: {}", rowcap.message);
-        // Anything else → 500, message passed through verbatim.
-        let other = budget_error("denied SERVICE host", &cfg);
-        assert_eq!(other.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(other.message, "denied SERVICE host");
+    fn updates_after_a_restore_wake_the_subscriptions() {
+        let state = AppState::new(graph(""));
+        let mut artifact = Vec::new();
+        state.export_backup(&mut artifact).unwrap();
+        let insert = |i: usize| state.apply_update(&format!("INSERT DATA {{ <urn:s> <urn:p> {i} }}"));
+        for i in 0..40 {
+            insert(i).unwrap();
+        }
+        let restored = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for writer in 0..4 {
+                let restored = &restored;
+                scope.spawn(move || {
+                    let mut i = 100 * writer;
+                    while !restored.load(Ordering::SeqCst) {
+                        insert(i).unwrap();
+                        i += 1;
+                    }
+                });
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            state.restore_from(&artifact[..], false).unwrap();
+            restored.store(true, Ordering::SeqCst);
+        });
+        let mut commits = state.subscribe_commits();
+        for i in 1000..1003 {
+            commits.mark_unchanged();
+            insert(i).unwrap();
+            assert!(commits.has_changed().unwrap());
+        }
     }
 
     #[test]
@@ -1042,6 +1064,67 @@ mod tests {
         };
         std::mem::forget(slots); // hold the acquired slot for the test's lifetime
         new.subscription
+    }
+
+    /// The wait for the worker ends after the query's own limit, however short that is.
+    #[tokio::test]
+    async fn a_short_query_timeout_leaves_time_for_the_answer() {
+        let config = ServerConfig {
+            query_timeout: Some(TIMEOUT_GRACE / 2),
+            ..ServerConfig::default()
+        };
+        let state = AppState::with_config(graph("<http://ex/a> <http://ex/p> 1 ."), config);
+        let answer = evaluate(&state, "SELECT ?o WHERE { ?s ?p ?o }".to_owned()).await;
+        assert_eq!(answer.ok().map(|(_, rows)| rows.len()), Some(1));
+    }
+
+    #[test]
+    fn a_connection_gives_back_exactly_the_slots_it_holds() {
+        let counters = Arc::<SubscriptionCounters>::default();
+        let mut first = ConnSlots::new(Arc::clone(&counters));
+        let mut second = ConnSlots::new(Arc::clone(&counters));
+        assert!((0..3).all(|_| first.try_acquire(4)) && second.try_acquire(4));
+        assert!(!second.try_acquire(4), "the server is full");
+        assert_eq!(counters.active_count(), 4);
+        first.release_one();
+        assert_eq!(counters.active_count(), 3);
+        drop(first);
+        assert_eq!(counters.active_count(), 1);
+        drop(second);
+        assert_eq!(counters.active_count(), 0);
+    }
+
+    /// An update that commits while an event stream opens is not in the initial result, so it has
+    /// to follow as a notification.
+    #[tokio::test]
+    async fn an_update_during_the_first_evaluation_is_reported_on_the_event_stream() {
+        use futures_util::{FutureExt, StreamExt};
+        let state = AppState::new(graph("@prefix ex: <http://ex/> . ex:a ex:p ex:b ."));
+        let query = "SELECT ?s WHERE { ?s <http://ex/p> ?o }".to_owned();
+        let params = HashMap::from([("query".to_owned(), query)]);
+        let mut open = Box::pin(sse::sse_endpoint(
+            State(state.clone()),
+            HeaderMap::new(),
+            axum::extract::Query(params),
+        ));
+        // The first poll pins the store as it is now and starts the evaluation.
+        let ready = (&mut open).now_or_never();
+        state
+            .apply_update("INSERT DATA { <http://ex/c> <http://ex/p> <http://ex/d> }")
+            .unwrap();
+        let response = match ready {
+            Some(response) => response,
+            None => open.await,
+        };
+        let mut body = response.into_body().into_data_stream();
+        let mut text = String::new();
+        while !text.contains("http://ex/c") {
+            let piece = tokio::time::timeout(std::time::Duration::from_secs(10), body.next()).await;
+            let piece = piece.unwrap_or_else(|_| panic!("the update is not reported: {text}"));
+            text.push_str(std::str::from_utf8(&piece.unwrap().unwrap()).unwrap());
+        }
+        assert!(text.contains(r#"{"subscribed":{"id":1}}"#), "{text}");
+        assert!(text.contains(r#""sequence":1"#), "{text}");
     }
 
     #[tokio::test]

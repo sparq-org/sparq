@@ -1,7 +1,0 @@
-[package]
-name = "filter_f64_d2"
-type = "bin"
-authors = ["sparq"]
-
-[dependencies]
-sparq_zk_compose_core = { path = "../compose_core" }

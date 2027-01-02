@@ -91,13 +91,14 @@ class TokenTotals:
         self.input_tokens += _int(usage.get("input_tokens"))
         self.output_tokens += _int(usage.get("output_tokens"))
         self.cache_read_input_tokens += _int(usage.get("cache_read_input_tokens"))
-        self.cache_creation_input_tokens += _int(
-            usage.get("cache_creation_input_tokens")
-        )
         cc = usage.get("cache_creation")
-        if isinstance(cc, dict):
-            self.cache_creation_5m += _int(cc.get("ephemeral_5m_input_tokens"))
-            self.cache_creation_1h += _int(cc.get("ephemeral_1h_input_tokens"))
+        if not isinstance(cc, dict):
+            cc = {}
+        short = _int(cc.get("ephemeral_5m_input_tokens"))
+        long = _int(cc.get("ephemeral_1h_input_tokens"))
+        self.cache_creation_5m += short
+        self.cache_creation_1h += long
+        self.cache_creation_input_tokens += _int(usage.get("cache_creation_input_tokens", short + long))
 
     @property
     def total_input_side(self) -> int:
@@ -269,8 +270,10 @@ class WaveReport:
 # --------------------------------------------------------------------------------
 def _int(v: Any) -> int:
     try:
-        return int(v)
-    except (TypeError, ValueError):
+        if isinstance(v, bool) or (isinstance(v, float) and not v.is_integer()):
+            return 0
+        return max(0, int(v))
+    except (TypeError, ValueError, OverflowError):
         return 0
 
 

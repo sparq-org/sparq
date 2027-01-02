@@ -15,7 +15,7 @@
 //     data test test/competitive-matrix.test.mjs enforces this — every such row either
 //     carries a bead or openly flags itself untracked — so the copy and the data cannot
 //     silently drift apart.
-//   * The ZK/MPC row stays caveated: the estate is research-grade, the v1 verifier is
+//   * The ZK/MPC row stays caveated: the estate is research-grade, its verifiers are
 //     pending external audit (sq-qhy4) and sparq-mpc is honest-majority semi-honest
 //     only — no settled privacy/soundness property is claimed.
 //
@@ -501,7 +501,7 @@ export const MATRIX: MatrixSection[] = [
         feature: "ZK / MPC / verifiable queries / canonicalization / VC",
         rdfox: "no", stardog: "no", graphdb: "no", topbraid: "no", ent: "no",
         tier: "LEAD", tierLabel: "LEAD · research-grade",
-        note: "No competitor plays here at all. The research-grade v1 verifier awaits external cryptographer sign-off (sq-qhy4). The MPC threshold example assumes an honest majority and semi-honest participants. No settled guarantee is claimed.",
+        note: "No competitor plays here at all. The research-grade proof verifiers await external cryptographer sign-off (sq-qhy4). The MPC threshold example assumes an honest majority and semi-honest participants. No settled guarantee is claimed.",
         beads: ["sq-qhy4"],
       },
       {

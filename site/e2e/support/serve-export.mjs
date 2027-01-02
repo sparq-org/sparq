@@ -1,5 +1,5 @@
 // Serve a static export under the default base path, as GitHub Pages does: directory indexes,
-// 404.html for a miss, and no COOP/COEP headers (the coi-serviceworker supplies those).
+// 404.html for a miss.
 // Usage: node e2e/support/serve-export.mjs <export dir> <port>
 import { createReadStream, statSync } from "node:fs";
 import { createServer } from "node:http";
