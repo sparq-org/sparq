@@ -130,6 +130,16 @@ class Freshness(unittest.TestCase):
         path.write_text(manifest.replace('"1"', '"2"'))
         self.assertNotEqual(gen.input_bytes(path), before)
 
+    def test_require_receipt_rejects_first_replay_before_any_command(self):
+        fresh = gen.Target("unbuilt", self.target.inputs, self.target.outputs, self.target.commands)
+        with patch.object(subprocess, "run") as run:
+            with self.assertRaisesRegex(ValueError, "full native rebuild"):
+                gen.require_receipt(fresh)
+            with self.assertRaisesRegex(ValueError, "full native rebuild"):
+                gen.run(fresh, True, replay=True)
+            run.assert_not_called()
+        self.assertFalse(Path(fresh.receipt).exists())
+
     def test_replay_requires_a_valid_existing_receipt(self):
         valid = json.loads(Path(self.target.receipt).read_bytes())
         with patch.object(subprocess, "run") as run:
