@@ -1,0 +1,14 @@
+{
+ "pr": 8399,
+ "sha": "549d15183b32f95ee88d50cde13386167411deb7",
+ "title": "test(bench): compare queries over larger data with Oxigraph and Jena",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGSXkU9a29uer4wBzS1guPaj",
+ "joined": "2027-01-02T16:36:00.600475+00:00",
+ "hold_from": "2027-01-02T16:36:00.600475+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
