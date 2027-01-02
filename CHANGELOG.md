@@ -36,6 +36,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `<super>`, as the recommendation has it. Before, it refused such a document and wanted
   `<sup>`. The strict Turtle reader no longer takes N3's `@true` and `@false`.
 
+- **Proofs of inferred facts:** `why` of `MaterializedGraph` and `MaterializedOwlGraph` in
+  `sparq-reason` (feature `explain`) always ends with the fact that was asked for. In schemas
+  with cycles it could return the proof of another fact. A proof also holds each fact only
+  once, leaves out steps that nothing rests on, and shows an asserted fact as asserted, not as
+  derived. (#2874)
+
 - **sparq-shacl:** an annotation on one constraint, such as
   `sh:minCount 1 {| sh:severity sh:Info |}`, now works for every kind of constraint. Before,
   counts, lengths, ranges, patterns, lists, comparisons, `sh:closed`, queries and custom

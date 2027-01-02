@@ -1231,7 +1231,7 @@ let closure: Vec<[Term;3]> = g.closure();
 # Ok::<(), String>(())
 ```
 
-**5. Derivation proof (`explain` feature).** Returns ONE witness derivation of a triple from the asserted base; render as text or JSON.
+**5. Derivation proof (`explain` feature).** Returns ONE witness derivation of a triple from the asserted base; render as text or JSON. In the proofs of `MaterializedGraph` and `MaterializedOwlGraph` each fact stands once, every step is needed for the last one (the triple you asked for), and an asserted fact is always a leaf.
 
 With `sparq-reason-wasm/explain`, pass one target to `Reasoner.why` or `Reasoner.whyN3`.
 Malformed terms and extra facts raise errors. A missing proof returns JSON `null`.
