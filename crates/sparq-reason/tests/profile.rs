@@ -84,11 +84,11 @@ fn class_expression_and_equality_rules_are_named() {
     );
     let counts = counts(&report);
     assert_eq!(counts["cls-svf1/2"].1, 1);
-    // The equality itself is applied by rewriting; its consequences are the eq-* row.
+    // One equality of v1 and v2; its consequences are the eq-* row.
     assert!(counts["prp-fp"].0 > 0);
-    assert_eq!(counts["prp-fp"].1, 0);
-    // v1/v2 equality (4 pairs) and `:v2 :q :o`.
-    assert_eq!(counts["eq-ref/sym/trans/rep"].1, 5);
+    assert_eq!(counts["prp-fp"].1, 1);
+    // The three other pairs of v1 and v2, and `:v2 :q :o`.
+    assert_eq!(counts["eq-ref/sym/trans/rep"].1, 4);
 }
 
 #[test]

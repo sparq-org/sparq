@@ -94,6 +94,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - XML results keep carriage returns, and a `405` says what is wrong.
   - Over HTTP/2 and HTTP/3, the name of a graph under `/graphs/` keeps the host of the request.
 
+- **OWL 2 RL reasoning** draws the conclusions it missed for some ontologies: a class or
+  restriction with several axioms of one kind (two `owl:unionOf`, two `owl:onProperty`),
+  `owl:hasKey` where a key property has several values, axioms that are themselves
+  conclusions (`:q rdfs:range owl:TransitiveProperty`), axioms about the names of OWL
+  (`owl:sameAs rdfs:subPropertyOf :related`), and the domains and ranges of inverse
+  properties. `MaterializedOwlGraph` agrees in all of these cases. `inconsistencies` also
+  reports a term that is `owl:differentFrom` itself, every description of an axiom, and
+  equal literals of different kinds, such as a number and a string; it compares numbers of
+  any size exactly. (#2874)
+
 - HDT files (`sparq-hdt`): `header()` failed for the whole header as soon as one text in it
   contained a quotation mark, a backslash or a line break; it now reads them. `save` wrote
   the classes of the dataset and the formats of its parts as text, so that a search for
