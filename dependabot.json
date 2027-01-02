@@ -3,7 +3,7 @@
   "7797": {
    "cargo": true,
    "failed": {
-    "at": "2027-01-02T10:27:16.081605+00:00",
+    "at": "2027-01-02T13:55:29.738443+00:00",
     "note": "ci-fast ended as failure"
    },
    "message": "This updates quick-xml.\n",
@@ -15,7 +15,7 @@
   "7798": {
    "cargo": true,
    "failed": {
-    "at": "2027-01-02T10:27:16.081605+00:00",
+    "at": "2027-01-02T13:55:29.738443+00:00",
     "note": "ci-fast ended as failure"
    },
    "message": "This updates itertools.\n",
