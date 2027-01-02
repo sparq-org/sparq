@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **sparq-spargebra:** two triples in the data or the templates of an update need a dot
+  between them, as SPARQL requires. Before, `INSERT DATA { :a :b :c :d :e :f }` was read as two
+  triples; now it is a syntax error, so a forgotten object or dot is noticed.
+
+- **sparq-spargebra, sparq-engine:** `ASK`, `CONSTRUCT` and `DESCRIBE` can group their
+  solutions, for example `ASK { … } HAVING (COUNT(*) > 5)`. Before, `GROUP BY` and every
+  aggregate were a syntax error in these queries. `SELECT ?x ?x` is accepted too.
+
+- **sparq-spargebra, sparq-engine:** an aggregate in `FILTER`, `BIND` or `GROUP BY` is a syntax
+  error that points to `HAVING`, as SPARQL requires. Before, `FILTER(COUNT(*) > 1)` in a
+  `SELECT` query silently removed every solution.
+
 ## [0.2.2] - 2027-01-01
 
 ### Added

@@ -618,3 +618,30 @@ is one line in the table.
 White space and comments may stand between `CONCAT`, `COALESCE` or `BNODE` and the
 bracket, as the SPARQL grammar allows between any two tokens. `tests/built_in.rs`
 checks every name with every number of arguments.
+
+## 28. A dot between two triples of an update
+
+`src/parser.rs`, rule `Quads`. Two triples outside of a `GRAPH` block could follow each other
+without a dot, so `INSERT DATA { :a :b :c :d :e :f }` was read as two triples, and a reifier with
+a property list, `:a :b :c ~ [ :d :e ]`, as a reifier and a new statement. The rule now has the
+shape of the SPARQL grammar, `TriplesTemplate? (QuadsNotTriples '.'? TriplesTemplate?)*`.
+`tests/update_triples.rs` has the cases.
+
+## 29. Groups in every form of a query, and nowhere else
+
+`src/parser.rs`, function `build_select`. The SPARQL grammar gives `ASK`, `CONSTRUCT` and
+`DESCRIBE` the same solution modifiers as `SELECT`, but upstream treats these forms as `SELECT *`
+and so refused their `GROUP BY` and every aggregate in their `HAVING` and `ORDER BY`. They now have
+a level of aggregates of their own and project the group keys. `SELECT *` with groups stays an error.
+
+An aggregate in `FILTER`, `BIND` or `GROUP BY` is an error now (note 13 of the grammar). Upstream
+accepted it in a query with `SELECT`: the variable that replaced the aggregate was never bound
+there, so `FILTER(COUNT(*) > 1)` silently removed every solution. The message points to `HAVING`.
+The printer in `src/algebra.rs` therefore no longer looks for aggregates inside a pattern, and it
+prints the groups of `ASK`, `CONSTRUCT` and `DESCRIBE *` in place instead of as a subquery.
+
+`SELECT ?x ?x` is accepted and has one column: the specification collects the selected variables in
+a set (section "SELECT Expressions"). `SELECT ?x (1 AS ?x)` stays an error, as that section says.
+
+`tests/grouping.rs` has the cases, and `crates/sparq-engine/tests/groups_in_every_form.rs` the
+answers.

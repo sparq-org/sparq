@@ -163,6 +163,7 @@ impl SparqlParser {
             // "unexpected token" when the cap was the actual cause (bead sq-v5dg).
             Err(_) if state.hit_recursion_limit => Err(SparqlSyntaxErrorKind::TooDeeplyNested.into()),
             Err(_) if state.hit_expansion_limit => Err(SparqlSyntaxErrorKind::ExpandsTooFar.into()),
+            Err(_) if state.misplaced_aggregate => Err(SparqlSyntaxErrorKind::MisplacedAggregate.into()),
             Err(e) => Err(SparqlSyntaxErrorKind::Syntax(e).into()),
         }
     }
@@ -207,6 +208,9 @@ impl SparqlParser {
             }
             Err(_) if state.hit_expansion_limit => {
                 return Err(SparqlSyntaxErrorKind::ExpandsTooFar.into())
+            }
+            Err(_) if state.misplaced_aggregate => {
+                return Err(SparqlSyntaxErrorKind::MisplacedAggregate.into())
             }
             Err(e) => return Err(SparqlSyntaxErrorKind::Syntax(e).into()),
         };
@@ -260,6 +264,9 @@ enum SparqlSyntaxErrorKind {
     /// or it has too many readings to try (SPARQ-PATCHES.md §17).
     #[error("The SPARQL request takes too much text or work for its size")]
     ExpandsTooFar,
+    /// An aggregate where there are no groups yet: in FILTER, BIND, GROUP BY or an update.
+    #[error("Aggregate functions are only allowed in SELECT, HAVING and ORDER BY. A condition on groups needs HAVING instead of FILTER")]
+    MisplacedAggregate,
 }
 
 #[cfg(feature = "standard-unicode-escaping")]
@@ -909,8 +916,11 @@ enum SelectionMember {
 #[derive(Default)]
 enum SelectionVariables {
     Explicit(Vec<SelectionMember>),
-    #[default]
+    /// `SELECT *`
     Star,
+    /// `DESCRIBE *`, `ASK` and `CONSTRUCT`, which may be grouped.
+    #[default]
+    All,
 }
 
 #[derive(Default)]
@@ -939,7 +949,7 @@ fn build_select(
         SelectionVariables::Explicit(members) => {
             members.iter().filter(|m| matches!(m, SelectionMember::Expression(..))).count()
         }
-        SelectionVariables::Star => 0,
+        SelectionVariables::Star | SelectionVariables::All => 0,
     };
     state.check_depth(group_expressions + select_expressions)?;
 
@@ -999,9 +1009,10 @@ fn build_select(
 
     // SELECT
     let mut pv = Vec::new();
-    let with_project = match select.variables {
+    match select.variables {
         SelectionVariables::Explicit(sel_items) => {
             let mut visible = projection_scope(&p);
+            let mut listed = HashSet::new();
             for sel_item in sel_items {
                 let v = match sel_item {
                     SelectionMember::Variable(v) => {
@@ -1009,9 +1020,16 @@ fn build_select(
                             // We validate projection variables if there is an aggregate
                             return Err("The SELECT contains a variable that is unbound");
                         }
+                        // The projection is a set: naming a variable again changes nothing.
+                        if !listed.insert(v.clone()) {
+                            continue;
+                        }
                         v
                     }
                     SelectionMember::Expression(expression, variable) => {
+                        if !listed.insert(variable.clone()) {
+                            return Err("Duplicated variable name in SELECT");
+                        }
                         if visible.contains(&variable) {
                             // We disallow to override an existing variable with an expression
                             return Err(
@@ -1039,27 +1057,19 @@ fn build_select(
                 };
                 pv.push(v)
             }
-            if has_duplicates(&pv) {
-                return Err("Duplicated variable name in SELECT");
-            }
-            true
         }
-        SelectionVariables::Star => {
-            if with_aggregate {
-                return Err("SELECT * is not authorized with GROUP BY");
-            }
+        SelectionVariables::Star if with_aggregate => {
+            return Err("SELECT * is not authorized with GROUP BY");
+        }
+        SelectionVariables::Star | SelectionVariables::All => {
             // TODO: is it really useful to do a projection?
-            let mut in_scope = Vec::new();
-            p.on_in_scope_variable(|v| in_scope.push(v));
-            in_scope.sort_unstable();
-            in_scope.dedup();
+            let in_scope = all_variables(&p);
             // Each level of nested `SELECT *` lists them all again.
             let copied = in_scope.iter().map(|v| v.as_str().len() + size_of::<Variable>());
             state.charge(copied.sum())?;
             pv.extend(in_scope.into_iter().cloned());
-            true
         }
-    };
+    }
 
     let mut m = p;
 
@@ -1072,12 +1082,10 @@ fn build_select(
     }
 
     // PROJECT
-    if with_project {
-        m = GraphPattern::Project {
-            inner: Box::new(m),
-            variables: pv,
-        };
-    }
+    m = GraphPattern::Project {
+        inner: Box::new(m),
+        variables: pv,
+    };
     match select.option {
         SelectionOption::Distinct => m = GraphPattern::Distinct { inner: Box::new(m) },
         SelectionOption::Reduced => m = GraphPattern::Reduced { inner: Box::new(m) },
@@ -1100,6 +1108,21 @@ fn has_duplicates(variables: &[Variable]) -> bool {
     let mut sorted = variables.iter().collect::<Vec<_>>();
     sorted.sort_unstable();
     !sorted.is_sorted_by(|a, b| a < b)
+}
+
+/// The variables that `*` stands for, in order. The results of the aggregates have no name.
+pub(super) fn all_variables(pattern: &GraphPattern) -> Vec<&Variable> {
+    let mut all = Vec::new();
+    pattern.on_in_scope_variable(|v| all.push(v));
+    all.sort_unstable();
+    all.dedup();
+    if let Some(group) = GroupClause::from_pattern(pattern) {
+        if !group.aggregates.is_empty() {
+            let unnamed = group.aggregates.iter().map(|(v, _)| v).collect::<HashSet<_>>();
+            all.retain(|v| !unnamed.contains(v));
+        }
+    }
+    all
 }
 
 pub(super) fn projection_scope(pattern: &GraphPattern) -> HashSet<Variable> {
@@ -1156,7 +1179,7 @@ pub(super) fn are_variables_bound(expression: &Expression, variables: &HashSet<V
 /// inside an aggregate argument means aggregate calls were nested, which is forbidden.
 ///
 /// `Expression::Exists` is not visited: a nested query level (sub-SELECT) manages its own
-/// aggregate scope, and aggregates are not allowed in an EXISTS pattern outside of one.
+/// aggregate scope, and `ParserState::check_no_aggregate` refuses the others in its pattern.
 /// `Expression::Bound` only takes a plain variable, which cannot be a synthetic one.
 fn mentions_aggregate_variable(
     expression: &Expression,
@@ -1747,6 +1770,8 @@ pub struct ParserState {
     expansion_left: usize,
     /// Set once any of those runs out, to report the cause as `hit_recursion_limit` does.
     hit_expansion_limit: bool,
+    /// Set once an aggregate stands where none is allowed. No other reading can repair that.
+    misplaced_aggregate: bool,
 }
 
 impl ParserState {
@@ -1778,6 +1803,7 @@ impl ParserState {
                 .saturating_mul(EXPANSION_PER_BYTE)
                 .saturating_add(EXPANSION_FLOOR),
             hit_expansion_limit: false,
+            misplaced_aggregate: false,
         }
     }
 
@@ -1896,7 +1922,10 @@ impl ParserState {
     }
 
     fn new_aggregation(&mut self, agg: AggregateExpression) -> Result<Variable, &'static str> {
-        let aggregates = self.aggregates.last_mut().ok_or("Unexpected aggregate")?;
+        let Some(aggregates) = self.aggregates.last_mut() else {
+            self.misplaced_aggregate = true;
+            return Err("Unexpected aggregate");
+        };
         // Aggregate functions cannot be nested: each aggregate that has already been
         // parsed at this query level was replaced with a fresh synthetic variable, so
         // finding one of those variables inside this aggregate's argument means the
@@ -1910,6 +1939,14 @@ impl ParserState {
             }
         }
         Ok(aggregates.variable_for(agg))
+    }
+
+    /// `FILTER`, `BIND` and `GROUP BY` come before the grouping.
+    fn check_no_aggregate(&mut self, expression: &Expression) -> Result<(), &'static str> {
+        self.misplaced_aggregate |= self.aggregates.last().is_some_and(|a| {
+            !a.variables.is_empty() && mentions_aggregate_variable(expression, &a.variables)
+        });
+        if self.misplaced_aggregate { Err("Unexpected aggregate") } else { Ok(()) }
     }
 }
 
@@ -2132,13 +2169,13 @@ parser! {
             build_select(s, w, g, h, o, l, v, state)
         }
 
-        rule SelectClause() -> Selection = i("SELECT") _ Selection_init() o:SelectClause_option() _ v:SelectClause_variables() {
+        rule SelectClause() -> Selection = i("SELECT") _ Aggregates_init() o:SelectClause_option() _ v:SelectClause_variables() {
             Selection {
                 option: o,
                 variables: v
             }
         }
-        rule Selection_init() = {
+        rule Aggregates_init() = {
             state.aggregates.push(Aggregates::default())
         }
         rule SelectClause_option() -> SelectionOption =
@@ -2153,7 +2190,7 @@ parser! {
             "(" _ e:Expression() _ i("AS") _ v:Var() _ ")" _ { SelectionMember::Expression(e, v) }
 
         rule ConstructQuery() -> Query =
-            i("CONSTRUCT") _ c:ConstructTemplate() _ d:DatasetClauses() _ w:WhereClause() _ g:GroupClause()? _ h:HavingClause()? _ o:OrderClause()? _ l:LimitOffsetClauses()? _ v:ValuesClause() {?
+            i("CONSTRUCT") _ Aggregates_init() c:ConstructTemplate() _ d:DatasetClauses() _ w:WhereClause() _ g:GroupClause()? _ h:HavingClause()? _ o:OrderClause()? _ l:LimitOffsetClauses()? _ v:ValuesClause() {?
                 Ok(Query::Construct {
                     template: c,
                     dataset: d,
@@ -2161,7 +2198,7 @@ parser! {
                     base_iri: state.base_iri.clone()
                 })
             } /
-            i("CONSTRUCT") _ d:DatasetClauses() _ i("WHERE") _ "{" _ c:ConstructQuery_optional_triple_template() _ "}" _ g:GroupClause()? _ h:HavingClause()? _ o:OrderClause()? _ l:LimitOffsetClauses()? _ v:ValuesClause() {?
+            i("CONSTRUCT") _ Aggregates_init() d:DatasetClauses() _ i("WHERE") _ "{" _ c:ConstructQuery_optional_triple_template() _ "}" _ g:GroupClause()? _ h:HavingClause()? _ o:OrderClause()? _ l:LimitOffsetClauses()? _ v:ValuesClause() {?
                 Ok(Query::Construct {
                     template: c.clone(),
                     dataset: d,
@@ -2180,14 +2217,14 @@ parser! {
             }
 
         rule DescribeQuery() -> Query =
-            i("DESCRIBE") _ "*" _ d:DatasetClauses() _ w:WhereClause()? _ g:GroupClause()? _ h:HavingClause()? _ o:OrderClause()? _ l:LimitOffsetClauses()? _ v:ValuesClause() {?
+            i("DESCRIBE") _ Aggregates_init() "*" _ d:DatasetClauses() _ w:WhereClause()? _ g:GroupClause()? _ h:HavingClause()? _ o:OrderClause()? _ l:LimitOffsetClauses()? _ v:ValuesClause() {?
                 Ok(Query::Describe {
                     dataset: d,
                     pattern: build_select(Selection::default(), w.unwrap_or_default(), g, h, o, l, v, state)?,
                     base_iri: state.base_iri.clone()
                 })
             } /
-            i("DESCRIBE") _ p:DescribeQuery_item()+ _ d:DatasetClauses() _ w:WhereClause()? _ g:GroupClause()? _ h:HavingClause()? _ o:OrderClause()? _ l:LimitOffsetClauses()? _ v:ValuesClause() {?
+            i("DESCRIBE") _ Aggregates_init() p:DescribeQuery_item()+ _ d:DatasetClauses() _ w:WhereClause()? _ g:GroupClause()? _ h:HavingClause()? _ o:OrderClause()? _ l:LimitOffsetClauses()? _ v:ValuesClause() {?
                 Ok(Query::Describe {
                     dataset: d,
                     pattern: build_select(Selection {
@@ -2202,7 +2239,7 @@ parser! {
             }
         rule DescribeQuery_item() -> NamedNodePattern = i:VarOrIri() _ { i }
 
-        rule AskQuery() -> Query = i("ASK") _ d:DatasetClauses() _ w:WhereClause() _ g:GroupClause()? _ h:HavingClause()? _ o:OrderClause()? _ l:LimitOffsetClauses()? _ v:ValuesClause() {?
+        rule AskQuery() -> Query = i("ASK") _ Aggregates_init() d:DatasetClauses() _ w:WhereClause() _ g:GroupClause()? _ h:HavingClause()? _ o:OrderClause()? _ l:LimitOffsetClauses()? _ v:ValuesClause() {?
             Ok(Query::Ask {
                 dataset: d,
                 pattern: build_select(Selection::default(), w, g, h, o, l, v, state)?,
@@ -2245,7 +2282,10 @@ parser! {
         }
 
         rule GroupClause() -> Vec<(Expression, Option<Variable>)> = i("GROUP") _ i("BY") _ c:GroupCondition_item()+ { c }
-        rule GroupCondition_item() -> (Expression, Option<Variable>) = c:GroupCondition() _ { c }
+        rule GroupCondition_item() -> (Expression, Option<Variable>) = c:GroupCondition() _ {?
+            state.check_no_aggregate(&c.0)?;
+            Ok(c)
+        }
 
         rule GroupCondition() -> (Expression, Option<Variable>) =
             e:BuiltInCall() { (e, None) } /
@@ -2468,13 +2508,19 @@ parser! {
             q.into_iter().map(|q| GroundQuad::try_from(Quad::try_from(q)?)).collect::<Result<Vec<_>, ()>>().map_err(|()| "Variables and blank nodes are not allowed in DELETE DATA")
         }
 
-        rule Quads() -> Vec<QuadPattern> = q:(Quads_TriplesTemplate() / Quads_QuadsNotTriples()) ** (_) {
-            q.into_iter().flatten().collect()
+        rule Quads() -> Vec<QuadPattern> = a:Quads_TriplesTemplate()? _ b:Quads_item() ** (_) {
+            let mut quads = a.unwrap_or_default();
+            quads.extend(b.into_iter().flatten());
+            quads
+        }
+        rule Quads_item() -> Vec<QuadPattern> = a:QuadsNotTriples() _ "."? _ b:Quads_TriplesTemplate()? {
+            let mut quads = a;
+            quads.extend(b.unwrap_or_default());
+            quads
         }
         rule Quads_TriplesTemplate() -> Vec<QuadPattern> = t:TriplesTemplate() {
             t.into_iter().map(|t| QuadPattern::new(t.subject, t.predicate, t.object, GraphNamePattern::DefaultGraph)).collect()
         } //TODO: return iter?
-        rule Quads_QuadsNotTriples() -> Vec<QuadPattern> = q:QuadsNotTriples() _ "."? { q }
 
         rule QuadsNotTriples() -> Vec<QuadPattern> = i("GRAPH") _ g:VarOrIri() _ "{" _ t:TriplesTemplate()? _ "}" {?
             let t = t.unwrap_or_default();
@@ -2644,8 +2690,9 @@ parser! {
         // As Distinct is.
         rule Silent() -> bool = i("SILENT") !RestOfPrefix() { true } / { false }
 
-        rule Bind() -> PartialGraphPattern = i("BIND") _ "(" _ e:Expression() _ i("AS") _ v:Var() _ ")" {
-            PartialGraphPattern::Bind(e, v)
+        rule Bind() -> PartialGraphPattern = i("BIND") _ "(" _ e:Expression() _ i("AS") _ v:Var() _ ")" {?
+            state.check_no_aggregate(&e)?;
+            Ok(PartialGraphPattern::Bind(e, v))
         }
 
         rule InlineData() -> PartialGraphPattern = i("VALUES") _ p:DataBlock() { PartialGraphPattern::Other(p) }
@@ -2701,8 +2748,9 @@ parser! {
         }
         rule GroupOrUnionGraphPattern_item() -> GraphPattern = p:GroupGraphPattern() _ { p }
 
-        rule Filter() -> PartialGraphPattern = i("FILTER") _ c:Constraint() {
-            PartialGraphPattern::Filter(c)
+        rule Filter() -> PartialGraphPattern = i("FILTER") _ c:Constraint() {?
+            state.check_no_aggregate(&c)?;
+            Ok(PartialGraphPattern::Filter(c))
         }
 
         rule Constraint() -> Expression = BrackettedExpression() / FunctionCall() / BuiltInCall()

@@ -411,6 +411,8 @@ fn reject_modifiers_subqueries_and_form_substitution() {
         "ASK { ?s <urn:score> ?x OPTIONAL { ?s <urn:holder> ?p } }",
         "ASK { ?s <urn:score> ?x BIND(1 AS ?n) }",
         "ASK { ?s <urn:score> ?x } GROUP BY ?s",
+        "ASK { ?s <urn:score> ?x } HAVING (COUNT(*) > 0)",
+        "ASK { ?s <urn:score> ?x } GROUP BY ?s HAVING (MIN(?x) >= -2) VALUES ?s { <urn:a> }",
         "ASK { { ?s <urn:score> ?x } UNION { ?s <urn:score> ?x } }",
         "ASK { [] <urn:score> ?x }",
     ] {
@@ -2380,10 +2382,16 @@ fn construct_reuses_one_witness_per_named_binding_for_a_plain_graph() {
         assert!(verify(&req, &p).is_err());
         credentials.reverse();
     }
-    assert!(Profile::Matches
-        .declaration()
-        .admit("CONSTRUCT { ?s <urn:g> ?o } WHERE { ?s <urn:p> ?o } GROUP BY ?s ?o")
-        .is_err());
+    for modifiers in [
+        "GROUP BY ?s ?o",
+        "GROUP BY ?s ?o LIMIT 1",
+        "GROUP BY ?s ?o HAVING (COUNT(*) > 1)",
+        "GROUP BY ?s ?o ORDER BY COUNT(*) VALUES ?s { <urn:a> }",
+        "HAVING (COUNT(*) > 1)",
+    ] {
+        let q = format!("CONSTRUCT {{ ?s <urn:g> ?o }} WHERE {{ ?s <urn:p> ?o }} {modifiers}");
+        assert!(Profile::Matches.declaration().admit(&q).is_err(), "{q}");
+    }
 }
 
 #[test]
