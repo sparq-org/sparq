@@ -1,9 +1,16 @@
 # Weekly maintenance brief
 
-When asked, review **one crate, tool or workflow** on current main. Stop after
-30 minutes or three findings. Report when the evidence supports no action.
+Follow the requester's scope. If none is specified, a useful starting point
+is one crate, tool or workflow on current main, about 30 minutes and up to
+three findings. Adjust these defaults to the work. A review can find no action
+worth taking.
 
 ## Choose the scope
+
+Check previous reports for the five categories below. Start with a category
+that has never been reviewed or was reviewed least recently. Within it, favor
+recent changes or a gap in earlier evidence. Record which category you covered
+even if you found nothing, so the next reviewer can rotate through all five.
 
 From the repository root, read [AGENTS.md](../AGENTS.md) and the relevant [skill](../skills/). Record
 `git rev-parse HEAD`. Check `bd ready`, open PRs and existing claims. Use [CODEOWNERS](../CODEOWNERS) where it applies and
@@ -41,22 +48,27 @@ runs to fill gaps in the evidence.
 
 ## Verify a quiet check
 
-Set `START` to 90 days ago in UTC (`YYYY-MM-DD`). Substitute the workflow
-under review. Use a sampled `databaseId` as `RUN_ID` and the attempt number
-from the run page as `ATTEMPT`.
+Divide the last 90 complete UTC days into three consecutive 30-day ranges.
+For each range, set `START` and `END` to its inclusive dates (`YYYY-MM-DD`).
+Run the first command once per range, substituting the workflow under review.
+Pick an eligible run from each range where possible. For the second command,
+use its `databaseId` as `RUN_ID` and the attempt number on the run page as
+`ATTEMPT`.
 
 ```sh
-gh run list --workflow ci-fast.yml --created ">=$START" --limit 30 \
-  --json databaseId,event,headSha,status,conclusion,url
+gh run list --workflow ci-fast.yml --created "$START..$END" --limit 10 \
+  --json databaseId,createdAt,event,headSha,status,conclusion,url
 gh run view "$RUN_ID" --attempt "$ATTEMPT" --json jobs
 ```
 
+Each list favors the newest runs in its range. Record the dates actually
+inspected and flag empty ranges, truncated results and missing eligible events.
+A sample cannot establish months of uninterrupted success.
+
 Count actual step passes and failures separately from skips, cancellations,
-superseded attempts and missing logs. If the step never ran, report zero
-executions and unknown effectiveness. Inspect earlier attempts for failures
+superseded attempts and missing logs. If no sampled step ran, report zero
+observed executions and unknown effectiveness. Inspect earlier attempts for failures
 hidden by a successful rerun. A green job can skip a step or tolerate a failure.
-A capped sample cannot establish months of uninterrupted success. Report the
-actual dates covered and any gaps.
 
 If eligible changes missed the check, propose a selector test. If another check
 appears to replace it, compare triggers, inputs, blocking status and a known
