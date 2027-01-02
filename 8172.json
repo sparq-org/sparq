@@ -1,0 +1,14 @@
+{
+ "pr": 8172,
+ "sha": "86aaaa661eccae45deb7a97739c4b183f6648e1a",
+ "title": "feat(engine): LOAD keeps the named graphs of a document",
+ "message": "",
+ "thread": "",
+ "joined": "2027-01-02T15:58:58.197509+00:00",
+ "hold_from": "2027-01-02T15:58:58.197509+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
