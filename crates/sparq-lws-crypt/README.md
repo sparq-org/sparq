@@ -69,18 +69,19 @@ prefixes prevent field ambiguity.
 rejects invalid UTF-8, truncated/oversized fields, unknown versions and trailing bytes. Local
 `provider_id` is `local`, its payload is `nonce(12) || encrypted DEK(32) || tag(16)` under
 AES-256-GCM with a fresh random nonce and canonical context AAD, and its `kek_id` is lowercase hex of the first 16 bytes of `SHA-256("sparq-lws-crypt/local-kek-id/v1\0" || KEK)` (`\0` is one zero byte). Every provider rejects a wrapped key naming a KEK it is not configured with before attempting an unwrap; a matching id with an invalid tag or context returns `AuthenticationFailed`.
-`LocalKeyProvider::with_previous_file(path)` adds an unwrap-only KEK with the same file checks. `KeyProvider::check_kek` compares a record's KEK id with the configured ones without unwrapping. `rewrap` authenticates the context and wraps the same DEK with the active KEK, leaving active wraps unchanged. The cloud providers take the key being replaced as `previous_key_id` / `previous_key_url`.
+`LocalKeyProvider::with_previous_file(path)` adds an unwrap-only KEK with the same file checks. `KeyProvider::check_kek` compares a record's KEK id with the configured ones without unwrapping. `rewrap` authenticates the context and wraps the same DEK with the active KEK, leaving active wraps unchanged. The cloud providers take the key being replaced as `previous_key_id` / `previous_key_url` / `previous_key_name`.
 
 ### Cloud key providers (default-off)
 
 `--features aws-kms` adds `AwsKmsKeyProvider`: KMS `GenerateDataKey`/`Decrypt` under an `EncryptionContext` of `{pod, scheme}`, signed with SigV4 from the workload identity's credentials. KMS rotation keeps the key id, so `rewrap` only checks such records; one under the previous key moves through `ReEncrypt`, which needs its own grants.
 `--features azure-kv` adds `AzureKeyVaultKeyProvider`: Key Vault / Managed HSM `wrapKey`/`unwrapKey` over a managed identity. Those operations take no additional authenticated data, so the provider wraps an unkeyed commitment to the `KeyContext` with the data key and compares it after unwrapping. A wrapped key it issued fails closed under any other pod or scheme, but only `A256KW` also shows who made one (see the threat model). `rewrap` unwraps and wraps again, so a record moves to the current key version or, from the previous key, to another key or vault.
-`--features attested` adds `AttestedKeyProvider`, for a KEK that a key service releases only against platform evidence and for a limited time. A backend implements `AttestedRelease`; none is included yet and the server has no setting for it ([design](../../research/lws-confidential-computing.md)). Without a first grant there is no provider, and a background task renews the grant before it ends. If that keeps failing, the grant is dropped at its end and every call fails with `AttestationUnavailable` or `ReleaseDenied`. Removing a measurement from the key policy does not reach a grant or data key that a process already holds.
+`--features gcp-kms` adds `GcpKmsKeyProvider`: Google Cloud KMS `encrypt`/`decrypt` with the canonical `KeyContext` as additional authenticated data, for the service account of the machine. Cloud KMS has no data-key call, so this process makes the key. `rewrap` unwraps and wraps again, so a record moves to the primary key version or, from the previous key, to another key. The server has no setting for it yet.
+`--features attested` adds `AttestedKeyProvider`, for a KEK that a key service releases only against platform evidence and for a limited time. A backend implements `AttestedRelease`. With `gcp-kms` there is one for Google's Confidential Space, `ConfidentialSpaceRelease`: it exchanges the launcher's token for a short-lived credential and tries that out on the key, so an image whose digest the key's policy does not name gets `ReleaseDenied`. It is tested against a stand-in for Google's services only, and the server has no setting for it ([design](../../research/lws-confidential-computing.md)). Without a first grant there is no provider, and a background task renews the grant before it ends. If that keeps failing, the grant is dropped at its end and every call fails with `AttestationUnavailable` or `ReleaseDenied`. Removing a measurement from the key policy does not reach a grant or data key that a process already holds.
 
 Each provider's `kek_id`, payload framing and refusal rules are on its type. Requests go through the `HttpTransport` seam; the default client follows no redirects and caps response bodies. A refused request logs its status and the service's error code through `tracing`, never its message, URL, credentials or key. Throttling, request timeouts, server errors and lost connections are tried again a few times after short jittered waits. The whole operation ends within twice the per-request `timeout`, and any other answer is final. These calls need a Tokio runtime with its timer enabled.
 
 **What is erased on drop:** `SecretKey`, the buffers these providers allocate for a data key (bodies, decoded blocks, parsed JSON strings), and their copies of the AWS secret access key.
-**What is not:** the HTTP and TLS client's own buffers, which hold the Azure `wrapKey` request and every response in plaintext; base64 and JSON scratch space; bearer and session tokens and the headers carrying them; memory the operating system has swapped or dumped.
+**What is not:** the HTTP and TLS client's own buffers, which hold the Azure `wrapKey` and Google `encrypt` requests and every response in plaintext; base64 and JSON scratch space; bearer and session tokens and the headers carrying them; memory the operating system has swapped or dumped.
 
 ### Key lifecycle
 
@@ -101,17 +102,16 @@ and per-id unwraps share one TTL policy. Boot checks which KEK every record name
 This layer protects blob bytes on lost/stolen volumes and snapshots, from cloud/backup operators
 with byte-plane access and no KMS grant, and from storage admins without the KEK. It does **not**
 protect against a root admin dumping process memory or reading the mmap'd index on the running host
-(P3 scope). Someone who can **write** the index can replace a wrapped-key record. `local`, `aws-kms` and
-`A256KW` refuse one made without the KEK or KMS access. `RSA-OAEP-256`, the `azure-kv` default, gives
-confidentiality and binding of genuine records but **not** authenticity: an index writer who also holds
-the RSA public key can choose the key that protects a pod's new bodies. **The sparq index directory holds the RDF graph in plaintext on
+(P3 scope). Someone who can **write** the index can replace a wrapped-key record. `local`, `aws-kms`, `gcp-kms` and `A256KW`
+refuse one made without the KEK or KMS access. `RSA-OAEP-256`, the `azure-kv` default, gives confidentiality and binding of genuine records
+but **not** authenticity: an index writer who also holds the RSA public key can choose the key that protects a pod's new bodies. **The sparq index directory holds the RDF graph in plaintext on
 disk; P1 requires it to sit on a CMK-encrypted block volume (EBS/Azure Disk/dm-crypt).** Application-level index encryption
 is research, see [`research/e2ee-queryable-options.md`](../../research/e2ee-queryable-options.md). Equal plaintext bodies and media types can yield equal ETags across pods. Stored inserts use opaque tags.
 
 ## 📚 Learn more
 
 [Solid/LWS server skill](../../skills/solid-lws-server/SKILL.md): server integration status.
-Run `cargo test -p sparq-lws-crypt` (add `--features aws-kms,azure-kv,attested` for the provider contract
+Run `cargo test -p sparq-lws-crypt` (add `--features aws-kms,azure-kv,gcp-kms,attested` for the provider contract
 tests) for vectors, tampering, parser properties, nonce uniqueness and key-file permissions.
 `tests/vectors/` holds public test-only keys and deterministic vectors from an independent AES-GCM implementation. The nonces of `e1` go through private hooks: the public API has no way to choose one.
 

@@ -4,7 +4,7 @@
 # TWO-FILE change — this fragment AND scripts/tests/feature-matrix-legnames.golden.txt.
 # Every other edit here leaves the name set alone. See README.md in this directory.
 #
-# Both cloud key providers are default-OFF, so the default `cargo test` compiles their
+# The cloud key providers are default-OFF, so the default `cargo test` compiles their
 # modules and their offline contract suites OUT. Without these legs the KMS request shape,
 # the SigV4 known-answer vector, the Key Vault wrap algorithm and the fail-closed cases for
 # a wrong pod context or a tampered wrapped key would never execute in CI.
@@ -18,9 +18,20 @@
   features: "azure-kv"
   test: true
 
+- name: "sparq-lws-crypt (gcp-kms)"
+  crate: "sparq-lws-crypt"
+  features: "gcp-kms"
+  test: true
+
 # The attested wrapper's renewal, expiry, back-off and forwarding rules (issue #7191) run on
 # a paused clock, and only with this feature on.
 - name: "sparq-lws-crypt (attested)"
   crate: "sparq-lws-crypt"
   features: "attested"
+  test: true
+
+# The backend for Confidential Space needs both features.
+- name: "sparq-lws-crypt (attested,gcp-kms)"
+  crate: "sparq-lws-crypt"
+  features: "attested,gcp-kms"
   test: true

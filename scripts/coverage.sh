@@ -882,8 +882,8 @@ measure() {
       cargo_args+=(--features http-sparq,http3,redis-replay,trust-graph,odrl-authz,authn-saml,crdt-sync,crypt-aws-kms,crypt-azure-kv,blob-object,test-support)
       features+=("http-sparq" "http3" "redis-replay" "trust-graph" "odrl-authz" "authn-saml" "crdt-sync" "crypt-aws-kms" "crypt-azure-kv" "blob-object" "test-support") ;;
     sparq-lws-crypt)
-      cargo_args+=(--features aws-kms,azure-kv)
-      features+=("aws-kms" "azure-kv") ;;
+      cargo_args+=(--features aws-kms,azure-kv,gcp-kms,attested)
+      features+=("aws-kms" "azure-kv" "gcp-kms" "attested") ;;
     sparq-mcp)
       cargo_args+=(--features stdio,nlq,solid,jsonld,templates,text,shacl)
       features+=("stdio" "nlq" "solid" "jsonld" "templates" "text" "shacl") ;;

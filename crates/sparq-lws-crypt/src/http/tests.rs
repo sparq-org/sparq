@@ -8,6 +8,7 @@ use super::*;
 
 /// A transport that replays scripted answers in order, repeats the last one, and
 /// records when each request arrived.
+#[cfg(any(feature = "aws-kms", feature = "azure-kv"))]
 pub(crate) struct Script {
     answers: Mutex<Vec<Result<(u16, &'static str)>>>,
     seen: Mutex<Vec<tokio::time::Instant>>,
@@ -15,6 +16,7 @@ pub(crate) struct Script {
     latency: Duration,
 }
 
+#[cfg(any(feature = "aws-kms", feature = "azure-kv"))]
 impl Script {
     pub(crate) fn new(answers: &[(u16, &'static str)]) -> Arc<Self> {
         Self::slow(answers.iter().copied().map(Ok).collect(), Duration::ZERO)
@@ -38,6 +40,7 @@ impl Script {
     }
 }
 
+#[cfg(any(feature = "aws-kms", feature = "azure-kv"))]
 #[async_trait]
 impl HttpTransport for Script {
     async fn send(&self, _request: HttpRequest) -> Result<HttpResponse> {
