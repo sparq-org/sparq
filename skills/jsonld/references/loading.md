@@ -23,7 +23,9 @@ let expanded = expand(&document, &options, &loader)?;
 ```
 
 The fragment selects one JSON-LD script even though all-script extraction is enabled.
-Without a fragment, that option merges every matching script. Scripts inside HTML
+Without a fragment, that option merges every matching script. A page can hold data and the
+context for it: `<script type="application/ld+json;profile=http://www.w3.org/ns/json-ld#context">`
+is read when the page is used as a `@context` or in `@import`. Scripts inside HTML
 comments, raw-text elements, textarea content or template contents are not selected.
 Foreign-namespace script elements are excluded from HTML script selection. Script text is parsed
 as JSON without stripping comment wrappers or decoding HTML character references.

@@ -42,41 +42,34 @@ fn context_error(code: E, error: JsonLdError) -> JsonLdError {
     }
 }
 
-/// Loads the context document at `url`. That of an `@import` is always read as JSON.
+/// The profile of the script in an HTML page that holds a context.
+const CONTEXT_PROFILE: &str = "http://www.w3.org/ns/json-ld#context";
+
+/// Loads the context document at `url`.
 pub(crate) fn load_context(
     loader: &(impl DocumentLoader + ?Sized),
     url: &str,
-    import: bool,
 ) -> Result<LoadedContext, JsonLdError> {
     let doc = loader
         .load_document(url)
         .map_err(|e| context_error(E::LoadingRemoteContextFailed, e))?;
-    if let Some(known) = RemoteContext::find(url, import, &doc)? {
+    if let Some(known) = RemoteContext::find(url, &doc)? {
         return Ok(LoadedContext(known));
     }
     let (from, content_type) = (doc.document_url.clone(), doc.content_type.clone());
-    let invalid = |e: &dyn std::fmt::Display| {
-        JsonLdError::with_detail(E::InvalidRemoteContext, format!("<{url}>: {e}"))
-    };
-    let (parsed, doc) = if import {
-        let parsed = Json::parse(&doc.document)
-            .map_err(|e| invalid(&e))?;
-        limits::check_loaded(&parsed)?;
-        (parsed, doc)
-    } else {
-        crate::loader::parse_document(doc, url, &JsonLdOptions::default())
-            .map_err(|e| match limits::active() && e.is_limit {
-                true => e,
-                false => invalid(&e),
-            })?
-    };
+    let options = JsonLdOptions::default();
+    let (parsed, doc) = crate::loader::parse_document(doc, url, &options, Some(CONTEXT_PROFILE))
+        .map_err(|e| match limits::active() && e.is_limit {
+            true => e,
+            false => JsonLdError::with_detail(E::LoadingRemoteContextFailed, format!("<{url}>: {e}")),
+        })?;
     let nesting = parsed.nesting();
     let context = match parsed {
         Json::Obj(members) => members.into_iter().find(|(name, _)| name == "@context"),
         _ => None,
     };
     let (_, context) = context.ok_or_else(|| JsonLdError::new(E::InvalidRemoteContext))?;
-    let source = Source { url: url.to_string(), import, document_url: from, content_type, text: doc.document };
+    let source = Source { url: url.to_string(), document_url: from, content_type, text: doc.document };
     Ok(LoadedContext(RemoteContext::keep(source, doc.document_url, nesting, context)))
 }
 
@@ -312,7 +305,7 @@ pub(crate) fn process_inner(
             }
             env.remote_contexts.push(resolved.clone());
             // 5.2.5: dereference through the loader (deny-by-default).
-            let loaded = env.loader.load_context(&resolved, false)?;
+            let loaded = env.loader.load_context(&resolved)?;
             // 5.2.7: recurse using the retrieved document URL as the base. `remote_contexts`
             // behaves as a properly-scoped stack: `resolved` is visible to the recursion
             // (so nested self-references are detected and the recursion's own `@base` is
@@ -356,7 +349,7 @@ pub(crate) fn process_inner(
                 return Err(JsonLdError::new(E::InvalidImportValue));
             };
             let resolved = env.resolve(imp_iri)?;
-            let loaded = env.loader.load_context(&resolved, true)?;
+            let loaded = env.loader.load_context(&resolved)?;
             let Json::Obj(import_members) = &loaded.0.context else {
                 return Err(JsonLdError::new(E::InvalidRemoteContext));
             };

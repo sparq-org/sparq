@@ -139,6 +139,80 @@ fn first_base_resolves_against_final_url_or_explicit_fallback() {
 }
 
 #[test]
+fn white_space_around_a_base_is_not_part_of_it() {
+    let text = "<base href='\n https://base.example/ '>
+      <script type='application/ld+json'>{\"@id\":\"child\",\"https://ex/p\":1}</script>";
+    let output = extract(text, "", false).unwrap();
+    let expected = r#"[{"@id":"https://base.example/child","https://ex/p":[{"@value":1}]}]"#;
+    assert_eq!(output, Json::parse(expected).unwrap());
+}
+
+#[test]
+fn a_context_comes_from_the_script_with_its_profile() {
+    let data =
+        r#"<script type="application/ld+json">{"@context":{"p":"https://ex/data"},"p":1}</script>"#;
+    let script = |media: &str, iri: &str| {
+        format!(r#"<script type='{media}'>{{"@context":{{"p":"{iri}"}}}}</script>"#)
+    };
+    let context = "http://www.w3.org/ns/json-ld#context";
+    let plain = script(
+        &format!("application/ld+json;profile={context}"),
+        "https://ex/context",
+    );
+    let quoted = script(
+        &format!(r#"Application/LD+JSON; charset=utf-8; Profile="http://ex/other {context}""#),
+        "https://ex/context",
+    );
+    let list = script(
+        &format!(r#"application/ld+json;profile="http://ex/other;v=1 {context}";charset=utf-8"#),
+        "https://ex/list",
+    );
+    let unrelated = script(
+        &format!(r#"application/ld+json;note="escaped \";profile={context}""#),
+        "https://ex/unrelated",
+    );
+    let other = script(
+        "application/ld+json;profile=http://www.w3.org/ns/json-ld#frame",
+        "https://ex/frame",
+    );
+    let second = script(
+        &format!("application/ld+json;profile={context}"),
+        "https://ex/second",
+    );
+    for (text, expected) in [
+        (format!("{data}{plain}{second}"), "https://ex/context"),
+        (
+            format!("{data}{other}{quoted}{second}"),
+            "https://ex/context",
+        ),
+        (format!("{data}{list}{second}"), "https://ex/list"),
+        (format!("{data}{unrelated}{plain}"), "https://ex/context"),
+        // Without such a script it is the first one, as for a document.
+        (format!("{data}{other}"), "https://ex/data"),
+    ] {
+        for (media, text) in [
+            ("text/html", text.clone()),
+            ("application/xhtml+xml", format!("<html>{text}</html>")),
+        ] {
+            let loader = Html { text: &text, media };
+            for reference in [
+                r#""https://page.example/""#,
+                r#"{"@import":"https://page.example/"}"#,
+            ] {
+                let input = Json::parse(&format!(r#"{{"@context":{reference},"p":"v"}}"#)).unwrap();
+                let output = expand(&input, &JsonLdOptions::default(), &loader).unwrap();
+                let expected = format!(r#"[{{"{expected}":[{{"@value":"v"}}]}}]"#);
+                assert_eq!(output, Json::parse(&expected).unwrap(), "{media}: {text}");
+            }
+        }
+    }
+    // A document is the first script, whatever profile it has.
+    let text =
+        format!(r#"<script type="application/ld+json">{{"https://ex/p":1}}</script>{plain}"#);
+    assert_eq!(extract(&text, "", false).unwrap(), node("1"));
+}
+
+#[test]
 fn xhtml_uses_xml_cdata_entities_and_namespaces() {
     let text = r#"<html xmlns="http://www.w3.org/1999/xhtml"><head><script type="application/ld+json"><![CDATA[{"https://ex/p":"<value>"}]]></script></head></html>"#;
     let output = expand(

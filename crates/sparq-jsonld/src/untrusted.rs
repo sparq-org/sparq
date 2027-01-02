@@ -28,7 +28,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 use crate::fx::FxSet;
-use crate::json::{JsonParseError, NestingCheck, MAX_UNTRUSTED_NESTING, NESTS_TOO_DEEPLY};
+use crate::json::{hex4, JsonParseError, NestingCheck, MAX_UNTRUSTED_NESTING, NESTS_TOO_DEEPLY};
 use crate::rdf_text::{expansion_limit, EXPANDS_TOO_FAR};
 
 mod expansion;
@@ -359,8 +359,7 @@ fn decode_string(bytes: &[u8], start: usize) -> Result<(String, usize), JsonPars
     };
     let hex = |at: usize| -> Result<u32, JsonParseError> {
         let digits = bytes.get(at..at + 4).ok_or_else(|| error("short \\u escape", at))?;
-        let digits = std::str::from_utf8(digits).map_err(|_| error("bad \\u escape", at))?;
-        u32::from_str_radix(digits, 16).map_err(|_| error("bad \\u escape", at))
+        hex4(digits).ok_or_else(|| error("bad \\u escape", at))
     };
     let mut out = Vec::new();
     let mut pos = start + 1;
@@ -783,6 +782,13 @@ mod tests {
         ] {
             assert_eq!(check_unique_keys(doc.as_bytes()), Ok(()), "{doc}");
         }
+    }
+
+    #[test]
+    fn a_unicode_escape_has_four_hex_digits() {
+        assert_eq!(check_unique_keys(br#"{"\u0061":1,"b":2}"#), Ok(()));
+        assert!(check_unique_keys(br#"{"\u+061":1,"b":2}"#).is_err());
+        assert!(check_untrusted_jsonld(br#"{"@\u+063ontext":{}}"#).is_err());
     }
 
     #[test]
