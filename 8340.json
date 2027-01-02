@@ -1,0 +1,14 @@
+{
+ "pr": 8340,
+ "sha": "3b2eee8bdc5bfb70dc553032ef3c83a1f1539795",
+ "title": "docs(js): correct the documentation of the JavaScript packages",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGXpCq5KKW83HUzEep3BL37S",
+ "joined": "2027-01-02T17:04:42.845052+00:00",
+ "hold_from": "2027-01-02T17:04:42.845052+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
