@@ -745,6 +745,8 @@ mod integers;
 mod integers_tests;
 #[cfg(not(any(target_arch = "wasm32", feature = "vectorized")))]
 mod id_groups;
+#[cfg(not(target_arch = "wasm32"))]
+mod folded_joins;
 /// Whether the differentials of this crate walk every combination of their axes.
 ///
 /// Set `SPARQ_FULL_DIFFERENTIALS` for that. The suites that run after a merge set it; the
