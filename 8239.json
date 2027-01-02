@@ -1,0 +1,14 @@
+{
+ "pr": 8239,
+ "sha": "380a3d02511413ac24fd4a26b67917061d8a3bb1",
+ "title": "perf(core): delete a named graph without visiting the others",
+ "message": "",
+ "thread": "",
+ "joined": "2027-01-02T16:23:17.884996+00:00",
+ "hold_from": "2027-01-02T16:23:17.884996+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
