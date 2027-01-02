@@ -106,6 +106,10 @@ names = [
 reason = "signatures, encryption, and the random numbers that keys and proofs start from"
 
 [[always]]
+names = ["num-bigint", "regex-automata"]
+reason = "the query package uses these for integer arithmetic and regular expression matching"
+
+[[always]]
 names = ["provekit-whir"]
 reason = "a proof system"
 

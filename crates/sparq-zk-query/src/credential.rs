@@ -15,18 +15,19 @@ use std::collections::BTreeSet;
 
 /// The initial issuer registry uses the shared membership relation.
 pub const ISSUER_DEPTH: u32 = 4;
-/// Maximum object lexical backing in the extended opening profile.
-pub const LEXICAL_CAPACITY: usize = 160;
-/// Maximum resource lexical backing in the extended opening profile.
-pub const RESOURCE_CAPACITY: usize = 128;
-/// Scalar lexical backing used by value-key checks.
-pub const SCALAR_CAPACITY: usize = 32;
-/// Datatype and language backing in the bounded credential profile.
+/// Maximum object lexical backing across credential profiles.
+pub const LEXICAL_CAPACITY: usize = crate::capacity::OpeningProfile::Wide.limits().object as usize;
+/// Maximum resource lexical backing across credential profiles.
+pub const RESOURCE_CAPACITY: usize =
+    crate::capacity::OpeningProfile::Wide.limits().resource as usize;
+/// Maximum credential scalar lexical backing. The actual key check
+/// uses the selected opening profile's object bound.
+pub const SCALAR_CAPACITY: usize = LEXICAL_CAPACITY;
+/// Datatype and language backing of compact objects and credential metadata.
 pub const DATATYPE_CAPACITY: usize = 41;
 pub const LANGUAGE_CAPACITY: usize = 1;
-/// Creation and verification-method witness backing capacities.
+/// Creation time witness backing capacity.
 pub const CREATION_CAPACITY: usize = 32;
-pub const METHOD_CAPACITY: usize = 128;
 /// Reserved method-generated issuer assertion predicate.
 pub const VERIFIED_ISSUER: &str = "https://w3id.org/sparq/vcq#verifiedIssuer";
 /// Named graph reserved for method-derived issuer assertions.
@@ -37,10 +38,22 @@ pub(crate) const DATASET_DOMAIN: &[u8; 16] = b"NQ/SUITE/V1\0\0\0\0\0";
 pub struct SuiteEncoder;
 impl EncodeTerm for SuiteEncoder {
     fn encode(&self, term: &Term) -> Result<Cell, Error> {
-        Ok(cell(suite::term_cell(term, 0).map_err(suite_error)?))
+        let mut c = opened_term(term, 0)?;
+        if let Term::Literal(l) = term {
+            if c.key_class != 0 && crate::temporal::comparison_key(l)[0] == 0 {
+                c.key_class = 0;
+                c.key = Default::default();
+            }
+        }
+        Ok(c)
     }
 }
-pub(crate) fn cell(c: suite::TermCell) -> Cell {
+fn opened_term(term: &Term, scope: u32) -> Result<Cell, Error> {
+    let mut c = cell(suite::term_cell(term, scope).map_err(suite_error)?);
+    c.opening = crate::interp::Lexical::new(term);
+    Ok(c)
+}
+fn cell(c: suite::TermCell) -> Cell {
     Cell {
         bound: c.bound,
         kind: c.kind,
@@ -50,6 +63,7 @@ pub(crate) fn cell(c: suite::TermCell) -> Cell {
         dt: suite::field_bytes(c.dt),
         lang: suite::field_bytes(c.lang),
         scope: c.credential,
+        opening: Default::default(),
     }
 }
 // One conversion is shared by source cells, request parameters and released RDF.
@@ -280,8 +294,15 @@ pub(crate) fn check_profile(
     metadata: &sparq_merkle_suite::metadata::Metadata,
     profile: crate::capacity::OpeningProfile,
 ) -> Result<(), Error> {
-    let limits = profile.limits();
+    let limits = crate::plan_reads::operand_limits(profile.limits());
     for quad in quads {
+        if let Term::Literal(l) = &quad.object {
+            if l.datatype().as_str().len() > limits.datatype as usize
+                || l.language().unwrap_or("").len() > limits.language as usize
+            {
+                return Err(Error::Capacity("opening profile literal bytes".into()));
+            }
+        }
         if lexical_len(&quad.subject.clone().into())? > limits.resource as usize
             || quad.predicate.as_str().len() > limits.resource as usize
             || lexical_len(&quad.object)? > limits.object as usize
@@ -307,6 +328,24 @@ pub(crate) fn check_profile(
     Ok(())
 }
 
+pub(crate) fn quad_terms(quad: &Quad) -> [Term; 3] {
+    [
+        quad.subject.clone().into(),
+        quad.predicate.clone().into(),
+        quad.object.clone(),
+    ]
+}
+
+// All suites use a default graph and keep the signed spellings for
+// private lexical reads and RDF result resolution.
+pub(crate) fn opened_row(terms: &[Term; 3], scope: u32) -> Result<[Cell; 4], Error> {
+    let mut row = [Cell::default(); 4];
+    for (i, term) in terms.iter().enumerate() {
+        row[i] = opened_term(term, scope)?;
+    }
+    Ok(row)
+}
+
 /// Suite cells of verified credential quads, shared by every suite member.
 pub(crate) fn open_cells(
     credential_quads: Vec<Quad>,
@@ -325,34 +364,18 @@ pub(crate) fn open_cells(
         if quad.graph_name != GraphName::DefaultGraph {
             return Err(Error::Unsupported("credential named graph".into()));
         }
-        let terms = [
-            Term::from(quad.subject.clone()),
-            Term::NamedNode(quad.predicate.clone()),
-            quad.object.clone(),
-        ];
+        let terms = quad_terms(&quad);
         for (position, term) in terms.iter().enumerate() {
-            let lexical = match term {
-                Term::NamedNode(n) => n.as_str(),
-                Term::BlankNode(n) => n.as_str(),
-                Term::Literal(l) => l.value(),
-                Term::Triple(_) => return Err(Error::Excluded("triple term".into())),
-            };
             let capacity = if position < 2 {
                 RESOURCE_CAPACITY
             } else {
                 LEXICAL_CAPACITY
             };
-            if lexical.len() > capacity {
+            if lexical_len(term)? > capacity {
                 return Err(Error::Capacity("opened lexical bytes".into()));
             }
         }
-        let encoded = suite::quad_cells(&quad, scope).map_err(suite_error)?;
-        quads.push([
-            cell(encoded[0].clone()),
-            cell(encoded[1].clone()),
-            cell(encoded[2].clone()),
-            Cell::default(),
-        ]);
+        quads.push(opened_row(&terms, scope)?);
     }
     Ok(CredentialCells {
         quads,
@@ -527,6 +550,7 @@ pub fn assemble_dataset(
         counts,
         graph_request: Some(request_digest),
         issuer_graph: Some(issuer_graph),
+        vocabulary: vec![],
     })
 }
 
@@ -535,6 +559,7 @@ pub(crate) fn messages_for_plan(
     plan: &crate::plan::Plan,
     credentials: &[Credential],
 ) -> Result<Vec<Word>, Error> {
+    plan.check_final_shape()?;
     if credentials.len() > plan.bounds().credentials as usize {
         return Err(Error::Capacity("credential dataset".into()));
     }
@@ -605,7 +630,9 @@ pub fn assemble_issuer_dataset(
         credential.authorize(&member, trust_members)?;
         issuers.push(SuiteEncoder.encode(&Term::NamedNode(member.issuer))?);
     }
-    assemble_dataset(&opened, &issuers, request_digest)
+    let mut dataset = assemble_dataset(&opened, &issuers, request_digest)?;
+    dataset.vocabulary = crate::lexical::vocabulary(credentials.iter().map(|c| c.quads()))?;
+    Ok(dataset)
 }
 
 /// Salted commitment to the ordered suite messages. This low-level encoding

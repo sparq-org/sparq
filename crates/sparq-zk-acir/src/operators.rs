@@ -381,9 +381,7 @@ impl Context<'_> {
                 .cloned()
                 .into_iter()
                 .collect(),
-            Operator::Join(a, b) | Operator::Closed(Closed::Join { left: a, right: b }) => {
-                self.join(*a, *b, schema, false)
-            }
+            Operator::Join(a, b) => self.join(*a, *b, schema, false),
             Operator::Closed(Closed::LeftJoin {
                 left,
                 right,
@@ -603,9 +601,7 @@ pub(crate) fn evaluate(
             Operator::Closed(Closed::GraphScan {
                 context: Some(id), ..
             }) => dead(id),
-            Operator::Join(a, b) | Operator::Closed(Closed::Join { left: a, right: b }) => {
-                dead(a) || dead(b)
-            }
+            Operator::Join(a, b) => dead(a) || dead(b),
             Operator::Closed(Closed::Filter { input, .. }) | Operator::Filter(input, _) => {
                 dead(input)
             }
@@ -888,6 +884,7 @@ impl Context<'_> {
             }
         };
         Ok(match e {
+            Expr::Call(..) => return Err(Error::Unsupported("ACIR scalar call".into())),
             Expr::Compare(op, a, b) => compare(c, *op, term(a)?, term(b)?, row.live)?,
             Expr::In(lhs, options) => {
                 let x = term(lhs)?;
@@ -1104,7 +1101,10 @@ impl Context<'_> {
                 continue;
             }
             self.reads.check(c, t, rows[i].live, self.plan)?;
-            error = c.or(error, c.and_not(take, t[0]));
+            if a.kind != Kind::Max {
+                // A total and MIN fail on an unbound operand. MAX skips it.
+                error = c.or(error, c.and_not(take, t[0]));
+            }
             take = c.mul(take, t[0]);
             require_class(
                 c,
@@ -1129,13 +1129,10 @@ impl Context<'_> {
                     scalar::magnitude(c, total)?;
                 }
                 Kind::Min | Kind::Max => {
-                    let lt = if a.kind == Kind::Min {
-                        c.lt(t[4], value[4], Circuit::KEY_BITS)
-                    } else {
-                        c.lt(value[4], t[4], Circuit::KEY_BITS)
-                    };
-                    let tie = c.mul(c.eq(t[4], value[4]), c.field_lt(t[2], value[2]));
-                    let best = c.or(c.not(value[0]), c.or(lt, tie));
+                    // MIN keeps the first of equal values and MAX the last.
+                    let lt = c.lt(t[4], value[4], Circuit::KEY_BITS);
+                    let better = if a.kind == Kind::Min { lt } else { c.not(lt) };
+                    let best = c.or(c.not(value[0]), better);
                     value = choose(c, c.mul(take, best), t, value);
                 }
                 _ => return Err(Error::Unsupported("ACIR aggregate".into())),
@@ -1154,6 +1151,7 @@ impl Context<'_> {
             Kind::Avg => {
                 let empty = c.is(count, 0);
                 let present = c.not(empty);
+                // AVG of no values is zero, whatever the operands failed on.
                 error = c.mul(error, present);
                 // Empty AVG is integer zero. A nonempty exact decimal has
                 // a bounded scaled quotient. The product of this magnitude
