@@ -8,7 +8,7 @@
 # merges when a new crate would land without its required maintenance artifacts.
 #
 # sq-ncvq.10 doc-sync: this gate is the "Enforced by: **G1**" cell of
-# the "new crate" row in the AGENTS.md "Post-batch re-evaluation checklist" table.
+# the "new crate" row in the docs/contributing/checks.md table.
 # That table row and this docstring are the two halves of the same rule — change
 # one and update the other; the divergence is what sq-ncvq.10 exists to prevent.
 #
@@ -218,7 +218,7 @@ def evaluate(
             ):
                 missing.append(
                     "a skills/<surface>/SKILL.md for the new public surface "
-                    "(AGENTS.md public-API → SKILL.md rule) — or mark the crate "
+                    "(see docs/contributing/interfaces.md) — or mark the crate "
                     "`publish = false` if it is internal-only"
                 )
 

@@ -8,13 +8,13 @@
 # merges so the docs never drift in the first place.
 #
 # sq-ncvq.10 doc-sync: this gate is the "Enforced by: **G2**" cell of
-# the "public API" row in the AGENTS.md "Post-batch re-evaluation checklist" table
+# the "public API" row in the docs/contributing/checks.md table
 # (alongside the reactive `flow-on:changed-public-feature-docs` rule). That table
 # row and this docstring are the two halves of the same rule — change one and
 # update the other; the divergence is what sq-ncvq.10 exists to prevent.
 #
 # RULE (G2): when a PR changes a PUBLIC SURFACE without touching any
-# skills/**/SKILL.md in the same diff, FAIL and point at the AGENTS.md
+# skills/**/SKILL.md in the same diff, FAIL and point at the contributor guide’s
 # public-API → SKILL.md maintenance rule.
 #
 # A "public surface" change is a changed file under a PUBLISHED Rust crate's
@@ -62,7 +62,7 @@
 # signatures; in hermetic mode the caller may inject this via pub_overrides.
 #
 # EXIT: 0 when no public surface changed, or a SKILL.md was touched, or the
-# escape-hatch label is present; 1 (with the AGENTS.md pointer) otherwise.
+# escape-hatch label is present; 1 (with the contributor guide pointer) otherwise.
 #
 # Usage:
 #   gate-api-skill.py                        # CI: diff vs origin/<base>
@@ -343,8 +343,7 @@ def main(argv: list[str] | None = None) -> int:
     for p in hits:
         print(f"    - {p}")
     print(
-        "\nThe AGENTS.md public-API → SKILL.md maintenance rule (AGENTS.md "
-        '"MAINTENANCE RULE (REQUIRED)" / "Public-API → SKILL.md maintenance rule") '
+        "\nThe public-API → SKILL.md maintenance rule in docs/contributing/interfaces.md "
         "requires updating the matching skills/<surface>/SKILL.md in the SAME "
         "change. Edit the relevant SKILL.md (the surface map is in "
         "skills/SKILL.md), or — if no doc change is warranted — add the "

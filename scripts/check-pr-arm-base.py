@@ -8,7 +8,7 @@
 # its STACKED BASE (A's branch), not `main`, the moment A merges first. GitHub marks
 # B "merged" and auto-deletes B's head branch (unreopenable) — but B's content never
 # reaches `main`. The fix that day was to re-land identical content as a fresh PR
-# (#1028). The standing rule (AGENTS.md, *Contribution workflow*): do NOT arm
+# (#1028). The standing rule (docs/contributing/pull-requests.md): do NOT arm
 # auto-merge on a PR whose base is not `main`. Stack strictly sequentially, or retarget
 # the upper PR's base back to `main` (`gh pr edit <n> --base main`) once the lower PR
 # lands, THEN arm it.

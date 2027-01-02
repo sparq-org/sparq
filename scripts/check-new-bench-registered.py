@@ -10,7 +10,7 @@
 # Crate coverage is checked on the entire tree, even when only Cargo.toml changed.
 #
 # sq-ncvq.10 doc-sync: this gate is the "Enforced by: **G3**" cell of
-# the "new bench suite" row in the AGENTS.md "Post-batch re-evaluation checklist"
+# the "new bench suite" row in the docs/contributing/checks.md
 # table (alongside the reactive `flow-on:new-bench-dashboard-row` rule). That
 # table row and this docstring are the two halves of the same rule — change one
 # and update the other; the divergence is what sq-ncvq.10 exists to prevent.

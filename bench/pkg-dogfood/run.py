@@ -101,6 +101,25 @@ def ingest_build_chars() -> int:
 
 
 def slice_section(doc: Path, start: str, end: str | None) -> str:
+    """Prefer the original section in frozen checkouts, then follow the split guide."""
+    section = _slice(doc, start, end)
+    if section or doc.name != "AGENTS.md":
+        return section
+
+    # The old delegation section was superseded by the rules for all agents.
+    if start == "## Orchestration — delegate":
+        return _slice(doc, "## Agent working rules", "## Where to find")
+    guides = {
+        "## Contribution workflow": "pull-requests.md",
+        "## Post-batch re-evaluation": "checks.md",
+        "## Skills — how to USE": "surfaces.md",
+    }
+    if start in guides:
+        return _slice(doc.parent / "docs/contributing" / guides[start], start, end)
+    return ""
+
+
+def _slice(doc: Path, start: str, end: str | None) -> str:
     """Extract a named '## ...' section of a markdown doc (arm A realistic read).
     `start` is a section-heading prefix; `end` is the next heading prefix (or EOF)."""
     lines = doc.read_text().splitlines(keepends=True)

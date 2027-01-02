@@ -312,6 +312,9 @@ def classify_change(changed_paths: list[str], map_entries: list[dict] | None = N
             continue
         if _orchestration_safe_match(path):
             seen_inert.add(_CLASS_ORCHESTRATION)
+        elif path.startswith("docs/contributing/"):
+            # Like AGENTS.md these guides own a sparq-kb check, even without a loaded map.
+            seen_other = True
         elif any(path == p.rstrip("/") or path.startswith(p) for p in _DOCS_ONLY_PREFIXES):
             seen_inert.add(_CLASS_DOCS)
         elif _deploy_only_match(path):

@@ -285,6 +285,7 @@ jobs:
           # needs: tools Cargo.toml crates/sparq-kb/** crates/*/Cargo.toml crates/*/README.md
           # needs: crates/sparq-conformance/src/scoreboard.rs vendor/*/Cargo.toml
           # needs: bench/conformance-scoreboard.generated.json research/**/*.md skills/**/SKILL.md
+          # needs: AGENTS.md docs/** bench/pkg-dogfood/**
           python3 scripts/tests/test_ingest_pkg.py
 
           # needs: tools inference-conformance-report.md

@@ -8,7 +8,7 @@
 # reports them so reviewers can relocate the figure to bench/research and link it.
 #
 # CI runs --enforce. The research/ and bench/ exemptions are intentional (#6036).
-# AGENTS.md names research/ as a home for measured verdicts. A record can include
+# docs/contributing/documentation.md names research/ as a home for measured verdicts. A record can include
 # measurements even though check-privacy-claims.sh checks its security claims.
 # Preflight passes --honour-allowlist so explicit paths follow the same policy.
 #
@@ -446,7 +446,7 @@ def main() -> int:
                 fh.write(f"### no-perf-numbers (ADVISORY): {total} finding(s)"
                          f"{f', {read_errors} unreadable file(s)' if read_errors else ''} ⚠️\n\n")
                 fh.write("Benchmark figures drift — relocate these to `bench/`/`research/` "
-                         "and link the perf dashboard (AGENTS.md house rule). "
+                         "and link the perf dashboard (docs/contributing/performance.md). "
                          "Allowlist a justified line with `<!-- perf-ok -->`.\n\n")
                 # Cap the inline list so the summary stays readable.
                 for ln in summary_lines[:60]:
