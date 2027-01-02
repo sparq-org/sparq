@@ -1,0 +1,14 @@
+{
+ "pr": 8295,
+ "sha": "db40e04eb810407d95af223489d429e300f48f11",
+ "title": "perf(engine): evaluate EXISTS groups with a BIND once",
+ "message": "",
+ "thread": "",
+ "joined": "2027-01-02T13:55:23.801377+00:00",
+ "hold_from": "2027-01-02T13:55:23.801377+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
