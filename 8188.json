@@ -9,11 +9,10 @@
  "reruns": 1,
  "built_with": "",
  "fixes_main": "",
- "note": "main changed one of its crates, so ci-fast was started again.",
+ "note": "",
  "side_check_ok": "",
  "requested": [
   52878890666,
   1
- ],
- "state": "waiting"
+ ]
 }
