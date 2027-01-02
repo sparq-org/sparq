@@ -48,8 +48,8 @@ export interface SolidPodOptions {
 export interface DispatchRequest {
   /** HTTP method; defaults to GET. */
   method?: string;
-  /** Request target including any query string; defaults to "/". Of an absolute URL only the
-   *  path and query are used. */
+  /** Request target including any query string. Defaults to "/". An absolute HTTP(S) target
+   *  supplies its path and query. A missing host or invalid port returns HTTP 400. */
   url?: string;
   /** Flat name/value pairs; repeated fields stay repeated. Defaults to none. */
   rawHeaders?: readonly string[];

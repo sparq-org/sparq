@@ -157,8 +157,11 @@ that feature off, so the core wasm omits the route and query-engine dependency g
 `SolidServer` with the pod base URL and the WebID that owns its provisioned root ACL, then call the
 Promise-returning
 `handleRequest(method, path, headers, body, authenticatedWebid)`. Header arguments and response
-headers are flat name/value arrays. Omit `authenticatedWebid` for a public request. A `path` that is
-not an origin-form request target gets a 400 answer.
+headers are flat name/value arrays. Omit `authenticatedWebid` for a public request.
+Use an origin-form path such as `/card?x=1`. A malformed path returns HTTP 400.
+The special target `*` matches no route and returns HTTP 404. The Node dispatcher
+also accepts absolute HTTP and HTTPS targets. It checks the host and port before
+passing through the original path and query. A missing host or invalid port returns HTTP 400.
 
 ```js
 const owner = "https://id.example/alice#me";

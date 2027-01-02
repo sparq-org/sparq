@@ -10,7 +10,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
-import { MAX_BODY_BYTES, startSolidServer } from '../src/index.js';
+import { createSolidPod, MAX_BODY_BYTES, startSolidServer } from '../src/index.js';
 
 const packageDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const repoRoot = resolve(packageDir, '../..');
@@ -66,6 +66,19 @@ async function waitForStartup(child) {
   }
   throw new Error(`solid-server exited before readiness: ${stderr}`);
 }
+
+test('a malformed absolute target cannot become a request for the root', async () => {
+  const pod = await createSolidPod({ baseUrl, ownerWebid });
+  try {
+    for (const url of ['http://', 'http:///card', 'https://pod.example:bad/']) {
+      assert.equal((await pod.dispatch({ url })).status, 400, url);
+    }
+    assert.equal((await pod.dispatch({ url: 'https://pod.example/' })).status, 200);
+    assert.equal((await pod.dispatch({ url: '*' })).status, 404);
+  } finally {
+    pod.free();
+  }
+});
 
 test('startSolidServer boots a loopback listener', { timeout: 30_000 }, async () => {
   const server = await startSolidServer({ port: 0, baseUrl, ownerWebid });

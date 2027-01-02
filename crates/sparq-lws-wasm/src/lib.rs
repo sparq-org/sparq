@@ -256,10 +256,11 @@ mod wasm {
         /// `headers` is a flat `[name, value, ...]` array and must contain an even number of strings.
         /// `authenticated_webid` is trusted only because the JavaScript host is responsible for OIDC;
         /// omit it for an anonymous request. Use an origin-form `path` beginning with `/`.
-        /// Invalid methods, paths and headers reject the Promise, as do non-text response
+        /// Invalid methods and headers reject the Promise, as do non-text response
         /// headers and response body read errors. No Tokio reactor is needed.
         ///
-        /// `path` is an origin-form request target. One that is not gets a 400 answer.
+        /// A malformed path returns HTTP 400. The special target `*` matches no route
+        /// and returns HTTP 404.
         ///
         /// A request whose projected peak footprint would cross the linear-memory ceiling is
         /// refused with HTTP 507 before the router runs, so sustained memory pressure produces an

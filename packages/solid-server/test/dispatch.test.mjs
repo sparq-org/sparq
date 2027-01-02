@@ -117,6 +117,7 @@ test('an absolute-form target reaches the authenticator and the pod in origin fo
   for (const [target, expected] of [
     ['http://pod.example/card?x=1', '/card?x=1'],
     ['HTTPS://elsewhere.example:8443/card', '/card'],
+    ['http://[::1]:8080/a/../card?q=%2F', '/a/../card?q=%2F'],
     ['http://pod.example', '/'],
     ['http://pod.example?x=http://y/', '/?x=http://y/'],
     ['/card?next=http://pod.example/', '/card?next=http://pod.example/'],
@@ -126,6 +127,21 @@ test('an absolute-form target reaches the authenticator and the pod in origin fo
     assert.deepEqual(seen.splice(0), [expected, expected], target);
   }
   free();
+});
+
+test('a malformed HTTP authority is a bad target, even with a valid path', async () => {
+  const seen = [];
+  const pod = fakePod(async (_method, url) => { seen.push(url); return okResponse(); });
+  const { dispatch, free } = createPodDispatcher(() => pod, anonymous);
+  try {
+    for (const url of ['http://', 'http:///card', 'https://?q=x', 'http://pod.test:bad/card',
+      'http://pod.test:65536/', 'http://[::1/card', 'http://bad host/']) {
+      assert.equal((await dispatch({ url })).status, 400, url);
+    }
+    assert.deepEqual(seen, []);
+  } finally {
+    free();
+  }
 });
 
 test('pages of other origins can read the answers that the host makes', async () => {

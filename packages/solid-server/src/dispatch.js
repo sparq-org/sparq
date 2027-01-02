@@ -34,8 +34,17 @@ export function isWasmTrap(error) {
  * the target is not used, neither for routing nor for authentication.
  */
 function originForm(target) {
-  const origin = /^https?:\/\/[^/?#]*/i.exec(target)?.[0];
-  if (origin === undefined) return target;
+  const absolute = /^https?:\/\/([^/?#]*)/i.exec(target);
+  if (!absolute) return target;
+  const [origin, authority] = absolute;
+  // Validate just the authority. Parsing the whole target would normalize
+  // path segments and could treat the first path segment as a missing host.
+  if (!authority || /[\s\\]/.test(authority)) return null;
+  try {
+    new URL(origin);
+  } catch {
+    return null;
+  }
   const rest = target.slice(origin.length);
   return rest.startsWith('/') ? rest : `/${rest}`;
 }
@@ -157,6 +166,7 @@ export function createPodDispatcher(makePod, { authenticate }) {
     const method = request.method === undefined ? 'GET' : String(request.method);
     const url = request.url === undefined ? '/' : originForm(String(request.url));
     const rawHeaders = flattenRequestHeaders(request.rawHeaders ?? []);
+    if (url === null) return hostResponse(400, 'invalid absolute request target\n', rawHeaders);
 
     let body;
     try {
