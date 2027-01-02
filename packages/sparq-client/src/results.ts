@@ -35,6 +35,12 @@ export function resultRows(results: SparqlResults): SparqlBinding[] {
   return results.results?.bindings ?? [];
 }
 
+/** What a solution binds `name` to. `undefined` also for a variable called `constructor`, which
+ * every object seems to have. */
+function boundTerm(binding: SparqlBinding, name: string): SparqlTerm | undefined {
+  return Object.hasOwn(binding, name) ? binding[name] : undefined;
+}
+
 /**
  * Whether a parsed SPARQL-JSON document is an ASK answer — it carries a top-level
  * `boolean`. (A SELECT document has `head.vars` + `results.bindings` and no `boolean`.)
@@ -77,76 +83,117 @@ export function extractTable(results: SparqlResults): ResultTable {
   if (isAskResult(results)) return { vars: [], rows: [] };
   const vars = resultVars(results);
   const rows = resultRows(results).map((binding) =>
-    vars.map((v) => formatTerm(binding[v])),
+    vars.map((v) => formatTerm(boundTerm(binding, v))),
   );
   return { vars, rows };
 }
 
 // ---------------------------------------------------------------------------
-// CSV / TSV export (MVP: "table + raw SPARQL-JSON + N-Triples, plus CSV/TSV export").
+// CSV / TSV export: the two formats of SPARQL 1.1 Query Results CSV and TSV, as sparq-server
+// writes them. CSV is for spreadsheets and holds plain values; TSV keeps every term
+// whole, so that a program can read the results back.
 // ---------------------------------------------------------------------------
 
-/**
- * The RAW lexical value of a term for a data export, WITHOUT the display decoration
- * {@link formatTerm} adds (no `<>` around a URI, no surrounding quotes / `^^`/`@` on a
- * literal). A CSV/TSV consumer wants the value itself (`http://ex/a`, `42`, `Alice`), and the
- * cell-level quoting/escaping is handled by {@link csvCell} / {@link tsvCell}. An unbound
- * projection variable exports as an empty cell.
- */
-function exportValue(t: SparqlTerm | undefined): string {
-  return termValue(t) ?? "";
+/** One line per solution under a header line, or nothing for an ASK document. */
+function delimited(
+  results: SparqlResults,
+  header: (name: string) => string,
+  cell: (term: SparqlTerm) => string,
+  separator: string,
+  lineEnd: string,
+): string {
+  if (isAskResult(results)) return "";
+  const vars = resultVars(results);
+  const line = (cells: string[]) => cells.join(separator) + lineEnd;
+  const rows = resultRows(results).map((binding) =>
+    line(
+      vars.map((v) => {
+        const term = boundTerm(binding, v);
+        return term ? cell(term) : "";
+      }),
+    ),
+  );
+  return line(vars.map(header)) + rows.join("");
 }
 
 /**
  * One CSV cell, quoted per RFC 4180: a field containing a comma, double-quote, CR or LF is
  * wrapped in double-quotes with each embedded double-quote doubled. Other fields pass through
- * verbatim. (CRLF is the RFC line terminator; {@link resultsToCsv} joins rows with it.)
+ * verbatim.
  */
 export function csvCell(value: string): string {
   return /[",\r\n]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
 }
 
 /**
- * One TSV cell: tab/CR/LF are NOT representable inside a TSV field, so they are replaced with
- * a single space (the conventional lossless-enough TSV escape — TSV has no quoting). This
- * keeps every solution on exactly one line with one column per tab.
- */
-export function tsvCell(value: string): string {
-  return value.replace(/[\t\r\n]+/g, " ");
-}
-
-/**
- * [OPUS-4.8] sq-x0kp — export a SELECT result as CSV (RFC 4180): a header row of the
- * projected variable names, then one row per solution of the terms' RAW lexical values
- * ({@link exportValue}), each cell quoted by {@link csvCell}, rows joined with CRLF. An ASK
- * document (no projection) exports as the empty string. A result with columns but no
- * solutions exports just the header row. This is the "Download CSV" payload.
+ * Export a SELECT result as SPARQL CSV: a header of the variable names, then a line per solution
+ * with the terms' plain values: an IRI without `<>`, a literal without quotes, datatype or
+ * language, a blank node as `_:label`. An unbound variable is an empty cell. Every line ends in
+ * CRLF. An ASK document (no projection) exports as the empty string. This is the "Download CSV"
+ * payload.
  */
 export function resultsToCsv(results: SparqlResults): string {
-  if (isAskResult(results)) return "";
-  const vars = resultVars(results);
-  const header = vars.map(csvCell).join(",");
-  const body = resultRows(results).map((binding) =>
-    vars.map((v) => csvCell(exportValue(binding[v]))).join(","),
-  );
-  return [header, ...body].join("\r\n");
+  return delimited(results, csvCell, (t) => csvCell(csvValue(t)), ",", "\r\n");
+}
+
+function csvValue(t: SparqlTerm): string {
+  return t.type === "bnode" ? `_:${t.value}` : termValue(t)!;
+}
+
+const XSD = "http://www.w3.org/2001/XMLSchema#";
+
+/** How Turtle writes a literal of each of these datatypes without quotes. */
+const BARE_LITERALS: ReadonlyMap<string | undefined, RegExp> = new Map([
+  [`${XSD}integer`, /^[+-]?\d+$/],
+  [`${XSD}decimal`, /^[+-]?\d*\.\d+$/],
+  [`${XSD}double`, /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)[eE][+-]?\d+$/],
+  [`${XSD}boolean`, /^(?:true|false)$/],
+]);
+
+const TSV_ESCAPES: Record<string, string> = {
+  "\t": "\\t",
+  "\n": "\\n",
+  "\r": "\\r",
+  '"': '\\"',
+  "\\": "\\\\",
+};
+
+/**
+ * One term in SPARQL syntax, for a TSV cell. Never throws, because one odd term from some
+ * endpoint must not stop a whole export: a character that its place cannot hold is escaped.
+ * Numbers and booleans stand without quotes, except inside a triple term.
+ */
+function tsvCell(t: SparqlTerm, inTriple = false): string {
+  const iri = (value: string) =>
+    `<${value.replace(/[\u0000- <>"{}|^`\\]/g, (c) => `\\u${c.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}`)}>`;
+  switch (t.type) {
+    case "uri":
+      return iri(t.value);
+    case "bnode":
+      // JavaScript counts U+1680 and U+FEFF as whitespace, but both are valid in labels.
+      return `_:${t.value.replace(/(?![\u1680\uFEFF])\s/g, "_")}`;
+    case "triple": {
+      const { subject, predicate, object } = t.value;
+      return `<<( ${[subject, predicate, object].map((part) => tsvCell(part, true)).join(" ")} )>>`;
+    }
+    case "literal": {
+      const lang = t["xml:lang"];
+      if (!lang && !inTriple && BARE_LITERALS.get(t.datatype)?.test(t.value)) return t.value;
+      const quoted = `"${t.value.replace(/[\t\n\r"\\]/g, (c) => TSV_ESCAPES[c])}"`;
+      if (lang) return `${quoted}@${lang}${t["its:dir"] ? `--${t["its:dir"]}` : ""}`;
+      return t.datatype && t.datatype !== `${XSD}string` ? `${quoted}^^${iri(t.datatype)}` : quoted;
+    }
+  }
 }
 
 /**
- * [OPUS-4.8] sq-x0kp — export a SELECT result as TSV: a tab-separated header row of the
- * projected variable names, then one tab-separated row per solution of the terms' RAW
- * lexical values ({@link exportValue}) sanitised by {@link tsvCell}, rows joined with LF. An
- * ASK document exports as the empty string; a result with columns but no solutions exports
- * just the header row. This is the "Download TSV" payload.
+ * Export a SELECT result as SPARQL TSV: a header of the variables with their `?`, then a line per
+ * solution with each term in SPARQL syntax (`<iri>`, `"text"@en`, `42`), so nothing is lost and a
+ * tab or line break inside a literal is escaped. An unbound variable is an empty cell. Every line
+ * ends in LF. An ASK document exports as the empty string. This is the "Download TSV" payload.
  */
 export function resultsToTsv(results: SparqlResults): string {
-  if (isAskResult(results)) return "";
-  const vars = resultVars(results);
-  const header = vars.map(tsvCell).join("\t");
-  const body = resultRows(results).map((binding) =>
-    vars.map((v) => tsvCell(exportValue(binding[v]))).join("\t"),
-  );
-  return [header, ...body].join("\n");
+  return delimited(results, (name) => `?${name}`, (t) => tsvCell(t), "\t", "\n");
 }
 
 // ---------------------------------------------------------------------------

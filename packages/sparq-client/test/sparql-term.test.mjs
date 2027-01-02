@@ -66,7 +66,7 @@ test("CSV export renders a triple term as its N-Triples form, not [object Object
     head: { vars: ["t"] },
     results: { bindings: [{ t: { type: "triple", value: { subject: alice, predicate: knows, object: alice } } }] },
   });
-  assert.equal(csv, "t\r\n<<( <http://ex/alice> <http://ex/knows> <http://ex/alice> )>>");
+  assert.equal(csv, "t\r\n<<( <http://ex/alice> <http://ex/knows> <http://ex/alice> )>>\r\n");
 });
 
 // RDF 1.2 base direction: SPARQL 1.2 results carry it as a separate `its:dir` field next to

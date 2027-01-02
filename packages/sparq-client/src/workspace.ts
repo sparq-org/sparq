@@ -674,15 +674,21 @@ export function isTauriRuntime(): boolean {
 /**
  * Resolve a usable {@link KeyValueStorage} (the browser `localStorage`) if present, else
  * `null`. Guards the access in a `try` because some embedded webviews / privacy modes throw on
- * `localStorage` access rather than simply omitting it.
+ * `localStorage` access rather than simply omitting it. A full storage is usable: the workspaces
+ * in it can be read and removed, and a save reports that it is full.
  */
 export function detectWebStorage(): KeyValueStorage | null {
   try {
     if (typeof localStorage === "undefined") return null;
     // A probe write/remove confirms it is actually usable (not a throwing stub).
     const probe = "sparq.workspace.v1.__probe__";
-    localStorage.setItem(probe, "1");
-    localStorage.removeItem(probe);
+    try {
+      localStorage.setItem(probe, "1");
+      localStorage.removeItem(probe);
+    } catch (error) {
+      // Some private modes have a storage of size zero, which is full while empty.
+      if (!isQuotaExceededError(error) || localStorage.length === 0) return null;
+    }
     return localStorage;
   } catch {
     return null;

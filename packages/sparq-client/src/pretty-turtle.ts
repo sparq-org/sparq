@@ -356,6 +356,11 @@ function renderTerm(
 // Grouping + serialisation.
 // ---------------------------------------------------------------------------
 
+/** Order by code units, which is the same in every browser and never calls two texts equal. */
+function compareText(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 /** Group statements by subject, then by predicate, preserving an object list per predicate.
  * Ordering is by the terms' N-Triples spelling so output is deterministic. */
 function groupBySubject(statements: RdfStatement[]): Array<{
@@ -381,18 +386,14 @@ function groupBySubject(statements: RdfStatement[]): Array<{
     if (!p.objects.has(st.o.nt)) p.objects.set(st.o.nt, st.o);
   }
 
-  const subjects = [...bySubject.values()].sort((a, b) =>
-    a.subject.nt < b.subject.nt ? -1 : a.subject.nt > b.subject.nt ? 1 : 0,
-  );
+  const subjects = [...bySubject.values()].sort((a, b) => compareText(a.subject.nt, b.subject.nt));
   return subjects.map((s) => ({
     subject: s.subject,
     predicates: [...s.preds.values()]
-      .sort((a, b) => predicateSortKey(a.predicate).localeCompare(predicateSortKey(b.predicate)))
+      .sort((a, b) => compareText(predicateSortKey(a.predicate), predicateSortKey(b.predicate)))
       .map((p) => ({
         predicate: p.predicate,
-        objects: [...p.objects.values()].sort((a, b) =>
-          a.nt < b.nt ? -1 : a.nt > b.nt ? 1 : 0,
-        ),
+        objects: [...p.objects.values()].sort((a, b) => compareText(a.nt, b.nt)),
       })),
   }));
 }
@@ -478,7 +479,7 @@ function assemble(
   const out: string[] = [];
   if (abbreviate && used.size > 0) {
     const header = [...used.entries()]
-      .sort((a, b) => a[0].localeCompare(b[0]))
+      .sort((a, b) => compareText(a[0], b[0]))
       .map(([prefix, iri]) => `${headerIndent}@prefix ${prefix}: <${iri}> .`)
       .join("\n");
     out.push(header);

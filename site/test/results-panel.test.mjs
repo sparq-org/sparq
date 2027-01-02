@@ -17,7 +17,6 @@ import {
   resultsToCsv,
   resultsToTsv,
   csvCell,
-  tsvCell,
   formatSparqlJson,
 } from "../../packages/sparq-client/src/results.ts";
 
@@ -104,13 +103,14 @@ test("resultsToCsv: header + raw lexical values, no display decoration", () => {
       "http://ex/bob,42",
       // the unbound name is an empty trailing cell
       "http://ex/carol,",
+      "",
     ].join("\r\n"),
   );
 });
 
 test("resultsToCsv: an empty SELECT exports just the header row", () => {
   const empty = { head: { vars: ["a", "b"] }, results: { bindings: [] } };
-  assert.equal(resultsToCsv(empty), "a,b");
+  assert.equal(resultsToCsv(empty), "a,b\r\n");
 });
 
 test("resultsToCsv: an ASK document exports the empty string (no projection)", () => {
@@ -131,37 +131,29 @@ test("resultsToCsv: a value containing a comma is quoted so columns stay aligned
       bindings: [{ label: { type: "literal", value: "Doe, John" } }],
     },
   };
-  assert.equal(resultsToCsv(tricky), 'label\r\n"Doe, John"');
+  assert.equal(resultsToCsv(tricky), 'label\r\n"Doe, John"\r\n');
 });
 
-test("resultsToTsv: tab-separated header + raw values", () => {
+test("resultsToTsv: variables with their `?`, terms in SPARQL syntax", () => {
   const tsv = resultsToTsv(SELECT_RESULTS);
   assert.equal(
     tsv,
     [
-      "person\tname",
-      "http://ex/alice\tAlice",
-      "http://ex/bob\t42",
-      "http://ex/carol\t",
+      "?person\t?name",
+      '<http://ex/alice>\t"Alice"',
+      "<http://ex/bob>\t42",
+      "<http://ex/carol>\t",
+      "",
     ].join("\n"),
   );
 });
 
-test("tsvCell: embedded tab/newline are collapsed to a space (TSV has no quoting)", () => {
-  assert.equal(tsvCell("a\tb"), "a b");
-  assert.equal(tsvCell("line1\nline2"), "line1 line2");
-  assert.equal(tsvCell("clean"), "clean");
-});
-
-test("resultsToTsv: a value with a tab is sanitised so the row stays one column-set", () => {
+test("resultsToTsv: a tab in a value is escaped so the row stays one column-set", () => {
   const tricky = {
     head: { vars: ["x"] },
     results: { bindings: [{ x: { type: "literal", value: "a\tb" } }] },
   };
-  // exactly one tab in the data row (the header has none for a single column)
-  const dataRow = resultsToTsv(tricky).split("\n")[1];
-  assert.equal(dataRow, "a b");
-  assert.equal((dataRow.match(/\t/g) ?? []).length, 0);
+  assert.equal(resultsToTsv(tricky), '?x\n"a\\tb"\n');
 });
 
 test("formatSparqlJson: stable 2-space-indented re-serialisation of the document", () => {
