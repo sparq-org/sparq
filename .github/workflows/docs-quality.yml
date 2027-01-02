@@ -287,6 +287,9 @@ jobs:
           # needs: bench/conformance-scoreboard.generated.json research/**/*.md skills/**/SKILL.md
           python3 scripts/tests/test_ingest_pkg.py
 
+          # needs: tools bench/graphrag/**
+          python3 scripts/tests/test_graphrag.py
+
           # needs: tools inference-conformance-report.md
           python3 scripts/check-inference-report-drift.py --self-test
 

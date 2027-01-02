@@ -1,0 +1,61 @@
+@prefix : <https://company.example/terms#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+
+# The kinds of things in the made-up company, and the rules that connect its documents.
+
+:Person a owl:Class ; rdfs:label "person" .
+:Engineer rdfs:subClassOf :Person ; rdfs:label "engineer" .
+:BackendEngineer rdfs:subClassOf :Engineer ; rdfs:label "backend engineer" .
+:DataEngineer rdfs:subClassOf :Engineer ; rdfs:label "data engineer" .
+:MobileEngineer rdfs:subClassOf :Engineer ; rdfs:label "mobile engineer" .
+:Designer rdfs:subClassOf :Person ; rdfs:label "designer" .
+:ProductManager rdfs:subClassOf :Person ; rdfs:label "product manager" .
+:SupportAgent rdfs:subClassOf :Person ; rdfs:label "support agent" .
+
+:Unit a owl:Class ; rdfs:label "organisational unit" .
+:Team rdfs:subClassOf :Unit ; rdfs:label "team" .
+:Department rdfs:subClassOf :Unit ; rdfs:label "department" .
+:Division rdfs:subClassOf :Unit ; rdfs:label "division" .
+
+:System a owl:Class ; rdfs:label "system" .
+:Service rdfs:subClassOf :System ; rdfs:label "service" .
+:Database rdfs:subClassOf :System ; rdfs:label "database" .
+:Platform a owl:Class ; rdfs:label "platform" .
+:Incident a owl:Class ; rdfs:label "incident" .
+:Project a owl:Class ; rdfs:label "project" .
+
+:Place a owl:Class ; rdfs:label "place" .
+:Office rdfs:subClassOf :Place ; rdfs:label "office" .
+:City rdfs:subClassOf :Place ; rdfs:label "city" .
+:Country rdfs:subClassOf :Place ; rdfs:label "country" .
+
+:memberOf a owl:ObjectProperty ; rdfs:label "member of" ; owl:inverseOf :hasMember .
+:hasMember rdfs:label "has member" .
+:leads rdfs:subPropertyOf :memberOf ; rdfs:label "leads" .
+:reportsTo rdfs:subPropertyOf :worksUnder ; rdfs:label "reports to" .
+:worksUnder a owl:TransitiveProperty ; rdfs:label "works under" .
+:partOf a owl:TransitiveProperty ; rdfs:label "part of" .
+:worksAt rdfs:label "works at" ; rdfs:subPropertyOf :basedIn .
+:basedIn rdfs:label "based in" ; owl:propertyChainAxiom ( :basedIn :locatedIn ) .
+:locatedIn a owl:TransitiveProperty ; rdfs:label "located in" .
+:maintainedBy rdfs:label "maintained by" ; owl:inverseOf :maintains .
+:maintains rdfs:label "maintains" .
+:directlyDependsOn rdfs:subPropertyOf :dependsOn ; rdfs:label "directly depends on" .
+:dependsOn a owl:TransitiveProperty ; rdfs:label "depends on" .
+:runsOn rdfs:label "runs on" .
+:affects rdfs:label "affects" .
+:reportedBy rdfs:label "reported by" .
+:contributesTo rdfs:label "contributes to" .
+:ownedBy rdfs:label "owned by" .
+:email rdfs:label "email" .
+:phone rdfs:label "phone extension" .
+:startDate rdfs:label "start date" .
+:channel rdfs:label "chat channel" .
+:address rdfs:label "street address" .
+:writtenIn rdfs:label "written in" .
+:severity rdfs:label "severity" .
+:cause rdfs:label "cause" .
+:began rdfs:label "began at" .
+:status rdfs:label "status" .
+:deadline rdfs:label "deadline" .

@@ -274,6 +274,9 @@ is not on npm or PyPI. 0.2.1 is the first complete release with the changes list
 
 ### Added
 
+- **sparq-rag:** a new crate that finds the facts for a question in an RDF dataset and packs
+  them into a token budget for a language model. Each fact names the documents that state
+  it. Each conclusion of RDFS, OWL 2 RL or your own rules names the statements that it needs (#2788).
 - **Which graphs a query reads.** `sparq_engine::with_read_trace` (feature `read-trace`)
   reports the graphs that queries read, across worker threads and under a `DatasetView`.
   `sparq-server --access-audit-graphs` (feature `access-audit`) writes them to the

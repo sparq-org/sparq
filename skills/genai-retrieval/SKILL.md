@@ -1,11 +1,11 @@
 ---
 name: genai-retrieval
-description: Use when an LLM/agent needs to answer natural-language questions over a sparq RDF Graph with SPARQL, or to build token-budgeted retrieval/grounding context (schema card, VoID, characteristic-set join hints) about an unknown RDF dataset. Covers the sparq-nlq NL→SPARQL loop (ground→generate→validate→execute→repair, offline record/replay, optional live Anthropic backend or a configurable provider-agnostic OpenAI-compatible endpoint client), its sparq_nlq::eval exec-accuracy harness (answer-set F1, oracle-vs-end-to-end, grounded-vs-ungrounded; live LLM test off by default), and sparq-introspect (schema/VoID/seed-scoped summaries + planner join hints).
+description: Use when an LLM/agent needs to answer natural-language questions over a sparq RDF Graph with SPARQL, or to build token-budgeted retrieval/grounding context (schema card, VoID, characteristic-set join hints) about an unknown RDF dataset. Covers the sparq-nlq NL→SPARQL loop (ground→generate→validate→execute→repair, offline record/replay, optional live Anthropic backend or a configurable provider-agnostic OpenAI-compatible endpoint client), its sparq_nlq::eval exec-accuracy harness (answer-set F1, oracle-vs-end-to-end, grounded-vs-ungrounded; live LLM test off by default), sparq-introspect (schema/VoID/seed-scoped summaries + planner join hints), and sparq-rag (GraphRAG, that is facts for a question with their source documents, within a token budget).
 ---
 
 # sparq genai-retrieval
 
-The AI/agent surface of the sparq RDF+SPARQL engine, in two opt-in, network-free
+The AI/agent surface of the sparq RDF+SPARQL engine, in opt-in, network-free
 crates that compose:
 
 - **`sparq-introspect`** — mines the *effective schema* a graph actually uses
@@ -19,8 +19,10 @@ crates that compose:
   parse) → execute (`sparq-engine` under a `QueryBudget`) → repair (≤ N rounds). The
   LLM sits behind a record/replay seam so CI is fully offline; a live Anthropic
   client is behind an opt-in `live` feature.
+- **`sparq-rag`**: finds the entities of a question, walks the graph around them, and packs the
+  facts with their sources into a token budget. See [its section](#sparq-rag-facts-with-their-sources-for-a-question).
 
-Both crates are read-only over `sparq-core`'s public API. The engine and core library
+The first two crates are read-only over `sparq-core`'s public API. The engine and core library
 do not depend on them (only `sparq-mcp`, `sparq-terse`, `sparq-vectors`, and opt-in
 `sparq-server` features do), so the engine carries zero GenAI code.
 
@@ -621,6 +623,50 @@ numbers are work-box / NON-CANONICAL) gives a **per-lever** result, NOT a blanke
   shares tokens with several concepts still loud-fails). `V()` remains a convenience that must
   be checked (echoed IRI + score + confidence), not trusted blind; prefer `K:` + explicit
   `<iri>` for anything load-bearing.
+
+## sparq-rag: facts with their sources for a question
+
+Use it when a model should read facts and cite documents. Use `sparq-nlq` when a query can give the
+whole answer, such as a count or a complete list. `publish = false`: take it from the git source.
+
+Put each document in its own named graph. The name of the graph is what an answer cites.
+
+```rust
+use sparq_core::Graph;
+use sparq_rag::{Closure, Config, Corpus, Evidence};
+
+let dataset = Graph::load_dataset(&std::fs::read_to_string("data.trig")?, "trig")?;
+let corpus = Corpus::new(&dataset, Closure::OwlRl)?;       // or None, Rdfs, Rules(..)
+
+let config = Config { budget: 2_000, ..Config::default() };
+let context = corpus.retrieve("Who maintains the checkout?", &config)?;
+let prompt = format!("{}\nAnswer from these facts and cite them.\n\nWho maintains the checkout?", context.text);
+
+for fact in context.facts() {
+    match &fact.evidence {
+        Evidence::Stated(sources) => { /* numbers of context.sources, from 1 */ }
+        Evidence::Inferred { sources, premises, .. } => { /* the fact follows from the premises */ }
+    }
+}
+let made_up = context.check_citations("The Heron team [2].").unknown;   // sources that don't exist
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+- **Citations in the text**: `[1]` is a source, `[1][2]` are two that say the same, `[1+2]` marks a
+  conclusion that needs both, `[?]` is a statement of the default graph, or what your rules say without
+  any statement. A dataset without named graphs gets no citations.
+- **You know the entities already** (from a form, a selection, or a concept linker):
+  `corpus.retrieve_from(question, &entities, &config)` skips the search.
+- **Search by meaning**: fill a `VectorStore` with `embed_entities(corpus.graph(), ..)` and pass it with the
+  model to `corpus.with_vectors(store, embedder)`. The store has to be made from `corpus.graph()`, because
+  its keys are the ids of that graph.
+- **N3 rules**: compile them with `sparq_reason::n3::compiled` and wrap `eval` in `Closure::Rules`. They
+  must be monotone.
+- **`Config`**: `budget` (hard limit), `count_tokens` (default four characters a token), `seeds`, `hops`,
+  `citations`, `languages`.
+- **A shortened list** ends with `(12 more)`. Raise the budget, or answer such questions with SPARQL.
+- **Evaluation**: `bench/graphrag/run.sh` checks contexts against known answers, with each part switched off
+  in turn. Run it before you change how facts are chosen.
 
 ## sparq-vectors `compose` — read-path URI-hiding view (opt-in, `compose` feature)
 

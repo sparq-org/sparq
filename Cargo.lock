@@ -6830,6 +6830,22 @@ name = "sparq-query-protocol"
 version = "0.2.2"
 
 [[package]]
+name = "sparq-rag"
+version = "0.1.10"
+dependencies = [
+ "oxrdf 0.3.3",
+ "proptest",
+ "rustc-hash 2.1.5",
+ "serde_json",
+ "sparq-core",
+ "sparq-engine",
+ "sparq-reason",
+ "sparq-text",
+ "sparq-vectors",
+ "tempfile",
+]
+
+[[package]]
 name = "sparq-reason"
 version = "0.2.2"
 dependencies = [
