@@ -4,6 +4,6 @@
     "node packages/sparq-client/scripts/sync-wasm-types.mjs",
     "node packages/sparq-client/scripts/check-wasm-types.mjs"
   ],
-  "inputs": "651db81d616dcdbd479497d6603650cd9bdbb2c9c286b51d911b8dfc2a94d863",
+  "inputs": "942a097e7df20523a0f3a23dbdfc4c2baa7fb18abf40b74fbdea617402efe760",
   "outputs": "f5957424f64002e92fc305df552a34375b0dafcb7b874b1b732633a6ca0ae39c"
 }

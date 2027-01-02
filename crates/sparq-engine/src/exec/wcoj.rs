@@ -574,8 +574,15 @@ pub(super) fn merge_join_to(
     let mut rows = Vec::new();
     // The residual filters of a sink hold no pattern, and there are none under a row or byte limit.
     budget::with_width(out_vars.len(), || {
-        if let Some(sink) = sink {
-            let mut blocks = sink.begin(stream_pipeline::Join::Merge, &out_vars);
+        let blocks = sink.and_then(|s| {
+            let probe = Probe {
+                vars: &left.vars,
+                rows: &left.rows,
+                run: None,
+            };
+            s.begin(stream_pipeline::Join::Merge, &out_vars, probe)
+        });
+        if let Some(mut blocks) = blocks {
             sjoin::merge_join_blocks(
                 &left.rows,
                 lk,
@@ -807,7 +814,8 @@ fn hash_join_at_width(
                 .enumerate()
                 .map(|(i, row)| (row[bk], i as u32))
                 .collect();
-            let rows = probe_unique_batches(&probe.rows, sink, &out_vars, |chunk, out| {
+            let blocks = probe_blocks(sink, &out_vars, probe);
+            let rows = probe_unique_batches(&probe.rows, blocks, |chunk, out| {
                 for row in chunk {
                     if let Some(&i) = offsets.get(&row[pk]) {
                         out.push(merge_rows(
@@ -840,7 +848,8 @@ fn hash_join_at_width(
         && tables[0].len() == build.rows.len()
         && !budget::keep_ordinary_plan()
     {
-        let rows = probe_unique_batches(&probe.rows, sink, &out_vars, |chunk, out| {
+        let blocks = probe_blocks(sink, &out_vars, probe);
+        let rows = probe_unique_batches(&probe.rows, blocks, |chunk, out| {
             sjoin::hash_probe_serial(
                 chunk,
                 &keys,
@@ -853,8 +862,7 @@ fn hash_join_at_width(
         });
         return Bindings::unsorted(out_vars, rows);
     }
-    if let Some(sink) = sink.filter(|_| !budget::replanned()) {
-        let mut blocks = sink.begin(stream_pipeline::Join::Hash, &out_vars);
+    if let Some(mut blocks) = probe_blocks(sink, &out_vars, probe) {
         let mut rows = Vec::new();
         let key = match keys.key_cols.as_slice() {
             [(_, col)] => Some(*col),
@@ -954,14 +962,28 @@ fn hash_join_at_width(
     Bindings::unsorted(out_vars, rows)
 }
 
+/// The output of a hash join, unless the query may be tried again.
+pub(super) fn probe_blocks<'a, 's>(
+    sink: Option<&'a mut JoinSink<'_, 's>>,
+    vars: &[Variable],
+    probe: &'a Bindings,
+) -> Option<stream_pipeline::Blocks<'a, 's>> {
+    let probe = Probe {
+        vars: &probe.vars,
+        rows: &probe.rows,
+        run: None,
+    };
+    sink.filter(|_| !budget::replanned())?
+        .begin(stream_pipeline::Join::Hash, vars, probe)
+}
+
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
 const PROBE_BATCH: usize = 256;
 
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
 fn probe_unique_batches<T>(
     mut probe: &[T],
-    sink: Option<&mut JoinSink>,
-    vars: &[Variable],
+    mut blocks: Option<stream_pipeline::Blocks>,
     emit: impl Fn(&[T], &mut Vec<Row>),
 ) -> Vec<Row> {
     #[cfg(test)]
@@ -971,9 +993,6 @@ fn probe_unique_batches<T>(
     }
     let limits = budget::snapshot();
     let mut rows = Vec::new();
-    let mut blocks = sink
-        .filter(|_| !budget::replanned())
-        .map(|s| s.begin(stream_pipeline::Join::Hash, vars));
     while !probe.is_empty() {
         let n = blocks.as_ref().map_or(PROBE_BATCH, |b| b.room(rows.len()).min(PROBE_BATCH));
         let (chunk, rest) = probe.split_at(n.min(probe.len()));
@@ -1219,6 +1238,7 @@ fn bind_join_inner<const TRIAL: bool>(
         .filter(|&p| p != pp && pos_vars[p].is_some())
         .collect();
     let mut out_vars = result.vars;
+    let width = out_vars.len();
 
     // A fixed-predicate probe adds at most one column. At the inline
     // boundary, omit a dead payload or replace a column after its last
@@ -1244,7 +1264,14 @@ fn bind_join_inner<const TRIAL: bool>(
     let mut col = id_pat.iter().flatten().count();
     let mut cursor = 0;
     let mut out_rows: Vec<Row> = Vec::new();
-    let mut blocks = sink.map(|s| s.begin(stream_pipeline::Join::Bind, &out_vars));
+    let mut blocks = sink.and_then(|s| {
+        let probe = Probe {
+            vars: &out_vars[..width],
+            rows: &result.rows,
+            run: Some(rk),
+        };
+        s.begin(stream_pipeline::Join::Bind, &out_vars, probe)
+    });
     // The join key occupies one triple slot. Reuse the other two slots
     // across all matches, including runs that span multiple budget polls.
     let mut values = [NO_ID; 2];
@@ -1698,8 +1725,7 @@ fn try_direct_join(
         }
         Ok(false)
     };
-    if let Some(sink) = sink.filter(|_| !budget::replanned()) {
-        let mut blocks = sink.begin(stream_pipeline::Join::Hash, &vars);
+    if let Some(mut blocks) = probe_blocks(sink, &vars, probe) {
         let mut rows = Vec::new();
         let find = |chunk: &[Row], start: usize, found: &mut Vec<(usize, u32)>| {
             found.extend(chunk.iter().enumerate().filter_map(|(i, row)| {
@@ -4677,7 +4703,7 @@ pub(super) fn try_keyed_star(
                 return Some(Bindings::unsorted(vars, Vec::new()));
             }
             let subjects: FxHashSet<_> = keys.rows.iter().map(|row| row[0]).collect();
-            let rows = probe_unique_batches(edges, None, &[], |chunk, out| {
+            let rows = probe_unique_batches(edges, None, |chunk, out| {
                 for &[_, source, target] in chunk {
                     if subjects.contains(&target) {
                         out.push(Row::from_slice(&[target, source]));
