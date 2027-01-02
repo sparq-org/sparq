@@ -10,7 +10,8 @@
 //!
 //! 1. **Bound-predicate prune** — when the pattern's predicate is a bound IRI and the
 //!    source's property partitions omit it. Class partitions also establish coverage of
-//!    `rdf:type`.
+//!    `rdf:type`. (Only fires when the source declares *some* property partition — an absent
+//!    section means "unknown", not "no triples".)
 //! 2. **Authority prune** (subject / object positions) — when a position is a bound IRI
 //!    whose authority is *not* in the source's authority capability set, AND that set is
 //!    declared **complete** ([`SourceDescriptor::authorities_complete`]). A
@@ -29,9 +30,8 @@
 //!
 //! Equivalently: a source is dropped for a pattern only when the descriptor *proves* it
 //! holds no matching triple. Every prune rule fires only on positive evidence of
-//! non-contribution; on any uncertainty (unknown predicate set membership impossible —
-//! the predicate set is complete; incomplete authority set; absent class section) the
-//! source is **kept**. The cardinality estimate never causes a prune: a source with an
+//! non-contribution; on any uncertainty (absent property section; incomplete authority
+//! set; absent class section) the source is **kept**. The cardinality estimate never causes a prune: a source with an
 //! estimate of 0 is still retained (estimates are lossy; only capability evidence
 //! prunes). This is exactly HiBISCuS's design goal — maximise pruning subject to never
 //! losing a result. Proven by the `recall_safe_*` tests below.
@@ -155,11 +155,14 @@ fn retrieval_rank(src: &SourceDescriptor) -> (bool, u64) {
 /// contribute. **Recall-safe**: returns `true` on any uncertainty; returns `false` only
 /// on positive evidence of non-contribution.
 fn can_contribute(tp: &TriplePattern, src: &SourceDescriptor) -> bool {
-    // A class partition is direct evidence for rdf:type triples, even when the property
-    // partitions omit rdf:type. Rule 3 still removes a bound class that is not declared.
+    // Rule 1 — bound-predicate prune. Only when the source declares SOME property partition
+    // (otherwise its properties are unknown). A class partition is direct evidence for
+    // rdf:type triples, even when the property partitions omit rdf:type. Rule 3 still
+    // removes a bound class that is not declared.
     if let Some(p) = tp.predicate_iri() {
+        let declares_properties = src.predicates().next().is_some();
         let typed = p == RDF_TYPE && src.declares_any_class();
-        if !src.has_predicate(p) && !typed {
+        if declares_properties && !src.has_predicate(p) && !typed {
             return false;
         }
     }
@@ -209,7 +212,8 @@ fn estimate_cardinality(tp: &TriplePattern, src: &SourceDescriptor) -> f64 {
         return src.total_triples.max(1) as f64;
     };
     let Some(part) = src.predicate(p) else {
-        // A matching class can keep a pattern without predicate statistics.
+        // A matching class, or a source that lists no properties, can keep a pattern
+        // without predicate statistics.
         return src.total_triples.max(1) as f64;
     };
     let triples = part.triples.max(1) as f64;
@@ -366,6 +370,39 @@ mod tests {
             assert!(selected[1].is_empty() && selected[2].is_empty());
             assert!(!selected[3].is_empty(), "rdf:type listed: {include_type}");
         }
+    }
+
+    #[test]
+    fn bound_predicate_prunes_only_when_properties_are_declared() {
+        let bgp = Bgp::new(vec![
+            TriplePattern::new(var("s"), iri("http://ex/p"), var("o")),
+            TriplePattern::new(var("s"), iri(RDF_TYPE), iri("http://ex/Person")),
+            TriplePattern::new(var("s"), iri(RDF_TYPE), iri("http://ex/Company")),
+        ]);
+        // Many published descriptions only have the number of triples: that proves nothing.
+        let total = SourceDescriptor::builder(SourceId::new("T")).total_triples(500);
+        // Classes say nothing about other properties than rdf:type.
+        let classes = SourceDescriptor::builder(SourceId::new("C"))
+            .total_triples(400)
+            .class(ClassPartition {
+                class: "http://ex/Person".into(),
+                entities: 5,
+            });
+        let other =
+            SourceDescriptor::builder(SourceId::new("O")).predicate(pred("http://ex/q", 10, 10, 5));
+        let selected = select_sources(&bgp, &[total.build(), classes.build(), other.build()]);
+        let found: Vec<Vec<(usize, f64)>> = selected
+            .iter()
+            .map(|s| {
+                let candidates = s.candidates.iter();
+                candidates
+                    .map(|c| (c.source, c.estimated_cardinality))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(found[0], [(0, 500.0), (1, 400.0)]);
+        assert_eq!(found[1], [(0, 500.0), (1, 400.0)]);
+        assert_eq!(found[2], [(0, 500.0)]);
     }
 
     #[test]

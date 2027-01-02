@@ -15,6 +15,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **sparq-fedplan:** `SourceDescriptor::from_void_nt` reads the counts of a property and a class
+  from the partitions of the dataset. The statistics of characteristic sets, which
+  `sparq-server` writes into the same document, no longer replace them, nor do partitions of a
+  class or a subset. Partitions and datasets may have IRIs or be blank nodes.
+  `select_sources` keeps a source whose description lists no properties; it left such a source
+  out of every pattern with a property, and its answers were missing.
+
 - **sparq-shacl:** an annotation on one constraint, such as
   `sh:minCount 1 {| sh:severity sh:Info |}`, now works for every kind of constraint. Before,
   counts, lengths, ranges, patterns, lists, comparisons, `sh:closed`, queries and custom
