@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **sparq-reason:** the RIF/XML importer reads the superclass of a `<Subclass>` formula from
+  `<super>`, as the recommendation has it. Before, it refused such a document and wanted
+  `<sup>`. The strict Turtle reader no longer takes N3's `@true` and `@false`.
+
 - **sparq-shacl:** an annotation on one constraint, such as
   `sh:minCount 1 {| sh:severity sh:Info |}`, now works for every kind of constraint. Before,
   counts, lengths, ranges, patterns, lists, comparisons, `sh:closed`, queries and custom

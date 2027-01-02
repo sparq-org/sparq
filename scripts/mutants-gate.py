@@ -214,8 +214,8 @@ def measured_rows(outcome_paths):
 
     sq-has2g: SHARD AGGREGATION. `cargo mutants --shard k/n` slices a crate's
     mutant list into n disjoint parts, and the nightly runs each slice as its OWN matrix
-    job writing its OWN outcomes.json (sparq-reason is already 3-sharded; sparq-engine is
-    sharded here because it is the largest crate). Those per-shard files all report the
+    job writing its OWN outcomes.json (sparq-engine, sparq-mpc and sparq-reason
+    are sharded). Those per-shard files all report the
     SAME package, so the previous `rows[crate] = {...}` was LAST-WRITE-WINS: seeding a
     sharded crate from its n artifacts recorded only the final shard's counts and would
     have committed a ceiling roughly 1/n of the true surviving count — a bogus, far too
