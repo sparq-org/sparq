@@ -1,9 +1,9 @@
 //! Method-bound integer and date predicates, including private-input constraints.
 use super::tests::{alter_input, numeric_fixture};
 use super::*;
-use crate::manifest::FilterOp;
+use crate::nonce::InMemorySeenNonces;
 use crate::planner::PredicateDatatype;
-use crate::verifier::InMemorySeenNonces;
+use crate::types::FilterOp;
 use oxrdf::{Literal, NamedNode};
 use std::time::Instant;
 
@@ -336,7 +336,7 @@ fn full_width_legacy_presentations_retain_a_named_refusal() {
 
 #[test]
 fn date_predicates_keep_their_datatype_in_both_planners_and_public_checks() {
-    use crate::planner::{plan_disclosure_admitted, optimize_disclosure_admitted};
+    use crate::planner::{optimize_disclosure_admitted, plan_disclosure_admitted};
     let (c, policy, nonce, rows) = fixture(date("2024-02-29"), 10);
     let q = date_query("<=", "2024-02-29");
     let parsed = DisclosureQuery::parse(&q).unwrap();

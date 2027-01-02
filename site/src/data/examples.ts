@@ -2,13 +2,13 @@
 // set, derived from the single FLAGSHIPS source (data/surfaces.ts) plus the live workbench.
 //
 // /examples is the curated "show me it working" gallery (research/website-redesign.md §4):
-// a 2-col grid of LARGE demo cards = the 3 flagships (zk-car-hire, mpc-100k, solid-pairs) +
+// a 2-col grid of LARGE demo cards = the 2 flagships (mpc-100k, solid-pairs) +
 // a "Live SPARQL workbench" card. Each card carries a one-line OUTCOME (what you walk away
 // having proven), a tier badge, and an [Open demo] CTA. The /showcase/<slug> pages are the
 // detail targets (rebuilt demo-first); the workbench card targets /app (sq-4hiqe: the /try
 // REPL was removed — /app is the single workbench).
 //
-// Keeping the three flagship items derived from FLAGSHIPS (rather than re-listed) means a
+// Keeping the flagship items derived from FLAGSHIPS (rather than re-listed) means a
 // re-word of a flagship's title/blurb/tier in surfaces.ts flows straight into this gallery, the
 // Home "See it work" row, and Cmd-K together — no second source to drift.
 
@@ -38,7 +38,6 @@ export interface ExampleCard {
 // The flagship `blurb` in surfaces.ts is the longer descriptive sentence used elsewhere; the
 // gallery wants the terse outcome, so it lives here, next to the gallery that consumes it.
 const FLAGSHIP_OUTCOME: Record<string, string> = {
-  "zk-car-hire": "Prove an age of at least 25 in the car-hire research demo.",
   "mpc-100k":
     "Simulate a £100k income check with four visible example salaries.",
   "solid-pairs":
@@ -82,5 +81,5 @@ const VC_CARD: ExampleCard = {
   flagship: false,
 };
 
-/** The curated example gallery: the 3 flagships + the live REPL + the VC import demo. */
+/** The curated example gallery: the flagships + the live REPL + the VC import demo. */
 export const EXAMPLE_CARDS: ExampleCard[] = [...FLAGSHIP_CARDS, REPL_CARD, VC_CARD];

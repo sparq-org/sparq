@@ -313,6 +313,62 @@ async fn oversized_initial_result_refuses_the_subscription() {
     assert_eq!(bindings(&initial, "addedResults").len(), 1);
 }
 
+/// A subscription that ends, by request or because its result grew too large, frees its slot.
+#[tokio::test]
+async fn an_ended_subscription_makes_room_for_another() {
+    let config = ServerConfig {
+        max_subscriptions: 1,
+        max_subscriptions_per_conn: 1,
+        max_results: Some(2),
+        ..ServerConfig::default()
+    };
+    let addr = spawn_with(config).await;
+    let mut ws = connect(&addr).await;
+    let (first, _) = subscribe(&mut ws, AGES).await;
+    send_json(&mut ws, json!({ "unsubscribe": { "id": first } })).await;
+    assert_eq!(recv_json(&mut ws).await, json!({ "unsubscribed": { "id": first } }));
+
+    let (second, _) = subscribe(&mut ws, AGES).await;
+    update(&addr, "INSERT DATA { <http://ex/carol> <http://ex/age> 41 }").await;
+    let ended = recv_json(&mut ws).await;
+    assert_eq!(ended["error"]["id"], second);
+    let message = ended["error"]["message"].as_str().unwrap();
+    assert!(message.contains("subscription terminated"), "{message}");
+
+    let carol = "SELECT ?age WHERE { <http://ex/carol> <http://ex/age> ?age }";
+    let (_, initial) = subscribe(&mut ws, carol).await;
+    assert_eq!(bindings(&initial, "addedResults").len(), 1);
+}
+
+/// Every message that is not understood is answered, and the connection stays usable.
+#[tokio::test]
+async fn a_message_that_is_refused_does_not_end_the_connection() {
+    let addr = spawn().await;
+    let mut ws = connect(&addr).await;
+    for (message, expected) in [
+        (Message::Binary(vec![1, 2].into()), "binary frames are not part of the protocol"),
+        (Message::Text("{".into()), "message is not valid JSON"),
+        (Message::Text("{\"list\":{}}".into()), "unknown message"),
+        (
+            Message::Text(r#"{"subscribe":{"query":1,"alias":"a"}}"#.into()),
+            "subscribe requires a string 'query' field",
+        ),
+        (
+            Message::Text(r#"{"unsubscribe":{"id":"1"}}"#.into()),
+            "unsubscribe requires a numeric 'id' field",
+        ),
+    ] {
+        ws.send(message).await.unwrap();
+        let answer = recv_json(&mut ws).await;
+        let text = answer["error"]["message"].as_str().unwrap();
+        assert!(text.starts_with(expected), "{text}");
+        let named = expected.starts_with("subscribe").then_some("a");
+        assert_eq!(answer["error"]["alias"].as_str(), named, "{answer}");
+    }
+    ws.send(Message::Ping(vec![7].into())).await.unwrap();
+    subscribe(&mut ws, AGES).await;
+}
+
 // ---------------------------------------------------------------------------
 // Cleanup on socket drop
 // ---------------------------------------------------------------------------

@@ -5,12 +5,9 @@
 //! ENTAILED (SOUNDNESS-of-derivation) under an RDFS regime WITHOUT disclosing
 //! the antecedent base facts.
 //!
-//! # What this replaces (the privacy upgrade)
-//! The shipped host-side re-check (`crates/sparq-zk-compose/src/derivation.rs`
-//! + `verifier.rs bind_entailment`) grounds every antecedent to a DISCLOSED
-//! scan row -- verifiable, but ZERO antecedent privacy (row P4). This relation
-//! grounds the DAG LEAVES to committed-graph MEMBERSHIP instead, so the base
-//! facts a derivation rests on are HIDDEN private witnesses (row A1).
+//! # What it hides
+//! The DAG LEAVES are grounded to committed-graph MEMBERSHIP, so the base facts
+//! a derivation rests on are HIDDEN private witnesses (row A1).
 //!
 //! # The statement (design sec 3.3, one `ProofTree` per derived disclosed row)
 //! A `ProofTree` is a flat, premises-before-conclusion DAG of `M` nodes. Each
@@ -30,18 +27,18 @@
 //! and the proof fails closed (the `derivation_rejects_ungrounded_antecedent`
 //! test pins this).
 //!
-//! # Commitment binding (anti-row-swap, identical to scan.nr / join.nr step 1)
+//! # Commitment binding (anti-row-swap)
 //! Each witnessed graph re-commits (`commit_fold` over `h3` leaves) to its
 //! PUBLIC `commitments[g]`, so leaf membership is membership in the SAME `C(G)`
-//! the scan sub-proofs expose and the issuer signed -- not a free-floating set.
+//! the issuer signed -- not a free-floating set.
 //!
 //! # Public vs private (the privacy boundary)
 //! - PUBLIC:  `commitments` (the per-graph commitments), `schema` (the five
 //!            RDFS-vocabulary term encodings the verifier recomputes from fixed
 //!            IRIs -- salt-independent PUBLIC constants, NOT trusted schema
 //!            edges: the schema ANTECEDENTS are still grounded as ordinary
-//!            leaves), `root` (the disclosed derived triple encoding). As in
-//!            `scan.nr`, the verifier nonce `challenge` (replay-binding) is a
+//!            leaves), `root` (the disclosed derived triple encoding). The
+//!            verifier nonce `challenge` (replay-binding) is a
 //!            public input of the bin-package `main` wrapper -- unconstrained in
 //!            the relation, byte-bound by the verifier -- not of this core fn.
 //! - PRIVATE: `enc`/`counts` (the graph contents + sizes), `node_count`,
@@ -61,29 +58,29 @@
 //! Note WHERE that refusal lives: this relation does NOT test for the
 //! `owl:sameAs` encoding (it has no such public input, and an rdfs7 firing over
 //! a `sameAs` fact is a legitimate RDFS instance in-circuit). The gate is
-//! HOST-side --
-//! `DerivationStep::mentions_equality_predicate` + `bind_entailment`'s
-//! `CheckError::EqualityReasoningUnsupported` -- so a manifest cannot present an
-//! equality step on this path. Do not read the absence of an in-circuit check
+//! HOST-side. Do not read the absence of an in-circuit check
 //! as "the circuit permits sameAs reasoning": it permits the RDFS rule, and the
 //! equality SEMANTICS come only from `sameas.nr`'s canonicalisation.
 //!
 //! # HONEST STATUS (sq-qhy4)
-//! Research-grade, NOT externally audited. This is the in-circuit RELATION; the
-//! off-circuit witness generator (the `sparq-reason explain` ProofTree -> slot
-//! mapper) and the compiled bin-package monomorphisation + `bb gates` cost
-//! measurement are follow-ups. NO cost claim is made here (repo policy forbids
-//! unmeasured numbers; `bb gates` MUST confirm the per-node figure first).
+//! Research-grade, NOT externally audited. This is the in-circuit RELATION,
+//! with compiled `derivation_k{K}_n{N}_m{M}` members (gate counts:
+//! `bench/zk-compose/CONSTRAINT_COUNTS.md`; real proofs:
+//! `crates/sparq-zk-compose/tests/inference_circuits.rs`). Making the inputs
+//! from a ProofTree of `sparq-reason explain` is the work of
+//! `crates/sparq-zk-inference`.
+//!
+//! One rule application is the case M=3: two leaves and one firing. A separate
+//! circuit for it (`entail.nr`, two rules, with the rule and the source graphs
+//! public) was removed in favour of this one.
+//!
 //! This relation states SOUNDNESS of derivation ("every disclosed derived row IS
 //! entailed"). COMPLETENESS under entailment ("no entailed answer is MISSING") is
 //! the OTHER, DISTINCT obligation (`sq-rsd3v.7`, design sec 3.7) and is explicitly
-//! OUT of scope: it would need a closure-sweep over the flat FULL graph (the
-//! entailment analogue of `scan.nr` step 3, which sweeps only the asserted base)
-//! PLUS a fixpoint-SATURATION proof (no rule fires producing a new triple), and the
-//! saturation half is UNBUILT anywhere in sparq and NOT claimed. The host verifier
-//! REFUSES a relying party that demands it
-//! (`EntailmentPolicy::require_completeness_under_entailment`), so an accept of
-//! this relation can never be read as completeness.
+//! OUT of scope: it would need a closure-sweep over the flat FULL graph (not only
+//! the asserted base) PLUS a fixpoint-SATURATION proof (no rule fires producing a new triple), and the
+//! saturation half is UNBUILT anywhere in sparq and NOT claimed. An
+//! accept of this relation can never be read as completeness.
 
 use crate::hashes::{commit_fold, h3};
 
@@ -108,15 +105,15 @@ global SCHEMA_RANGE: u32 = 4; // rdfs:range
 
 /// Term-encoding-triple equality (a term-encoding equality IS a term equality
 /// over the salt-independent encoding, so this is a sound triple equality).
-fn triple_eq(a: [Field; 3], b: [Field; 3]) -> bool {
+pub(crate) fn triple_eq(a: [Field; 3], b: [Field; 3]) -> bool {
     (a[0] == b[0]) & (a[1] == b[1]) & (a[2] == b[2])
 }
 
 /// `row` occurs in some active slot of the graph `(enc, count)` -- the
-/// `scan.nr` / `join.nr` present-in-graph discipline (whole graph in-circuit;
+/// present-in-graph discipline (whole graph in-circuit;
 /// membership is equality against witnessed slots, no Merkle machinery). This
 /// is the leaf-anchoring primitive of design sec 3.3 step 3.
-fn row_present_in<let N: u32>(enc: [[Field; 3]; N], count: u32, row: [Field; 3]) -> bool {
+pub(crate) fn row_present_in<let N: u32>(enc: [[Field; 3]; N], count: u32, row: [Field; 3]) -> bool {
     let mut present = false;
     for i in 0..N {
         let slot_active = i < count;
@@ -131,7 +128,7 @@ fn row_present_in<let N: u32>(enc: [[Field; 3]; N], count: u32, row: [Field; 3])
 /// EXACTLY (single source of truth for the shapes). Exactly one tag-branch can
 /// match (the tags are distinct), so the OR selects that rule's check; an
 /// unknown tag matches none and yields `false` (fail-closed).
-fn rule_shape_ok(
+pub(crate) fn rule_shape_ok(
     tag: u32,
     prem0: [Field; 3],
     prem1: [Field; 3],
@@ -197,11 +194,11 @@ fn rule_shape_ok(
         | ((tag == RULE_RDFS11) & s11)
 }
 
-/// The generic RDFS derivation relation; a `derivation_k{K}_n{N}_m{M}` bin
-/// package would be one monomorphisation (K graphs, N slots/graph, M DAG
+/// The generic RDFS derivation relation; each `derivation_k{K}_n{N}_m{M}` bin
+/// package is one monomorphisation (K graphs, N slots/graph, M DAG
 /// nodes). See module docs for the full statement and public/private split.
 ///
-/// `commitments` (PUBLIC) MUST byte-equal the scan sub-proofs' `commitments[g]`
+/// `commitments` (PUBLIC) MUST byte-equal the signed `commitments[g]`
 /// (the verifier's entailment-binding gate -- NOT enforced here; this is the
 /// in-circuit relation). `schema` (PUBLIC) MUST equal the verifier-recomputed
 /// RDFS-vocabulary encodings (design sec 3.3: schema-as-PUBLIC is the term
@@ -222,7 +219,7 @@ pub fn derivation_check<let K: u32, let N: u32, let M: u32>(
     assert(node_count <= M, "node_count exceeds circuit bucket");
 
     // 1. Commitment recompute -- binds every witnessed graph slot to the PUBLIC
-    //    commitment (identical to scan.nr / join.nr step 1). Leaf membership is
+    //    commitment. Leaf membership is
     //    therefore membership in the SAME C(G) the issuer signed.
     for g in 0..K {
         assert(counts[g] <= N, "graph size exceeds circuit bucket");
@@ -267,8 +264,8 @@ pub fn derivation_check<let K: u32, let N: u32, let M: u32>(
         for k in 0..2 {
             let mut chained = false;
             for j in 0..M {
-                let earlier = (j < i) & (j < node_count);
-                chained |= earlier & triple_eq(prem[i][k], concl[j]);
+                // An active node only has active nodes before it.
+                chained |= (j < i) & triple_eq(prem[i][k], concl[j]);
             }
             assert(
                 !active | is_leaf | chained,

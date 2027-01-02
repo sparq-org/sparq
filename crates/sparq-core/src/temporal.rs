@@ -13,18 +13,21 @@
 //! temporal cache version 3 rejects raw padded lexicals.
 //!
 //! [`OtherTime`] holds a duration, an `xsd:time` or a Gregorian value such as `xsd:gYear`.
-//! Nothing caches those.
+//! Nothing caches those. [`ClockParts`] and [`DurationParts`] are the numbers for arithmetic.
 
 use crate::civil::days_from_civil;
 use std::cmp::Ordering;
 
 mod exact;
 mod other;
+mod parts;
 pub(crate) use exact::CacheCell as ExactCacheCell;
 #[doc(inline)]
 pub use exact::{ExactTemporal, ExactTimeline, year_within_capacity};
 #[doc(inline)]
 pub use other::OtherTime;
+#[doc(inline)]
+pub use parts::{ClockParts, DurationParts};
 
 /// An xsd:date / xsd:dateTime VALUE: seconds-from-epoch of the local time, fractional
 /// seconds, and timezone offset. Its floating comparisons can round; use

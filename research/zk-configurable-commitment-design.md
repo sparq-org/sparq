@@ -282,7 +282,7 @@ Scope, stated plainly: (1)–(3) are HOST-side refusals plus one structural pre-
 refusal. Since #7220 the flat verifier also authenticates the commitment method, pins
 member, lane, scale and bound itself, and accepts a V2 value member only when it
 discharges an obligation derived from the query
-([`value-obligations.md`](../skills/zk-query-proofs/references/value-obligations.md)).
+([`value-obligations.md`](https://github.com/sparq-org/sparq/blob/5b17ccc9bee6ae74343fe5654d85957f0c8ba202/skills/zk-query-proofs/references/value-obligations.md)).
 V1 value members, and every value member in the extended verifier, are refused.
 `LegacyAlreadyIssued` is a caller assertion, not evidence of issuance history. Nothing
 here is an audited soundness property (CR-G8 / sq-qhy4).

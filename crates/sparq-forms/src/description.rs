@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 
 /// Whether the form is being derived for display or for editing.
 ///
-/// In [`Mode::View`] no field is editable and only viewer widgets are resolved;
-/// in [`Mode::Edit`] declared (on-shape) fields carry editor widgets too.
+/// In [`Mode::View`] no field is editable and only viewer widgets are shown.
+/// In [`Mode::Edit`] declared fields can carry editor widgets too.
 /// Off-shape fields (the implicit "Other properties" group) are read-only in
 /// BOTH modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -38,7 +38,7 @@ pub struct TermRef {
     /// Literal datatype IRI (omitted for plain `xsd:string`).
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub datatype: Option<String>,
-    /// Literal language tag (`rdf:langString`).
+    /// Literal language tag (`rdf:langString` or `rdf:dirLangString`).
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub language: Option<String>,
     /// Base direction of a language-tagged literal: `"ltr"` or `"rtl"`
@@ -193,12 +193,11 @@ pub struct WidgetChoice {
     /// Selected viewer widget IRI (`dash:*Viewer`).
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub viewer: Option<String>,
-    /// `true` when the editor/viewer came from an explicit `dash:editor` /
-    /// `dash:viewer` statement rather than the scoring registry.
+    /// `true` if either widget is explicitly declared, even for an editor in view mode.
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub explicit: bool,
-    /// The winning suitability score (absent for explicit declarations and
-    /// for manual-only selections).
+    /// Editor score if available, otherwise viewer score. Absent if either widget is
+    /// explicit or neither scored.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub score: Option<u8>,
     /// Other usable editor widgets, best first (scored > 0, then manual-only).
@@ -260,7 +259,7 @@ pub struct Constraints {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub node_shape: Option<TermRef>,
     /// `sh:or` union branches, each flattened to its own constraint set
-    /// (one level deep; renderers surface these as "any of").
+    /// (up to two levels deep).
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub or: Vec<Constraints>,
 }
@@ -277,8 +276,8 @@ pub struct FormValue {
     /// [`crate::FormOptions::max_depth`].
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub nested: Option<Box<FormDescription>>,
-    /// RDF 1.2 annotations of the triple that gives the field this value: one form
-    /// per reifier `r rdf:reifies <<( focus predicate value )>>`, with `r` as focus.
+    /// RDF 1.2 annotations, one form per reifier of the asserted triple. For a simple
+    /// inverse path the value is the subject and the focus is the object.
     /// An edit adds one to annotate the value and drops one to remove it; a value
     /// whose term is replaced takes its annotations with it.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
@@ -304,7 +303,8 @@ impl FormValue {
     }
 }
 
-/// What `sh:values` computes for a field. Never part of an edit.
+/// Up to 100 values computed by `sh:values`. Never part of an edit.
+/// After 200 evaluations per form, further expressions report an error.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ComputedValues {
     pub values: Vec<FormValue>,
@@ -319,10 +319,10 @@ pub struct ComputedValues {
 /// The classes a new value of a field can be an instance of.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Instantiable {
-    /// The `sh:class` classes and their subclasses in the data graph, without those that are
-    /// `dash:abstract`. Empty when all of them are.
+    /// Named classes satisfying all class constraints, including subclasses in the data
+    /// graph. Classes marked `dash:abstract` in either graph are excluded.
     pub classes: Vec<ClassChoice>,
-    /// There are more classes than `classes` lists.
+    /// The search exceeded 10,000 classes for a constraint or the list exceeded 200.
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub cut: bool,
 }
@@ -335,7 +335,7 @@ pub struct ClassChoice {
     pub label: Option<String>,
 }
 
-/// One SHACL validation result attached to its declared form field.
+/// One SHACL validation result attached to a field or to the form.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ValidationHint {
     /// Constraint-component IRI (for example, `sh:PatternConstraintComponent`).
@@ -466,8 +466,8 @@ pub struct FormField {
     /// `true` for `sh:inversePath` fields (incoming references).
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub inverse: bool,
-    /// `sh:name`, falling back to the predicate's `rdfs:label` in the shapes
-    /// graph, falling back to the IRI local name.
+    /// `sh:name`, then the property shape's `rdfs:label`, then the predicate's label
+    /// or local name. Other paths use their rendered text.
     pub label: String,
     /// `sh:description`, falling back to the predicate's `rdfs:comment`.
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -483,7 +483,7 @@ pub struct FormField {
     /// `false` for view mode, for off-shape (read-only) fields, and for
     /// property shapes declaring `dash:readOnly true` (read-only even in
     /// edit mode). A shape with `sh:values` is read-only too, unless it declares
-    /// `dash:readOnly false`: its values are computed, not entered.
+    /// `dash:readOnly false`. Updates still require a simple forward predicate.
     pub editable: bool,
     /// `dash:hidden true` on the property shape: the field still participates
     /// in the data model (values, constraints, diffing) but a renderer should
@@ -491,7 +491,7 @@ pub struct FormField {
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub hidden: bool,
     /// `dash:composite true` on the property shape: the values are parts of this
-    /// node, so removing one also deletes its own triples.
+    /// node. Review can delete a removed part's triples if no other reference keeps it.
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub composite: bool,
     /// `sh:defaultValue` on the property shape, carried verbatim: the seed
@@ -503,7 +503,7 @@ pub struct FormField {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub role: Option<String>,
     pub widget: WidgetChoice,
-    /// The asserted values.
+    /// Distinct asserted values in path traversal order, sorted by term text off shape.
     pub values: Vec<FormValue>,
     /// The values `sh:values` computes, next to the asserted ones.
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -515,7 +515,7 @@ pub struct FormField {
     /// `sh:reificationRequired true`: every value needs an annotation.
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub annotation_required: bool,
-    /// For a field with `sh:class` in edit mode.
+    /// For an editable field with a class constraint.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub instantiable: Option<Instantiable>,
     pub constraints: Constraints,
@@ -529,18 +529,18 @@ pub struct FormField {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FormDescription {
     pub focus: TermRef,
-    /// What to call the focus node: its value of a property with `dash:propertyRole
-    /// dash:LabelRole` in a shape that applies to it, or else its `rdfs:label`.
+    /// For IRIs and blank nodes, the first `dash:LabelRole` value from the selected
+    /// shape or an applicable shape, then `rdfs:label` in the data or shapes graph.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub label: Option<String>,
     pub mode: Mode,
     /// Opaque role passed through from [`crate::FormOptions`].
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub role: Option<String>,
-    /// All applicable node shapes — the renderer's shape switcher.
+    /// Applicable shapes. A known explicit shape outside this list is prepended.
     pub shapes: Vec<ShapeChoice>,
     /// The selected shape ([`crate::FormOptions::shape`] or the first
-    /// applicable one); absent when no shape applies (all-off-shape form).
+    /// applicable one). An unknown explicit shape leaves this absent.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub shape: Option<TermRef>,
     pub groups: Vec<FormGroup>,
@@ -548,8 +548,8 @@ pub struct FormDescription {
     /// constraint on the node itself, or on a read-only field.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub validation: Vec<ValidationHint>,
-    /// This form has more parts than are derived at once, so some values that have
-    /// a sub-form come without it. Set on the outermost form only.
+    /// The limit of 500 nested forms prevented further derivation. Set on the outermost
+    /// form only.
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub sub_forms_cut: bool,
 }

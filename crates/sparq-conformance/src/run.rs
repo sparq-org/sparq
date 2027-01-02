@@ -768,7 +768,7 @@ pub fn run_update_test(entry: &TestEntry) -> Status {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => {
             // Parse errors can quote arbitrary fixture text.
-            return if e.starts_with("LOAD source not supported (only file:// URIs): ")
+            return if e.starts_with("LOAD source not supported (")
                 || e == "SERVICE with a variable endpoint (`SERVICE ?var { … }`) is not supported"
             {
                 Status::Skip(format!("engine: {e}"))

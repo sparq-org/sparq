@@ -99,6 +99,10 @@ fn mixed_timezones_in_expressions_and_membership() {
             assert_eq!(run(&graph, &query, &canonical()), [expected], "{query}");
             let mut old = vec![None; 8];
             old.extend(tail);
+            if cfg!(feature = "sep-0002") {
+                // SPARQL 1.1 has TZ for xsd:dateTime only.
+                old[9] = typed("", xsd::STRING);
+            }
             assert_eq!(
                 run(&graph, &query, &QueryBudget::default()),
                 [old],

@@ -23,13 +23,6 @@ import {
 import type { GithubFixtureName } from "./test-data/github";
 
 type HermeticOptions = {
-  /** Install the hermetic-network route at all. Default: true. Set false for specs whose runtime
-   *  is incompatible with blanket `context.route` interception — notably the ZK prover, whose
-   *  bb.js SharedArrayBuffer multithreading needs the coi-serviceworker's cross-origin isolation
-   *  (COOP/COEP header injection), which interception disrupts. Such specs keep the DETERMINISM
-   *  harness (frozen clock, seeded random, animations-off) but skip the network block; they are
-   *  same-origin, in-browser, zero-network by construction, so the block would only be a no-op. */
-  hermeticNetwork: boolean;
   /** Which releases/latest fixture the hermetic layer serves. Default: "release". */
   github: GithubFixtureName;
   /** Extra external hosts to allow through the hermetic block. Default: none. */
@@ -41,25 +34,15 @@ type HermeticFixtures = {
   determinism: void;
 };
 
-const INERT_CONTROLLER: HermeticController = {
-  externalRequests: [],
-  routedRequests: [],
-  reset() {},
-};
-
 export const test = base.extend<HermeticOptions & HermeticFixtures>({
-  // ── Options (override with test.use({ hermeticNetwork, github, allowHosts })). ──────────────
-  hermeticNetwork: [true, { option: true }],
+  // ── Options (override with test.use({ github, allowHosts })). ──────────────
   github: [DEFAULT_HERMETIC_POLICY.github, { option: true }],
   allowHosts: [DEFAULT_HERMETIC_POLICY.allowHosts, { option: true }],
 
   // ── Auto fixtures. ─────────────────────────────────────────────────────────────────────────
   hermetic: [
-    async ({ context, hermeticNetwork, github, allowHosts }, use) => {
-      const controller = hermeticNetwork
-        ? await installHermeticNetwork(context, { github, allowHosts })
-        : INERT_CONTROLLER;
-      await use(controller);
+    async ({ context, github, allowHosts }, use) => {
+      await use(await installHermeticNetwork(context, { github, allowHosts }));
     },
     { auto: true },
   ],

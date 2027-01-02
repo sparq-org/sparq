@@ -497,6 +497,17 @@ echo "$side $1" >> "$FIXTURE/log"
                 *[{"name": f"op_q01_bgp_{mode}_us", "unit": "us", "value": value}
                   for mode in ("count", "materialize", "json")]])
 
+    def test_only_current_uses_the_publishers_build_directory(self):
+        self.env["CARGO_BUILD_BUILD_DIR"] = str(self.root / "warm build")
+        (self.root / "scripts/ci-bench.sh").write_text(
+            'printf "%s\\n" "${CARGO_BUILD_BUILD_DIR:-isolated}" >> "$FIXTURE/log"\n'
+            'echo "[]" > "$4"\n')
+        self.original = self.snapshot()
+        result = self.compare("load_s")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / "log").read_text().splitlines(),
+                         [self.sha, "isolated", str(self.root / "warm build")])
+
     def test_failed_stage_cannot_supply_measurements(self):
         for fault, reason in [
             ("fetch", "git fetch failed"), ("checkout", "git checkout failed"),

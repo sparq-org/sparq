@@ -1,12 +1,11 @@
 //! A focused Notation3 parser — the subset needed for rule reasoning (EYE-style).
 //!
-//! oxttl parses Turtle/N-Triples but NOT N3's rule/formula extensions, so we hand-roll a
-//! recursive-descent parser over the common N3 surface:
+//! This recursive-descent parser supports the following N3 constructs.
 //! - `@prefix`/`@base`, prefixed names, `<iri>`, `a` (= rdf:type)
 //! - literals: `"s"`, `"s"^^<dt>`, `"s"@lang`, integers, decimals, doubles, `true`/`false`
 //! - `_:blank`, `?var` (universally-quantified N3 variables)
 //! - `{ … }` formulae (graph terms), `( … )` collections (RDF lists)
-//! - `<< s p o >>` / `<<( s p o )>>` RDF-star quoted-triple TERMS (nested,
+//! - `<< s p o >>` / `<<( s p o )>>` triple terms in N3 (nested,
 //!   variables anywhere; both spellings are one [`Term::Triple`] value)
 //! - predicate sugar `=>` (log:implies), `<=` (reverse implies), `=` (owl:sameAs),
 //!   `is EXPR of` (inverse predicate) and `has EXPR`
@@ -49,17 +48,17 @@ pub const XSD_BOOLEAN: &str = "http://www.w3.org/2001/XMLSchema#boolean";
 pub(super) const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
 pub(super) const RDF_LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
 
-/// A parsed N3 document: ground/rule statements separated by the caller.
+/// An N3 document split by the parser into facts and rules.
 pub struct Parsed {
-    /// Top-level ground triples (facts).
+    /// Top-level statements other than rules, including duplicates and universal facts.
     pub facts: Vec<[Term; 3]>,
     /// `{ premise } => { conclusion }` forward rules.
     pub rules: Vec<Rule>,
     /// `{ conclusion } <= { premise }` BACKWARD rules — goal-directed, never fired forward.
     /// `{ conclusion } <= true.` is a backward rule with an empty (always-provable) premise.
     pub backward_rules: Vec<Rule>,
-    /// The document's base IRI ("" when none) — log:parsedAsN3/log:semantics
-    /// resolve relative IRIs against it.
+    /// The base supplied by the caller (empty by default). A local `@base` directive
+    /// affects parsing but does not change this field.
     pub base: String,
 }
 
@@ -81,7 +80,7 @@ pub fn parse_turtle_with_base(src: &str, base: &str) -> Result<Parsed, String> {
 
 /// As [`parse`], but resolves relative IRIs (in IRIREFs and `@prefix`/`@base`
 /// directives) against `base` — the document's own location, RFC 3986-style.
-/// An empty `base` keeps relative IRIs as written (the historical behavior).
+/// An empty `base` leaves relative IRIs unchanged until a base is declared.
 pub fn parse_with_base(src: &str, base: &str) -> Result<Parsed, String> {
     parse_with_base_checked(src, base).map_err(|e| match e {
         ParseFailure::Syntax(m) => m,
@@ -505,9 +504,9 @@ fn each_blank_term<'a>(t: &'a Term, f: &mut impl FnMut(&'a str)) {
 }
 
 /// An upper bound on the bytes of a hash set of `n` borrowed labels: its buckets (a power
-/// of two at least 8/7 of `n`) of one `&str` and one control byte each.
+/// of two at least 8/7 of `n`, and at least 4) of one `&str` and one control byte each.
 fn premise_blank_table_bytes(n: usize) -> usize {
-    let buckets = n.saturating_mul(8).div_euclid(7).saturating_add(1).next_power_of_two();
+    let buckets = n.saturating_mul(8).div_euclid(7).saturating_add(1).next_power_of_two().max(4);
     buckets.saturating_mul(std::mem::size_of::<&str>() + 1).saturating_add(16)
 }
 
@@ -1140,9 +1139,9 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Consume a whole keyword at the cursor, including the explicit `@kw` form.
+    /// Consume a whole keyword at the cursor, including N3's explicit `@kw` form.
     fn keyword(&mut self, kw: &str) -> bool {
-        let at = self.peek() == Some(b'@');
+        let at = !self.strict && self.peek() == Some(b'@');
         let start = self.i + usize::from(at);
         let end = start + kw.len();
         if self.s[start..].starts_with(kw.as_bytes()) && self.word_ends(end) {
@@ -2219,37 +2218,100 @@ mod resolve_iri_tests {
 pub(super) mod parse_surface_tests {
     use super::*;
 
-    /// An always-true rule side spelled with a short datatype (`"true"^^<a:b>`) is
-    /// re-encoded as the `xsd:boolean` true: the growth is charged by the parse, so the
-    /// re-encoded document fits the allowance exactly.
-    #[test]
-    fn always_true_rule_sides_respelled_on_reencoding_are_charged() {
-        let mut src = String::new();
-        for i in 0..64 {
-            src.push_str(&format!("\"true\"^^<a:b> => {{ <http://ex/s{i}> <http://ex/p> <http://ex/o> }} .\n"));
-            src.push_str(&format!("{{ <http://ex/t{i}> <http://ex/p> <http://ex/o> }} <= \"true\"^^<a:b> .\n"));
-        }
-        let Ok(parsed) = parse_charged_checked(&src, "", std::iter::empty(), None) else {
-            panic!("N3")
+    /// The smallest allowance `src` parses in.
+    fn smallest_allowance(src: &str) -> usize {
+        let fits = |bytes| match parse_charged_checked(src, "", std::iter::empty(), Some(bytes)) {
+            Ok(_) => true,
+            Err(ParseFailure::Resource(_)) => false,
+            Err(_) => panic!("{src} is N3"),
         };
-        assert_eq!((parsed.rules.len(), parsed.backward_rules.len()), (64, 64));
-        let fits: usize = super::super::reencode_statements(parsed)
-            .iter()
-            .flatten()
-            .map(super::super::bounded::term_bytes)
-            .sum();
-        assert!(
-            parse_charged_checked(&src, "", std::iter::empty(), Some(fits)).is_ok(),
-            "fits {fits} bytes"
+        let (mut low, mut high) = (0, 1 << 20);
+        assert!(fits(high) && !fits(low), "{src}");
+        while high - low > 1 {
+            let mid = (low + high) / 2;
+            *(if fits(mid) { &mut high } else { &mut low }) = mid;
+        }
+        high
+    }
+
+    fn parsed(src: &str) -> Parsed {
+        match parse_charged_checked(src, "", std::iter::empty(), None) {
+            Ok(parsed) => parsed,
+            Err(_) => panic!("{src} is N3"),
+        }
+    }
+
+    /// An always-true rule side spelled with a short datatype (`"true"^^<a:b>`) is
+    /// re-encoded as the `xsd:boolean` true, and the older `log:impliedBy` as
+    /// `log:isImpliedBy`: the growth is charged by the parse, so the re-encoded document
+    /// fits the allowance exactly.
+    #[test]
+    fn rule_parts_respelled_on_reencoding_are_charged() {
+        let body = |n: &str| format!("{{ <http://ex/{n}> <http://ex/p> <http://ex/o> }}");
+        let short = "\"true\"^^<a:b>";
+        let (now, then) = (LOG_IMPLIED_BY, LOG_IMPLIED_BY_LEGACY);
+        for (rule, forward) in [
+            (format!("{short} => {} .", body("s")), true),
+            (format!("{} <= {short} .", body("s")), false),
+            (format!("{} <{now}> {short} .", body("s")), false),
+            (format!("{} <{then}> {short} .", body("s")), false),
+            (format!("{} <{now}> {} .", body("s"), body("t")), false),
+            (format!("{} <{then}> {} .", body("s"), body("t")), false),
+        ] {
+            let src = format!("{rule}\n").repeat(64);
+            let parsed = parsed(&src);
+            let counts = (parsed.rules.len(), parsed.backward_rules.len());
+            assert_eq!(counts, if forward { (64, 0) } else { (0, 64) }, "{rule}");
+            let fits: usize = super::super::reencode_statements(parsed)
+                .iter()
+                .flatten()
+                .map(super::super::bounded::term_bytes)
+                .sum();
+            assert_eq!(smallest_allowance(&src), fits, "{rule}");
+        }
+    }
+
+    /// The rewrite of a premise's blank nodes needs a table of their labels and the new
+    /// names, and both are charged before they are allocated.
+    #[test]
+    fn the_new_names_of_premise_blanks_are_charged() {
+        let rule = |b: &str| {
+            let other = "{ <a:a> <a:b> <a:c> } => { <a:a> <a:b> <a:d> } . ".repeat(11);
+            format!("{other} {{ {b}one <a:p> ( {b}two {b}one ) }} => {{ {b}two <a:q> _:new , {b}one }} .")
+        };
+        let blanks = rule("_:");
+        let rewritten = &parsed(&blanks).rules[11];
+        let mut names = Vec::new();
+        for t in rewritten.premise.iter().chain(&rewritten.conclusion).flatten() {
+            let members = match t {
+                Term::List(ms) => &ms[..],
+                t => std::slice::from_ref(t),
+            };
+            names.extend(members.iter().filter_map(|t| match t {
+                Term::Var(v) => Some(v.as_str()),
+                _ => None,
+            }));
+        }
+        assert_eq!(names.len(), 6, "{names:?}");
+        assert!(names.iter().all(|n| n.starts_with("__bn.11.")), "{names:?}");
+        assert_eq!(
+            smallest_allowance(&blanks) - smallest_allowance(&rule("?")),
+            premise_blank_table_bytes(3) + names.iter().map(|n| n.len()).sum::<usize>()
         );
-        assert!(
-            matches!(
-                parse_charged_checked(&src, "", std::iter::empty(), Some(fits - 1)),
-                Err(ParseFailure::Resource(_))
-            ),
-            "does not fit {} bytes",
-            fits - 1
-        );
+    }
+
+    /// The charge for a table of `n` labels covers what the standard table allocates: a
+    /// slot and a control byte for each bucket, of which at most 7 of 8 are used.
+    #[test]
+    fn the_charge_for_a_label_table_covers_its_buckets() {
+        for n in 1..500 {
+            let set = std::collections::HashSet::<&str>::with_capacity(n);
+            let buckets = (set.capacity() * 8 / 7).next_power_of_two();
+            let used = buckets * (std::mem::size_of::<&str>() + 1);
+            let charged = premise_blank_table_bytes(n);
+            assert!(used <= charged, "{n} labels use {used} bytes, not {charged}");
+            assert!(charged <= 2 * used + 64, "{n} labels use {used} bytes, not {charged}");
+        }
     }
 
     /// The initial base is charged before it is copied: a base past the allowance stops
@@ -2261,6 +2323,17 @@ pub(super) mod parse_surface_tests {
         assert!(matches!(refused, Err(ParseFailure::Resource(_))), "refused for its base");
         let fits = parse_charged_checked("@@@", &base, std::iter::empty(), Some(1 << 20));
         assert!(matches!(fits, Err(ParseFailure::Syntax(_))), "a syntax error once it fits");
+    }
+
+    /// An absolute IRI is kept as written, and needs no room for the base.
+    #[test]
+    fn an_absolute_iri_needs_no_room_for_the_base() {
+        let facts = "<http://ex/s> <http://ex/p> <http://ex/o> .";
+        for n in [1, 100, 10_000] {
+            let base = format!("http://ex/{}/", "a".repeat(n));
+            let src = format!("@base <{base}> . {facts}");
+            assert_eq!(smallest_allowance(&src), base.len() + smallest_allowance(facts));
+        }
     }
 
     /// A named property list (`[ id <s> … ]`) is built once: the node it names is

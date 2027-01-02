@@ -67,8 +67,8 @@ jobs:
     #      scripts/mutants-gate.py fix — n shards of one crate all report the same package, and
     #      measured_rows() was last-write-wins, so --seed over the n artifacts would have
     #      committed a ceiling ~1/n of the true surviving count. It now SUMS them (the shards
-    #      partition the mutant set) and records `shards: n`. This is why sparq-reason is still
-    #      unseeded despite being sharded since sq-qcnn.28 — seed it from all 3 artifacts at once.
+    #      partition the mutant set) and records `shards: n`. Seed a sharded crate from all of its
+    #      artifacts at once.
     #   2. TWO SEEDED CEILINGS ARE STALE. The sparq-canon/sparq-parse ceilings (9 / 14) were
     #      seeded when those crates were small; the current nightly measures ~98 / ~32 surviving
     #      mutants, so `--check` against real outcomes FAILS them today. That is a genuine
@@ -86,13 +86,13 @@ jobs:
     # no longer starve or truncate the rest.
     # sq-qcnn.28: per-crate timeout via matrix.timeout_minutes (defaults 120min).
     # Heavy crates (solid, zk-compose, vectors, server) override to 360min via include
-    # entries. sparq-reason is sub-sharded 3×(--shard k/3) so each shard fits in 120min
-    # instead of one ~6h monolith.
+    # entries.
     # sq-has2g: sparq-engine is sub-sharded 24×(--shard k/24) at 360min each — it
     # has the largest generated mutant set in the workspace and a high per-mutant test cost, and
     # the single 360min job it used to be never finished, which is why it is still unseeded. See
     # the sparq-engine SUB-SHARDS include block for the sizing rationale.
-    # #5892: sparq-mpc is sub-sharded 10×(--shard k/10) for the same reason.
+    # #5892: sparq-mpc (--shard k/10) and sparq-reason (--shard k/20) are sub-sharded for the same
+    # reason.
     timeout-minutes: ${{ fromJSON(matrix.timeout_minutes || '120') }}
     continue-on-error: true # advisory while the baseline seeds; remove when promoted to gating
     strategy:
@@ -125,10 +125,7 @@ jobs:
           - sparq-core
           # sparq-engine is NOT listed here — it is sub-sharded into 24 include entries below
           # (--shard 0/24 … 23/24). sq-has2g
-          # sparq-reason is NOT listed here — it is sub-sharded into 3 include entries below
-          # (--shard 0/3, 1/3, 2/3) so 3230 mutants fit in 3×120min instead of one ~6h job.
-          # sq-qcnn.28
-          # sparq-mpc is NOT listed here — it is sub-sharded into 10 include entries below. #5892
+          # sparq-reason (20) and sparq-mpc (10) are NOT listed here either, for the same reason. #5892
           - sparq-shacl
           - sparq-geo
           - sparq-text
@@ -246,20 +243,6 @@ jobs:
           - crate: sparq-server
             features: audit-log,access-audit,change-stream,federation-descriptors,solid-authz,odrl-authz,solid-authz-trust,templates,tpf,brtpf,query-registry,facets,complete,service,time-travel,geo,terse,response-compression
             timeout_minutes: 360
-          # sq-qcnn.28: sparq-reason SUB-SHARDS.
-          # 3230 mutants at ~13s each with 2 workers needs ~350min — over the 360min hard cap.
-          # Split into 3 shards of ~1077 mutants each; each fits in ~120min with the runner's
-          # 2 concurrent workers. cargo-mutants --shard k/n divides the full mutant list into
-          # n equal slices and processes only slice k. It counts k from 0: with 1/n … n/n the
-          # last job exits with an error and slice 0 is never measured. Since sparq-reason is unseeded, the
-          # ratchet --check reports "UNSEEDED" for each shard (exit 0) — no ceiling conflict.
-          # The 3 artifact uploads use per-shard suffixes set by GITHUB_OUTPUT in the run step.
-          - crate: sparq-reason
-            shard: "0/3"
-          - crate: sparq-reason
-            shard: "1/3"
-          - crate: sparq-reason
-            shard: "2/3"
           # #5892: sparq-mpc SUB-SHARDS. The single job never produced an artifact: one sweep was
           # cancelled at the 360min cap, and others lost their runner part-way. The split and the
           # sizing rule are the ones described for sparq-engine below; 10 is likewise an
@@ -323,6 +306,140 @@ jobs:
             features: secprop-annotations
             opt_level: "1"
             timeout_minutes: 360
+          # #5892: sparq-reason SUB-SHARDS. Its three 120min jobs never finished: they were sized for
+          # half of today's mutants and for two mutants at a time, and cargo-mutants runs one. The
+          # sizing rule is the one described for sparq-engine below; 20 is likewise an operational
+          # initial value to RE-TUNE from the first sweep that completes.
+          #   • features: the set of the crate's own legs in .github/feature-matrix.d/ except
+          #     `substrate-join`. Without it every mutant in the Datalog, RIF/XML, proof and
+          #     compiled-rule modules is trivially missed (the sparq-canon / sparq-prov quirk).
+          #     `substrate-join` replaces code of the default build, so one of the two is always
+          #     missed; the default build is the larger one.
+          #   • opt_level: running the tests is most of the cost of a mutant, as for sparq-mpc.
+          #   • incremental: the rest is building the crate again after a change of one line, which
+          #     is what incremental builds are for. The other jobs of this workflow leave them off,
+          #     as the workflow's `env` says; they cost disk space, so measure before adding a crate.
+          # SEEDING: pass all 20 shard artifacts to ONE `scripts/mutants-gate.py --seed`.
+          - crate: sparq-reason
+            shard: "0/20"
+            features: datalog,explain,profile,d-entail,rif-xml,compiled-rules,quoted-triples,substrate-compare
+            opt_level: "1"
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-reason
+            shard: "1/20"
+            features: datalog,explain,profile,d-entail,rif-xml,compiled-rules,quoted-triples,substrate-compare
+            opt_level: "1"
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-reason
+            shard: "2/20"
+            features: datalog,explain,profile,d-entail,rif-xml,compiled-rules,quoted-triples,substrate-compare
+            opt_level: "1"
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-reason
+            shard: "3/20"
+            features: datalog,explain,profile,d-entail,rif-xml,compiled-rules,quoted-triples,substrate-compare
+            opt_level: "1"
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-reason
+            shard: "4/20"
+            features: datalog,explain,profile,d-entail,rif-xml,compiled-rules,quoted-triples,substrate-compare
+            opt_level: "1"
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-reason
+            shard: "5/20"
+            features: datalog,explain,profile,d-entail,rif-xml,compiled-rules,quoted-triples,substrate-compare
+            opt_level: "1"
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-reason
+            shard: "6/20"
+            features: datalog,explain,profile,d-entail,rif-xml,compiled-rules,quoted-triples,substrate-compare
+            opt_level: "1"
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-reason
+            shard: "7/20"
+            features: datalog,explain,profile,d-entail,rif-xml,compiled-rules,quoted-triples,substrate-compare
+            opt_level: "1"
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-reason
+            shard: "8/20"
+            features: datalog,explain,profile,d-entail,rif-xml,compiled-rules,quoted-triples,substrate-compare
+            opt_level: "1"
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-reason
+            shard: "9/20"
+            features: datalog,explain,profile,d-entail,rif-xml,compiled-rules,quoted-triples,substrate-compare
+            opt_level: "1"
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-reason
+            shard: "10/20"
+            features: datalog,explain,profile,d-entail,rif-xml,compiled-rules,quoted-triples,substrate-compare
+            opt_level: "1"
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-reason
+            shard: "11/20"
+            features: datalog,explain,profile,d-entail,rif-xml,compiled-rules,quoted-triples,substrate-compare
+            opt_level: "1"
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-reason
+            shard: "12/20"
+            features: datalog,explain,profile,d-entail,rif-xml,compiled-rules,quoted-triples,substrate-compare
+            opt_level: "1"
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-reason
+            shard: "13/20"
+            features: datalog,explain,profile,d-entail,rif-xml,compiled-rules,quoted-triples,substrate-compare
+            opt_level: "1"
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-reason
+            shard: "14/20"
+            features: datalog,explain,profile,d-entail,rif-xml,compiled-rules,quoted-triples,substrate-compare
+            opt_level: "1"
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-reason
+            shard: "15/20"
+            features: datalog,explain,profile,d-entail,rif-xml,compiled-rules,quoted-triples,substrate-compare
+            opt_level: "1"
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-reason
+            shard: "16/20"
+            features: datalog,explain,profile,d-entail,rif-xml,compiled-rules,quoted-triples,substrate-compare
+            opt_level: "1"
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-reason
+            shard: "17/20"
+            features: datalog,explain,profile,d-entail,rif-xml,compiled-rules,quoted-triples,substrate-compare
+            opt_level: "1"
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-reason
+            shard: "18/20"
+            features: datalog,explain,profile,d-entail,rif-xml,compiled-rules,quoted-triples,substrate-compare
+            opt_level: "1"
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-reason
+            shard: "19/20"
+            features: datalog,explain,profile,d-entail,rif-xml,compiled-rules,quoted-triples,substrate-compare
+            opt_level: "1"
+            incremental: "1"
+            timeout_minutes: 360
           # sq-has2g: sparq-engine SUB-SHARDS — seed the LARGEST crate.
           # sparq-engine has been in this matrix (one job, 360min) since sq-qcnn.28 and is
           # STILL absent from bench/mutants-baseline.json: the single job has never finished
@@ -336,9 +453,7 @@ jobs:
           #   • sparq-engine has the LARGEST generated mutant set in the workspace.
           #   • cargo-mutants runs mutants SERIALLY — `--jobs` defaults to 1 and this lane does
           #     not pass -j — so shard wall-clock is (mutants / shards) x the per-mutant test
-          #     cost, plus one build/baseline per shard. (The sq-qcnn.28 sparq-reason note above
-          #     assumes "2 concurrent workers"; that is not what the tool does by default, which
-          #     is likely why sparq-reason is ALSO still unseeded. Tracked separately.)
+          #     cost, plus one build/baseline per shard.
           #   • a SURVIVING mutant costs several times a caught one (a survivor runs the suite
           #     to completion; a kill exits as soon as a test fails), so the per-mutant mean
           #     depends on the crate's caught ratio — which is UNKNOWN for sparq-engine until a
@@ -485,6 +600,7 @@ jobs:
           FEATURES: ${{ matrix.features }}
           SHARD: ${{ matrix.shard }}
           OPT_LEVEL: ${{ matrix.opt_level }}
+          INCREMENTAL: ${{ matrix.incremental }}
         run: |
           set -o pipefail
           # #5892: a mutant can turn a bounded loop into one that never ends and allocates on
@@ -497,10 +613,12 @@ jobs:
           if [ -n "$OPT_LEVEL" ]; then
             export CARGO_PROFILE_DEV_OPT_LEVEL="$OPT_LEVEL"
           fi
-          # sq-qcnn.28: sub-shard support. SHARD is empty for most crates;
-          # for sparq-reason it is "0/3", "1/3", or "2/3" (sparq-engine and sparq-mpc
-          # likewise). The shard suffix maps "/" to "-" for use in file paths and artifact
-          # names ("1/3" -> "shard-1-3").
+          if [ -n "$INCREMENTAL" ]; then
+            export CARGO_INCREMENTAL="$INCREMENTAL"
+          fi
+          # sq-qcnn.28: sub-shard support. SHARD is empty for most crates; for a sharded one it
+          # is "k/n", counted from 0. The shard suffix maps "/" to "-" for use in file paths and
+          # artifact names ("1/20" -> "shard-1-20").
           shard_args=()
           artifact_suffix=""
           if [ -n "$SHARD" ]; then
@@ -546,7 +664,7 @@ jobs:
           # its mutants-outcomes-nightly-<crate> artifact + run scripts/mutants-gate.py --seed
           # on the outcomes.json, then commit bench/mutants-baseline.json (reviewed).
           # sq-qcnn.28: per-shard artifact suffix injected via GITHUB_OUTPUT
-          # (artifact_suffix is empty for non-sharded crates, "-shard-1-3" etc for sparq-reason).
+          # (artifact_suffix is empty for non-sharded crates, "-shard-1-20" etc for sparq-reason).
           # sq-has2g: ALSO upload mutants.json — the full PLANNED mutant list for
           # this run (shard-aware). cargo-mutants writes outcomes.json incrementally, so a job
           # killed at its timeout leaves a well-formed but PARTIAL artifact that looks exactly

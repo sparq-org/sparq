@@ -54,7 +54,9 @@ impl Store {
     /// STRUCTURED `EXPLAIN ANALYZE` — executes the query (SELECT / ASK only) and
     /// returns the typed plan tree as camelCase JSON with each operator's `actual`
     /// output rows, wall `nanos` (0 on `wasm32` — no monotonic clock), and `qError`
-    /// (= max(est/actual, actual/est)) filled in.
+    /// (the larger of estimate/actual and actual/estimate). `qError` is `null` for
+    /// missing or zero counts and for joins marked as stopped at a cap. An empty
+    /// execution trace raises an error.
     ///
     /// A CONSTRUCT / DESCRIBE / UPDATE query is rejected with a clear error — use
     /// [`explainPlanJson`](Self::explain_plan_json) for the graph-valued forms.

@@ -36,7 +36,6 @@ import { selectedOptionStore } from "@sparq/client";
 
 import { cn } from "@/lib/utils";
 import { withBasePath } from "@/lib/base-path";
-import { isProverPage, openProverPage } from "@/lib/prover-page";
 import { Badge } from "@/components/ui/badge";
 import { Github } from "@/components/github-icon";
 import {
@@ -109,7 +108,7 @@ export function useCommandPalette() {
 // the GUI. Selecting "App" via Cmd-K was the last live instance of that /app txt-redirect bug.
 const TOP_PAGES: { href: string; title: string; blurb: string; external?: boolean }[] = [
   { href: "/", title: "Home", blurb: "Overview — what sparq is, the live REPL, the flagships." },
-  // [OPUS-4.8] sq-vw3ax.6 — the curated "show me it working" gallery (3 flagships + Live REPL).
+  // [OPUS-4.8] sq-vw3ax.6 — the curated "show me it working" gallery (the flagships + Live REPL).
   // Discoverable here in Cmd-K (0 clicks) without bloating the slim top bar — the bar stays at 6.
   { href: "/examples", title: "Examples", blurb: "The curated 'show me it working' demo gallery." },
   { href: "/capabilities", title: "Capabilities", blurb: "Every surface in one gallery, by theme." },
@@ -337,10 +336,6 @@ export function CommandPalette({ children }: { children: React.ReactNode }) {
       setOpen(false);
       if (external) {
         window.location.assign(withBasePath(href.endsWith("/") ? href : `${href}/`));
-        return;
-      }
-      if (isProverPage(href)) {
-        void openProverPage();
         return;
       }
       router.push(href);

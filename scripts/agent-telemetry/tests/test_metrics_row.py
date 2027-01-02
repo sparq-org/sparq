@@ -26,7 +26,8 @@ import json
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
+from unittest.mock import patch
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -310,6 +311,88 @@ class TestPricing(unittest.TestCase):
         row = mr.row_from_bundle(_load_fixture(), None)
         self.assertIsNone(row["usd_est"])
         self.assertEqual(row["_field_quality"]["usd_est"], "placeholder")
+
+
+class TestEvidence(unittest.TestCase):
+    def test_pending_is_unknown_and_failure_dominates(self):
+        success = {"state": "SUCCESS"}
+        for pending in ({"status": "QUEUED"}, {"state": "PENDING"}, {"state": "EXPECTED"}, {}):
+            with self.subTest(pending=pending):
+                checks = [success, pending]
+                result = mr.derive_ci_first_pass({"statusCheckRollup": checks})
+                self.assertIsNone(result["ci_first_green"])
+                self.assertEqual(result["ci_checks_failing"], 0)
+                checks.append({"state": "FAILURE"})
+                self.assertIs(mr.derive_ci_first_pass({"statusCheckRollup": checks})["ci_first_green"], False)
+
+    def test_bundle_without_timeline_stays_offline(self):
+        data = _load_fixture()
+        github = data["github"]
+        del github["_timeline"]
+        github["commits"] = [{"committedDate": github["createdAt"]}]
+        with patch.object(mr, "_run", side_effect=AssertionError("unexpected live query")):
+            row = mr.row_from_bundle(data, None)
+        self.assertIsNone(row["force_push_count"])
+        self.assertIsNone(row["no_rework"])
+        self.assertEqual(row["post_first_push_commits"], 0)
+
+    def test_unreadable_timeline_is_not_clean(self):
+        for text in ("", "{", "{}"):
+            with self.subTest(text=text), patch.object(mr, "_run", return_value=text):
+                with self.assertRaises(mr.CollectorError):
+                    mr.derive_rework(1, "a/b", {"commits": []})
+
+    def test_later_timeline_page_counts(self):
+        pages = [json.dumps([{"event": "commented"}] * 100),
+                 json.dumps([{"event": "head_ref_force_pushed"}])]
+        with patch.object(mr, "_run", side_effect=pages) as run:
+            result = mr.derive_rework(1, "a/b", {"commits": []})
+        self.assertEqual(result["force_push_count"], 1)
+        self.assertIn("page=2", run.call_args.args[0][-1])
+
+    def test_missing_dates_and_reviews_are_unknown(self):
+        data = _load_fixture()
+        data["github"].update(_timeline=[], commits=[{}])
+        del data["github"]["reviews"]
+        row = mr.row_from_bundle(data, None)
+        self.assertIsNone(row["post_first_push_commits"])
+        self.assertIsNone(row["no_rework"])
+        self.assertIsNone(row["review_changes_requested"])
+
+    def test_duplicate_sha_counts_one_review(self):
+        review = json.dumps({"output": "**Severity**: High", "verdict": "F"})
+        with patch.object(mr, "_have", return_value=True), patch.object(mr, "_run", return_value=review):
+            result = mr.collect_roborev(["a", "a"])
+        self.assertEqual(result["roborev_reviews_found"], 1)
+        self.assertEqual(result["roborev_findings"]["high"], 1)
+
+    def test_in_process_transcript(self):
+        with patch.dict(sys.modules):
+            sys.modules.pop("agent_telemetry", None)
+            report = mr._telemetry_from_transcript(str(HERE / "fixture_transcript.jsonl"))
+        self.assertEqual(report["rollup"]["input_tokens"], 5000)
+
+    def test_empty_report_is_unattributed(self):
+        for telemetry in ({}, {"records_parsed": 0, "rollup": {"input_tokens": 0}}):
+            with self.subTest(telemetry=telemetry):
+                row = mr.row_from_bundle(dict(_load_fixture(), telemetry=telemetry), None)
+                self.assertEqual(row["_field_quality"]["tokens"], "unattributed")
+                self.assertIsNone(row["tokens_in"])
+
+    def test_incomplete_capture_preserves_previous_file(self):
+        spec = importlib.util.spec_from_file_location("capture", HERE.parent / "capture_baseline.py")
+        capture = importlib.util.module_from_spec(spec)
+        with patch.object(sys, "path", sys.path.copy()):
+            spec.loader.exec_module(capture)
+        row = mr.row_from_bundle(_load_fixture(), None)
+        with tempfile.TemporaryDirectory() as d, redirect_stderr(io.StringIO()):
+            path = Path(d) / "baseline"
+            for rows in ([mr.CollectorError("missing")], [dict(row), mr.CollectorError("missing")]):
+                path.write_text("previous")
+                with self.subTest(count=len(rows)), patch.object(mr, "collect_row", side_effect=rows):
+                    prs = [str(i) for i in range(1, len(rows) + 1)]
+                    self.assertNotEqual(capture.main(["--out", str(path), "--prs", *prs]), 0)
+                    self.assertEqual(path.read_text(), "previous")
 
 
 class TestCli(unittest.TestCase):

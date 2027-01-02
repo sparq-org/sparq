@@ -46,8 +46,7 @@
 // pattern's slots — already exposed through the `pub` fields of the values this
 // module returns (`fragment_patterns`, `FragmentBranch.patterns`,
 // `PathReach.subject`/`object`). Re-export them so a downstream verifier
-// (`sparq-zk-compose`) can name and MATCH on them (the disclosed-solution term
-// binding) without a direct `sparq-engine` dependency.
+// can name and MATCH on them without a direct `sparq-engine` dependency.
 pub use sparq_engine::zk::{PatternKey, SlotPattern};
 use spargebra::algebra::{Expression, GraphPattern, PropertyPathExpression};
 use spargebra::term::{GroundTerm, NamedNodePattern, TermPattern, TriplePattern, Variable};
@@ -173,9 +172,7 @@ pub fn fragment_patterns(sparql: &str) -> Result<Vec<PatternKey>, VerifyError> {
 /// Peeling the modifier off and proving membership in the UNSLICED answer would
 /// therefore accept a solution the query text itself excludes. Refused instead,
 /// in every extractor, which is the simplest rule that is sound for all of them.
-/// The compose planner already refuses to PLAN a sliced query
-/// (`sparq_zk_compose::planner`), so this closes the verifier side of the same
-/// rule rather than narrowing what a prover can ask for.
+/// The planner (`sparq_zk_compose::planner`) refuses a sliced query too.
 fn slice_refused() -> VerifyError {
     VerifyError::UnsupportedFragment(
         "LIMIT / OFFSET (a solution slice selects an implementation-nondeterministic subset of the answer, and LIMIT 0 empties it, so membership in the unsliced answer does not establish membership in the sliced one)".into(),
@@ -256,15 +253,13 @@ fn expression_has_exists(e: &Expression) -> bool {
 }
 
 // FILTER query-binding (audit #5/#6/#10) — extract the query's
-// FILTER comparisons and the variable→(pattern,slot) map so the compose
+// FILTER comparisons and the variable→(pattern,slot) map so a
 // verifier can require a matching, slot-bound, verdict-gated filter sub-proof.
 
 /// A numeric comparison operator extracted from a query FILTER. Mirrors the
-/// `filter_int` circuit's `OP_*` codes; `sparq-zk-compose`'s `FilterOp` maps
-/// 1:1 to this (the manifest enum lives downstream, so this neutral enum is
-/// what the query parser yields). `code()` is the in-circuit `op` value the
-/// reconstructed public-input vector carries — the compose verifier compares
-/// it against the bound sub-proof's `op`.
+/// `OP_*` codes of `compose_core::filter_int`; `sparq_zk_compose::types::FilterOp`
+/// maps 1:1 to this. `code()` is the `op` value that a circuit takes as a public
+/// input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterCmp {
     Lt,
@@ -276,8 +271,8 @@ pub enum FilterCmp {
 }
 
 impl FilterCmp {
-    /// The `op` public-input value the `filter_int` circuit expects (identical
-    /// to `sparq_zk_compose::manifest::FilterOp::code`).
+    /// The `op` public-input value a comparison circuit expects (identical
+    /// to `sparq_zk_compose::types::FilterOp::code`).
     pub fn code(self) -> u32 {
         match self {
             FilterCmp::Lt => 0,
@@ -569,9 +564,7 @@ pub fn fragment_filters(sparql: &str) -> Result<Vec<QueryFilter>, VerifyError> {
 /// # Honest scope
 /// This is a QUERY-side extraction only. It decides nothing about any proof: it
 /// does not route a filter to a lane, does not encode a constant, and does not
-/// discharge any FILTER obligation. What consumes it is the relying party's
-/// value-lane pin check, whose own gates are CLOSED (see
-/// `sparq_zk_compose::value_pin`).
+/// discharge any FILTER obligation. That is up to the caller.
 pub fn fragment_typed_filters(sparql: &str) -> Result<Vec<TypedQueryFilter>, VerifyError> {
     fragment_filters_as::<TypedQueryFilter>(sparql)
 }
@@ -1250,10 +1243,8 @@ pub fn recheck(
 // circuit family cannot express.
 //
 // The stage-1 entry points above (`fragment_patterns`, `fragment_filters`,
-// `recheck`) are UNCHANGED on purpose: they gate the live stage-1 compose
-// verifier (`sparq-zk-compose`), whose manifest schema and circuit
-// dispatch cannot express these extensions yet. `sq-3kd2g.6` migrates
-// compose onto this gate; until then both gates fail closed on everything
+// `recheck`) are UNCHANGED on purpose: a caller that cannot
+// prove these extensions uses them. Both gates fail closed on everything
 // outside their respective fragments.
 // =========================================================================
 
@@ -1270,9 +1261,9 @@ pub const MAX_FRAGMENT_BRANCHES: usize = 64;
 /// The SPARQL closures `+`/`*` are UNBOUNDED; the circuit family proves the
 /// **bounded** statement of the design record §4: a chain of committed
 /// triples of length `ℓ` with `min_len() ≤ ℓ ≤ k`, where **`k` is a public
-/// input disclosed in the manifest, NOT part of the query text**. Proofs at
-/// different `k` are different statements; the composition verifier
-/// (`sq-3kd2g.6`) must surface `k` to the consumer and reject a claimed
+/// input, NOT part of the query text**. Proofs at
+/// different `k` are different statements; a verifier
+/// must surface `k` to the consumer and reject a claimed
 /// depth beyond the bound circuit member (record §4 requirements 1–3).
 /// A bounded path proof asserts existence only — never absence and never
 /// completeness of the reachable set.
@@ -1300,7 +1291,7 @@ impl PathClosure {
 
     /// The depth bound `k` when the closure itself fixes it (`p?` proves at
     /// most one step, so `k = 1`). `None` for `*`/`+`: their `k` is a public
-    /// manifest input the composition verifier must surface and check.
+    /// input that a verifier must surface and check.
     pub fn fixed_k(self) -> Option<usize> {
         match self {
             PathClosure::ZeroOrOne => Some(1),

@@ -22,7 +22,7 @@ pub enum ChangeKind {
     Delete,
 }
 
-/// One effective default-graph mutation.
+/// One effective triple change in a graph or projected union.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChangeEvent {
     /// Whether the triple was added or deleted.
@@ -44,7 +44,7 @@ pub struct ValueChange<T> {
     pub value: T,
 }
 
-/// Opaque handle returned by a dataset or live-value subscription.
+/// A subscription handle local to the issuing store. Other stores can reuse the same id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SubscriptionId(u64);
 
@@ -162,8 +162,12 @@ impl ObservableStore {
 
     /// Subscribes to every effective mutation.
     ///
-    /// The callback receives both the owned event data and the committed graph
-    /// view. It is never invoked for a duplicate add or an absent delete.
+    /// The callback borrows the event and the committed graph. It is never
+    /// invoked for a duplicate add or an absent delete.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the store has exhausted its `u64` subscription counter.
     pub fn subscribe(
         &mut self,
         observer: impl FnMut(&ChangeEvent, &Graph) + 'static,
@@ -323,6 +327,10 @@ impl LiveValues<'_> {
     /// `map` projects the event's RDF object into an application value before
     /// `observer` runs. The returned handle may be detached through this live
     /// view or directly through [`ObservableStore::unsubscribe`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the store has exhausted its `u64` subscription counter.
     pub fn subscribe<T: 'static>(
         &mut self,
         map: impl Fn(&Term) -> T + 'static,

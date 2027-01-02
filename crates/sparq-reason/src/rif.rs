@@ -1,7 +1,7 @@
 //! [RIF-Core](https://www.w3.org/TR/rif-core/) Horn rules (`rif-core`).
 //!
-//! [`Document::closure`] checks range restriction and lowers the resolved
-//! rules directly to the id-level kernel shared with Datalog and compiled N3.
+//! [`Document::closure`] checks range restriction and selects the shared id-level
+//! kernel or the N3 engine according to the rule forms below.
 //! [`Document::to_n3_source`] exports the same facts, implications and builtin
 //! calls as N3. Both entry points run the checks in [`Document::validate`].
 //!
@@ -2158,6 +2158,51 @@ mod tests {
             has(&dict, &closure, "http://ex/s", RDF_TYPE, "http://ex/C"),
             "the substitution-created numeric equality holds, so the fact is derived"
         );
+    }
+
+    /// Binding a variable rewrites the earlier bindings that mention that variable, and
+    /// leaves every other variable in them alone.
+    #[test]
+    fn binding_a_variable_rewrites_only_that_variable() {
+        let list = |items: Vec<Term>| Term::List(items);
+        let mut d = Document::new();
+        // ?p = (?x ?y), ?x = :a, and only then is ?y bound by the frame.
+        d.push(Rule::implies(
+            vec![Atom::Frame { obj: var("y"), pred: iri("http://ex/pair"), val: var("p") }],
+            vec![
+                Atom::Frame { obj: var("x"), pred: iri("http://ex/knows"), val: var("y") },
+                Atom::Equal { left: var("p"), right: list(vec![var("x"), var("y")]) },
+                Atom::Equal { left: var("x"), right: iri("http://ex/a") },
+            ],
+        ));
+        let resolved = resolve_body_equalities(&d.rules[0]).expect("solvable");
+        assert!(resolved.satisfiable);
+        assert_eq!(
+            resolved.rule.head,
+            vec![Atom::Frame {
+                obj: var("y"),
+                pred: iri("http://ex/pair"),
+                val: list(vec![iri("http://ex/a"), var("y")]),
+            }]
+        );
+    }
+
+    /// Every character that ends or escapes a short N3 string survives the lowering.
+    #[test]
+    fn control_characters_in_a_literal_survive() {
+        for lexical in ["a\rb", "a\nb", "a\tb", "a\"b", "a\\b", "\r\n"] {
+            let mut d = Document::new();
+            d.push(Rule::fact(Atom::Frame {
+                obj: iri("http://ex/s"),
+                pred: iri("http://ex/p"),
+                val: Term::Lit { lex: lexical.to_string(), datatype: format!("{XSD}string") },
+            }));
+            let mut dict = Dict::new();
+            let closure = d.closure(&mut dict).expect("closure succeeds");
+            let object = dict.lookup(&OT::Literal(oxrdf::Literal::new_simple_literal(lexical)));
+            assert!(closure.iter().any(|t| t[2] == object && object != 0), "{lexical:?}");
+            assert_eq!(escape_lit(lexical).chars().filter(|c| c.is_control()).count(), 0);
+        }
     }
 
     // ---- sq-26vwp — variable / mixed Equal via compile-time substitution ----

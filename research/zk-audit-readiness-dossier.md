@@ -8,6 +8,12 @@
 
 # ZK audit-readiness dossier (WS-2) — circuit inventory + per-claim verification-status map
 
+> **Archived code.** This document is about the manifest verifier and its circuits, which left sparq
+> on 2 January 2027. They are not sound and must not be used for real proofs. The code is in
+> [sparq-zk-compose-archive](https://github.com/sparq-org/sparq-zk-compose-archive).
+
+<!-- a separate note (MD028) -->
+
 > 🤖 **SPARQ agent** — research/design-for-review record. Author: Opus 4.8 (Fable
 > unavailable — flag for re-review when Fable returns). **Evidence assembly for the OPEN
 > external-audit gate `sq-qhy4`.** This document **claims nothing sound, secure, audited,
@@ -22,8 +28,8 @@
 **No external accredited cryptographer has reviewed any part of sparq's bespoke
 cryptography.** Every soundness-relevant statement below is phrased as an *obligation to be
 verified*, not an established property. The relying-party truth is the published posture in
-[`SECURITY.md`](../SECURITY.md) §"`sparq-zk` and `sparq-zk-compose` — ZK verifier:
-remediated, but NOT externally audited", and it is **not overridden by anything here**:
+[`SECURITY.md`](../SECURITY.md) §"`sparq-zk` and `sparq-zk-compose`: research code,
+NOT externally audited", and it is **not overridden by anything here**:
 
 - The **original** internal audit ([`research/zk-soundness-audit.md`](./zk-soundness-audit.md),
   2026-06-13) found the v1 verifier **BROKEN** — 12 findings — because the verifier-side
@@ -385,6 +391,12 @@ answering them IS the audit (`sq-qhy4`).**
 3. **Issuer Schnorr-over-Baby-JubJub scheme.** Audit the signature scheme (nonce derivation,
    challenge reduction, on-curve / `<L` / identity guards) both host-side (`sig.rs`) and
    in-circuit (`issuer.nr`, `holder.nr`). Is the in-circuit Schnorr verify sound and complete?
+   It exists twice. The `result_*` programs use `issuer.nr::schnorr_verify`; every other member
+   uses `signature.nr` with the arithmetic of `curve.nr`, which costs about a sixth. Three
+   arguments there need a second pair of eyes: that the checked products leave one answer for
+   each sum of points on the curve, that a point which is eight times a point of the curve has
+   a prime order or none, and that `R` needs no check of its own because it equals
+   `s·G − e·pk`.
 4. **Fiat–Shamir / nonce discipline.** The `challenge` is a verifier-supplied public tag,
    unconstrained in-circuit by design, byte-bound by the host reconstruction. Confirm this design
    is sound: is there any path where the nonce is NOT byte-bound into `bb`'s public inputs (the

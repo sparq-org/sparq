@@ -1466,7 +1466,7 @@ full output-mode + builtins-coverage tables.
 
 ## See also
 
-- `noir-circuit-patterns`, `noir-optimisation`, `verifiable-credentials-zk`, `sparql-formal-semantics` — the single-prover ZK estate; the `explain` `ProofTree` is intentionally a flat, id-free, premises-before-conclusion DAG meant as a ZK-derivation witness.
+- `noir-circuit-patterns`, `noir-optimisation`, `verifiable-credentials-zk`, `sparql-formal-semantics` — the single-prover ZK estate; the `explain` `ProofTree` is intentionally a flat, id-free, premises-before-conclusion DAG, and `crates/sparq-zk-inference` turns it into the inputs of the zero-knowledge circuits for RDFS and N3 rules (`zk-query-proofs`).
 - `mpc-protocols` — multi-party layer over (federated) SPARQL.
 - `hdt-format`, `fused-decompress-parse`, `rust-parallel-parsing` — sibling ingest/storage skills for getting triples into the graph you then reason over.
 - `research/owl2-el-ql-reasoning-spike.md` — the EL/QL feasibility spike: why EL first, the conjunction that distinguishes EL from RL, and the phased plan (E1–E6) `sparq-reason-el` implements.

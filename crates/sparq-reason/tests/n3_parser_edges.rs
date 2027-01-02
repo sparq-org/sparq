@@ -374,6 +374,128 @@ fn forward_backward_rules_and_sameas_sugar() {
     );
 }
 
+// ---------- names, numbers and keywords ----------
+
+#[test]
+fn the_usual_prefixes_need_no_declaration() {
+    for (prefix, namespace) in [
+        ("rdf", "http://www.w3.org/1999/02/22-rdf-syntax-ns#"),
+        ("rdfs", "http://www.w3.org/2000/01/rdf-schema#"),
+        ("owl", "http://www.w3.org/2002/07/owl#"),
+        ("xsd", XSD),
+        ("log", "http://www.w3.org/2000/10/swap/log#"),
+        ("math", "http://www.w3.org/2000/10/swap/math#"),
+        ("string", "http://www.w3.org/2000/10/swap/string#"),
+        ("list", "http://www.w3.org/2000/10/swap/list#"),
+        ("time", "http://www.w3.org/2000/10/swap/time#"),
+    ] {
+        let src = format!("<http://ex/s> <http://ex/p> {prefix}:x .");
+        let p = parse(&src).unwrap_or_else(|e| panic!("{src}: {e}"));
+        assert_eq!(p.facts[0][2], iri(&format!("{namespace}x")));
+        assert!(parse_turtle_with_base(&src, "").is_err(), "{src} is not Turtle");
+        // A declaration wins.
+        let p = parse(&format!("@prefix {prefix}: <http://own/> . {src}")).unwrap();
+        assert_eq!(p.facts[0][2], iri("http://own/x"));
+    }
+}
+
+#[test]
+fn a_document_that_names_its_keywords_may_drop_the_colon_elsewhere() {
+    let p = parse("@prefix : <http://ex/> . @keywords a, is, of . x a y . x p z .").unwrap();
+    let ex = |s: &str| iri(&format!("http://ex/{s}"));
+    assert_eq!(
+        p.facts,
+        [[ex("x"), iri(RDF_TYPE), ex("y")], [ex("x"), ex("p"), ex("z")]]
+    );
+    for src in ["x a y .", "@keywords a, of . x p of .", "@keywords a . x p ."] {
+        let src = format!("@prefix : <http://ex/> . {src}");
+        assert!(parse(&src).is_err(), "{src}");
+    }
+}
+
+#[test]
+fn the_explicit_keyword_forms_are_n3_only() {
+    let boolean = |s: &str| Term::Lit(s.into(), format!("{XSD}boolean"), None);
+    // They are keywords whatever `@keywords` lists.
+    for keywords in ["", "@keywords of ."] {
+        let src = format!("@prefix : <http://ex/> . {keywords} :s :p @true , @false ; @a :C .");
+        let p = parse(&src).unwrap_or_else(|e| panic!("{src}: {e}"));
+        let objects: Vec<_> = p.facts.iter().map(|t| t[2].clone()).collect();
+        assert_eq!(objects, [boolean("true"), boolean("false"), iri("http://ex/C")]);
+        assert_eq!(p.facts[2][1], iri(RDF_TYPE));
+    }
+    for src in [":s :p @true .", ":s :p @false .", ":s @a :C ."] {
+        let src = format!("@prefix : <http://ex/> . {src}");
+        assert!(parse_turtle_with_base(&src, "").is_err(), "{src}");
+    }
+}
+
+#[test]
+fn names_outside_ascii_are_read_whole() {
+    let read = |o: &str| {
+        let src = format!("{{ <http://ex/s> <http://ex/p> {o} . <http://ex/s> <http://ex/q> 1 }} => {{ :a :b :c }} .");
+        let p = parse(&src).unwrap_or_else(|e| panic!("{src}: {e}"));
+        p.rules[0].premise[0][2].clone()
+    };
+    for name in ["é", "naïve", "日本", "x𝒳y"] {
+        assert_eq!(read(&format!("?{name}")), Term::Var(name.into()));
+    }
+    for label in ["é", "b.é", "b._c", "b.-c", "b.1", "日.本"] {
+        let p = parse(&format!("<http://ex/s> <http://ex/p> _:{label} .")).unwrap();
+        assert_eq!(p.facts[0][2], Term::Blank(label.into()));
+    }
+}
+
+#[test]
+fn a_number_ends_before_what_can_not_continue_it() {
+    let object = |o: &str| parse(&format!("<http://ex/s> <http://ex/p> {o}")).map(|p| p.facts);
+    let number = |lex: &str, dt: &str| Term::Lit(lex.into(), format!("{XSD}{dt}"), None);
+    for (src, lex, dt) in [
+        ("1e5. <http://ex/s> <http://ex/q> 2 .", "1e5", "double"),
+        ("1.5. <http://ex/s> <http://ex/q> 2 .", "1.5", "decimal"),
+        ("1. <http://ex/s> <http://ex/q> 2 .", "1", "integer"),
+        ("1. 2 <http://ex/q> 3 .", "1", "integer"),
+        ("-1.5E+3 . <http://ex/s> <http://ex/q> 2 .", "-1.5E+3", "double"),
+    ] {
+        let facts = object(src).unwrap_or_else(|e| panic!("{src}: {e}"));
+        assert_eq!(facts.len(), 2, "{src}");
+        assert_eq!(facts[0][2], number(lex, dt), "{src}");
+    }
+    // An exponent needs a digit before it.
+    for src in ["+e5 .", "-e5 .", ".e5 ."] {
+        assert!(object(src).is_err(), "{src}");
+    }
+}
+
+#[test]
+fn an_absolute_iri_is_kept_as_written() {
+    for absolute in ["http://ex/a/../b", "urn:x:y", "mailto:a@b", "x+y-z.1:p"] {
+        let p = parse_with_base(&format!("<s> <p> <{absolute}> ."), "http://base/d/").unwrap();
+        assert_eq!(p.facts[0][0], iri("http://base/d/s"));
+        assert_eq!(p.facts[0][2], iri(absolute));
+    }
+}
+
+#[test]
+fn a_blank_in_a_premise_list_is_the_rules_variable() {
+    let p = parse(
+        "@prefix : <http://ex/> . { :a :p ( _:b ( _:b ) ) . _:b :q :c } => { :r :is ( _:b _:new ) } .",
+    )
+    .unwrap();
+    let rule = &p.rules[0];
+    let var = rule.premise[1][0].clone();
+    assert!(matches!(var, Term::Var(_)), "{var:?}");
+    assert_eq!(
+        rule.premise[0][2],
+        Term::List(vec![var.clone(), Term::List(vec![var.clone()])])
+    );
+    // A blank that only the conclusion mentions stays one.
+    assert_eq!(
+        rule.conclusion[0][2],
+        Term::List(vec![var, Term::Blank("new".into())])
+    );
+}
+
 // ---------- generic malformed input ----------
 
 #[test]

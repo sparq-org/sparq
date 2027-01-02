@@ -33,9 +33,8 @@
 //! the record set as it arrives, so the journal converges on a description of the pod's *current*
 //! contents:
 //!
-//! - a `PUT` over an existing resource **replaces** the body in the record that created it, so
-//!   overwriting one resource a thousand times keeps one body, not a thousand;
-//! - inserted lines are **added** to that body, the way a read of the resource shows them;
+//! - a `Write` replaces the body in the earlier `Write` or `CreateInContainer` for that IRI,
+//!   preserving container membership. Inserted lines are added to that body as a read shows them.
 //! - a `DELETE` **removes** the records that created the resource, so a created-then-deleted
 //!   resource leaves nothing behind.
 //!
@@ -52,10 +51,9 @@
 //!
 //! Replay re-runs the writes, so each resource's `Last-Modified` becomes the replay instant rather
 //! than that of the original write, and it is backed by a freshly minted blob key. The `ETag` is
-//! unchanged for full writes because it is derived from their body. A resource with inserted
-//! lines had an opaque one and gets one derived from its body too, so validators from before the
-//! restart cause a fresh response. A client holding `If-Modified-Since` also re-fetches its
-//! representation.
+//! unchanged for full writes because it is derived from the media type and body. A resource with
+//! inserted lines loses its opaque ETag and gets one derived from the media type and folded body.
+//! A client holding the old ETag or `If-Modified-Since` re-fetches its representation.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -127,7 +125,8 @@ impl Mutation {
         }
     }
 
-    /// The IRI this record requires to already exist when it is replayed, if any.
+    /// The container for a creation or the optional parent for a deletion.
+    /// Writes and appends return `None`.
     ///
     /// This is the container ordering dependency that the folding
     /// rules have to protect (see the module documentation).
@@ -188,7 +187,7 @@ impl Mutation {
 pub enum DecodeError {
     /// The bytes do not begin with the journal magic.
     NotAJournal,
-    /// The journal was written by a newer format version.
+    /// The version byte is neither 1 nor 2.
     UnsupportedVersion(u8),
     /// The bytes end in the middle of a field.
     Truncated,
@@ -300,8 +299,8 @@ impl Journal {
 
 /// Read back bytes produced by [`Journal::encode`].
 ///
-/// Every length is checked against the bytes that remain, so a truncated or corrupt snapshot is an
-/// error rather than a panic or an over-large allocation.
+/// Accepts versions 1 and 2. Returns records in encoded order. Rejects malformed fields,
+/// truncation and trailing bytes. Replay checks whether the store accepts the operations.
 pub fn decode(bytes: &[u8]) -> Result<Vec<Mutation>, DecodeError> {
     let mut reader = Reader { bytes, pos: 0 };
     if reader.take(MAGIC.len())? != MAGIC {
@@ -703,8 +702,8 @@ mod wasm_store {
     /// Apply `records` to `store`, in order, after folding them as a [`Journal`] does: a snapshot
     /// from an earlier version can still hold superseded bodies, which may not fit in the pod.
     ///
-    /// Fails on the first record the store refuses rather than skipping it: a snapshot that only
-    /// partly applies would silently lose data, and the host can still choose to start fresh.
+    /// Stops at the first record the store refuses. Earlier records remain applied.
+    /// The error gives the zero-based record index and the store error.
     /// Driving this through a [`PersistentStore`] rebuilds the journal as a side effect, so the
     /// restored pod is immediately snapshottable again.
     pub async fn replay<S: Store>(store: &S, records: Vec<Mutation>) -> Result<(), ReplayError> {

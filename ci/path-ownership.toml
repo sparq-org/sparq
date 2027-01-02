@@ -207,8 +207,8 @@ crates = ["sparq-reason-diff"]
 pattern = "bench/reason-encodings/**"
 crates = ["sparq-reason"]
 
-# ZK-compose gate-count + SPARQL-feature catalog fixtures (committed JSON),
-# include_str!'d by sparq-zk-compose's gate_count/sparql_catalog tests.
+# ZK-compose gate-count fixtures (committed JSON), read by sparq-zk-compose's
+# gate_count tests.
 [[map]]
 pattern = "bench/zk-compose/**"
 crates = ["sparq-zk-compose"]
@@ -245,23 +245,21 @@ crates = ["sparq-zk"]
 pattern = "zk/compose/compose_core/src/hashes.nr"
 crates = ["sparq-zk"]
 
+# The examples for the tests of `unlinkable.nr` and `delegated.nr`, compared with new ones by
+# crates/sparq-zk-unlinkable/tests/noir_example.rs.
+[[map]]
+pattern = "zk/compose/compose_core/src/unlinkable_example.nr"
+crates = ["sparq-zk-unlinkable"]
+
+[[map]]
+pattern = "zk/compose/compose_core/src/delegated_example.nr"
+crates = ["sparq-zk-unlinkable"]
+
 # The hash-based signature test vectors, read by sparq-zk's
 # tests/hbs_noir_vectors.rs (the Rust signer and the Noir verifier must agree).
 [[map]]
 pattern = "zk/compose/compose_core/src/hbs_vectors.nr"
 crates = ["sparq-zk"]
-
-# sq-j506: the V2-member unreachability guard
-# (crates/sparq-zk-compose/tests/v2_dual_leaf_members_unreachable.rs) compiles in
-# each V2 member's own main.nr with include_str!, so a change to either must
-# re-run sparq-zk-compose.
-[[map]]
-pattern = "zk/compose/scan_v2dl_k1_n16_r4/src/main.nr"
-crates = ["sparq-zk-compose"]
-
-[[map]]
-pattern = "zk/compose/join_eq_v2dl_na16_nb16/src/main.nr"
-crates = ["sparq-zk-compose"]
 
 # sq-j506: result_scheme_pin.rs also reads the METHOD-BOUND relation with
 # include_str! (the scheme constants and the drift derivation), so a change to it
@@ -320,13 +318,6 @@ crates = ["sparq-zk-compose"]
 pattern = "zk/compose/result_v5_k2_n16_p3_r4_f2_i64_d20/src/main.nr"
 crates = ["sparq-zk-compose"]
 
-# sq-j506: the value-obligation diagnostic tests (crates/sparq-zk-compose/src/
-# value_obligation.rs) read the boolean value relation with include_str! to pin
-# that it constrains both operands, so a change to it must re-run sparq-zk-compose.
-[[map]]
-pattern = "zk/compose/compose_core/src/filter_value_bool.nr"
-crates = ["sparq-zk-compose"]
-
 # [FABLE-5] sq-0iqzw: the ADJUDICATED cross-engine divergence allowlist, read at
 # runtime by the sparq-bench differential fuzzer (crates/sparq-bench/src/fuzz.rs
 # DivergenceAllowlist, via an env!("CARGO_MANIFEST_DIR")-relative path) AND by its
@@ -355,23 +346,6 @@ crates = ["sparq-conformance"]
 [[map]]
 pattern = "fuzz/seeds/**"
 crates = ["sparq-conformance", "sparq-canon", "sparq-reason"]
-
-# The site's age encodings, which sparq-zk-compose's tests/site_age_enc_drift.rs checks
-# against the native encoder. Matched before the site/** safe entry (first match wins).
-[[map]]
-pattern = "site/src/data/zk-age-operand-enc.generated.json"
-crates = ["sparq-zk-compose"]
-
-# The website's copies of the gate counts. sparq-zk-compose's tests/gate_count.rs runs
-# bench/zk-compose/scripts/gate_files.py, which compares them with the snapshot. Matched
-# before the site/** safe entry (first match wins).
-[[map]]
-pattern = "site/src/data/zk-circuit-costs.json"
-crates = ["sparq-zk-compose"]
-
-[[map]]
-pattern = "site/src/data/zk-sparql-catalog.generated.json"
-crates = ["sparq-zk-compose"]
 
 # The recorded CLI sessions the website replays; sparq-cli's tests/site_walkthrough.rs
 # re-runs them. Matched before the site/** safe entry (first match wins).
@@ -444,11 +418,6 @@ readers = ["sparq-conformance"]
 pattern = "crates/sparq-jsonld-registry/contexts/**"
 readers = ["sparq-conformance"]
 
-# The scan and federated encoders check the same public-input words.
-[[map]]
-pattern = "crates/sparq-mpc/tests/data/scan-public-inputs.txt"
-readers = ["sparq-zk-compose"]
-
 # sparq-vc's published vc-di-ecdsa vector test reads sparq-zk's W3C credential
 # fixture. sparq-zk DEPENDS ON sparq-vc (optional), so the reverse dev-dep would be
 # a cycle: additional-readers instead.
@@ -498,8 +467,7 @@ readers = ["sparq-acbench"]
 # `_INERT_CLASSES`) instead of `engine` — which is what lets a merge_group batch
 # confined to safe paths skip the rust_changed-only lanes and the CodeQL analysis.
 # Adding an entry here therefore now affects the change CLASS as well: hold it to
-# the same audit bar. FIRST-MATCH-WINS still applies (the sq-1s2.4 zk-anchor
-# entries above keep `site/src/lib/zk-prover.ts` engine-classified), and a `safe`
+# the same audit bar. FIRST-MATCH-WINS still applies, and a `safe`
 # entry can still never rescue a §4.1 trigger or a `crates/`-owned path.
 # ---------------------------------------------------------------------------
 

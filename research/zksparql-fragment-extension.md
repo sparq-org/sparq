@@ -1,5 +1,9 @@
 # zkSPARQL fragment extension: the greatest reasonable OWA-conforming, federation-free SPARQL subset
 
+> **Partly archived code.** The manifest verifier and its circuits, which this document builds on,
+> left sparq on 2 January 2027. They are not sound and must not be used for real proofs. The code is in
+> [sparq-zk-compose-archive](https://github.com/sparq-org/sparq-zk-compose-archive).
+
 <!-- [OPUS-4.8] sq-5reoy (#1599): the in-tree `zk/ieee754` and `zk/xpath` Noir trees were externalized to the `sparq-org/noir_IEEE754` (v0.10.0) and `sparq-org/noir_XPath` (v0.2.0) face repos and REMOVED from this repo. Child bead `sq-3kd2g.4` (estate gap-fill) and the `SPARQL_COVERAGE.md` reference now target the `sparq-org/noir_XPath` face repo rather than an in-tree `zk/xpath/` path. Any `zk/xpath/…` / `zk/ieee754/…` path below is a HISTORICAL in-tree reference — the live source is the corresponding face repo. -->
 
 <!-- [FABLE-5] Design record for epic sq-3kd2g / GitHub issue #1591 (maintainer directive

@@ -528,6 +528,27 @@ fn an_ordinary_variable_must_not_alias_the_store_universal() {
     assert!(has(&facts, "hit", "by", "rule"), "{facts:?}");
 }
 
+/// A quoted formula's own universal does not leave the formula, on its own or inside a value.
+#[test]
+fn an_ordinary_variable_must_not_take_a_quoted_universal_out_of_its_formula() {
+    for (value, taken) in [
+        (":u", false),
+        ("( :u )", false),
+        ("( :c ( :u ) )", false),
+        ("<<( :c :r :u )>>", false),
+        ("{ :u :r :c }", false),
+        ("( :c )", true),
+        ("{ @forAll :v . :v :r :c }", true),
+        ("( { @forAll :v . :v :r :c } )", true),
+    ] {
+        let src = format!(
+            ":s :says {{ @forAll :u . :a :q {value} }} . \
+             {{ :s :says ?f . ?f log:includes {{ :a :q ?l }} }} => {{ :hit :by :rule }}."
+        );
+        assert_eq!(hits(&src), taken, "{src}");
+    }
+}
+
 #[test]
 fn an_ordinary_variable_must_not_carry_the_store_universal_in_a_value() {
     // ?l binds a list, a quoted formula or a quoted triple that mentions `:z`.

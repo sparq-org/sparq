@@ -285,7 +285,7 @@ export default function ComparePage() {
               The ZK / MPC estate is research-grade and unaudited.
             </strong>{" "}
             sparq is the only entry that offers verifiable-query / zero-knowledge / MPC
-            work at all, but the v1 verifier is pending external cryptographer sign-off
+            work at all, but its proof verifiers are pending external cryptographer sign-off
             (<Artifact href={beadHref("sq-qhy4")} label="sq-qhy4" />) and sparq-mpc is
             honest-majority semi-honest only. No settled privacy or soundness guarantee
             is claimed here.
