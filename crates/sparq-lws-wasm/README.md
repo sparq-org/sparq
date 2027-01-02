@@ -50,8 +50,10 @@ console.log(response.status);
   bytes inside wasm linear memory.
 - `handleRequest(method, path, headers, body, authenticatedWebid)` constructs an
   HTTP request and invokes the existing LDP + WAC router. Headers are flat
-  name/value arrays so repeated fields survive the wasm boundary.
-- The constructor provisions one owner ACL. Each request is anonymous when
+  name/value arrays so repeated fields survive the wasm boundary. Pass an
+  origin-form path such as `/card?x=1`. A malformed path returns HTTP 400.
+  The special target `*` matches no route and returns HTTP 404.
+- The constructor provisions the empty root container and one owner ACL. Each request is anonymous when
   `authenticatedWebid` is absent; otherwise the host must have verified that
   WebID before passing it to wasm.
 - The default-off `sparql-endpoint` feature adds query-only GET/POST `/sparql`

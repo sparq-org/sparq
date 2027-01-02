@@ -1,9 +1,12 @@
 // [GPT-5.6] sq-6xasp.9: deterministic argv/env parsing shared by the npx entry and tests.
 export const DEFAULT_OPTIONS = {
-  port: Number.parseInt(process.env.SPARQ_SOLID_PORT ?? process.env.PORT ?? '3000', 10),
-  baseUrl: process.env.SPARQ_SOLID_BASE_URL,
-  ownerWebid: process.env.SPARQ_SOLID_OWNER_WEBID,
+  // An empty variable counts as not set.
+  port: Number(process.env.SPARQ_SOLID_PORT || process.env.PORT || '3000'),
+  baseUrl: process.env.SPARQ_SOLID_BASE_URL || undefined,
+  ownerWebid: process.env.SPARQ_SOLID_OWNER_WEBID || undefined,
 };
+
+const VALUE_OPTIONS = new Set(['--port', '--base-url', '--owner-webid', '--protocol']);
 
 export function usage() {
   return `Usage: solid-server [options]
@@ -29,20 +32,22 @@ export function parseArgs(argv, defaults = DEFAULT_OPTIONS) {
       options.native = true;
       continue;
     }
+    if (!VALUE_OPTIONS.has(argument)) {
+      throw new Error(`unknown option ${argument}`);
+    }
     const value = argv[index + 1];
     if (value === undefined || value.startsWith('--')) {
       throw new Error(`${argument} requires a value`);
     }
     if (argument === '--port') {
-      options.port = Number(value);
+      // `Number('')` is 0, a random port.
+      options.port = value.trim() === '' ? Number.NaN : Number(value);
     } else if (argument === '--base-url') {
       options.baseUrl = value;
     } else if (argument === '--owner-webid') {
       options.ownerWebid = value;
-    } else if (argument === '--protocol') {
-      options.protocol = value;
     } else {
-      throw new Error(`unknown option ${argument}`);
+      options.protocol = value;
     }
     index += 1;
   }

@@ -15,6 +15,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **@sparq-org/solid-server:** a new pod has its root container from the start; before,
+  `GET /` answered 404 until the first document was written.
+
+- **@sparq-org/solid-server:** an upload above the limit gets its 413 answer; before, the
+  connection was sometimes reset while the client was still sending. A page of another
+  origin can now read this status.
+
+- **@sparq-org/solid-server:** a request target in absolute form is served, and a malformed
+  one gets a 400. These, and requests with a header named `constructor` or `__proto__`,
+  got a 500.
+
+- **@sparq-org/solid-server/fastify:** an empty answer no longer has a `content-type` that
+  the pod did not send, and Fastify no longer refuses a document because of its media type.
+
+- **@sparq-org/solid-server:** the types know `SolidServer.withSnapshot`, `snapshot` and
+  `snapshotRevision`. The command line names an unknown option, and an empty environment
+  variable counts as not set.
+
 - **sparq-reason:** the RIF/XML importer reads the superclass of a `<Subclass>` formula from
   `<super>`, as the recommendation has it. Before, it refused such a document and wanted
   `<sup>`. The strict Turtle reader no longer takes N3's `@true` and `@false`.

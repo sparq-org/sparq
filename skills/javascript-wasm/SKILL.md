@@ -158,6 +158,10 @@ that feature off, so the core wasm omits the route and query-engine dependency g
 Promise-returning
 `handleRequest(method, path, headers, body, authenticatedWebid)`. Header arguments and response
 headers are flat name/value arrays. Omit `authenticatedWebid` for a public request.
+Use an origin-form path such as `/card?x=1`. A malformed path returns HTTP 400.
+The special target `*` matches no route and returns HTTP 404. The Node dispatcher
+also accepts absolute HTTP and HTTPS targets. It checks the host and port before
+passing through the original path and query. A missing host or invalid port returns HTTP 400.
 
 ```js
 const owner = "https://id.example/alice#me";
@@ -261,7 +265,7 @@ absent; OIDC verification runs in Node, not wasm.
 framework (or need a per-request handler with no Node socket), `@sparq-org/solid-server` also exports
 `createSolidPod({ baseUrl, ownerWebid, oidc })` — the same pod behind a dispatcher instead of a
 listener. `pod.dispatch({ method, url, rawHeaders, body })` resolves to `{ status, headers, body }`
-(`url` origin-form including any query, headers flat name/value pairs both ways, `body` in as
+(`url` including any query, only the path and query of an absolute one count, headers flat name/value pairs both ways, `body` in as
 `string | Buffer | Uint8Array`, out as `Buffer`) and owns the whole host contract: the 2 MiB body
 ceiling → the plain-text 413 shape, trap recycle → 503 (a later request is never served by a
 poisoned instance), wasm-response copy + free, and repeated-header preservation. `baseUrl` is
@@ -308,7 +312,7 @@ installed at module init emits the panic message to `console.error`. The Node ho
 loss is acceptable for the ephemeral dev server), and returns HTTP 503 for the triggering request.
 The next request is served by the new instance — a single trap no longer bricks the server process
 indefinitely. The `attachTrapRecoveryHandler` and `isWasmTrap` helpers are exported from
-`@sparq-org/solid-server/src/trap-recovery.js` for testing without a real wasm binary.
+`@sparq-org/solid-server`.
 
 ## Common recipes
 

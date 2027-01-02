@@ -135,7 +135,9 @@ transport-agnostic dispatcher, with no listener attached. `dispatch({ method, ur
 rawHeaders, body })` resolves to `{ status, headers, body }` and owns the whole host
 contract — the 2 MiB body ceiling (413), wasm-trap recycle (503, never a poisoned
 instance), response copy + free, and repeated headers preserved flat in both
-directions. Call `pod.free()` when done.
+directions. For absolute HTTP and HTTPS targets, the dispatcher checks the host
+and port and passes the original path and query to the pod. A missing host or
+invalid port returns HTTP 400. Call `pod.free()` when done.
 
 For apps already on [Fastify](https://fastify.dev/) (an optional peer dependency),
 register the first-party plugin — it mounts the pod as a catch-all route, keeps
@@ -152,6 +154,9 @@ await fastify.register(solidPod, { baseUrl, ownerWebid });
 Do not add `@fastify/cors` in front of the pod: the wasm router owns CORS. The
 building blocks (`SolidServer` from the root or the `./wasm` subpath, plus the
 header/body helpers) are exported for assembling other hosts downstream.
+
+Fastify routes only the methods that it knows. It answers others, such as
+`PROPFIND`, with its own 404, where the pod answers 405.
 
 See the [JavaScript/Wasm usage skill](../../skills/javascript-wasm/SKILL.md)
 for the raw request adapter and host contract.

@@ -7,8 +7,10 @@ import { Buffer } from 'node:buffer';
 import {
   MAX_BODY_BYTES,
   RequestBodyTooLargeError,
+  bodyTooLargeResponse,
   copyWasmResponse,
   flattenRequestHeaders,
+  hostResponse,
 } from './http.js';
 
 /**
@@ -25,12 +27,26 @@ export function isWasmTrap(error) {
     error instanceof WebAssembly.RuntimeError;
 }
 
-function textResponse(status, text) {
-  return {
-    status,
-    headers: ['content-type', 'text/plain; charset=utf-8'],
-    body: Buffer.from(text),
-  };
+/**
+ * Reduce an absolute-form target (`GET http://pod.example/card`) to its origin form.
+ *
+ * A server has to accept both (RFC 9112 §3.2.2). The pod knows its own origin, so the one in
+ * the target is not used, neither for routing nor for authentication.
+ */
+function originForm(target) {
+  const absolute = /^https?:\/\/([^/?#]*)/i.exec(target);
+  if (!absolute) return target;
+  const [origin, authority] = absolute;
+  // Validate just the authority. Parsing the whole target would normalize
+  // path segments and could treat the first path segment as a missing host.
+  if (!authority || /[\s\\]/.test(authority)) return null;
+  try {
+    new URL(origin);
+  } catch {
+    return null;
+  }
+  const rest = target.slice(origin.length);
+  return rest.startsWith('/') ? rest : `/${rest}`;
 }
 
 /** Enforce the same explicit body ceiling on pre-buffered dispatch bodies as the Node reader. */
@@ -52,28 +68,34 @@ function normalizeDispatchBody(body) {
  * derived from the flat name/value header pairs so no Node socket is required.
  */
 function authRequestView(method, url, rawHeaders) {
-  const headers = {};
-  const headersDistinct = {};
+  // A client chooses the field names, `constructor` and `__proto__` among them.
+  const distinct = new Map();
   for (let index = 0; index < rawHeaders.length; index += 2) {
     const name = rawHeaders[index].toLowerCase();
-    const value = rawHeaders[index + 1];
-    if (headersDistinct[name] === undefined) {
-      headersDistinct[name] = [value];
-      headers[name] = value;
+    const values = distinct.get(name);
+    if (values === undefined) {
+      distinct.set(name, [rawHeaders[index + 1]]);
     } else {
-      headersDistinct[name].push(value);
+      values.push(rawHeaders[index + 1]);
     }
   }
-  return { headers, headersDistinct, method, rawHeaders, url };
+  return {
+    headers: Object.fromEntries(Array.from(distinct, ([name, values]) => [name, values[0]])),
+    headersDistinct: Object.fromEntries(distinct),
+    method,
+    rawHeaders,
+    url,
+  };
 }
 
 /**
  * Wrap a pod factory in a transport-agnostic request dispatcher with trap recovery.
  *
  * `dispatch({ method, url, rawHeaders, body })` resolves to `{ status, headers, body }`:
- * `url` is the origin-form request target including any query string, `rawHeaders` are flat
- * name/value pairs (repeated fields stay repeated, both directions), `body` is a pre-buffered
- * `string | Buffer | Uint8Array` (or absent), and the returned `body` is a `Buffer`.
+ * `url` is the request target including any query string (of an absolute URL only the path and
+ * query are used), `rawHeaders` are flat name/value pairs (repeated fields stay repeated, both
+ * directions), `body` is a pre-buffered `string | Buffer | Uint8Array` (or absent), and the
+ * returned `body` is a `Buffer`.
  *
  * The dispatcher owns the whole host contract:
  * - the {@link MAX_BODY_BYTES} request-body ceiling → the 413 response shape;
@@ -142,15 +164,16 @@ export function createPodDispatcher(makePod, { authenticate }) {
       throw new Error('dispatch() called after free()');
     }
     const method = request.method === undefined ? 'GET' : String(request.method);
-    const url = request.url === undefined ? '/' : String(request.url);
+    const url = request.url === undefined ? '/' : originForm(String(request.url));
     const rawHeaders = flattenRequestHeaders(request.rawHeaders ?? []);
+    if (url === null) return hostResponse(400, 'invalid absolute request target\n', rawHeaders);
 
     let body;
     try {
       body = normalizeDispatchBody(request.body);
     } catch (error) {
       if (error instanceof RequestBodyTooLargeError) {
-        return textResponse(413, 'request body too large\n');
+        return bodyTooLargeResponse(rawHeaders);
       }
       throw error;
     }
@@ -160,7 +183,7 @@ export function createPodDispatcher(makePod, { authenticate }) {
         state.generation = makeGeneration();
       } catch (recreateError) {
         console.error('[sparq-lws] failed to recreate SolidServer after trap:', recreateError);
-        return textResponse(503, 'server temporarily unavailable (wasm trap)\n');
+        return hostResponse(503, 'server temporarily unavailable (wasm trap)\n', rawHeaders);
       }
     }
 
@@ -195,9 +218,9 @@ export function createPodDispatcher(makePod, { authenticate }) {
         }
         retireGeneration(generation);
         // Respond with 503 rather than 500 to distinguish a transient trap from a logic error.
-        return textResponse(503, 'server temporarily unavailable (wasm trap)\n');
+        return hostResponse(503, 'server temporarily unavailable (wasm trap)\n', rawHeaders);
       }
-      return textResponse(500, 'internal server error\n');
+      return hostResponse(500, 'internal server error\n', rawHeaders);
     } finally {
       generation.inFlight -= 1;
       // The pod of a retired generation is freed by whichever in-flight request returns last.

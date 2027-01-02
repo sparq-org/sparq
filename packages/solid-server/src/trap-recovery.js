@@ -7,6 +7,8 @@ import { createServer } from 'node:http';
 import { createPodDispatcher, isWasmTrap } from './dispatch.js';
 import {
   RequestBodyTooLargeError,
+  bodyTooLargeResponse,
+  hostResponse,
   readRequestBody,
   writeNodeResponse,
 } from './http.js';
@@ -56,20 +58,16 @@ export function attachTrapRecoveryHandler(makePod, { authenticate }) {
           response.destroy();
           return;
         }
-        if (error instanceof RequestBodyTooLargeError) {
-          response.statusCode = 413;
-          response.setHeader('content-type', 'text/plain; charset=utf-8');
-          response.end('request body too large\n');
-        } else {
-          response.statusCode = 500;
-          response.setHeader('content-type', 'text/plain; charset=utf-8');
-          response.end('internal server error\n');
-        }
+        for (const name of response.getHeaderNames()) response.removeHeader(name);
+        writeNodeResponse(response, error instanceof RequestBodyTooLargeError
+          ? bodyTooLargeResponse(request.rawHeaders)
+          : hostResponse(500, 'internal server error\n', request.rawHeaders));
       }
     })();
   });
 
   server.once('close', freePod);
-  server.closeAsync = () => closeServer(server);
+  let closing;
+  server.closeAsync = () => (closing ??= closeServer(server));
   return { server, freePod };
 }
