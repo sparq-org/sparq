@@ -38,7 +38,7 @@
 #   * Anchor-only (`#frag`), absolute-URL (`http(s)://`, `//`), root-absolute (`/x`),
 #     and `mailto:`/`tel:` targets are left exactly as-is.
 #   * A trailing `#fragment` on a rewritten path is preserved.
-#   * Links INSIDE fenced/indented code blocks and inline-code spans are NOT rewritten
+#   * Links INSIDE fenced code blocks and inline-code spans are NOT rewritten
 #     (a `[x](y)` printed inside ``` ``` ``` is code, not a link).
 #
 # Idempotent (re-running over already-absolute links is a no-op) and dependency-free
@@ -100,8 +100,14 @@ def _rewrite_target(target: str) -> str:
 
 # Mask fenced code blocks (```...``` / ~~~...~~~) and inline code spans (`...`) so we
 # never rewrite a link that is actually printed as code, then restore them verbatim.
-_FENCE = re.compile(r"(?ms)^(`{3,}|~{3,}).*?^\1[ \t]*$")
-_INLINE_CODE = re.compile(r"`[^`\n]*`")
+_FENCE = re.compile(
+    r"(?ms)^ {0,3}(?:(`{3,})(?!`)[^`\n]*|(~{3,})[^\n]*)"
+    r"(?:\n.*?(?:^ {0,3}(?(1)\1`*|\2~*)[ \t]*\r?$|\Z)|\Z)"
+)
+# An inline span stops at a blank line or a masked fence.
+_INLINE_CODE = re.compile(
+    r"(?<!`)(`+)(?!`)(?:(?!\n[ \t]*\r?\n)[^\x00])*?(?<!`)\1(?!`)"
+)
 
 
 def _mask(text: str):
@@ -112,8 +118,7 @@ def _mask(text: str):
         return f"\x00{len(store) - 1}\x00"
 
     masked = _FENCE.sub(stash, text)
-    masked = _INLINE_CODE.sub(stash, masked)
-    return masked, store
+    return _INLINE_CODE.sub(stash, masked), store
 
 
 def _unmask(text: str, store) -> str:
@@ -168,6 +173,17 @@ _REWRITE_CASES = [
     ("[a](deny.toml)", "[a](deny.toml)"),  # root-level, but not markdown → out of scope
     ("`[a](README.md)`", "`[a](README.md)`"),  # inline code span
     ("```\n[a](README.md)\n```", "```\n[a](README.md)\n```"),  # fenced block
+    ("a stray `\n\n[a](README.md) `b`", f"a stray `\n\n[a]({B}README.md) `b`"),
+    ("a stray `\n~~~md\n`\n[x](README.md)\n~~~\n[go](README.md)",
+     f"a stray `\n~~~md\n`\n[x](README.md)\n~~~\n[go]({B}README.md)"),
+    ("a stray `\n```md\n[x](README.md)\n```\n[go](README.md) `b`",
+     f"a stray `\n```md\n[x](README.md)\n```\n[go]({B}README.md) `b`"),
+    ("1. a\n    - [b](README.md)", f"1. a\n    - [b]({B}README.md)"),  # a nested list is not code
+    ("  ~~~md\r\n[x](README.md)\r\n ~~~~\r\n[a](README.md)",
+     f"  ~~~md\r\n[x](README.md)\r\n ~~~~\r\n[a]({B}README.md)"),
+    ("```rust\n[a](README.md)", "```rust\n[a](README.md)"),
+    ("~~~\n[a](README.md)", "~~~\n[a](README.md)"),
+    ("``a`b\n[x](README.md)`` [a](README.md)", f"``a`b\n[x](README.md)`` [a]({B}README.md)"),
     # Idempotent: an already-absolute link is a no-op on a second pass.
     (f"[a]({B}inference-conformance-report.md)", f"[a]({B}inference-conformance-report.md)"),
 ]

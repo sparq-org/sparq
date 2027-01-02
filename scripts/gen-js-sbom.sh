@@ -47,9 +47,20 @@ trap cleanup EXIT
 prepare_lock() {
   local member="$1"
   local lock="$REPO_ROOT/$member/package-lock.json"
-  if [ ! -f "$lock" ]; then
-    node "$REPO_ROOT/scripts/derive-workspace-member-lock.mjs" "$member" "$lock"
-    derived_locks+=("$lock")
+  local derived="$lock"
+  if [ -f "$lock" ]; then
+    derived="$(mktemp)"
+  fi
+  derived_locks+=("$derived")
+  node "$REPO_ROOT/scripts/derive-workspace-member-lock.mjs" "$member" "$derived"
+  if [ "$derived" != "$lock" ] && ! node - "$lock" "$derived" <<'NODE'
+const fs = require("fs");
+const read = path => JSON.parse(fs.readFileSync(path, "utf8"));
+process.exit(require("util").isDeepStrictEqual(read(process.argv[2]), read(process.argv[3])) ? 0 : 1);
+NODE
+  then
+    echo "ERROR: $lock differs from the derived workspace lock" >&2
+    exit 1
   fi
   if [ ! -f "$lock" ]; then
     echo "ERROR: $lock not found and could not be derived" >&2

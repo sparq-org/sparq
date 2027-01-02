@@ -998,6 +998,22 @@ class PaperEvidenceTest(unittest.TestCase):
         source.write_text("fn limit(input: [u8; 7]) { assert!(limit >= 13); }")
         self.assertEqual(self.resolve({"threshold": record}), {"threshold": 13})
 
+    def test_rust_attributes_and_macros_allow_comments_between_tokens(self):
+        records = {"check": {"environment": "canonical", "source": "lib.rs demo",
+                             "binding": {"kind": "rust-tests", "file": "lib.rs", "tests": ["demo"]}}}
+        source = self.root / "lib.rs"
+        source.write_text("# /* test */ [test] fn demo() { assert_eq /* check */ !(1, 1); }")
+        self.assertEqual(self.resolve(records), {"check": True})
+        source.write_text("#[test] # [ignore] fn demo() { assert!(true); }")
+        self.resolve(records, "ignore")
+
+    def test_rust_field_with_comment_is_not_a_local_variable(self):
+        record = {"environment": "canonical", "source": "lib.rs check",
+                  "binding": {"kind": "rust-anchor", "file": "lib.rs",
+                              "anchor": "check", "match": "limit >= {value}"}}
+        (self.root / "lib.rs").write_text("fn check() { assert!(a. /* field */ limit >= 2); }")
+        self.resolve({"gate": record}, "no match")
+
     def test_scoreboard_excludes_extensions_and_counts_zero_floor_suites(self):
         source = self.root / "scoreboard.json"
         rows = [{"label": "A", "is_extension": False, "ratchet_floor": 37},

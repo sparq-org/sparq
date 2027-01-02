@@ -19,6 +19,11 @@ const P = "target/jscpd/jscpd-report.json";
 let r = null;
 try { r = JSON.parse(fs.readFileSync(P, "utf8")); } catch (e) { r = null; }
 if (!r) {
+  if (fs.existsSync(P)) {
+    console.log("### docs-duplication (jscpd): BROKEN");
+    console.log("The report `" + P + "` is unreadable or invalid.");
+    process.exit(0);
+  }
   console.log("### docs-duplication (jscpd): NO REPORT PRODUCED");
   console.log("");
   console.log("jscpd wrote no `" + P + "`, so nothing was measured. This is a BROKEN");

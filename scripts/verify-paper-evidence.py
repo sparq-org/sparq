@@ -324,6 +324,8 @@ def resolve_rust_anchor(binding: dict, root: str) -> int | float | bool:
     body = masked[start:end]
     found = []
     for m in re.finditer(pattern, body):
+        if re.match(r"\w", before) and body[:m.start()].rstrip().endswith("."):
+            continue
         if _OPERATOR_BEFORE.search(body, 0, m.start()) or _OPERATOR_AFTER.match(body, m.end()):
             raise VerifyError(
                 "`{}` in fn '{}' of {} is part of a larger expression".format(m.group(), anchor, file_rel)
@@ -354,12 +356,12 @@ def resolve_rust_tests(binding: dict, root: str) -> int | bool:
         item = find_rust_item(masked, name, "fn", file_rel)
         # Attributes sit between the previous item (or statement) and the fn.
         head = re.split(r"[;{}]", masked[: item.start()])[-1]
-        if re.search(r"#\[\s*test\s*\]", head) is None:
+        if re.search(r"#\s*\[\s*test\s*\]", head) is None:
             raise VerifyError("fn '{}' in {} is not a #[test]".format(name, file_rel))
         if re.search(r"\bignore\b", head):  # also inside cfg_attr(...)
             raise VerifyError("test '{}' in {} is #[ignore]d".format(name, file_rel))
         start, end = rust_body(masked, item)
-        if re.search(r"\bassert(?:_eq|_ne)?!", masked[start:end]) is None:
+        if re.search(r"\bassert(?:_eq|_ne)?\s*!", masked[start:end]) is None:
             raise VerifyError("test '{}' in {} asserts nothing".format(name, file_rel))
     return len(tests) if binding.get("count") else True
 

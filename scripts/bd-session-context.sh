@@ -19,9 +19,9 @@ cd "$script_dir/.." 2>/dev/null || exit 0
 command -v bd >/dev/null 2>&1 || exit 0
 [ -d .beads ] || exit 0
 
-ready="$(bd ready 2>/dev/null | head -25)"
+ready="$(bd ready 2>/dev/null | sed -n '1,25p')" || ready="(ready list unavailable)"
 [ -n "$ready" ] || ready="(no unblocked beads right now — run 'bd ready')"
-open_count="$(bd count --status open 2>/dev/null | tr -dc '0-9')"
+open_count="$(bd count --status open 2>/dev/null | tr -dc '0-9')" || open_count=""
 [ -n "$open_count" ] || open_count="?"
 
 ctx="Beads (bd) is the task tracker for this repo (source of truth: .beads/issues.jsonl — never edit it directly; use bd commands). Unblocked work right now:

@@ -775,6 +775,11 @@ ok(!undefThrew, 'buildFamilies(undefined) does not throw either');
   // scaling host should contain a chart-grid with at least one scaling card.
   ok(hosts.scaling.children[0] && hosts.scaling.children[0].attributes['class'] === 'chart-grid',
      'DOM: scaling host holds a chart-grid');
+  const cards = hosts.scaling.querySelectorAll('div.scaling-card');
+  eq(cards.length, 2, 'DOM: WatDiv and Deep Taxonomy scaling cards rendered');
+  cards.forEach(function (card) {
+    eq(card.querySelectorAll('canvas').length, 1, 'DOM: scaling chart rendered');
+  });
 
   // ---- Copilot #200: a RELABEL repaint must PRESERVE expanded <details> + re-mount their charts --
   // The user expands the SPARQL family's Trends disclosure; then metric-labels.json resolves and

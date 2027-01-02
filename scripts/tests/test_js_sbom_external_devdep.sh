@@ -177,4 +177,44 @@ if (deps.includes("tooly")) fail("the external dev-only dep (tooly) leaked into 
 console.log("PASS: runtime (--omit=dev) closure is exactly the real runtime dep set (fzstd); no dev-dep leak");
 NODE
 
+# Drive both member builds with local stand-ins.
+mkdir -p "$PROJ"/{bin,js,packages/sparq-client,scripts/js-sbom/node_modules/.bin}
+cp "$ROOT/scripts/gen-js-sbom.sh" "$PROJ/scripts/"
+node - "$PROJ/package-lock.json" <<'NODE'
+const fs = require("fs");
+const path = process.argv[2];
+const lock = JSON.parse(fs.readFileSync(path));
+lock.packages.js = lock.packages.mbr;
+lock.packages["packages/sparq-client"] = lock.packages.mbr;
+fs.writeFileSync(path, JSON.stringify(lock));
+NODE
+printf '#!/bin/sh\nexit 0\n' >"$PROJ/bin/npm"
+cdx="$PROJ/scripts/js-sbom/node_modules/.bin/cyclonedx-npm"
+cat >"$cdx" <<'STUB'
+#!/bin/bash
+set -eu
+name=sparq
+[ "${PWD##*/}" != sparq-client ] || name=client
+test -s package-lock.json
+while [ "$1" != --output-file ]; do shift; done
+deps='"purl":"pkg:npm/fzstd@1"'
+case "$2" in
+  *-dev-*) [ "${MISS_DEV:-0}" = 0 ] || deps='' ;;
+esac
+echo '{"bomFormat":"CycloneDX","specVersion":"1.5","metadata":{"component":{"name":"'"$name"'"}},"components":[{'"$deps"'},{"purl":"pkg:npm/seek-bzip@1"},{"purl":"pkg:npm/buffer@1"}]}' >"$2"
+STUB
+chmod +x "$PROJ/bin/npm" "$cdx"
+generate() {
+  PATH="$PROJ/bin:$PATH" VERSION=fixture OUT_DIR="$PROJ/out" bash "$PROJ/scripts/gen-js-sbom.sh" >"$TMP/log" 2>&1
+}
+generate
+test ! -e "$PROJ/js/package-lock.json"
+if MISS_DEV=1 generate; then echo "FAIL: incomplete development SBOM passed"; exit 1; fi
+grep -q "not a superset" "$TMP/log"
+test ! -e "$PROJ/js/package-lock.json"
+echo '{}' >"$PROJ/js/package-lock.json"
+if generate; then echo "FAIL: stale local lock passed"; exit 1; fi
+grep -q "differs" "$TMP/log"
+test "$(cat "$PROJ/js/package-lock.json")" = '{}'
+
 echo "All js-sbom external-dev-dep self-tests passed."

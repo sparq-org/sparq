@@ -49,8 +49,7 @@ for i in $(seq 1 30); do
     echo "!! container is not running (exited on boot) after ${i} attempt(s)" >&2
     exit 1
   fi
-  body="$(curl -fsS "${BASE}/health" 2>/dev/null || true)"
-  if [ "${body}" = "ok" ]; then ok=1; echo ">> /health -> ok (attempt ${i})"; break; fi
+  if body="$(curl -fsS "${BASE}/health" 2>/dev/null)" && [ "${body}" = "ok" ]; then ok=1; echo ">> /health -> ok (attempt ${i})"; break; fi
   sleep 1
 done
 if [ -z "${ok}" ]; then
@@ -64,10 +63,15 @@ resp="$(curl -fsS -G "${BASE}/sparql" \
   -H 'Accept: application/sparql-results+json' \
   --data-urlencode 'query=ASK {}')"
 echo "   response: ${resp}"
-# The empty default graph yields a valid SPARQL-JSON ASK result; "boolean" must be present.
-case "${resp}" in
-  *'"boolean"'*) echo ">> query path OK" ;;
-  *) echo "!! SPARQL query did not return a SPARQL-JSON boolean result" >&2; exit 1 ;;
-esac
+if ! python3 -c '
+import json, sys
+result = json.load(sys.stdin)
+sys.exit(not (isinstance(result, dict) and isinstance(result.get("head"), dict)
+              and isinstance(result.get("boolean"), bool)))
+' <<< "$resp"; then
+  echo "!! SPARQL query did not return a SPARQL-JSON boolean result" >&2
+  exit 1
+fi
+echo ">> query path OK"
 
 echo ">> SMOKE PASS: ${IMAGE} boots and serves /health + /sparql"

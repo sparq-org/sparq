@@ -166,6 +166,7 @@ NOIR_FILTERS = tuple(f"ops_core_tests::{op}_" for op in OPERATORS) + (
 
 def live_tests(root: Path) -> set[str]:
     result = set()
+    seen = set()
     for raw in (root / QUERY_PREFIX / "tests/live-tests.txt").read_text().splitlines():
         line = raw.split("#", 1)[0].strip()
         if not line:
@@ -173,9 +174,10 @@ def live_tests(root: Path) -> set[str]:
         kind, ident = line.split()
         if kind not in {"live", "structural"} or not re.fullmatch(r"(?:tests|src)/[\w/]+\.rs::\w+", ident):
             raise ValueError(f"invalid live inventory row: {line}")
+        if ident in seen:
+            raise ValueError(f"duplicate live inventory entry: {ident}")
+        seen.add(ident)
         if kind == "live":
-            if ident in result:
-                raise ValueError(f"duplicate live test: {ident}")
             result.add(ident)
     if not set(HOSTED_TESTS) <= result:
         raise ValueError("hosted tests must be in the live inventory")

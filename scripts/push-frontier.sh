@@ -398,6 +398,34 @@ self_test() {
   got="$(_zk 'docs: explain zk value-lane in the README')"
   _check "mid-prose value-lane mention -> free"      "$got" "free"
 
+  # Exercise both reservation passes with a fixed ready list.
+  # shellcheck disable=SC2317,SC2329  # called through exported functions
+  _frontier() (
+    bd() { printf '%s\n' "$ready"; }
+    gh() { if [ "$2" = list ]; then printf '%s\n' "$open"; else echo CLOSED; fi; }
+    git() {
+      if [[ "$*" == *"worktree list"* && -n "$branch" ]]; then
+        printf 'worktree %s\nbranch refs/heads/%s\n' "$PWD" "$branch"
+      else
+        return 1
+      fi
+    }
+    nproc() { echo 6; }
+    export -f bd gh git nproc
+    export ready="$1" open="$2" branch="${3:-}"
+    bash "${BASH_SOURCE[0]}" | awk '{print $1}' || echo failed
+  )
+  local pair='[{"id":"sq-a","priority":0,"title":"sparq-server: auth"},
+               {"id":"sq-b","priority":1,"title":"sparq-server: tests"}]'
+  _check "server cap includes auth" "$(_frontier "$pair" "")" "sq-a"
+  _check "busy auth reserves server" "$(_frontier "$pair" "fix/sq-a-work")" ""
+  _check "busy server reserves auth" "$(_frontier "$pair" "fix/sq-b-work")" ""
+  _check "sibling id stays free" "$(_frontier '[{"id":"sq-a.1","priority":0,"title":"docs"}]' "fix/sq-a.11-x")" "sq-a.1"
+  _check "separate PR and branch" "$(_frontier "$pair" "unrelated" "sq-a")" ""
+  _check "sentence punctuation" "$(_frontier "$pair" "fix sq-b.")" ""
+  _check "epic title" "$(_frontier '[{"id":"sq-e","priority":0,"title":"EPIC: scope"}]' "")" ""
+  _check "missing priority keeps title" "$(_frontier '[{"id":"sq-a","title":"site: a"},{"id":"sq-b","title":"site: b"}]' "")" "sq-a"
+
   echo
   if [ "$fails" -eq 0 ]; then log "self-test PASSED"; return 0; fi
   die "self-test FAILED ($fails check(s))"
@@ -463,7 +491,7 @@ while IFS= read -r line; do
       WT_BRANCH="${line#branch refs/heads/}"
       if [ -n "$WT_BRANCH" ] && [ -d "$WT_PATH" ]; then
         b="$(inflight_wt_branch "$WT_BRANCH" "$(wt_unpushed_count "$WT_PATH" "$WT_BRANCH")")"
-        [ -n "$b" ] && PR_BLOB+="$b"$'\n'
+        [ -n "$b" ] && PR_BLOB+=$'\n'"$b"
       fi
       ;;
   esac
@@ -473,7 +501,8 @@ done < <(git -C "$ROOT" worktree list --porcelain 2>/dev/null || true)
 is_inflight() {
   local id="$1"
   [ -n "$PR_BLOB" ] || return 1
-  grep -qiF -- "$id" <<< "$PR_BLOB"
+  local escaped="${id//./\\.}"
+  grep -qiE "(^|[^a-z0-9.])${escaped}([^a-z0-9.]|[.]([^a-z0-9]|$)|$)" <<< "$PR_BLOB"
 }
 
 # --- 1b. HELD-scope detection (sq-751l) ------------------------------------------------
@@ -574,7 +603,7 @@ for it in sorted(data, key=key):
     # Always drop a literal epic, or a bead the maintainer tagged "[epic]" in its title.
     if (it.get("issue_type") or "") == "epic":
         continue
-    if (it.get("title") or "").lstrip().lower().startswith("[epic]"):
+    if (it.get("title") or "").lstrip().lower().startswith(("[epic]", "epic:")):
         continue
     # Drop human-gated beads (needs:user / needs:maintainer) — not agent-launchable (sq-p7nw).
     if is_needs_gated(it):
@@ -585,7 +614,7 @@ for it in sorted(data, key=key):
         continue
     print("\t".join([
         iid,
-        str(it.get("priority","")),
+        str(key(it)[0]),
         flat(it.get("title","")),
         flat(it.get("description","")),
     ]))
@@ -609,6 +638,7 @@ while IFS=$'\t' read -r id prio title desc; do
   if is_inflight "$id"; then
     surface="$(infer_surface "$title" "$CRATES")"
     code_crate="$(infer_code_crate "$title $desc" "$CRATES")"
+    [ "$surface" = server-auth ] && surface=sparq-server
     [ -n "$surface" ] && TAKEN["$surface"]=1
     [ -n "$code_crate" ] && TAKEN["$code_crate"]=1
     [ "$EXPLAIN" -eq 1 ] && log "DROP  $id  [in-flight: open PR] surface=${surface:-(unscoped)} code-crate=${code_crate:-(none)}"
@@ -644,7 +674,9 @@ while IFS=$'\t' read -r id prio title desc; do
     continue
   fi
 
-  if [ -n "$surface" ] && [ "${TAKEN[$surface]:-0}" = "1" ]; then
+  lane="$surface"
+  [ "$lane" = server-auth ] && lane=sparq-server
+  if [ -n "$lane" ] && [ "${TAKEN[$lane]:-0}" = "1" ]; then
     [ "$EXPLAIN" -eq 1 ] && log "DROP  $id  [surface '$surface' already taken (conflict-collision)]"
     continue
   fi
@@ -655,7 +687,7 @@ while IFS=$'\t' read -r id prio title desc; do
   fi
 
   # Launch it. Reserve BOTH lanes so a later bead colliding on either is held back.
-  [ -n "$surface" ] && TAKEN["$surface"]=1
+  [ -n "$lane" ] && TAKEN["$lane"]=1
   [ -n "$code_crate" ] && TAKEN["$code_crate"]=1
   OUT+="$(printf '%s\t%s\t%s' "$id" "${surface:-(unscoped)}" "$title")"$'\n'
   emitted=$((emitted + 1))

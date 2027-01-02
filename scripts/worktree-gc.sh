@@ -134,7 +134,7 @@ is_workflow_branch() {
 # wt_is_clean <wt> : 0 iff `git status --porcelain` is empty (no uncommitted/untracked).
 wt_is_clean() {
   local wt="$1" out
-  out="$(git -C "$wt" status --porcelain 2>/dev/null)" || return 1
+  out="$(git -C "$wt" status --porcelain --untracked-files=normal 2>/dev/null)" || return 1
   [ -z "$out" ]
 }
 
@@ -198,33 +198,23 @@ wt_head_reachable_from_remote() {
 # load-bearing guard for the completed-reclaim path: an in-flight agent that is momentarily
 # CLEAN and fully PUSHED (between commits) must not be reclaimed out from under it.
 #
-# Primary mechanism: a `/proc/<pid>/cwd` scan — portable (no external tool), and the cwd of a
-# running agent shell is the single most reliable "this tree is live" signal (the harness runs
-# each agent WITH its worktree as cwd). We resolve <wt> to its real path and report IN USE if
-# any process's cwd resolves to <wt> or a path strictly beneath it.
+# Check both current directories and open files in /proc. Without root, that covers the
+# processes of this user only: those of others can't be read, and don't keep a tree.
 # Fallback: if /proc is unavailable but `lsof` is, use `lsof +D <wt>` — broader still, it
 # catches any OPEN FILE HANDLE under the tree, not just a cwd. If NEITHER is available we cannot
 # tell ⇒ report IN USE (return 0) so we KEEP — a false "in use" only forgoes a reclaim (safe);
 # a false "idle" could delete a live tree, so the probe errs toward IN USE.
 wt_in_use() {
-  local wt="$1" real pid cwd creal
-  real="$(cd "$wt" 2>/dev/null && pwd -P)" || real="${wt%/}"
-  real="${real%/}"
+  local wt="$1" real path observed=0
+  real="$(cd "$wt" 2>/dev/null && pwd -P)" || return 0
 
-  if [ -d /proc ]; then
-    for pid in /proc/[0-9]*; do
-      cwd="$(readlink "$pid/cwd" 2>/dev/null)" || continue
-      [ -n "$cwd" ] || continue
-      cwd="${cwd%/}"
-      # exact match or strictly beneath the worktree (prefix-safe via the trailing slash).
-      if [ "$cwd" = "$real" ]; then return 0; fi
-      case "$cwd/" in "$real"/*) return 0 ;; esac
-      # also catch a process whose cwd is the symlinky <wt> form rather than its realpath.
-      creal="${wt%/}"
-      if [ "$cwd" = "$creal" ]; then return 0; fi
-      case "$cwd/" in "$creal"/*) return 0 ;; esac
-    done
-    return 1   # /proc scanned, no live cwd inside the tree ⇒ NOT in use
+  if [ -d /proc/self/fd ] && command -v readlink >/dev/null 2>&1; then
+    while IFS= read -r path; do
+      observed=1
+      case "$path/" in "$real"/*) return 0 ;; esac
+    done < <(readlink /proc/[0-9]*/cwd /proc/[0-9]*/fd/* 2>/dev/null)
+    [ "$observed" -eq 0 ] && return 0
+    return 1
   fi
 
   # No /proc: fall back to lsof if present; else we cannot tell ⇒ conservatively IN USE.
@@ -250,7 +240,10 @@ classify_reason() {
   branch="$(wt_branch "$wt")"
 
   # (a) primary: HEAD already in base ⇒ merged ⇒ nothing to lose. Also satisfies (c).
-  if wt_head_in_base "$wt" "$base"; then echo "MERGED"; return 0; fi
+  if wt_head_in_base "$wt" "$base"; then
+    if wt_in_use "$wt"; then echo "in-use"; return 1; fi
+    echo "MERGED"; return 0
+  fi
 
   # (c) any commit not on the push target ⇒ KEEP (covers never-pushed branches via sentinel).
   unpushed="$(wt_unpushed_count "$wt" "$branch")"
@@ -258,7 +251,10 @@ classify_reason() {
 
   # (a) secondary: branch gone on origin AND HEAD still lives on a remote ref ⇒ safe.
   if wt_branch_gone "$wt" "$branch"; then
-    if wt_head_reachable_from_remote "$wt"; then echo "BRANCH-GONE"; return 0; fi
+    if wt_head_reachable_from_remote "$wt"; then
+      if wt_in_use "$wt"; then echo "in-use"; return 1; fi
+      echo "BRANCH-GONE"; return 0
+    fi
     echo "gone-but-head-local-only"; return 1
   fi
 
@@ -324,10 +320,59 @@ self_test() {
   LBL="an empty (detached) branch is NOT a workflow branch"
   _expect_false is_workflow_branch ""
 
-  # wt_in_use: a real probe; assert it is callable and returns a clean 0/1 (we cannot
-  # deterministically assert the live-process state of an arbitrary path here). A nonexistent
-  # path has no process with a cwd inside it ⇒ NOT in use (return 1) on a box with /proc.
-  if wt_in_use "/nonexistent/worktree/path"; then _ok "in-use probe returns (in-use)"; else _ok "in-use probe returns (idle)"; fi
+  if wt_in_use "/nonexistent/worktree/path"; then _ok "missing tree kept"; else _fail "missing tree" "expected keep"; fi
+
+  if (git() { [[ "$*" != *--untracked-files=normal* ]] || echo "?? draft"; }
+      wt_is_clean .); then _fail "hidden untracked file" "expected dirty"; else _ok "hidden untracked file"; fi
+  # A merged tree may still have a live reader.
+  local scratch script
+  script="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/worktree-gc.sh"
+  scratch="$(mktemp -d)"
+  if (
+    wt_is_clean() { return 0; }
+    wt_branch() { echo wf_example; }
+    wt_head_in_base() { return 0; }
+    cd "$scratch" && classify_reason "$scratch" main 0
+  ) >/dev/null; then _fail "busy merged tree" "expected keep"; else _ok "busy merged tree"; fi
+  if wt_in_use "$scratch" 8>"$scratch/file"; then _ok "open file"; else _fail "open file" "expected busy"; fi
+  # shellcheck disable=SC2317,SC2329  # called through exported functions
+  if (
+    cd "$scratch" || exit 1
+    git() { case "$*" in *"worktree list"*) return 2 ;; esac; }
+    export -f git
+    bash "$script" --main "$scratch" --root "$scratch" --dry-run
+  ) >/dev/null 2>&1; then _fail "failed enumeration" "expected failure"; else _ok "failed enumeration"; fi
+  # The first status is clean. Work resumes before removal.
+  mkdir "$scratch/another tree"
+  # shellcheck disable=SC2317,SC2329  # called through exported functions
+  if (
+    cd "$scratch" || exit 1
+    readlink() { echo "$PWD"; }
+    lsof() { return 1; }
+    export -f readlink lsof
+    git() {
+      case "$*" in
+        *"worktree list"*) echo "worktree $PWD/another tree" ;;
+        *"status --porcelain"*)
+          if [ -e scanned ]; then echo "?? draft"; fi
+          touch scanned ;;
+        *"worktree remove"*) touch removed ;;
+        *"worktree prune"*) return 2 ;;
+      esac
+    }
+    export -f git
+    bash "$script" --main "$scratch" --root "$scratch" --apply
+  ) >"$scratch/log" 2>&1; then _fail "failed prune" "expected failure"; else _ok "failed prune"; fi
+  if [ ! -e "$scratch/removed" ] && grep -q 'now dirty' "$scratch/log" &&
+     grep -q 'could not prune worktrees' "$scratch/log"; then
+    _ok "recheck before removal"
+  else
+    _fail "recheck before removal" "expected keep"
+  fi
+  rm -f "$scratch/log" "$scratch/scanned" "$scratch/removed"
+  rmdir "$scratch/another tree"
+  rm -f "$scratch/file"
+  rmdir "$scratch"
 
   echo
   if [ "$fails" -eq 0 ]; then log "self-test PASSED"; return 0; fi
@@ -416,6 +461,7 @@ process_record() {
   fi
 }
 
+listing="$(git -C "$GIT_CTX" worktree list --porcelain)" || die "could not list worktrees"
 while IFS= read -r line; do
   case "$line" in
     "worktree "*) cur_path="${line#worktree }" ;;
@@ -425,7 +471,7 @@ while IFS= read -r line; do
     "")           process_record
                   cur_path=""; cur_prunable=0; cur_locked=0; cur_bare=0 ;;
   esac
-done < <(git -C "$GIT_CTX" worktree list --porcelain)
+done <<< "$listing"
 process_record   # flush the final record (porcelain may not end with a blank line)
 
 # --- report ------------------------------------------------------------------------------
@@ -474,17 +520,9 @@ for i in "${!SAFE_DIRS[@]}"; do
   if is_protected_path "$wt" "$MAIN"; then
     die "refusing to remove protected main checkout: $wt"
   fi
-  # TOCTOU re-verify the completed-but-unmerged path: a tree that was clean+pushed+idle when we
-  # classified it could have been re-entered by a freshly-spawned agent between the scan and now.
-  # MERGED/BRANCH-GONE entries are immune (their work is already on origin), so we only re-check
-  # the COMPLETED-PUSHED set — KEEPing it if it has since gone dirty or in-use. Cheap insurance.
-  if [ "$reason" = "COMPLETED-PUSHED" ]; then
-    if ! wt_is_clean "$wt"; then
-      log "  SKIP (now dirty since scan, kept): $wt"; skipped_busy=$((skipped_busy+1)); continue
-    fi
-    if wt_in_use "$wt"; then
-      log "  SKIP (now in use since scan, kept): $wt"; skipped_busy=$((skipped_busy+1)); continue
-    fi
+  # Work can resume during the size estimate.
+  if ! current="$(classify_reason "$wt" "$BASE" "$RECLAIM_COMPLETED")" || [ "$current" != "$reason" ]; then
+    log "  SKIP (now $current, kept): $wt"; skipped_busy=$((skipped_busy+1)); continue
   fi
   if git -C "$GIT_CTX" worktree remove --force "$wt" 2>/dev/null; then
     log "  removed ($reason): $wt"; removed=$((removed+1))
@@ -492,8 +530,8 @@ for i in "${!SAFE_DIRS[@]}"; do
     log "  FAILED to remove (kept): $wt"; failed=$((failed+1))
   fi
 done
-[ "$skipped_busy" -eq 0 ] || log "skipped $skipped_busy completed-worktree(s) that became dirty/in-use after the scan (kept)."
+[ "$skipped_busy" -eq 0 ] || log "skipped $skipped_busy worktree(s) that changed after the scan (kept)."
 log "pruning stale worktree administrative entries..."
-git -C "$GIT_CTX" worktree prune -v 2>&1 | sed 's/^/  /' >&2 || true
+git -C "$GIT_CTX" worktree prune -v 2>&1 | sed 's/^/  /' >&2 || die "could not prune worktrees"
 log "done: removed $removed, failed $failed, skipped-busy $skipped_busy, of ${#SAFE_DIRS[@]} safe candidate(s)."
 [ "$failed" -eq 0 ]

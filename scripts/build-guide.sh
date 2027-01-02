@@ -49,6 +49,8 @@ log="$(mktemp)"
 trap 'rm -f "$log"' EXIT
 
 echo "build-guide: mdbook build $BOOK_DIR"
+# A previous build cannot supply this run's index.
+rm -f -- "$RENDER_DIR/index.html"
 # pipefail (set above) propagates mdbook's own non-zero exit through the tee.
 mdbook build "$BOOK_DIR" 2>&1 | tee "$log"
 

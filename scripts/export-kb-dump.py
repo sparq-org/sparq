@@ -647,6 +647,12 @@ def assemble_dump(
     # ── Write everything only after leak check passes ─────────────────────────
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    # A later dump on the same day can omit a previously exported tier.
+    for name in ("ontology", "hand-authored", "machine", "restricted-projection"):
+        filename = f"pkg-{name}.ttl.gz"
+        if filename not in pending_gz:
+            (out_dir / filename).unlink(missing_ok=True)
+
     for fname, compressed_bytes in pending_gz.items():
         (out_dir / fname).write_bytes(compressed_bytes)
 

@@ -52,6 +52,19 @@ def _no_rdflib():
     return mock.patch.dict(sys.modules, {"rdflib": None})
 
 
+class Assembly(unittest.TestCase):
+    def test_same_day_rerun_omits_old_optional_tiers(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            out = pathlib.Path(tmp) / "dump"
+            kb.assemble_dump(out, CLEAN, CLEAN, CLEAN, None, "first")
+            marker = out / "notes"
+            marker.write_text("keep")
+            manifest = kb.assemble_dump(out, None, CLEAN, None, None, "second")
+            self.assertEqual([f["filename"] for f in manifest["files"]], ["pkg-hand-authored.ttl.gz"])
+            self.assertEqual([p.name for p in out.glob("*.ttl.gz")], ["pkg-hand-authored.ttl.gz"])
+            self.assertEqual(marker.read_text(), "keep")
+
+
 class WithoutRdflib(unittest.TestCase):
     def test_clean_projection_is_refused(self):
         with _no_rdflib():

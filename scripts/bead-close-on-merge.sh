@@ -42,7 +42,9 @@ die()  { printf '[%s] ERROR: %s\n' "$PROG" "$*" >&2; exit 1; }
 # Bead ids are `sq-` + a short base36-ish slug, optionally a `.NN` molecule suffix
 # (e.g. sq-qhy4, sq-toze.37). We match conservatively and de-duplicate preserving order.
 extract_bead_ids() {
-  grep -oE 'sq-[a-z0-9]+(\.[0-9]+)?' 2>/dev/null | awk '!seen[$0]++' || true
+  python3 -c 'import re, sys
+for token in dict.fromkeys(re.findall(r"(?<![A-Za-z0-9.])sq-[a-z0-9]+(?:\.[0-9]+)*(?![A-Za-z0-9]|\.[A-Za-z0-9])", sys.stdin.read())):
+    print(token)'
 }
 
 # --- the --dry-run self-test (no network, asserts the extraction + guard logic) --------
@@ -69,6 +71,25 @@ self_test() {
 
   got="$(printf 'chore(orchestration): no bead here #374\n' | extract_bead_ids)"
   _check "no token => empty"                        "$got" ""
+
+  got="$(printf 'xsq-abc sq-real.1.2 and sq-ok.4.\n' | extract_bead_ids)"
+  _check "whole tokens including nested children" "$got" "$(printf 'sq-real.1.2\nsq-ok.4')"
+
+  # shellcheck disable=SC2317,SC2329  # called through exported functions
+  got="$(
+    gh() { echo '{"mergedAt":"2026-01-01","title":"sq-a sq-b"}'; }
+    bd() {
+      if [ "$1" = show ]; then
+        echo '{"status":"open"}'
+        [ "$2" = sq-b ]
+      else
+        echo "$2" >&3
+      fi
+    }
+    export -f gh bd
+    bash "${BASH_SOURCE[0]}" 1 --apply 3>&1 2>/dev/null
+  )" || got=failed
+  _check "discard failed status lookup" "$got" "sq-b"
 
   # A bare GH issue reference (#123) must NOT be mistaken for a bead.
   got="$(printf 'closingIssuesReferences: #123 #456\n' | extract_bead_ids)"
@@ -170,7 +191,7 @@ try:
     if isinstance(d, list): d = d[0] if d else {}
     print(d.get("status") or "")
 except Exception:
-    print("")' 2>/dev/null || true)"
+    print("")' 2>/dev/null)" || status=""
 
   if [ -z "$status" ]; then
     log "  $bid: not found in bd (or bd show failed) — skipping (no-op)."

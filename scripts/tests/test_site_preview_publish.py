@@ -104,6 +104,42 @@ def run(run_id, sha, prs, event="pull_request", repo="sparq-org/sparq"):
             "pull_requests": [{"number": n} for n in prs]}
 
 
+class Manifest(unittest.TestCase):
+    def test_changed_sources_are_relative_to_the_registry_directory(self):
+        import json
+        import shutil
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            data = root / "site/src/data"
+            data.mkdir(parents=True)
+            script = root / "scripts/site-preview-manifest.mjs"
+            script.parent.mkdir()
+            shutil.copyfile(SCRIPT.with_name(script.name), script)
+            (data / "papers.ts").write_text('slug: "other", source: "paper name.typ"')
+            (data / "specs.ts").write_text(
+                '// slug: "retired", source: "old.typ"\n'
+                'slug: "one", source: "sub/paper name.typ"\n')
+            out = root / "manifest.json"
+            subprocess.run(["node", script, out, "7", "a" * 40], check=True, capture_output=True,
+                           input=b"site/specs/old.typ\r\nsite/specs/sub/paper name.typ\r\nsite/papers/paper name.typ\n")
+            manifest = json.loads(out.read_text())
+            self.assertEqual(manifest["papers"], ["other"])
+            self.assertEqual(manifest["specs"], ["one"])
+
+
+class Artifacts(unittest.TestCase):
+    def test_finds_unexpired_preview_on_later_page(self):
+        from unittest.mock import patch
+        artifact = {"name": "site-preview-pr-8", "expired": False}
+        old = dict(artifact, expired=True)
+        pages = [{"artifacts": [old] * 100}, {"artifacts": [artifact]}]
+        with patch.object(pub, "api", side_effect=pages) as api:
+            self.assertEqual(pub.run_artifact({"id": 2}, 8), artifact)
+            self.assertIn("page=2", api.call_args.args[0])
+
+
 class PickRun(unittest.TestCase):
     def setUp(self):
         self.calls = []

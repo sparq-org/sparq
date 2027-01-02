@@ -193,6 +193,122 @@ class TestOfflineOnCacheHit(unittest.TestCase):
             Path(str(self.dest) + ".tmp").exists(), "the rejected .tmp was left behind"
         )
 
+    def test_retry_limit_and_last_status(self):
+        proc = subprocess.run(
+            ["bash", "-c", '. "$1"; nfail=0; attempt() { ((++nfail)); return "$((10+nfail))"; }; retry attempt',
+             "bash", FETCH_LIB], env=dict(self.env, FETCH_RETRY_MAX="2"), capture_output=True)
+        self.assertEqual(proc.returncode, 12)
+
+    def test_successful_install(self):
+        self.digest = hashlib.sha256(b"not-the-pinned-payload").hexdigest()
+        self.assertEqual(self.run_fetch(mode="drift").returncode, 0)
+        self.assertEqual(hashlib.sha256(self.dest.read_bytes()).hexdigest(), self.digest)
+
+    def test_install_failure_is_fatal(self):
+        stub = Path(self._tmp.name, "bin", "mv")
+        stub.write_text("#!/bin/sh\nexit 1\n")
+        stub.chmod(0o755)
+        self.digest = hashlib.sha256(b"not-the-pinned-payload").hexdigest()
+        proc = self.run_fetch(mode="drift")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertNotIn("pinned (sha256 ok)", proc.stdout)
+        self.assertFalse(self.dest.exists())
+
+    def test_directory_is_not_a_file_destination(self):
+        self.dest.mkdir()
+        self.digest = hashlib.sha256(b"not-the-pinned-payload").hexdigest()
+        self.assertNotEqual(self.run_fetch(mode="drift").returncode, 0)
+        self.assertEqual(list(self.dest.iterdir()), [])
+
+    def test_checkout_must_match_pin_and_have_its_tracked_files(self):
+        stub = Path(self._tmp.name, "bin", "git")
+        stub.write_text("""#!/bin/sh
+case "$3" in
+    rev-parse) echo "$HEAD_VALUE" ;;
+    diff) exit "$DIRTY" ;;
+    fetch|checkout) exit 0 ;;
+    *) exit 2 ;;
+esac
+""")
+        stub.chmod(0o755)
+        (self.dest / ".git").mkdir(parents=True)
+        for head, dirty, ok in [("pin", 0, True), ("other", 0, False), ("pin", 1, False)]:
+            with self.subTest(head=head, dirty=dirty):
+                proc = subprocess.run(
+                    ["bash", "-c", 'set -euo pipefail; . "$1"; retry_git_clone_pinned local "$2" pin',
+                     "bash", FETCH_LIB, self.dest],
+                    env=dict(self.env, HEAD_VALUE=head, DIRTY=str(dirty)), capture_output=True)
+                self.assertEqual(proc.returncode == 0, ok, proc.stdout)
+
+    def test_suite_fetchers_check_their_own_pin(self):
+        root = Path(self._tmp.name)
+        scripts = root / "scripts"
+        (scripts / "lib").mkdir(parents=True)
+        (scripts / "lib/fetch-retry.sh").write_bytes(FETCH_LIB.read_bytes())
+        git = root / "bin/git"
+        git.write_text("""#!/bin/sh
+case "$3" in
+    rev-parse) echo "$PINNED" ;;
+    diff) exit "$DIRTY" ;;
+    *) exit 2 ;;
+esac
+""")
+        git.chmod(0o755)
+        for suite in ("conformance", "jsonld-tests", "jsonld-framing-tests", "odrl-suite"):
+            script = scripts / f"fetch-{suite}.sh"
+            source = (FETCH_SCRIPT.parent / script.name).read_text()
+            script.write_text(source)
+            pin = re.search(r'^PIN="([a-f0-9]{40})"', source, re.M).group(1)
+            dest = re.search(r'^DEST="\$ROOT/(.+)"', source, re.M).group(1)
+            (root / dest / ".git").mkdir(parents=True)
+            for dirty in (0, 1):
+                with self.subTest(suite=suite, dirty=dirty):
+                    proc = subprocess.run(["bash", script], cwd=root, capture_output=True,
+                                          env=dict(self.env, PINNED=pin, DIRTY=str(dirty)))
+                    self.assertEqual(proc.returncode == 0, not dirty, proc.stderr)
+                    self.assertEqual(pin.encode() in proc.stdout, not dirty)
+
+    def test_rif_stamp_without_payload_is_a_miss(self):
+        root = Path(self._tmp.name)
+        (root / "scripts/lib").mkdir(parents=True)
+        (root / "scripts/lib/fetch-retry.sh").write_text(
+            FETCH_LIB.read_text() + "\nretry_git_clone_pinned() { :; }\nfetch_pinned_file() { :; }\n")
+        delegate = root / "scripts/fetch-conformance.sh"
+        delegate.write_text("#!/bin/sh\nexit 0\n")
+        delegate.chmod(0o755)
+        script = root / "scripts" / FETCH_SCRIPT.name
+        script.write_text(FETCH_SCRIPT.read_text())
+        dest = root / "tests/w3c/rif-core"
+        dest.mkdir(parents=True)
+        digest = re.search(r'RIF_SHA256="(\w+)"', script.read_text()).group(1)
+        (dest / ".Core_v1.22.sha256").write_text(digest)
+        proc = subprocess.run(["bash", script], cwd=root, env=self.env, capture_output=True)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(len(self.curl_calls()), 1)
+        self.assertIn("Core_v1.22.zip", self.curl_calls()[0])
+
+        # Simulate a truncated extraction followed by a fresh retry.
+        with (root / "scripts/lib/fetch-retry.sh").open("a") as lib:
+            lib.write(f"sha256_of() {{ echo {digest}; }}\n")
+        unzip = root / "bin/unzip"
+        unzip.write_text("""#!/bin/sh
+mkdir -p Core_v1.22/Approved/test/a
+echo payload > Core_v1.22/Approved/test/a/a-input.rif
+exit "$UNZIP_STATUS"
+""")
+        unzip.chmod(0o755)
+
+        def extract(status):
+            return subprocess.run(["bash", script], cwd=root, capture_output=True,
+                                  env=dict(self.env, STUB_CURL_MODE="drift", UNZIP_STATUS=str(status)))
+
+        self.assertNotEqual(extract(1).returncode, 0)
+        self.assertFalse((dest / "Core_v1.22").exists())
+        self.assertFalse((dest / ".Core_v1.22.sha256").exists())
+        self.assertEqual(extract(0).returncode, 0)
+        self.assertEqual(extract(1).returncode, 0)
+        self.assertEqual(len(self.curl_calls()), 3)
+
     def test_stale_payload_is_refetched(self) -> None:
         """A cache entry holding the WRONG bytes must not be trusted: the digest
         check — not mere presence — is what decides the fetch is skippable."""
