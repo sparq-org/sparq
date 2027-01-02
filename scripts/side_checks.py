@@ -141,19 +141,24 @@ def git(*args: str, root: Path = ROOT) -> str:
         raise Unreadable(f"git {args[0]} failed: {getattr(exc, 'stderr', exc)}") from exc
 
 
+def pull_request_base(root: Path = ROOT) -> str:
+    # A repeated run made a new merge with main (scripts/ci-refresh-merge.sh).
+    merge = os.environ.get("REFRESHED_MERGE") or os.environ.get("GITHUB_SHA")
+    commits = git("rev-list", "--parents", "-n", "1", "HEAD", root=root).split()
+    if len(commits) != 3 or commits[0] != merge:
+        raise Unreadable("HEAD is not this run's merge of the pull request")
+    return commits[1]
+
+
 def make_plan(root: Path = ROOT) -> Plan:
     """A pull request is checked out as the merge of its head into its base."""
     event = os.environ.get("GITHUB_EVENT_NAME", "")
     if event != "pull_request":
         return Plan(everything=f"the event is {event or 'not known'}, not a pull request")
-    # A repeated run made a new merge with main (scripts/ci-refresh-merge.sh).
-    merge = os.environ.get("REFRESHED_MERGE") or os.environ.get("GITHUB_SHA")
     try:
-        commits = git("rev-list", "--parents", "-n", "1", "HEAD", root=root).split()
-        if len(commits) != 3 or commits[0] != merge:
-            raise Unreadable("HEAD is not this run's merge of the pull request")
+        base = pull_request_base(root)
         return read_change(git("diff", "--raw", "-z", "--no-renames", "--no-abbrev",
-                               commits[1], "HEAD", root=root))
+                               base, "HEAD", root=root))
     except Unreadable as exc:
         return Plan(everything=str(exc))
 
