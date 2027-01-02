@@ -55,6 +55,12 @@ fn limits(rows: usize, groups: &[&str]) -> Limits {
 
 /// The witness of holder 1, with the commitments the engine sends to the parties.
 fn witness(case: &Case) -> (Witness, Vec<[[u64; 4]; 3]>) {
+    witness_with(case, opening)
+}
+
+type Converter = fn(sparq_mpc::three_party::Opening) -> Result<Opening, sparq_mpc_input::Rejected>;
+
+fn witness_with(case: &Case, convert: Converter) -> (Witness, Vec<[[u64; 4]; 3]>) {
     let query = SumQuery::parse(&case.query).unwrap();
     let plan = query.plan(&case.limits, [42; 32]).unwrap();
     let credentials: Vec<_> = case
@@ -72,7 +78,7 @@ fn witness(case: &Case) -> (Witness, Vec<[[u64; 4]; 3]>) {
     if case.limits.register_rows[0][1] == 0 {
         rows.registers[0].clear();
     }
-    let (commitments, openings) = share(&plan, 1, &rows);
+    let (commitments, openings) = share_with(&plan, 1, &rows, convert);
     // The verifier has read the query by itself.
     let read_again = SumQuery::parse(&case.query).unwrap();
     let statement = statement(&read_again, &case.limits, &plan, 1).unwrap();
@@ -93,6 +99,10 @@ type Shared = (Vec<[[u64; 4]; 3]>, Vec<Opening>);
 
 /// Keep the three receivers alive while the engine shares the holder's rows.
 fn share(plan: &Plan, holder: usize, rows: &HolderRows) -> Shared {
+    share_with(plan, holder, rows, opening)
+}
+
+fn share_with(plan: &Plan, holder: usize, rows: &HolderRows, convert: Converter) -> Shared {
     let [(a, _ra), (b, _rb), (c, _rc)] = std::array::from_fn(|_| Link::pair());
     let mut links = [a, b, c];
     let (commitments, openings) = share_rows_with_openings(plan, holder, rows, &mut links).unwrap();
@@ -102,7 +112,7 @@ fn share(plan: &Plan, holder: usize, rows: &HolderRows) -> Shared {
     }
     let openings = openings
         .into_iter()
-        .map(opening)
+        .map(convert)
         .collect::<Result<_, _>>()
         .unwrap();
     (commitments, openings)
@@ -235,6 +245,36 @@ fn cases() -> Vec<Case> {
         claims: vec![String::new()],
     });
     out
+}
+
+#[test]
+fn presized_openings_match_the_engine_and_native_journal() {
+    for case in cases() {
+        let (witness, commitments) = witness_with(&case, |engine| {
+            // Convert the very same shares, including the engine's random salts.
+            let reference = opening(sparq_mpc::three_party::Opening {
+                table: engine.table,
+                salts: engine.salts,
+                parts: engine.parts.clone(),
+                placement: engine.placement.clone(),
+            })?;
+            let actual = sparq_mpc_proved_input::opening_presized(engine)?;
+            assert_eq!(
+                serde_json::to_vec(&actual).unwrap(),
+                serde_json::to_vec(&reference).unwrap()
+            );
+            Ok(actual)
+        });
+        let journal = evaluate(&witness).unwrap();
+        assert_eq!(journal.commitments, commitments);
+        check_journal(
+            &journal,
+            &witness.credentials.request,
+            &witness.statement,
+            &commitments,
+        )
+        .unwrap();
+    }
 }
 
 #[test]
