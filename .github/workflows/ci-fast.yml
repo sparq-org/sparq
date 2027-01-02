@@ -218,7 +218,7 @@ jobs:
       # `shared-key` and not the job id: a key with the job id in it could only ever be
       # written by a job called `ci-fast`, and nothing on main is called that. ci-main.yml's
       # `test` job saves THIS key and warms it for the legs this job runs most.
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+      - uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026 # v2
         if: steps.plan.outputs.rust == 'true'
         with:
           shared-key: ci-fast-gate
@@ -300,7 +300,7 @@ jobs:
       # floating to whatever is newest on the day.
       - name: Install cargo-nextest
         if: steps.plan.outputs.tests_any == 'true' || steps.plan.outputs.zk_exact == 'true'
-        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: nextest@0.9.108
       # `--profile ci` (full) = the retry policy in .config/nextest.toml and EVERY test;
