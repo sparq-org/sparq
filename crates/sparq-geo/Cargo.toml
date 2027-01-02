@@ -105,7 +105,7 @@ oxrdf.workspace = true
 # WKT lexical forms <-> geo-types geometries.
 wkt = "0.15"
 # Geometry algorithms: DE-9IM relate, convex hull, bounding rect, distances.
-geo = { version = "0.33", default-features = false }
+geo = { version = "0.34", default-features = false }
 geo-types = "0.7"
 # 1-D (string-line) overlay: clip a polyline by a polygon (line∩polygon and
 # line−polygon), which `geo`'s `BooleanOps` does NOT provide — `BooleanOps`
