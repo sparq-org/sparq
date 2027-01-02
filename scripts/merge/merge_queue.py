@@ -20,6 +20,9 @@ Each drain also adds the Dependabot pull requests that may merge without a perso
 (dependabot.py). They come after everything that a thread queued. `list` says why
 the others stay out. A thread can queue any of them itself.
 
+A drain reads ahead for the next entries and stops by itself before a session's time limit
+would kill it. Run the same command again then.
+
 Entries, the lease and the hold live on GitHub (merge_state.py), so every
 project that merges into sparq sees the same queue. While main is broken, hold
 stops every merge but the fix (FIXES_MAIN=1), until resume. Until then a drain
@@ -33,9 +36,12 @@ import hashlib
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 from merge_state import HOLD as MAIN_HOLD
@@ -65,6 +71,15 @@ DAY = dt.timedelta(days=1)
 LOOK_AGAIN = dt.timedelta(hours=1)
 # Seconds that a drain spends on finding Dependabot pull requests, and on one request for it.
 FINDING, ONE_REQUEST = 120, 20
+# Seconds until a drain stops by itself. Many sessions may run a command for ten minutes, and a
+# killed drain keeps its lease.
+LIMIT = 480
+# How many entries a drain reads ahead, and with how many requests at a time. GitHub refuses
+# more than about 900 requests a minute.
+AHEAD, READERS = 12, 6
+# Seconds that a drain trusts what it read of the shared state, and keeps notes to itself. Before
+# a merge or a rerun it always reads the state again.
+AGE = 10
 SHA = re.compile(r"[0-9a-f]{40}")
 SOURCE = re.compile(r"\.(rs|toml|ts|tsx|js|nr)\Z")
 CRATE = re.compile(r"^(?:crates|vendor|gui|bindings|js|zk|proof-methods)/[^/]+/")
@@ -154,6 +169,7 @@ class GitHub:
         self.main = ""
         self.lease = ""
         self.timeout = 60
+        self.bases: dict[str, str] = {}
 
     def api(self, path: str, *args: str):
         out = subprocess.run(["gh", "api", f"{REPO}/{path}", *args], check=True,
@@ -242,8 +258,9 @@ class GitHub:
         return self.refresh_step(run, check) == ("skipped" if run["run_attempt"] == 1 else "success")
 
     def git(self, *args: str) -> subprocess.CompletedProcess:
-        return subprocess.run(["git", "-C", self.dir, *args], capture_output=True,
-                              text=True, timeout=120, check=False)
+        # A file or a name need not be UTF-8, and what is printed or stored must be.
+        return subprocess.run(["git", "-C", self.dir, *args], capture_output=True, text=True,
+                              errors="backslashreplace", timeout=120, check=False)
 
     def output(self, *args: str) -> str:
         result = self.git(*args)
@@ -276,6 +293,30 @@ class GitHub:
         # can hide a conflict when two topics share commits.
         return self.output("-c", "user.name=queue", "-c", "user.email=queue@invalid",
                            "commit-tree", tree, "-p", ours, "-m", "queue").strip()
+
+    def base(self, sha: str) -> str:
+        if sha not in self.bases:
+            self.bases[sha] = self.output("merge-base", self.main, sha).strip()
+        return self.bases[sha]
+
+    def touched(self, sha: str) -> list[str]:
+        """The files that a pull request changes, with both names of a rename."""
+        names = self.output("diff", "--name-only", "--no-renames", "-z", self.base(sha), sha, "--")
+        return [name for name in names.split("\0") if name]
+
+    def clash(self, ours: str, theirs: str, shared: set[str]) -> bool:
+        """Does `theirs` conflict with `ours`, where only the `shared` files differ in both? A
+        whole merge takes much longer than one of these files, which mostly is CHANGELOG.md."""
+        for path in sorted(shared):
+            blobs = [self.git("rev-parse", "-q", "--verify", f"{commit}:{path}")
+                     for commit in (ours, self.base(theirs), theirs)]
+            if any(blob.returncode for blob in blobs):
+                return self.merge(ours, theirs) is None  # Added, removed or renamed.
+            result = self.git("merge-file", "-q", "-p", "--object-id", *(b.stdout.strip() for b in blobs))
+            if result.returncode:
+                # Also for a Git without --object-id, or a file that is not text.
+                return self.merge(ours, theirs) is None
+        return False
 
     def land(self, e: dict) -> tuple[int, str]:
         # No shared message file for another drain to overwrite or remove.
@@ -318,14 +359,12 @@ def read_queue(files: dict | None = None) -> list[dict]:
     return sorted(entries, key=lambda e: (dt.datetime.fromisoformat(e["joined"]), e["pr"]))
 
 
-def replace(before: dict, after: dict | None) -> None:
-    """Change or remove an entry, unless its thread changed it meanwhile."""
-    name = entry_path(before["pr"])
+def replace(*changes: tuple[dict, dict | None]) -> None:
+    """Change or remove entries in one commit, but none that its thread changed meanwhile."""
 
     def edit(files: dict) -> dict:
-        if json.loads(files.get(name, "null")) != before:
-            return {}
-        return {name: after and json.dumps(after, indent=1) + "\n"}
+        return {name: after and json.dumps(after, indent=1) + "\n" for before, after in changes
+                if json.loads(files.get(name := entry_path(before["pr"]), "null")) == before}
 
     STATE.change(edit)
 
@@ -510,7 +549,7 @@ class Updates:
             if eligible:
                 self.eligible.add((number, sha))
             elif entry:
-                replace(entry, None)
+                replace((entry, None))
             if self.dry:
                 print(f"#{number} {row['title']}: {known['note'] or 'eligible'}")
 
@@ -615,9 +654,41 @@ class Updates:
         return "waiting"
 
 
+class Facts:
+    """What GitHub and Git say of one entry, read ahead. An error comes out where it is used."""
+
+    def __init__(self, pool: ThreadPoolExecutor, gh, sha: str) -> None:
+        self.gh, self.sha = gh, sha
+        self._run, self._files = pool.submit(gh.newest_run, sha), pool.submit(gh.touched, sha)
+        self._after: Future = pool.submit(self.simulate)
+
+    def simulate(self) -> tuple[str, str | None]:
+        main = self.gh.main
+        return main, self.gh.merge(main, self.sha)
+
+    def after(self) -> str | None:
+        """Main with this head merged, or None for a conflict."""
+        main, after = self._after.result()
+        # Something merged since.
+        return after if main == self.gh.main else self.simulate()[1]
+
+    def files(self) -> list[str]:
+        return self._files.result()
+
+    def run(self) -> dict | None:
+        return self._run.result()
+
+
 class Queue:
     def __init__(self, gh, at: dt.datetime, asked: int | None = None) -> None:
         self.gh, self.at, self.asked, self.say = gh, at, asked, []
+        self.end = time.monotonic() + LIMIT
+        self.pulls: dict[int, dict] = {}
+        self.listed = 0.0
+        self.known: dict[str, str] = {}
+        self.known_at = -float("inf")
+        self.notes: list[tuple[dict, dict | None]] = []
+        self.noted = time.monotonic()
         self.updates = Updates(gh, at)
         self.cargo_landed = False
         self.files: dict[tuple[int, str], list[str]] = {}
@@ -630,8 +701,11 @@ class Queue:
         shared = self.reserved[e["pr"]] & self.reserved[holder["pr"]]
         if shared:
             return "both change " + " ".join(sorted(shared))
+        # Files that only one of them changes cannot conflict, except where one moves a directory.
+        # Then the younger one can merge first and the older one gets the conflict with main.
+        both = (set(self.files[e["pr"], e["sha"]]) & set(self.files[holder["pr"], holder["sha"]]))
         # Use the reviewed objects, never a mutable pull ref.
-        if self.gh.merge(after, holder["sha"]) is None:
+        if both and self.gh.clash(after, holder["sha"], both):
             return "they conflict"
         return ""
 
@@ -640,7 +714,7 @@ class Queue:
         counts, also a stuck one: the update must not make the thread do its work again."""
         def touched(pr: int, sha: str) -> set[str]:
             if (pr, sha) not in self.files:
-                self.files[pr, sha] = self.gh.files(pr, self.gh.pull(pr)["changed_files"])
+                self.files[pr, sha] = self.gh.touched(sha)
             files = self.files[pr, sha]
             return crates(files) | {f for f in files if dependabot().record(f)}
 
@@ -744,14 +818,46 @@ class Queue:
                      f"started again.{left_out}")
         return "waiting"
 
-    def replace(self, before: dict, after: dict | None) -> None:
+    def write(self) -> None:
         """A note that cannot be saved must not hide a merge or stop the drain."""
+        notes, self.notes, self.noted = self.notes, [], time.monotonic()
+        if not notes:
+            return
         try:
-            replace(before, after)
+            replace(*notes)
         except ERRORS as error:
-            self.say.append(f"#{before['pr']} could not be updated in the queue: {error}")
+            names = " ".join(f"#{before['pr']}" for before, _ in notes)
+            self.say.append(f"{names} could not be updated in the queue: {error}")
 
-    def one(self, e: dict, holders: list[dict]) -> str:
+    def look(self) -> dict[str, str]:
+        self.known_at, self.known = time.monotonic(), STATE.read()
+        return self.known
+
+    def shared(self) -> dict[str, str]:
+        """The shared state as it was at most AGE seconds ago."""
+        return self.known if time.monotonic() - self.known_at < AGE else self.look()
+
+    def paused(self, e: dict) -> bool:
+        """During a hold nothing but the fix can merge, and each check costs requests."""
+        return bool(self.shared().get(MAIN_HOLD, "").strip()
+                    and e["fixes_main"] != "1" and e["pr"] != self.asked)
+
+    def pull(self, pr: int) -> dict:
+        """From the listing of the open ones, or else by itself."""
+        return self.pulls.get(pr) or self.gh.pull(pr)
+
+    def list_pulls(self) -> None:
+        if self.pulls and time.monotonic() - self.listed < 60:
+            return
+        self.listed = time.monotonic()
+        try:
+            self.pulls = {row["number"]: {**row, "merged": row["merged_at"] is not None}
+                          for row in self.gh.pages("pulls?state=open")}
+        except ERRORS as error:
+            self.pulls = {}
+            print(f"Cannot list the pull requests, so each is read by itself: {error}", file=sys.stderr)
+
+    def one(self, e: dict, holders: list[dict], facts: Facts) -> str:
         pr, sha, update = e["pr"], e["sha"], e.get("dependabot")
         if update and (pr, sha) not in self.updates.eligible:
             e["note"] = "this drain could not check whether it may still merge by itself"
@@ -759,7 +865,7 @@ class Queue:
         if update and update["cargo"] and self.cargo_landed:
             e["note"] = "one cargo update lands in a drain, and it made this lock old"
             return "waiting"
-        pull = self.gh.pull(pr)
+        pull = self.pull(pr)
         if pull["state"] == "closed":
             e["note"] = "already merged" if pull.get("merged") else "closed without merging"
             return "gone"
@@ -769,11 +875,11 @@ class Queue:
         if pull.get("mergeable_state") == "dirty":
             e["note"] = "conflicts with main, resolve it and get the new head reviewed"
             return "stuck"
-        after = self.gh.merge(self.gh.main, sha)
+        after = facts.after()
         if after is None:
             e["note"] = "conflicts with main, resolve it and get the new head reviewed"
             return "stuck"
-        self.files[pr, sha] = self.gh.files(pr, pull["changed_files"])
+        self.files[pr, sha] = facts.files()
         self.reserved[pr] = crates(self.files[pr, sha])
         if update:
             state, e["note"], _ = self.updates.checks(pull, update["cargo"])
@@ -783,7 +889,7 @@ class Queue:
             if why := self.behind(e, after):
                 e["note"] = why
                 return "waiting"
-        run = self.gh.newest_run(sha)
+        run = facts.run()
         if run and run["status"] == "completed" and run["conclusion"] != "success":
             e["note"] = self.fast_failed(run)
             return "stuck"
@@ -829,52 +935,75 @@ class Queue:
         seen, holders = set(), []
         while True:
             # Pick up arrivals during this drain, without polling an unfinished check.
-            entries = [e for e in read_queue() if (e["pr"], e["sha"]) not in seen]
-            if held():
-                entries = [e for e in entries if e["fixes_main"] == "1" or e["pr"] == self.asked]
+            entries = [e for e in read_queue(self.look())
+                       if (e["pr"], e["sha"]) not in seen and not self.paused(e)]
             # Dependabot comes last and one at a time: a thread can queue something meanwhile.
             entries = [e for e in entries if "dependabot" not in e] or entries[:1]
             if not entries:
                 return
             seen.update((e["pr"], e["sha"]) for e in entries)
-            self.batch(entries, holders)
-
-    def batch(self, entries: list[dict], holders: list[dict]) -> None:
-        self.gh.fetch([e["pr"] for e in entries])
-        refresh = False
-        for e in entries:
-            before = dict(e)
-            self.lease.keep()
-            if refresh:
-                self.gh.fetch([])
-                refresh = False
             try:
-                if self.at - dt.datetime.fromisoformat(e["hold_from"]) > FORGET:
-                    state, e["note"] = "gone", "expired, add it again after checking the review"
-                elif load(entry_path(e["pr"])) != before:
-                    continue
-                else:
-                    state = self.one(e, holders)
-            except ERRORS as error:
-                state = "waiting"
-                e["note"] = f"could not check it, try again: {error} {getattr(error, 'stderr', '') or ''}"[:300]
-            if state == "merged":
-                self.merged.add((e["pr"], e["sha"]))
-                self.cargo_landed |= e.get("dependabot", {}).get("cargo", False)
-                print(e["note"])
-                refresh = True
-            if state in ("merged", "gone"):
-                self.replace(before, None)
-                if state == "gone":
-                    self.say.append(f"#{e['pr']} left the queue: {e['note']}")
-                continue
+                if not self.batch(entries, holders):
+                    self.say.append(f"This drain stopped after {LIMIT // 60} minutes. "
+                                    "Run the same command again for the rest.")
+                    return
+            finally:
+                self.write()
+
+    def batch(self, entries: list[dict], holders: list[dict]) -> bool:
+        """False when the time ran out."""
+        self.gh.fetch([e["pr"] for e in entries])
+        self.list_pulls()
+        rest, ready = deque(entries), deque()
+        with ThreadPoolExecutor(max_workers=READERS) as pool:
+            while rest or ready:
+                if time.monotonic() > self.end:
+                    pool.shutdown(wait=False, cancel_futures=True)
+                    return False
+                while rest and len(ready) < AHEAD:
+                    e = rest.popleft()
+                    ready.append((e, Facts(pool, self.gh, e["sha"])))
+                self.lease.keep()
+                if self.turn(*ready.popleft(), holders):
+                    self.gh.fetch([])
+        return True
+
+    def turn(self, e: dict, facts: Facts, holders: list[dict]) -> bool:
+        """Has main changed?"""
+        before = dict(e)
+        try:
+            if self.paused(e):
+                return False
+            if self.at - dt.datetime.fromisoformat(e["hold_from"]) > FORGET:
+                state, e["note"] = "gone", "expired, add it again after checking the review"
+            elif json.loads(self.shared().get(entry_path(e["pr"]), "null")) != before:
+                return False
+            else:
+                state = self.one(e, holders, facts)
+        except ERRORS as error:
+            state = "waiting"
+            e["note"] = f"could not check it, try again: {error} {getattr(error, 'stderr', '') or ''}"[:300]
+        if state == "merged":
+            self.merged.add((e["pr"], e["sha"]))
+            self.cargo_landed |= e.get("dependabot", {}).get("cargo", False)
+            print(e["note"], flush=True)
+        if state in ("merged", "gone"):
+            self.notes.append((before, None))
+            if state == "gone":
+                self.say.append(f"#{e['pr']} left the queue: {e['note']}")
+        else:
             if (state == "waiting" and e["pr"] in self.reserved and "dependabot" not in e
                     and self.at - dt.datetime.fromisoformat(e["hold_from"]) <= HOLD):
                 holders.append(e)
             e["state"] = state
             if e != before:
-                self.replace(before, e)
+                self.notes.append((before, e))
             self.say.append(describe(e))
+        # Another drain must know at once what merged and what was started again.
+        if (state == "merged" or e["reruns"] != before["reruns"]
+                or time.monotonic() - self.noted >= AGE):
+            self.write()
+        return state == "merged"
 
 
 def show() -> None:
@@ -975,6 +1104,8 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
+    # A session that stops this drain does not have to keep the lease.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit("Stopped."))
     try:
         sys.exit(main(sys.argv[1:]))
     except ERRORS as error:
