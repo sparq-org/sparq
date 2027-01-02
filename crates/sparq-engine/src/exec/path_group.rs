@@ -681,4 +681,322 @@ mod tests {
         assert_eq!(joined.rows.len(), 8);
         assert_eq!(work.left, 1);
     }
+
+    fn parse(text: &str) -> G {
+        let q = spargebra::SparqlParser::new()
+            .parse_query(&format!("SELECT * {{ {text} }}"))
+            .unwrap();
+        let spargebra::Query::Select { pattern, .. } = q else {
+            unreachable!()
+        };
+        let G::Project { inner, .. } = pattern else {
+            unreachable!()
+        };
+        *inner
+    }
+
+    /// An operand with numbers of the test's choice.
+    fn unit(text: &str, rows: f64, reads: f64, keys: &[(&str, f64)]) -> Unit<'static> {
+        let keys = keys.iter().map(|&(v, n)| (Variable::new_unchecked(v), n));
+        Unit {
+            pattern: Cow::Owned(parse(text)),
+            size: Size {
+                rows,
+                keys: keys.collect(),
+            },
+            reads,
+            bound: Some(rows as usize),
+        }
+    }
+
+    const PROBE: f64 = BIND_PROBE_COST as f64;
+
+    #[test]
+    fn a_group_consists_of_its_operands_without_empty_blocks() {
+        let path = "?a <urn:p>* ?b";
+        for (text, operands) in [
+            (format!("{path} . ?b <urn:q> ?c"), 2),
+            (format!("{{}} {{ {path} }} {{}} {{ ?b <urn:q> ?c }}"), 2),
+            // Two blocks that only the path connects.
+            (
+                format!("{{ ?a <urn:q> ?c . ?b <urn:q> ?d }} {{ {path} }}"),
+                3,
+            ),
+        ] {
+            let group = parse(&text);
+            let mut found = Vec::new();
+            assert!(flatten(&group, &mut found, &mut MAX_OPERANDS.clone()));
+            assert_eq!(found.len(), operands, "{text}: {found:?}");
+            assert!(joins_path(&group));
+        }
+        let block = |patterns: Vec<TriplePattern>| G::Bgp { patterns };
+        let group = G::Join {
+            left: Box::new(block(Vec::new())),
+            right: Box::new(parse(path)),
+        };
+        let mut found = Vec::new();
+        assert!(flatten(&group, &mut found, &mut MAX_OPERANDS.clone()));
+        assert_eq!(found, [Cow::Owned(parse(path))]);
+        assert!(!joins_path(&parse("{ ?a <urn:p> ?b } { ?b <urn:q> ?c }")));
+        // A path within another operator belongs to that operator.
+        assert!(!joins_path(&parse(&format!(
+            "{{ {path} FILTER(?a != ?b) }} {{ ?b <urn:q> ?c }}"
+        ))));
+    }
+
+    #[test]
+    fn the_written_order_costs_its_reads_and_the_rows_in_between() {
+        let units = [
+            unit("?a <urn:p> ?x", 10.0, 10.0, &[("a", 10.0)]),
+            unit("?a <urn:p>* ?b", 20.0, 30.0, &[("a", 10.0), ("b", 20.0)]),
+            unit("?b <urn:p> ?y", 5.0, 5.0, &[("b", 5.0)]),
+        ];
+        let (steps, cost) = order(&units, None, false).unwrap();
+        assert!(steps
+            .iter()
+            .map(|s| (s.next, s.far, s.walk))
+            .eq((0..3).map(|i| (i, None, false))));
+        // The first two inputs have twenty matches. The final join is the same in any order.
+        assert_eq!(cost, 10.0 + 30.0 + 20.0 + 5.0);
+    }
+
+    #[test]
+    fn the_proposed_order_reads_the_far_end_before_the_path() {
+        let units = [
+            unit(
+                "?a <urn:p>* ?b",
+                2000.0,
+                3000.0,
+                &[("a", 100.0), ("b", 200.0)],
+            ),
+            unit(
+                "?b <urn:p> ?y",
+                1000.0,
+                1000.0,
+                &[("b", 500.0), ("y", 1000.0)],
+            ),
+            unit("?a <urn:p> ?x", 4.0, 4.0, &[("a", 4.0)]),
+            unit("?b <urn:p> ?z", 4.0, 6.0, &[("b", 4.0)]),
+        ];
+        let (steps, cost) = order(&units, None, true).unwrap();
+        let steps: Vec<_> = steps.iter().map(|s| (s.next, s.far, s.walk)).collect();
+        assert_eq!(
+            steps,
+            [(2, None, false), (0, Some(3), true), (1, None, false)]
+        );
+        // Four keys at the far end find fifteen edges each, and four at the near end thirty.
+        let walk = 4.0 * (PROBE + 15.0);
+        // The path leaves eighty rows, and the far end four of them.
+        let between = 80.0 + 4.0;
+        let last = 4.0 * (PROBE + 2.0);
+        assert_eq!(cost, 4.0 + 6.0 + walk + between + last);
+    }
+
+    #[test]
+    fn a_far_end_is_a_small_input_at_the_other_end_of_a_path() {
+        let near = Size {
+            rows: 4.0,
+            keys: [(Variable::new_unchecked("a"), 4.0)].into_iter().collect(),
+        };
+        let ends = [("a", 100.0), ("b", 200.0)];
+        let find = |text, far: Unit<'static>| {
+            let units = [unit(text, 2000.0, 3000.0, &ends), far];
+            far_end(&units, &near, &units[0], &[1])
+        };
+        let far = |rows, reads| unit("?b <urn:p> ?z", rows, reads, &[("b", rows)]);
+        let path = "?a <urn:p>* ?b";
+        assert_eq!(find(path, far(4.0, 6.0)), Some(1));
+        assert_eq!(find(path, far(4.0, 2999.0)), Some(1));
+        assert_eq!(
+            find(path, far(4.0, 3000.0)),
+            None,
+            "as expensive as the path"
+        );
+        assert_eq!(
+            find(path, far(5.0, 6.0)),
+            None,
+            "more rows than the near end"
+        );
+        assert_eq!(find("?a <urn:p> ?b", far(4.0, 6.0)), None, "no path");
+        let both = unit("?a <urn:p> ?b", 4.0, 6.0, &[("a", 4.0), ("b", 4.0)]);
+        assert_eq!(find(path, both), None, "joins the near end by itself");
+        let other = unit("?c <urn:p> ?z", 4.0, 6.0, &[("c", 4.0)]);
+        assert_eq!(find(path, other), None, "at neither end");
+    }
+
+    #[test]
+    fn the_limits_are_checked_against_all_columns_of_the_group() {
+        let units = [
+            unit("?a <urn:p> ?x", 2.0, 2.0, &[("a", 2.0), ("x", 2.0)]),
+            unit("?a <urn:p>* ?b", 2.0, 2.0, &[("a", 2.0), ("b", 2.0)]),
+            unit("?b <urn:p> ?y", 2.0, 2.0, &[("b", 2.0)]),
+        ];
+        // At most eight rows of five columns.
+        let bytes = 8 * 5 * std::mem::size_of::<Id>();
+        for (max_bytes, fits) in [(bytes, true), (bytes - 1, false)] {
+            let limits = crate::QueryBudget {
+                max_bytes: Some(max_bytes),
+                ..Default::default()
+            };
+            assert_eq!(
+                budget::with_budget(&limits, || ordinary_fits(&units, false)),
+                fits
+            );
+        }
+    }
+
+    #[test]
+    fn estimates_of_paths_and_whole_operands() {
+        // Eight subjects with one object, and two edges of another predicate.
+        let mut data = String::from("<urn:a> <urn:q> <urn:b> .\n<urn:b> <urn:q> <urn:c> .\n");
+        for i in 0..8 {
+            data.push_str(&format!("<urn:s{i}> <urn:p> <urn:hub> .\n"));
+        }
+        let graph = Graph::load_str(&data, "ntriples").unwrap();
+        let of = |pattern: G| {
+            let unit = Unit::new(&graph, Cow::Owned(pattern)).unwrap();
+            let key = |v| unit.size.keys.get(&Variable::new_unchecked(v)).copied();
+            (unit.size.rows, key("a"), key("b"))
+        };
+        let size = |text: &str| of(parse(text));
+        // Ten triples, with four expected at each node.
+        assert_eq!(size("?a !<urn:none> ?b"), (10.0, Some(2.5), Some(2.5)));
+        // A closure can't reach more than each end of its first hop.
+        assert_eq!(size("?a <urn:p>+ ?b"), (8.0, Some(8.0), Some(1.0)));
+
+        assert_eq!(size("VALUES ?a { 1 2 3 }").0, 3.0);
+        assert_eq!(
+            size("{ VALUES ?a { 1 2 3 } } UNION { VALUES ?a { 4 5 } }").0,
+            5.0
+        );
+        assert_eq!(size("BIND(1 AS ?a)").0, 1.0);
+        assert_eq!(size("?a <urn:p> ?b FILTER(?a != ?b)").0, 8.0);
+        assert_eq!(size("?a <urn:q> ?b BIND(1 AS ?c)").0, 2.0);
+        // A block is estimated up to the limit, and beyond it counts as the whole graph.
+        let block = |triples| {
+            of(parse(&format!(
+                "{} FILTER(?a != ?b)",
+                "?a <urn:q> ?b . ".repeat(triples)
+            )))
+            .0
+        };
+        assert!(block(MAX_OPERANDS) <= 2.0);
+        assert_eq!(block(MAX_OPERANDS + 1), 10.0);
+    }
+
+    #[test]
+    fn the_output_of_a_join_divides_by_the_larger_domain() {
+        let size = |rows, keys: &[(&str, f64)]| unit("", rows, 0.0, keys).size;
+        assert_eq!(size(3.0, &[]).output(&size(5.0, &[("a", 5.0)])), 15.0);
+        let left = size(30.0, &[("a", 10.0), ("b", 3.0)]);
+        assert_eq!(left.output(&size(40.0, &[("a", 20.0)])), 60.0);
+        assert_eq!(left.output(&size(40.0, &[("a", 5.0), ("b", 4.0)])), 30.0);
+    }
+
+    #[test]
+    fn a_join_may_fill_the_allowance_exactly() {
+        let input = |ids: &[Id]| {
+            Bindings::unsorted(
+                vec![Variable::new_unchecked("x")],
+                ids.iter().map(|&id| Row::from_slice(&[id])).collect(),
+            )
+        };
+        let (one_each, copies) = (input(&[1, 2, 3, 4, 5, 6, 7, 8]), input(&[1; 8]));
+        // Sixteen keys are counted, and eight matches found.
+        for (allowance, fits) in [(24, true), (23, false)] {
+            let mut work = Work::new(allowance);
+            assert_eq!(
+                join_fits(&one_each, &copies, &mut work).is_ok(),
+                fits,
+                "{allowance}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_final_join_may_exceed_the_allowance() {
+        // Thirty nodes lead to a hub, and the hub leads to thirty others.
+        let mut data = String::from("<urn:b0> <urn:r> <urn:end> .\n");
+        for i in 0..30 {
+            data.push_str(&format!(
+                "<urn:a{i}> <urn:p> <urn:hub> .\n<urn:hub> <urn:q> <urn:b{i}> .\n"
+            ));
+        }
+        let graph = Graph::load_str(&data, "ntriples").unwrap();
+        let units = |texts: &[&'static str]| -> Vec<_> {
+            let new = |text| Unit::new(&graph, Cow::Owned(parse(text))).unwrap();
+            texts.iter().map(|&text| new(text)).collect()
+        };
+        let run = |texts: &[&'static str], steps, allowance| {
+            let plan = Plan {
+                units: units(texts),
+                steps,
+                allowance,
+            };
+            execute(&graph, &mut LocalVocab::default(), &plan, None).map(|b| b.rows.len())
+        };
+        let step = |next, far, walk| Step { next, far, walk };
+
+        let two = ["?a <urn:p> ?h", "?h <urn:q>+ ?b"];
+        for walk in [false, true] {
+            let steps = vec![step(0, None, false), step(1, None, walk)];
+            assert!(matches!(run(&two, steps, 600), Ok(900)), "walk: {walk}");
+        }
+        // The same join in front of a third input is an intermediate result.
+        let three = ["?a <urn:p> ?h", "?h <urn:q>+ ?b", "?b <urn:r> ?z"];
+        let last = || {
+            vec![
+                step(0, None, false),
+                step(1, None, false),
+                step(2, None, false),
+            ]
+        };
+        assert!(matches!(run(&three, last(), 600), Err(Stop::Written)));
+        assert!(matches!(run(&three, last(), 5000), Ok(30)));
+        let far = || vec![step(0, None, false), step(1, Some(2), false)];
+        assert!(matches!(run(&three, far(), 600), Err(Stop::Written)));
+        assert!(matches!(run(&three, far(), 5000), Ok(30)));
+    }
+
+    #[test]
+    fn the_trace_names_the_input_that_a_path_starts_from() {
+        let data = "<urn:a> <urn:p> <urn:hub> .\n<urn:hub> <urn:q> <urn:b> .";
+        let graph = Graph::load_str(data, "ntriples").unwrap();
+        let hub = graph
+            .id_of(&oxrdf::NamedNode::new_unchecked("urn:hub").into())
+            .unwrap();
+        let outer = Bindings::unsorted(
+            vec![Variable::new_unchecked("h")],
+            vec![Row::from_slice(&[hub])],
+        );
+        let label = |steps, outer| {
+            let units = ["?a <urn:p> ?h", "?h <urn:q>+ ?b"]
+                .map(|text| Unit::new(&graph, Cow::Owned(parse(text))).unwrap());
+            let plan = Plan {
+                units: units.into(),
+                steps,
+                allowance: 1000,
+            };
+            let _trace = trace::install();
+            let found = execute(&graph, &mut LocalVocab::default(), &plan, outer)
+                .ok()
+                .unwrap();
+            assert_eq!(found.rows.len(), 1);
+            let paths = trace::take().into_iter().map(|node| node.label);
+            paths
+                .filter(|label| label.starts_with("PropertyPath"))
+                .collect::<Vec<_>>()
+        };
+        let step = |next, walk| Step {
+            next,
+            far: None,
+            walk,
+        };
+        let after = |source| vec![format!("PropertyPath ?h (<urn:q>)+ ?b (from ?h{source})")];
+        let block_first = || vec![step(0, false), step(1, true)];
+        assert_eq!(label(block_first(), None), after(""));
+        assert_eq!(label(block_first(), Some(&outer)), after(""));
+        let path_first = vec![step(1, true), step(0, false)];
+        assert_eq!(label(path_first, Some(&outer)), after(" after outer keys"));
+    }
 }

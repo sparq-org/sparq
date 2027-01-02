@@ -11,7 +11,7 @@
 //!
 //! Building this dedicated crate is the opt-in boundary. On wasm32, `SolidServer` owns the real axum
 //! router over the in-memory SPARQ metadata and blob stores. JavaScript remains responsible for the
-//! HTTP listener and OIDC verification; each request supplies only an already-authenticated WebID.
+//! HTTP listener and OIDC verification. Omit the WebID for anonymous requests.
 //!
 //! # Panic and trap behaviour
 //!
@@ -28,16 +28,15 @@
 //!
 //! # Linear-memory ceiling
 //!
-//! Allocation failure at the linear-memory ceiling reaches that same trap, but — unlike a panic —
-//! it is predictable from the pod's own live-byte total. [`memory`] installs a `System`-delegating
-//! global allocator that tracks live bytes, and `handleRequest` refuses a request whose projected
-//! peak would cross the configured ceiling with a clean HTTP 507 before the router ever runs. See
+//! The [`memory`] module tracks live heap bytes across the wasm instance with a
+//! `System`-delegating allocator. `handleRequest` returns HTTP 507 before routing if
+//! the estimated peak exceeds the configured ceiling. This is an admission check. See
 //! the [`memory`] module documentation for what that does and does not cover.
 //!
 //! # Persistence
 //!
 //! A pod built with `SolidServer::new` is ephemeral: its contents live in linear memory and are
-//! gone when the host drops the instance. `SolidServer::withSnapshot` opts into the [`persist`]
+//! gone when the host drops the instance. `SolidServer.withSnapshot` opts into the [`persist`]
 //! seam instead — the same pod behind a journaling `Store`
 //! decorator, restored from bytes the host kept and re-exportable through `snapshot()`. The host
 //! owns the durable medium (`node:fs`, IndexedDB); this crate owns only the byte format and the
@@ -111,9 +110,9 @@ mod wasm {
 
     /// Replace the linear-memory ceiling. Pass `0` to disable the bound.
     ///
-    /// A host that runs several pods in one module should lower this so one pod cannot consume the
-    /// whole linear memory. Rejects a negative or non-finite argument rather than silently
-    /// unbounding.
+    /// The ceiling applies to the whole module. Negative or non-finite values throw.
+    /// Fractions round down, so a value below one byte disables the check. Values above
+    /// `usize::MAX` are clamped to that maximum.
     #[wasm_bindgen(js_name = lwsSetMemoryCeilingBytes)]
     pub fn lws_set_memory_ceiling_bytes(bytes: f64) -> Result<(), JsError> {
         let ceiling = memory::ceiling_from_js(bytes)
@@ -156,9 +155,9 @@ mod wasm {
 
     /// A single-threaded, in-memory Solid/LDP request handler.
     ///
-    /// The owner WebID passed to the constructor receives Read, Write, and Control on the storage
-    /// root and descendants. That is initial provisioning, not OIDC verification. The JavaScript
-    /// host verifies every real credential and passes the resulting WebID to `handleRequest`.
+    /// Initial provisioning grants the owner WebID Read, Write and Control on the storage
+    /// root and by default on descendants. Restoring an existing root ACL preserves it.
+    /// The host supplies a verified WebID to `handleRequest` or omits it for anonymous access.
     #[wasm_bindgen]
     pub struct SolidServer {
         router: axum::Router,
@@ -233,9 +232,8 @@ mod wasm {
 
         /// The pod's contents as bytes to persist, or `undefined` for a non-persistent pod.
         ///
-        /// Feed the result back to `withSnapshot` on the next boot. The encoding folds superseded
-        /// writes and deleted resources away, so it tracks what the pod currently holds rather than
-        /// everything that ever happened to it.
+        /// Feed the result back to `withSnapshot` on the next boot. The journal folds
+        /// superseded writes and deletions where container dependencies permit.
         #[wasm_bindgen(js_name = snapshot)]
         pub fn snapshot(&self) -> Option<Vec<u8>> {
             self.journal.as_ref().map(|journal| journal.encode())
@@ -243,7 +241,8 @@ mod wasm {
 
         /// How many mutations this pod has recorded; `0` for a non-persistent pod.
         ///
-        /// Monotonic, so a host can skip rewriting its snapshot file while the value is unchanged.
+        /// Counts replayed records and initial ACL writes. Compare revisions only within
+        /// one pod instance. The snapshot does not store the counter.
         #[wasm_bindgen(js_name = snapshotRevision)]
         pub fn snapshot_revision(&self) -> f64 {
             self.journal
@@ -256,7 +255,9 @@ mod wasm {
         ///
         /// `headers` is a flat `[name, value, ...]` array and must contain an even number of strings.
         /// `authenticated_webid` is trusted only because the JavaScript host is responsible for OIDC;
-        /// omit it for an anonymous request. The returned Promise needs no Tokio reactor.
+        /// omit it for an anonymous request. Use an origin-form `path` beginning with `/`.
+        /// Invalid methods, paths and headers reject the Promise, as do non-text response
+        /// headers and response body read errors. No Tokio reactor is needed.
         ///
         /// `path` is an origin-form request target. One that is not gets a 400 answer.
         ///

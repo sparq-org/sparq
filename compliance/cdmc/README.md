@@ -56,8 +56,8 @@ governed outcome. Inflating a score by crediting sparq for an operator decision 
   internal re-audit (`research/zk-verifier-reaudit.md`, `sq-gbp4`) found it "sound as landed for the
   assumed threat model" — **but** external accredited-cryptographer sign-off is still PENDING
   (`sq-qhy4`, P0) and there is **no production guarantee**, so the estate stays excluded from any
-  crypto-protection credit; `SECURITY.md` codifies this (§"`sparq-zk` and `sparq-zk-compose` — ZK
-  verifier: remediated, but NOT externally audited"). No CDMC rating may credit it as a production
+  crypto-protection credit; `SECURITY.md` codifies this (§"`sparq-zk` and `sparq-zk-compose`: research code,
+  NOT externally audited"). No CDMC rating may credit it as a production
   privacy/crypto control. [OPUS-4.8]
 - Operator-owned capabilities are **not** scored as sparq strengths; they are scored on sparq's hook.
 - Status of the codebase at the head of `cert-cdmc`; **re-scored at consolidation** if material

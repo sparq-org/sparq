@@ -59,7 +59,10 @@ export function nodeContext(
     if (s.kind !== "link" || s.id === ignoreLink || s.predicate?.kind !== "iri") continue;
     const predicate = usable(s.predicate.iri);
     if (predicate === null) continue;
-    if (s.to === id) return { kind: "reached", predicate, from: usable(classesOf(model, s.from)[0]) };
+    if (s.to === id) {
+      const from = ignoreClass && s.from === id ? null : usable(classesOf(model, s.from)[0]);
+      return { kind: "reached", predicate, from };
+    }
     if (s.from === id) has ??= { kind: "has", predicate };
   }
   return has ?? { kind: "any" };

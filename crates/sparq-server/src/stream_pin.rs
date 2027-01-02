@@ -465,6 +465,36 @@ mod tests {
         assert_eq!(worker.await.unwrap(), Ok(()));
     }
 
+    /// The buffer counts what waits now: a chunk that was sent makes room for another.
+    #[test]
+    fn a_sent_chunk_makes_room_in_the_buffer() {
+        let mut state = unbuffered(0, Some(Duration::ZERO));
+        Arc::get_mut(&mut state.stale_pins)
+            .expect("not serving yet")
+            .buffer_bytes = 10;
+        let gen = state.current();
+        for i in 0.. {
+            if state.ring().oldest_retained() > gen.number() {
+                break;
+            }
+            let update = format!("INSERT DATA {{ <http://ex/w> <http://ex/q> {i} }}");
+            state.apply_update(&update).unwrap();
+        }
+        let (tx, mut rx) = mpsc::channel(1);
+        assert!(tx.try_send(StreamItem::Done).is_ok(), "fills the channel");
+        let (limits, client) = (SendLimits::default(), ClientProgress::default());
+        let mut sender = PinnedSender::new(&gen, &state.stale_pins, &limits, &tx, &client);
+        let mut push = |bytes: usize| sender.push("x".repeat(bytes));
+        assert_eq!(push(4), Ok(()));
+        assert_eq!(push(6), Ok(()), "exactly full");
+        rx.try_recv().unwrap();
+        assert_eq!(push(4), Ok(()), "4 bytes were sent");
+        // One byte too many, and a client that takes nothing is cut off at once here.
+        assert_eq!(push(1), Err(SendStop::Stalled));
+        let left: Vec<usize> = sender.finish().iter().map(Bytes::len).collect();
+        assert_eq!(left, [6, 4, 1]);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn without_a_limit_a_paused_client_is_never_cut_off() {
         let state = unbuffered(0, None);

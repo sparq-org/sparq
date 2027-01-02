@@ -366,7 +366,7 @@ export default function AssurancePage() {
               ZK / MPC are research scaffolds — no security guarantee yet.
             </strong>{" "}
             The <Code>sparq-zk*</Code> crates model proving query results over committed
-            data, but the v1 verifier has{" "}
+            data, but their verifiers have{" "}
             <strong className="text-foreground">not</strong> been externally audited:
             independent cryptographer sign-off (bead <Code>sq-qhy4</Code>) is required
             before any production ZK claim, and until then a &ldquo;verified&rdquo; result

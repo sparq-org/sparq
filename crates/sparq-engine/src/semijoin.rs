@@ -446,4 +446,53 @@ mod tests {
         assert_tree_well_formed(&rel_vars, &nodes);
         assert_eq!(nodes.iter().filter(|n| n.is_root()).count(), 1);
     }
+
+    #[test]
+    fn a_bitmap_is_built_up_to_its_limits() {
+        let of = |max, limit| KeyFilter::bounded_bitmap(1, max, [1, max].into_iter(), limit);
+        for (max, limit, built) in [(100, 100, true), (100, 99, false), (100, 101, true)] {
+            assert_eq!(
+                of(max, limit).is_some(),
+                built,
+                "1 to {max} in {limit} bits"
+            );
+        }
+        // No budget of the caller allows more than the largest bitmap.
+        let largest = MAX_BITMAP_SPAN as Id;
+        let filter = of(largest, u64::MAX).unwrap();
+        assert!(filter.contains(1) && filter.contains(largest) && !filter.contains(2));
+        assert!(of(largest + 1, u64::MAX).is_none());
+        assert!(of(largest + 2, u64::MAX).is_none());
+    }
+
+    /// The relation and the parent's position of each node.
+    #[cfg(feature = "yannakakis")]
+    fn tree(rel_vars: &[&[u32]]) -> Vec<(usize, Option<usize>)> {
+        let rel_vars: Vec<_> = rel_vars.iter().map(|vars| vars.to_vec()).collect();
+        let nodes = build_join_tree(&rel_vars);
+        assert_tree_well_formed(&rel_vars, &nodes);
+        nodes
+            .iter()
+            .map(|n| (n.rel, (!n.is_root()).then_some(n.parent)))
+            .collect()
+    }
+
+    #[cfg(feature = "yannakakis")]
+    #[test]
+    fn the_largest_overlap_joins_the_tree_first() {
+        // Relation 2 shares two variables with the root, 1 and 3 share one.
+        let got = tree(&[&[0, 1, 2], &[0], &[0, 1], &[2]]);
+        assert_eq!(got, [(0, None), (2, Some(0)), (1, Some(0)), (3, Some(0))]);
+        // The overlap decides also between different parents.
+        let got = tree(&[&[0], &[0, 1, 2], &[0], &[1, 2]]);
+        assert_eq!(got, [(0, None), (1, Some(0)), (3, Some(1)), (2, Some(0))]);
+    }
+
+    #[cfg(feature = "yannakakis")]
+    #[test]
+    fn equal_overlaps_follow_the_order_of_the_relations() {
+        // Relation 2 is reached through 1 only, and comes before 3, which the root reaches.
+        let got = tree(&[&[0], &[0, 1], &[1], &[0]]);
+        assert_eq!(got, [(0, None), (1, Some(0)), (2, Some(1)), (3, Some(0))]);
+    }
 }

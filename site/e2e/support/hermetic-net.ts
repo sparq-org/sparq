@@ -14,10 +14,8 @@
 //     (the one external call the product makes; test-data/github.ts).
 //   * anything else external → ABORT, and record the URL on `externalRequests`.
 //
-// THE SERVICE-WORKER SEAM (documented, not hidden): the prover page alone (src/lib/prover-page.ts)
-// has a service worker, which re-issues fetches from INSIDE the worker and so bypasses page/context
-// routing. This layer intercepts every PAGE-originated request; a spec for that page that needs
-// more adds `test.use({ serviceWorkers: "block" })`.
+// This layer intercepts every PAGE-originated request. The site has no service worker, whose own
+// fetches would bypass it.
 import type { BrowserContext, Route } from "@playwright/test";
 import {
   githubFixtureResponse,

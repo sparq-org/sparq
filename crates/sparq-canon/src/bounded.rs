@@ -12,7 +12,10 @@ use std::{collections::HashMap, fmt::Write};
 /// Explicit resource limits for the standard RDFC-1.0 entry points.
 ///
 /// The permutation limit counts candidates across all HNDQ calls.
-/// These limits bound input, output and algorithmic work, not elapsed time or RSS.
+/// The input byte limit applies to the serialized quads and to any original text.
+/// Before deduplication, the output check adds an allowance per blank-node occurrence.
+/// Even label issuance can fail this check. Canonicalization also checks the final length.
+/// These limits do not bound elapsed time or memory.
 #[derive(Clone, Copy, Debug)]
 pub struct CanonicalizationLimits {
     pub max_quads: usize,
@@ -48,7 +51,7 @@ pub fn canonicalize_nquads_bounded(
     canonicalize_bounded::<sha2::Sha256>(&quads, limits, NQuadsSerialization::AppendixA)
 }
 
-/// Canonicalizes an RDF 1.1 dataset with preflight and library work limits.
+/// Canonicalizes an RDF 1.1 dataset with legacy escaping and explicit limits.
 ///
 /// # Errors
 /// Rejects RDF 1.2 terms, excessive input/output/work and library failures.
@@ -99,7 +102,7 @@ pub fn issue_quads_bounded_with<D: Digest>(
 /// [`canonicalize_quads_appendix_a_with`] with explicit limits.
 ///
 /// # Errors
-/// Rejects RDF 1.2 terms, excessive input or work and library failures.
+/// Rejects RDF 1.2 terms, excessive input, estimated output or work, and library failures.
 pub fn issue_quads_appendix_a_bounded_with<D: Digest>(
     dataset: &[Quad],
     limits: &CanonicalizationLimits,

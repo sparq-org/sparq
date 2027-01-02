@@ -99,7 +99,7 @@ pub const ZK_SCHEME_POSEIDON2_DUALLEAF_V1: &str = "https://sparq.dev/ns/zk#posei
 /// [`crate::commit::CommitmentMethod::DualLeafV2`]. The versioned dual-leaf
 /// scheme: value-lane constants derived in BLAKE3's key-derivation mode over
 /// length-framed `(datatype, params)`, an out-of-band no-value sentinel, and a
-/// bit-domain boolean member. This is the dual-leaf method a new issuance
+/// bit-domain boolean lane. This is the dual-leaf method a new issuance
 /// selects; `DualLeafV1` stays recognised and verifiable but is no longer
 /// production-selectable.
 pub const ZK_SCHEME_POSEIDON2_DUALLEAF_V2: &str = "https://sparq.dev/ns/zk#poseidon2-dualleaf-v2";

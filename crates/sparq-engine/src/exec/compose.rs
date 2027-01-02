@@ -113,7 +113,7 @@ fn eval_conditional_unmatched(
                 budget::check(0)?;
                 // Use the same left sort as the merge, including its tie order.
                 let mut rows = l.rows;
-                rows.sort_unstable_by_key(|row| row[lk]);
+                sort_rows(&mut rows, lk);
                 rows.retain(|row| !keys.contains(row[lk]));
                 for (i, row) in rows.iter_mut().enumerate() {
                     if i.is_multiple_of(1024) {
@@ -358,23 +358,21 @@ fn left_outer_join_impl(
             None
         };
 
+    // The rows of the right side for a row of the left side, if either has unbound cells.
+    let mut keys = partial_keys::PartialKeys::new(&right.rows, shared.iter().map(|&(lc, rc)| (rc, lc)).collect());
+    let mut found = Vec::new();
     for lrow in &left.rows {
         // Coarse budget check once per left row.
         if budget::exhausted(join.output.rows.len()) {
             break;
         }
-        let full = if let Some(t) = &table {
+        let list = if let Some(t) = &table {
             let key: Key = lcols.iter().map(|&c| lrow[c]).collect();
-            let matches = t.get(&key).into_iter().flatten().map(|&ri| &right.rows[ri]);
-            join.emit(lrow, matches)?
+            Some(t.get(&key).map_or(&[][..], |matches| matches))
         } else {
-            let matches = right
-                .rows
-                .iter()
-                .filter(|rrow| compatible(lrow, rrow, &shared));
-            join.emit(lrow, matches)?
+            keys.find(lrow, &mut found).then_some(&found[..])
         };
-        if full {
+        if join.emit(lrow, keys.matches(lrow, list).map(|ri| &right.rows[ri]))? {
             break;
         }
     }
@@ -463,7 +461,7 @@ fn left_outer_merge(
 ) -> Result<Bindings, String> {
     // Both sides come from index scans that are usually already key-sorted, so
     // these sorts are near-linear (pattern-defeating quicksort detects sortedness).
-    left.rows.sort_unstable_by_key(|r| r[lk]);
+    sort_rows(&mut left.rows, lk);
     #[cfg(not(target_arch = "wasm32"))]
     if unmatched_only && right.vars.len() > Row::new().inline_size() {
         // The condition has already been applied. Only membership matters,
@@ -502,7 +500,7 @@ fn left_outer_merge(
             return Ok(join.output);
         }
     }
-    right.rows.sort_unstable_by_key(|r| r[rk]);
+    sort_rows(&mut right.rows, rk);
     let (l, r) = (&left.rows, &right.rows);
     join.output.rows.reserve(l.len().min(join.cap));
     let mut j = 0usize;

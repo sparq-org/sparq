@@ -1,15 +1,13 @@
-//! Notation3 (N3) rule reasoning — a forward-chaining engine with EYE/cwm parity
-//! across the W3C N3 community-group test suite (reasoner manifest: 98.8% of run).
+//! Notation3 (N3) rule reasoning with forward chaining and goal-directed backward rules.
 //!
 //! N3 adds rules (`{ premise } => { conclusion }`), variables (`?x` and
 //! `@forAll`/`@forSome` quantifiers), first-class lists (`( … )` is a TERM, not
 //! rdf:first/rest structure), quoted formulae (`{ … }`; the empty formula `{}`
 //! IS the literal `true`) and **builtins** (`math:`, `string:`, `log:`, …) on
-//! top of Turtle. RDF-star / RDF 1.2 **quoted-triple terms** (`<< s p o >>` /
-//! `<<( s p o )>>`, GH #2012) are first-class [`Term::Triple`] values: rule
-//! premises match them structurally (variables inside the quotation bind,
-//! nesting included), rule heads derive them, and ground quoted triples intern
-//! into the dictionary through the content-addressed RDF 1.2 triple-term path. The engine: a parser (`parser`, with a STRICT Turtle mode),
+//! top of Turtle. The N3 parser accepts `<<( s p o )>>` and `<< s p o >>` as
+//! [`Term::Triple`]. Premises bind variables inside nested triple terms, and rule
+//! heads can derive them. Dictionary interning requires RDF-compatible components.
+//! The engine has a parser (`parser`, with a strict Turtle mode),
 //! a term model (`model`), and a semi-naive forward chainer that applies rules
 //! to a fixpoint. Premises are reordered so each builtin runs only after the
 //! atoms that can produce its inputs (cwm evaluates builtins "when ready").
@@ -85,17 +83,10 @@
 //!
 //! POLICY — import cycles: N3 is Turing-complete, so a `log:semantics` document
 //! whose closure re-imports a document active up the resolution stack — directly
-//! (A→A), indirectly (A→B→A), or via a re-used node in a diamond — would drive
-//! the closure recursion forever under a LIVE resolver. The engine tracks the
+//! (A→A) or indirectly (A→B→A) — can trigger recursive imports. The engine tracks the
 //! formulae whose closure is in progress and, on re-entering one already in
-//! progress, returns it UNCLOSED rather than recursing — cwm's "a document
-//! already being loaded is not re-loaded" behaviour — so reasoning always
-//! TERMINATES. A diamond that re-uses a shared document across SIBLING branches
-//! is NOT a cycle and still resolves on every branch.
-//!
-//! Next increments: full `log:conclusion` parity on deep multi-document
-//! closures (cwm_includes conclusion.n3 is the one remaining honest
-//! reasoner-suite fail).
+//! progress, returns it unclosed. Sibling branches can resolve the same document
+//! independently. A cut can cause negation or aggregation to fail (see [`reason_n3`]).
 
 // [FABLE-5] sq-zgbso.3 (epic sq-zgbso, issue #1582): OPT-IN id-level compiled-rule
 // evaluation for the scoped access-control N3 subset — see the module's own docs for the
@@ -691,14 +682,20 @@ impl SharedTerm {
     }
 }
 
+/// The longest text of a leaf that a binding copies: the size of a term on a 64-bit machine.
+/// The rules for paths and joins decline longer leaves, so everyday IRIs have to fit on 32 bits
+/// (WebAssembly) too, where a term is half as large.
+const INLINE_TEXT_BYTES: usize = 72;
+
 impl BoundTerm {
     #[inline]
     fn fits_inline(term: &Term) -> bool {
-        // Copy a leaf inline when its strings fit within one term's size.
         // Share compounds without traversing them to estimate their size.
         match term {
-            Term::Iri(s) | Term::Blank(s) | Term::Var(s) => s.len() <= bounded::TERM_NODE_BYTES,
-            Term::Lit(..) => bounded::term_bytes(term) <= 2 * bounded::TERM_NODE_BYTES,
+            Term::Iri(s) | Term::Blank(s) | Term::Var(s) => s.len() <= INLINE_TEXT_BYTES,
+            Term::Lit(..) => {
+                bounded::term_bytes(term) <= bounded::TERM_NODE_BYTES + INLINE_TEXT_BYTES
+            }
             _ => false,
         }
     }
@@ -1916,7 +1913,9 @@ pub struct ProofStep {
 }
 
 /// Parse N3 `src`, run the rule closure, and return the entailed GROUND triples interned into
-/// `dict`. The rules/formulae/variables are consumed by reasoning; only ground facts remain.
+/// `dict`, including asserted facts. Deduplication precedes interning, so distinct
+/// N3 facts can yield identical ID triples. List values share `rdf:first` and
+/// `rdf:rest` chains whose triples follow the facts.
 ///
 /// Store-scoped negation-as-failure (`log:notIncludes`, `log:collectAllIn`, `log:forAllIn`
 /// over the current store) is STRATIFIED automatically: a rule that negates or aggregates
@@ -1942,9 +1941,9 @@ pub struct ProofStep {
 ///
 /// # Errors
 ///
-/// Returns an error for unsupported quantifier placements, parse failures,
-/// negation cycles, incomplete negation reads or terms without a dictionary
-/// representation. Use [`reason_n3_terms`] for a closure with universal facts.
+/// Returns an error for unsupported quantifier placements, parse failures, closure
+/// limits, negation cycles, incomplete negation reads or terms without a dictionary
+/// representation. Use [`reason_n3_terms`] for universal or formula-valued facts.
 pub fn reason_n3(dict: &mut Dict, src: &str) -> Result<Vec<[Id; 3]>, String> {
     reason_n3_in(dict, src, NegationCycles::Reject, &Truncation::top_level())
 }
@@ -2692,8 +2691,8 @@ pub fn reason_n3_proof_run(dict: &mut Dict, src: &str) -> Result<N3ProofRun, Str
 ///
 /// Output shape (**not** byte-compatible with EYE's own writer, which reconstructs
 /// `@prefix` declarations and has its own statement order): full `<…>` IRIs, one statement
-/// per line, closure statements SORTED (so the document is deterministic — the closure
-/// itself is an unordered set), then rules in document order.
+/// per line. By default, facts sorted by text precede forward rules and then backward
+/// rules in source order within each group. `@forAll` scoping can reorder them.
 ///
 /// Re-running this over its own output is a FIXPOINT for a monotone rule set whose
 /// conclusions mint no fresh existentials and whose output retains no unbound backward
@@ -2715,7 +2714,7 @@ pub fn reason_n3_proof_run(dict: &mut Dict, src: &str) -> Result<N3ProofRun, Str
 ///
 /// # Errors
 ///
-/// A parse error, or a closure fact or rule that has no lossless N3 form under the
+/// A parse or closure error, or a closure fact or rule that has no lossless N3 form under the
 /// document-wide variable bijection ([`serialize::NotRepresentable`]): a unit mixing a
 /// plain mention of an `@forAll` IRI with its universal (the one document-level declaration
 /// would capture it), units whose plain mentions and universals need each other first (a
@@ -2937,9 +2936,10 @@ fn query_terms_in(data: &str, query: &str, cuts: Truncation) -> Result<Vec<[Term
 /// DISTINCT node from any blank the answers already carry — cell labels are minted under a
 /// prefix proven fresh against them, so a projected `_:_l1` cannot merge with a list cell.
 ///
-/// Errors — additionally to [`reason_n3_query_terms`] — when an answer carries a quoted `{ … }`
-/// formula, which has no dictionary representation; use the term-level entry point for a query
-/// whose conclusion is formula-valued.
+/// # Errors
+///
+/// In addition to the errors of [`reason_n3_query_terms`], interning fails for terms
+/// without a dictionary representation, such as formulas and unbound variables.
 pub fn reason_n3_query(dict: &mut Dict, data: &str, query: &str) -> Result<Vec<[Id; 3]>, String> {
     let answers = query_terms_in(data, query, Truncation::top_level())?;
     ListExpander::new(&answers).intern_rows(dict, answers.iter())
@@ -3193,8 +3193,8 @@ pub struct StratifiedN3Closure {
 /// Run the rule closure STRATUM BY STRATUM: each `strata[i]` is a complete N3
 /// document (facts + rules), and the full term-level closure of the strata
 /// before it is carried forward IN MEMORY as additional input facts — no
-/// serialize/re-parse round-trip between strata (formula-valued facts, which
-/// a text round-trip cannot represent, carry over intact).
+/// serialize/re-parse round-trip between strata. Formula-valued facts carry over intact
+/// but cause an error if the final closure contains them when it is interned.
 ///
 /// Each document is itself stratified automatically (see [`reason_n3`]) and refuses a
 /// negation cycle of its own, even when an earlier stratum completes the negated
@@ -3426,7 +3426,7 @@ pub(crate) fn reason_n3_terms_proof(
 /// [`reason_n3`], nothing is interned: facts may contain `{ … }` formula terms
 /// (which have no dictionary representation) and survive here untouched.
 pub struct N3Closure {
-    /// The full ground closure: original facts plus every derivation (a set).
+    /// Distinct asserted and derived facts. These may include universals or formulas.
     pub facts: Vec<[Term; 3]>,
     /// Only the newly-derived triples, in derivation order.
     pub derived: Vec<[Term; 3]>,
@@ -3473,8 +3473,8 @@ pub fn reason_n3_terms_with_resolver(
 }
 
 /// As [`reason_n3_terms_with_resolver`], choosing what happens to rules that negate
-/// through a dependency cycle ([`NegationCycles`]). Every other N3 entry point REJECTS
-/// such a document; [`NegationCycles::FailClosed`] skips the affected rules and
+/// through a dependency cycle ([`NegationCycles`]). The default is to reject the
+/// document. [`NegationCycles::FailClosed`] skips the affected rules and
 /// [`NegationCycles::SinglePass`] (legacy, may fail open) runs them single-pass after the
 /// stratifiable rules. Both report the cycle in [`N3Closure::warnings`].
 pub fn reason_n3_terms_with_cycles(
@@ -11971,6 +11971,23 @@ mod runtime_doc_key_golden {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_carried_namespace_is_one_no_label_of_the_document_starts_with() {
+        use super::*;
+        for (labels, prefix) in [
+            ("_:b", "__st0_"),
+            ("_:__st0_b", "__st1_"),
+            ("( _:__st0_b _:__st2_b )", "__st1_"),
+            ("( _:__st0_b _:__st1_b )", "__st2_"),
+            // None of these is a label the engine could make.
+            ("( _:__st0 _:__st_b _:__stx_b )", "__st0_"),
+        ] {
+            let src = format!("@prefix : <http://ex/> . :a :p {labels} .");
+            let parsed = bounded::parse_n3(&src, "", &Truncation::top_level()).unwrap();
+            assert_eq!(fresh_carry_prefix(&parsed), prefix, "{labels}");
+        }
+    }
+
+    #[test]
     fn nested_escape_owns_every_input_name_but_no_escaped_name() {
         use super::*;
         let var = |s: &str| Term::Var(s.into());
@@ -12226,6 +12243,79 @@ mod tests {
         let p = Produced::new(&sol, &caller, &goal);
         assert_eq!(p.bound(&minted), Some(&iri("http://ex/v")), "a minted name resolves");
         assert_eq!(p.bound("y"), None, "a name the document wrote is left alone");
+    }
+
+    /// A chain of aliases is followed to its end even when it runs through every binding of
+    /// the proof, and one that comes back to itself has no end.
+    #[test]
+    fn the_projection_follows_a_chain_through_every_binding() {
+        use super::bounded::Subst;
+        use super::{Binding, BwPrefix, Produced, Term, Truncation};
+        let iri = |s: &str| Term::Iri(s.into());
+        let name = |i: u64| {
+            let mut pfx = BwPrefix::EMPTY;
+            pfx.render(i).to_string() + "x"
+        };
+        let goal = [iri("http://ex/g"), iri("http://ex/p"), iri("http://ex/o")];
+        let caller = Binding::default();
+        for n in 1..6 {
+            let mut sol = Binding::default();
+            for i in 1..n {
+                sol.insert(name(i), Term::Var(name(i + 1)));
+            }
+            let value = Term::Formula(vec![goal.clone()]);
+            sol.insert(name(n), value.clone());
+            let p = Produced::new(&sol, &caller, &goal);
+            assert_eq!(p.bound(&name(1)), Some(&value), "{n} bindings");
+            let list = Term::List(vec![Term::Var(name(1))]);
+            let resolved = p.resolve(list, &Truncation::top_level());
+            assert_eq!(resolved, Some(Term::List(vec![value])), "{n} bindings");
+            sol.insert(name(n), Term::Var(name(1)));
+            let p = Produced::new(&sol, &caller, &goal);
+            assert_eq!(p.bound(&name(1)), None, "a cycle of {n}");
+        }
+    }
+
+    /// A proof site counts the conclusions of all rules, in order. The names of an
+    /// application are the variables of the rule its site belongs to.
+    #[test]
+    fn an_application_owns_the_names_of_its_own_rule() {
+        use super::{BwCtx, BwPath, NodeKey, Term, Truncation, live_var, run_shared::RunShared};
+        let p = Term::Iri("http://ex/p".into());
+        let rule = |name: &str, conclusions: usize| super::Rule {
+            premise: Vec::new(),
+            conclusion: vec![[Term::Var(name.into()), p.clone(), p.clone()]; conclusions],
+        };
+        let rules = [rule("a", 2), rule("b", 1), rule("c", 3)];
+        let bw = BwCtx::new(&rules, Truncation::top_level(), RunShared::for_sources(&[]));
+        let root = bw.node(NodeKey::Root { scope: 0, salt: 0, rule: 0 }).unwrap();
+        for (site, owner) in ["a", "a", "b", "c", "c", "c", "none"].into_iter().enumerate() {
+            let at = bw
+                .node(NodeKey::Site { parent: root, goal: 1, site: site as u64 })
+                .unwrap();
+            for name in ["a", "b", "c"] {
+                let live = live_var(&format!("__bw{at}.{name}"), &bw, BwPath::at(at));
+                assert_eq!(live, name == owner, "{name} at site {site}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_statements_of_a_formula_are_counted_at_every_depth() {
+        use super::{Term, formula_statements};
+        let iri = Term::Iri("http://ex/x".into());
+        let row = |o: Term| [iri.clone(), iri.clone(), o];
+        let two = Term::Formula(vec![row(iri.clone()), row(iri.clone())]);
+        for (o, inside) in [
+            (iri.clone(), 0),
+            (two.clone(), 2),
+            (Term::List(vec![two.clone(), iri.clone(), two.clone()]), 4),
+            (Term::Triple(Box::new(row(two.clone()))), 2),
+            (Term::Formula(vec![row(Term::List(vec![two.clone()]))]), 3),
+        ] {
+            let rows = [row(iri.clone()), row(o)];
+            assert_eq!(formula_statements(&rows), 2 + inside, "{rows:?}");
+        }
     }
 
     /// GH #6901: the length of a numeral's lexical form, computed from its value, equals
@@ -14743,6 +14833,51 @@ mod tests {
     }
 
     #[test]
+    fn each_transitive_predicate_has_its_own_paths() {
+        // Three transitive predicates over the same nodes, one of them stated twice, with and
+        // without a rule that adds edges.
+        let rule = |p: &str| format!("{{ ?x :{p} ?y . ?y :{p} ?z }} => {{ ?x :{p} ?z }} .\n");
+        let rules = [rule("p"), rule("q"), rule("p"), rule("r")].concat();
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        for round in 0..200 {
+            let mut edges = FxHashSet::default();
+            for _ in 0..12 {
+                state = state.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
+                let pick = |shift: u32, n: u64| ((state >> shift) % n) as usize;
+                edges.insert((pick(33, 6), pick(40, 4), pick(47, 6)));
+            }
+            let mut src = format!("@prefix : <urn:> .\n{rules}");
+            for (x, p, y) in &edges {
+                src += &format!(":n{x} :{} :n{y} .\n", ["p", "q", "r", "s"][*p]);
+            }
+            let mut expected = edges;
+            if round % 2 == 1 {
+                src += "{ ?x :s ?y } => { ?x :q ?y } .\n";
+                let copies: Vec<_> = expected.iter().filter(|e| e.1 == 3).copied().collect();
+                expected.extend(copies.into_iter().map(|(x, _, y)| (x, 1, y)));
+            }
+            loop {
+                let known: Vec<_> = expected.iter().filter(|e| e.1 < 3).copied().collect();
+                let steps = known.iter().flat_map(|&(x, p, y)| {
+                    known.iter().filter(move |e| (e.0, e.1) == (y, p)).map(move |e| (x, p, e.2))
+                });
+                let before = expected.len();
+                expected.extend(steps);
+                if expected.len() == before {
+                    break;
+                }
+            }
+            let facts = reason_n3_terms(&src, None).unwrap().facts;
+            let name = |t: String| Term::Iri(format!("urn:{t}"));
+            for (x, p, y) in &expected {
+                let p = name(["p", "q", "r", "s"][*p].into());
+                assert!(facts.contains(&[name(format!("n{x}")), p, name(format!("n{y}"))]), "{src}");
+            }
+            assert_eq!(facts.len(), expected.len(), "{src}");
+        }
+    }
+
+    #[test]
     fn streamed_transitivity_borrows_shared_paths_only_without_other_readers() {
         let mut src = format!("@prefix : <urn:> . {PATH_RULE}");
         for i in 0..30 {
@@ -15613,6 +15748,17 @@ mod tests {
         truncated.get()
     }
 
+    #[test]
+    fn an_exponent_is_a_cut_past_u32() {
+        for (exponent, cut) in [(u64::from(u32::MAX), false), (1 << 32, true)] {
+            let src = format!(
+                "@prefix math: <http://www.w3.org/2000/10/swap/math#> . <a:s> <a:p> <a:o> . \
+                 {{ ( 1 {exponent} ) math:exponentiation ?x }} => {{ <a:s> <a:is> ?x }} ."
+            );
+            assert_eq!(run_cut(&src, None).is_some(), cut, "{exponent}");
+        }
+    }
+
     /// Every limit kind records a cut on the run, at the top level and from inside a
     /// nested `log:conclusion` / `log:supports` closure (whose run shares the parent's
     /// record), and a document without a limit records none.
@@ -16142,12 +16288,23 @@ mod tests {
     }
 
     #[test]
+    fn everyday_leaves_are_copied_on_every_machine() {
+        let iri = |n: usize| Term::Iri("i".repeat(n));
+        let string = "http://www.w3.org/2001/XMLSchema#string";
+        let lit = |n: usize| Term::Lit("l".repeat(n - string.len()), string.into(), None);
+        for (term, fits) in [(iri(72), true), (iri(73), false), (lit(72), true), (lit(73), false)] {
+            assert_eq!(BoundTerm::fits_inline(&term), fits, "{term:?}");
+        }
+        assert!(!BoundTerm::fits_inline(&Term::List(Vec::new())));
+    }
+
+    #[test]
     fn delta_joins_defer_only_bounded_probes_and_preserve_fact_order() {
         // The second round revisits an asserted fact before deriving a
         // fresh one. A second rule can produce the same row in that round.
         let chain = "{ ?x :p ?y . ?y :q ?z } => { ?x :p ?z } .";
         let transitive = "{ ?x :r ?y . ?y :r ?z } => { ?x :r ?z } .";
-        let large = format!("<urn:{}>", "s".repeat(bounded::TERM_NODE_BYTES));
+        let large = format!("<urn:{}>", "s".repeat(INLINE_TEXT_BYTES));
         for (subject, extra, deferred) in [
             (":s", "", true),
             ("_:s", chain, true),
@@ -16655,6 +16812,35 @@ mod tests {
         let ty = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
         assert!(!has(&d, &s, "http://ex/s", ty, "http://ex/Leak"), "empty formula includes nothing");
         assert!(has(&d, &s, "http://ex/s", ty, "http://ex/Clean"), "empty formula notIncludes everything");
+    }
+
+    /// `rdf:first` in a pattern reads a list that the scope holds, or a statement that the
+    /// scope states, in whatever order the pattern names them.
+    #[test]
+    fn a_list_relation_in_a_pattern_waits_for_its_list_or_reads_the_scope() {
+        let first = |scope: &str, pattern: &str| {
+            let src = format!(
+                "@prefix : <http://ex/> . @prefix log: <{LOG}> . \
+                 @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> . :seed :p :o . \
+                 {{ {{ {scope} }} log:includes {{ {pattern} }} }} => {{ :out :first ?x }} ."
+            );
+            let facts = crate::reason_n3_terms(&src, None).unwrap().facts;
+            let mut found: Vec<String> = facts
+                .into_iter()
+                .filter(|f| f[0] == Term::Iri("http://ex/out".into()))
+                .map(|f| serialize::display_lossy(&f[2]))
+                .collect();
+            found.sort();
+            found.join(" ")
+        };
+        let (a, b) = ("<http://ex/a>", "<http://ex/b>");
+        assert_eq!(first(":l rdf:first :a", "?l rdf:first ?x"), a);
+        assert_eq!(first(":l rdf:first :a . :m rdf:first :b", "?l rdf:first ?x"), format!("{a} {b}"));
+        assert_eq!(first(":s :p ( :a :b )", "?l rdf:first ?x"), "");
+        assert_eq!(first(":s :p ( :a :b )", "?l rdf:first ?x . :s :p ?l"), a);
+        assert_eq!(first(":s :p ( :a :b )", ":s :p ?l . ?l rdf:first ?x"), a);
+        let second = "?m rdf:first ?x . ?l rdf:rest ?m . :s :p ?l";
+        assert_eq!(first(":s :p ( :a :b )", second), b);
     }
 
     #[test]

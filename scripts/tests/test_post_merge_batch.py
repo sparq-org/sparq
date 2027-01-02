@@ -545,6 +545,26 @@ class Batch(unittest.TestCase):
                     self.ran(workflow, version, "failure", hours=1)
                 self.assertEqual(self.tick()[0], [])
 
+    def test_a_due_release_does_not_wait_a_day_for_a_fixed_suite(self):
+        self.commit("crates/a.rs")
+        now = datetime.now(timezone.utc)
+        for age, hours, outcome, due in (
+                (25, 2, "failure", ["gui.yml", "js.yml"]), (25, 0.5, "failure", []),
+                (25, 2, "success", []), (25, 2, "queued", []), (20, 2, "failure", []),
+                (None, 2, "failure", [])):
+            with self.subTest(age=age, hours=hours, outcome=outcome):
+                if age is not None:
+                    when = f"{now - timedelta(hours=age):%Y-%m-%dT%H:%M:%SZ}"
+                    with mock.patch.dict(os.environ, {"GIT_COMMITTER_DATE": when}):
+                        self.git("tag", "-f", "-a", "-m", "x", "v1.0.0", self.base)
+                elif self.git("tag"):
+                    self.git("tag", "-d", "v1.0.0")
+                self.runs = {}
+                for workflow in ("gui.yml", "js.yml", "pages.yml"):
+                    self.ran(workflow, self.base, "failure", hours=hours + 2)
+                    self.ran(workflow, self.base, outcome, hours=hours)
+                self.assertEqual(self.tick()[0], due)
+
     def test_a_release_is_not_helped_by_runs_on_a_later_commit(self):
         self.tagged = False
         for workflow in ("gui.yml", "js.yml", "pages.yml"):

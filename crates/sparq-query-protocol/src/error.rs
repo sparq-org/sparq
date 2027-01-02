@@ -122,11 +122,11 @@ pub enum ErrorCode {
     TupleUnsupported,
     /// More than one declared tuple matches, so the choice is not determined.
     TupleAmbiguous,
-    /// A required obligation has no enforcer in the matching tuple.
+    /// The matching tuple's enforcer cannot discharge a required obligation.
     UnenforcedObligation(Obligation),
     /// A backend claim omits a required obligation.
     ObligationNotEstablished(Obligation),
-    /// A witness or claim was produced under another admission.
+    /// The witness was prepared for a different method descriptor.
     AdmissionMismatch,
     /// A declared bound was exceeded.
     CapacityExceeded(CapacityBound),

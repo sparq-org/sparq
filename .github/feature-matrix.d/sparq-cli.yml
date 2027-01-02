@@ -163,3 +163,10 @@
   crate: "sparq-cli"
   features: "reason-profile"
   test: true
+
+# The `ask` subcommand. tests/ask_cli.rs takes the model's replies from a server on the loopback
+# address and from recorded files.
+- name: "sparq-cli (ask)"
+  crate: "sparq-cli"
+  features: "ask"
+  test: true

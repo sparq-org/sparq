@@ -51,14 +51,14 @@
   ],
   "dependencies": {
     "@rdfjs/types": "^2.0.1",
-    "@sparq-org/sparq": "0.2.1",
+    "@sparq-org/sparq": "0.2.2",
     "@traqula/algebra-sparql-1-2": "^1.8.0",
     "@traqula/algebra-transformations-1-2": "^1.8.0",
     "@traqula/core": "^1.8.0",
     "@traqula/generator-sparql-1-2": "^1.8.0",
     "@traqula/parser-sparql-1-2": "^1.8.0",
     "asynciterator": "^3.10.0",
-    "readable-stream": "^4.7.0"
+    "readable-stream": "^4.8.0"
   },
   "peerDependencies": {
     "rdf-parse": "^5.0.0",
@@ -74,7 +74,7 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
-    "@types/readable-stream": "^4.0.23",
+    "@types/readable-stream": "^4.0.25",
     "n3": "^2.13.12",
     "typescript": "^6.0.3"
   }

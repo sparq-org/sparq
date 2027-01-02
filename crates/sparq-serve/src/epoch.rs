@@ -23,9 +23,7 @@ pub type Epoch = u64;
 
 /// Identifies a pod — in sparq-serve's world, a named graph (the graph IRI).
 ///
-/// A cheap-to-clone interned string (`Arc<str>`): epoch maps are cloned on every
-/// publish, and at Solid-fixture scale (~1.1 K graphs, §7.2) cloning a map of
-/// `Arc<str>` keys on a 2–5 ms group-commit cadence (§6.5) is noise.
+/// Cloning a pod id shares its string (`Arc<str>`) when the ring copies the epoch map.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct PodId(Arc<str>);
 

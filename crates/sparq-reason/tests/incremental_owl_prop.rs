@@ -353,3 +353,143 @@ fn mode_flips_when_fallback_feature_added_and_removed() {
     assert_eq!(g.full_rebuilds(), rebuilds, "counting mode must not rebuild on ABox insert");
     assert_eq!(g.closure().into_iter().collect::<FxHashSet<_>>(), oracle(&mut dict, &mirror));
 }
+
+fn assert_matches_batch(dict: &mut Dict, base: &[[Id; 3]], what: &str) -> OwlMode {
+    let g = MaterializedOwlGraph::new(dict, base);
+    let inc: FxHashSet<[Id; 3]> = g.closure().into_iter().collect();
+    let full = oracle(dict, &base.iter().copied().collect());
+    let show = |ts: Vec<&[Id; 3]>| -> Vec<String> {
+        ts.into_iter().map(|t| t.map(|id| dict.term(id).to_string()).join(" ")).collect()
+    };
+    assert!(
+        inc == full,
+        "{what}: missing {:?}, extra {:?}",
+        show(full.difference(&inc).collect()),
+        show(inc.difference(&full).collect())
+    );
+    g.mode()
+}
+
+#[test]
+fn axioms_about_the_vocabulary_itself_match_the_batch_closure() {
+    // An axiom about a predicate of the vocabulary (`rdf:type rdfs:domain :C`) or about a
+    // class of axioms (`:Meta rdfs:subClassOf owl:SymmetricProperty`) can derive an axiom,
+    // which the counting modes do not model: the graph has to notice every such axiom.
+    let mut dict = Dict::new();
+    let v = vocab(&mut dict);
+    let mut e = |l: &str| dict.intern_iri(&format!("http://ex/{l}"));
+    let (a, b, c, d) = (e("a"), e("b"), e("c"), e("d"));
+    let (k, l, m, p, q, r) = (e("K"), e("L"), e("M"), e("p"), e("q"), e("r"));
+    let data = [
+        [a, p, b],
+        [b, p, c],
+        [c, q, d],
+        [a, r, d],
+        [a, v.ty, k],
+        [k, v.sc, l],
+        [l, v.eqc, m],
+        [p, v.sp, q],
+        [r, v.eqp, p],
+        [q, v.dom, k],
+        [r, v.rng, l],
+        [q, v.inv, r],
+        [a, v.diff, b],
+    ];
+    let predicates =
+        [v.ty, v.sc, v.sp, v.dom, v.rng, v.eqc, v.eqp, v.inv, v.diff];
+    for reserved in predicates {
+        let axioms = [
+            [reserved, v.sp, q],
+            [q, v.sp, reserved],
+            [reserved, v.eqp, q],
+            [q, v.eqp, reserved],
+            [reserved, v.inv, q],
+            [q, v.inv, reserved],
+            [reserved, v.dom, m],
+            [reserved, v.rng, m],
+            [reserved, v.ty, v.symmetric],
+            [reserved, v.ty, v.transitive],
+        ];
+        for axiom in axioms {
+            let mut base = data.to_vec();
+            base.push(axiom);
+            let what = axiom.map(|id| dict.term(id).to_string()).join(" ");
+            let mode = assert_matches_batch(&mut dict, &base, &what);
+            assert_eq!(mode, OwlMode::Fallback, "{what}");
+        }
+    }
+    let owl = |dict: &mut Dict, frag: &str| {
+        dict.intern_iri(&format!("http://www.w3.org/2002/07/owl#{frag}"))
+    };
+    let kinds = [
+        v.symmetric,
+        v.transitive,
+        owl(&mut dict, "FunctionalProperty"),
+        owl(&mut dict, "InverseFunctionalProperty"),
+    ];
+    for kind in kinds {
+        for axiom in [[m, v.sc, kind], [m, v.eqc, kind], [kind, v.eqc, m]] {
+            let mut base = data.to_vec();
+            base.extend([axiom, [q, v.ty, m]]);
+            let what = axiom.map(|id| dict.term(id).to_string()).join(" ");
+            let mode = assert_matches_batch(&mut dict, &base, &what);
+            assert_eq!(mode, OwlMode::Fallback, "{what}");
+        }
+    }
+}
+
+#[test]
+fn every_xsd_datatype_brings_exactly_its_own_part_of_the_tower() {
+    let mut dict = Dict::new();
+    let v = vocab(&mut dict);
+    let (p, a) = (dict.intern_iri("http://ex/p"), dict.intern_iri("http://ex/a"));
+    for name in [
+        "byte",
+        "short",
+        "int",
+        "long",
+        "integer",
+        "decimal",
+        "unsignedByte",
+        "unsignedShort",
+        "unsignedInt",
+        "unsignedLong",
+        "nonNegativeInteger",
+        "positiveInteger",
+        "nonPositiveInteger",
+        "negativeInteger",
+        "string",
+    ] {
+        let datatype = dict.intern_iri(&format!("http://www.w3.org/2001/XMLSchema#{name}"));
+        let base = [[p, v.rng, datatype], [a, p, a]];
+        let mode = assert_matches_batch(&mut dict, &base, name);
+        assert_eq!(mode, OwlMode::CountingMono, "{name}");
+    }
+}
+
+#[test]
+fn a_transitive_edge_goes_with_its_last_support() {
+    // `:a :t :b` has three supports, one per sub-property. Every order of deleting them
+    // keeps the edge, and what it proves, until the last one is gone.
+    let mut dict = Dict::new();
+    let v = vocab(&mut dict);
+    let mut e = |l: &str| dict.intern_iri(&format!("http://ex/{l}"));
+    let (a, b, c, t) = (e("a"), e("b"), e("c"), e("t"));
+    let subs = [e("p"), e("q"), e("r")];
+    let mut base = vec![[t, v.ty, v.transitive], [b, t, c]];
+    for p in subs {
+        base.extend([[p, v.sp, t], [a, p, b]]);
+    }
+    for order in [[0, 1, 2], [2, 0, 1], [1, 2, 0]] {
+        let mut g = MaterializedOwlGraph::new(&mut dict, &base);
+        assert_eq!(g.mode(), OwlMode::CountingFixpoint);
+        let mut mirror: FxHashSet<[Id; 3]> = base.iter().copied().collect();
+        for (gone, i) in order.into_iter().enumerate() {
+            g.delete(&mut dict, &[[a, subs[i], b]]);
+            mirror.remove(&[a, subs[i], b]);
+            assert_eq!(g.contains(&[a, t, c]), gone < 2, "{order:?} after {}", gone + 1);
+            let inc: FxHashSet<[Id; 3]> = g.closure().into_iter().collect();
+            assert_eq!(inc, oracle(&mut dict, &mirror), "{order:?} after {}", gone + 1);
+        }
+    }
+}

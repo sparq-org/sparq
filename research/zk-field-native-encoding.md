@@ -1042,6 +1042,17 @@ deployments that do not adopt the dual leaf, which is why it drops to P4 rather 
 superseded outright. `filter_float.nr`'s measure-then-ship-or-documented-reject discipline
 applies to it unchanged; no affordability claim is made for it here.
 
+**Since built, and measured.** `double_literal.nr` reads every spelling of an `xsd:double` of
+up to 24 characters in the single-leaf lane, so no canonical form has to be reconstructed:
+the committed text itself is opened and parsed. The interval check needs no large integers.
+A table holds the first 128 bits of each power of ten, the product with the digits fits into
+one field element, and a result is accepted only if every number in the error interval of
+that product rounds to it (the bound of Eisel, Lemire and Mushtak). `bench/zk-compose/
+scripts/double_rounding_gaps.py` searches for texts whose interval is too wide, and finds
+none of up to 24 characters. The member `filter_double_n24` costs less than the fixed-length
+members of the string lane (`bench/zk-compose/CONSTRAINT_COUNTS.md`). The value lane stays
+cheaper. Not externally audited (sq-qhy4), and no manifest carries its proofs yet.
+
 ### 14.3 What stays open, and the audit registration
 
 §10 Q4 (the one-time recommit), Q5 (B1/B4 in-circuit vs ingest) and Q6 (canonical-issuance
@@ -1229,7 +1240,7 @@ method-independent message does not verify.
 > INV-VL downgrade, no numeric promotion, the public decimal scale, V1 value members
 > refused, every value member refused by the extended verifier, and no external audit
 > (sq-qhy4). Current contract:
-> [`value-obligations.md`](../skills/zk-query-proofs/references/value-obligations.md).
+> [`value-obligations.md`](https://github.com/sparq-org/sparq/blob/5b17ccc9bee6ae74343fe5654d85957f0c8ba202/skills/zk-query-proofs/references/value-obligations.md).
 
 **PRECONDITION on (a)–(d), as it now stands.** All of (a)–(d) is HOST-side. Two of the four
 things the precondition named have since been built verifier-side, and two have not; the gates

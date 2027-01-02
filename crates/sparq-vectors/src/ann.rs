@@ -6,19 +6,14 @@
 //! on unit vectors (`cos = 1 − d²/2`); reported scores are converted back to cosine, so
 //! exact and approximate results are directly comparable.
 //!
-//! **Persistence**: the HNSW index is rebuilt from the mmap'd store on open rather than
-//! persisted. `instant-distance`'s serde persistence would add serde + bincode and a
-//! second versioned artifact; at the scales this v1 targets the rebuild is a one-off
-//! cost per process (tens of seconds for 50k×32 on an M1, rayon-parallel — see the README
-//! throughput table). Out-of-core persistent ANN (DiskANN-style) is the recorded
-//! follow-up for 10M+ stores.
+//! Build the in-memory HNSW index explicitly after opening the store. For a persistent
+//! on-disk Vamana index, see [`crate::DiskAnnIndex`].
 //!
 //! (sq-ip3a) **The HNSW index (`VectorIndex`) is gated behind the opt-in
 //! `approx-ann` feature** — it is the only thing here that pulls the third-party
 //! `instant-distance` crate, so with `approx-ann` OFF the default build carries the exact
 //! brute-force searchers ([`nearest_exact`], [`nearest_term_exact`]) and NO heavy ANN
-//! dependency. Approximate search is APPROXIMATE: its recall is `< 1.0` (measured against
-//! [`nearest_exact`], the ground truth) — only the exact path is answer-exact.
+//! dependency. Approximate search can miss neighbours found by [`nearest_exact`].
 //!
 //! (sq-jo6ty) **Per-query `ef_search` (`nearest_with_ef`)**: `instant-distance`
 //! encodes `ef_search` into `HnswMap` at build time and does not expose a per-search
@@ -47,8 +42,12 @@ use oxrdf::Term;
 use sparq_core::dict::Id;
 use sparq_core::Graph;
 
-/// Cosine similarity of two equal-length vectors, in `[-1, 1]` (0 if either is zero).
+/// Cosine similarity, or zero if either squared norm is zero. The result is not clamped.
 /// Uses the same eight-lane reduction order on SIMD and scalar hosts.
+///
+/// # Panics
+///
+/// Panics if the input lengths differ.
 pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
     crate::simd::cosine(a, b)
 }
@@ -76,6 +75,10 @@ pub fn nearest_exact(store: &VectorStore, query: &[f32], k: usize) -> Vec<(Id, f
 /// tie-break. Metadata only decorates the completed ranking and never filters or reorders it. IDs
 /// written with [`VectorStore::put`] return `None`; IDs written with
 /// [`VectorStore::put_with_meta`] return the tag byte-for-byte as a `String`.
+///
+/// # Panics
+///
+/// Panics if `query` has the wrong dimension when a vector is scored.
 #[cfg(feature = "metadata-sidecar")]
 pub fn nearest_exact_with_meta(
     store: &VectorStore,
@@ -93,10 +96,13 @@ pub fn nearest_exact_with_meta(
 /// results and maps neighbor ids back to [`Term`]s. Empty if the term is absent from
 /// the dictionary or has no vector.
 ///
-/// (sq-32i5) This does NOT verify `store` matches `graph` — a store keyed by a
-/// stale graph generation silently mis-resolves `term`. Use
-/// [`nearest_term_exact_checked`] (or call [`VectorStore::check_graph`] once) to make a
-/// mismatch a hard error.
+/// Use the original dictionary. [`nearest_term_exact_checked`] detects missing or
+/// mismatched fingerprints but cannot detect reordered ids.
+///
+/// # Panics
+///
+/// Invalid neighbour ids can panic during lookup. With overflow checks enabled,
+/// `k == usize::MAX` panics when a query vector is found.
 pub fn nearest_term_exact(
     store: &VectorStore,
     graph: &Graph,
@@ -135,18 +141,21 @@ pub fn nearest_term_exact(
 /// and applies exactly where a candidate's *term* (rather than its score alone) is load-bearing:
 /// every admitted candidate and every member of the boundary tie group. A candidate strictly
 /// below the boundary (and outside the tie group) is rejected by score comparison alone, so its
-/// term is never materialised — the guard costs O(k + tie group), never a store scan.
+/// term is never materialised. The guard can inspect every term if all scores tie.
 ///
-/// The N-Triples keys are computed only for the boundary tie group (candidates whose score
-/// equals the k-th best), never for the whole store. Candidates strictly above the boundary are
-/// admitted unconditionally (after the domain check); ties strictly inside the top-k need no
-/// rule (the solution multiset is unordered). `exclude` drops one id from the candidate pool
+/// The N-Triples keys are computed only for a tie spanning the cutoff. Scores sort
+/// in descending order. Other ties retain ascending id order.
+/// `exclude` drops one id from the candidate pool
 /// before ranking — the seed-self-exclusion of a query-by-node search (`None` for a
 /// query-by-vector search). `k = 0` and an all-zero `query` yield no results, exactly as
 /// [`nearest_exact`].
 ///
-/// Like [`nearest_term_exact`], this does NOT verify `store` matches `graph`; run
-/// [`VectorStore::check_graph`] first when the store carries a fingerprint.
+/// Use the original dictionary. [`VectorStore::check_graph`] cannot detect reordered ids.
+///
+/// # Panics
+///
+/// Panics if `query` has the wrong dimension when a vector is scored. Resolving
+/// an invalid candidate id can also panic.
 pub fn nearest_exact_tiebreak(
     store: &VectorStore,
     graph: &Graph,
@@ -257,9 +266,8 @@ pub(crate) fn select_top_k_tiebreak(
     Ok(out)
 }
 
-/// (sq-32i5) [`nearest_term_exact`] with the staleness check: returns `Err` if
-/// `store` was built against a different graph generation than `graph` (which would otherwise
-/// return silently-wrong neighbours), else `Ok` with the neighbours.
+/// Like [`nearest_term_exact`]. Returns `Err` if the store fingerprint is missing or
+/// does not match `graph`. Panics as in [`nearest_term_exact`] after a successful check.
 pub fn nearest_term_exact_checked(
     store: &VectorStore,
     graph: &Graph,
@@ -281,8 +289,7 @@ pub fn nearest_term_exact_checked(
 /// back-links), so recall drops slightly — but on the measured corpora the drop stays well
 /// inside the recall floor. Use [`fast_build`](Self::fast_build) when build latency
 /// matters more than the last fraction of recall, [`high_recall`](Self::high_recall) for
-/// the opposite. Both are **opt-in** presets; the [`Default`] is unchanged, so existing
-/// callers keep exactly the same graph and recall.
+/// the opposite. Both presets are opt-in and leave the defaults unchanged.
 #[cfg(feature = "approx-ann")]
 #[derive(Clone, Copy, Debug)]
 pub struct HnswConfig {
@@ -290,7 +297,7 @@ pub struct HnswConfig {
     pub ef_search: usize,
     /// Beam width during construction — the dominant build-time knob (see the type docs).
     pub ef_construction: usize,
-    /// Level-assignment RNG seed — fixed by default so builds are reproducible.
+    /// Level-assignment RNG seed. A fixed seed does not guarantee identical graphs.
     pub seed: u64,
 }
 
@@ -318,9 +325,7 @@ impl HnswConfig {
     /// the index often (e.g. per store generation) and a fraction of a percent of recall is an
     /// acceptable trade.
     ///
-    /// This is a **pure config** preset: it adds no dependency, changes no default, and keeps
-    /// the build deterministic for a fixed seed (the same seed yields the same graph). The
-    /// `nearest` / `nearest_with_ef` query path and its monotone-recall contract are unchanged.
+    /// This preset changes only `ef_construction`. Parallel builds can still differ.
     pub fn fast_build() -> Self {
         HnswConfig { ef_construction: 40, ..HnswConfig::default() }
     }
@@ -329,8 +334,7 @@ impl HnswConfig {
     /// [`Default`], but a wider `ef_construction` (200 vs 100) for a denser graph. This is the
     /// opposite trade to [`fast_build`](Self::fast_build): a wider construction beam links more
     /// back-neighbours, so recall rises, at a proportionally longer build. Prefer it for a
-    /// build-once, query-forever index where the extra build time amortises. (Also a pure config
-    /// preset — no dependency, no default change, deterministic for a fixed seed.)
+    /// build-once, query-forever index where the extra build time amortises.
     pub fn high_recall() -> Self {
         HnswConfig { ef_construction: 200, ..HnswConfig::default() }
     }
@@ -382,9 +386,9 @@ pub(crate) fn normalized(v: &[f32]) -> Option<Arc<[f32]>> {
 
 /// An in-RAM HNSW index over a [`VectorStore`], for approximate top-`k` at scales
 /// where [`nearest_exact`]'s full scan is too slow. Build once per store generation
-/// (rebuilt on open — see the module docs on persistence).
+/// with [`Self::build`] or [`Self::build_with`].
 ///
-/// (sq-ip3a) **APPROXIMATE** — recall `< 1.0`, gated behind the opt-in
+/// Approximate search can miss neighbours. It requires the opt-in
 /// `approx-ann` feature (the only thing that pulls `instant-distance`). For answer-exact
 /// search use [`nearest_exact`]; this trades recall for speed at scale.
 ///
@@ -466,6 +470,10 @@ impl VectorIndex {
     /// Approximate top-`k` ids by cosine similarity to `query`, best first.
     /// Uses the build-time `ef_search`. An all-zero `query` returns no
     /// results (same contract as [`nearest_exact`]).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `query.len()` differs from the index dimension.
     pub fn nearest(&self, query: &[f32], k: usize) -> Vec<(Id, f32)> {
         assert_eq!(query.len(), self.dim, "query dim {} != store dim {}", query.len(), self.dim);
         let Some(q) = normalized(query) else { return Vec::new() };
@@ -480,20 +488,12 @@ impl VectorIndex {
 
     /// Approximate top-`k` ids with a **per-query** `ef_search` beam width.
     ///
-    /// (sq-jo6ty) This is the recall–QPS sweep entry point: the caller can
-    /// vary `ef_search` across queries to trace the recall–throughput Pareto frontier
-    /// without rebuilding the index. The `ef_search` value controls the candidate beam at
-    /// query time — a larger beam visits more neighbours and improves recall at the cost of
-    /// throughput; a smaller beam is faster but may miss true top-`k` candidates.
-    ///
-    /// **Monotone-recall property**: for any fixed query and `k`, recall@k vs the exact
-    /// oracle is non-decreasing as `ef_search` increases (sweeping upward can never lower
-    /// recall). This follows from the HNSW algorithm: a wider beam subsumes the candidate
-    /// set explored by any narrower beam over the same graph.
+    /// A wider beam can improve recall at the cost of more work. Different beam widths
+    /// can use different graphs, so recall can fall as `ef_search` increases.
     ///
     /// When `ef_search == build_ef_search` (the value passed to [`HnswConfig`] at build
     /// time), the primary map is used directly — zero extra overhead. For any other value,
-    /// a secondary map is built once and cached; subsequent calls at the same ef level
+    /// a secondary map is cached. Concurrent callers may build it more than once but
     /// reuse the cached map. All secondary maps are built from the same `ef_construction`,
     /// `seed`, and normalised point set as the primary map.
     ///
@@ -502,7 +502,7 @@ impl VectorIndex {
     /// `HnswConfig` (`seed` included) disagree on a small fraction of queries at low `ef`:
     /// `instant-distance` builds the graph rayon-parallel, and the seed does not pin the
     /// resulting topology. Results are therefore stable *within* one `VectorIndex` (each ef
-    /// level is built and cached exactly once), but two indices over the same data may differ.
+    /// level uses one cached map), but two indices over the same data may differ.
     /// Compare against the same index, not a rebuilt one.
     ///
     /// (sq-ey95c) **Concurrency**: the secondary path holds no lock while it
@@ -510,8 +510,11 @@ impl VectorIndex {
     /// cache lookup/insert is synchronised. The method takes `&self` and is safe to call from
     /// many threads at once.
     ///
-    /// **APPROXIMATE** — recall `< 1.0` at any finite `ef_search`; use [`nearest_exact`]
-    /// for answer-exact results.
+    /// Use [`nearest_exact`] for exact results.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `query.len()` differs from the index dimension.
     pub fn nearest_with_ef(&self, query: &[f32], k: usize, ef_search: usize) -> Vec<(Id, f32)> {
         assert_eq!(query.len(), self.dim, "query dim {} != store dim {}", query.len(), self.dim);
         let Some(q) = normalized(query) else { return Vec::new() };
@@ -581,6 +584,12 @@ impl VectorIndex {
     /// Approximate top-`k` neighbors of `term`: resolves it through the graph's
     /// dictionary, looks its vector up in `store`, excludes the term itself and maps
     /// neighbor ids back to [`Term`]s. Empty if the term is absent or unembedded.
+    ///
+    /// # Panics
+    ///
+    /// A query vector of the wrong dimension panics. Invalid neighbour ids can panic
+    /// during lookup. With overflow checks enabled, `k == usize::MAX` panics when a
+    /// query vector is found.
     pub fn nearest_term(
         &self,
         term: &Term,
@@ -606,6 +615,10 @@ impl VectorIndex {
     /// acceptance. This therefore uses the **exact pre-filter** strategy (scan only the masked ids):
     /// exact, and the right choice for a selective mask; for a broad mask over a large store prefer
     /// the on-disk index's filtered traversal. Empty mask / all-zero query → no results.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `query.len()` differs from the index dimension.
     #[cfg(feature = "filtered-ann")]
     pub fn nearest_filtered(
         &self,
@@ -618,10 +631,9 @@ impl VectorIndex {
         crate::filter::nearest_exact_filtered(store, query, mask, k)
     }
 
-    /// (sq-32i5) [`nearest_term`](Self::nearest_term) with the staleness check: returns
-    /// `Err` if `store` was built against a different graph generation than `graph` (which would
-    /// otherwise return silently-wrong neighbours), else `Ok` with the neighbours. The HNSW index
-    /// is rebuilt from `store` on open, so checking the store covers the index too.
+    /// Like [`Self::nearest_term`]. Returns `Err` if the store fingerprint is missing
+    /// or does not match `graph`. The caller must use the store that built this index.
+    /// Only the supplied store is checked. Panics as in [`Self::nearest_term`].
     pub fn nearest_term_checked(
         &self,
         term: &Term,

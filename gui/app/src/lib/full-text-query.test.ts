@@ -78,3 +78,10 @@ test("buildMatchingValuesQuery: the term stays one literal", () => {
     assert.equal(q.slice(end), " .\n} LIMIT 7");
   }
 });
+
+test("matching values returns each literal once, without limiting the subjects first", () => {
+  const query = buildMatchingValuesQuery("query", 0);
+  assert.match(query, /SELECT DISTINCT \?lit WHERE \{\s+\?s \?prop \?lit \./);
+  assert.match(query, /\} LIMIT 0$/);
+  assert.throws(() => buildMatchingValuesQuery("\uDC00", 10), /lone surrogate/);
+});
