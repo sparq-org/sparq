@@ -9,7 +9,6 @@
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "could not check it, try again: Command '['gh', 'api', 'repos/sparq-org/sparq/actions/workflows/ci-fast.yml/runs?head_sha=13bdd32b67816e12dc598942dd92dae91a4bceb8&event=pull_request&per_page=100&page=1']' returned non-zero exit status 1. Get \"https://api.github.com/repos/sparq-org/sparq/actions/workf",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
