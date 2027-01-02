@@ -9,7 +9,7 @@
    "message": "This updates quick-xml.\n",
    "note": "ci-fast ended as failure",
    "reason": "",
-   "rules": "b7ba30b841b8dfccbfe33a718e33c7e1c180f5bb5342e6cd3f3c606e6af2f772",
+   "rules": "d979e4af4de3445f47e4b6eefac2e7b9a35ef322ba209e321e4f66a66846b19a",
    "sha": "e6327be91264b05f425002fa4e97caba284500b7"
   },
   "7798": {
@@ -19,7 +19,7 @@
     "note": "ci-fast ended as failure"
    },
    "message": "This updates itertools.\n",
-   "note": "ci-fast ended as failure",
+   "note": "it could not be read: git merge-base:",
    "reason": "",
    "rules": "b7ba30b841b8dfccbfe33a718e33c7e1c180f5bb5342e6cd3f3c606e6af2f772",
    "sha": "6d2c4b66c2a3f14073371fb32064d0f552dfc562"
@@ -27,7 +27,7 @@
   "7799": {
    "cargo": true,
    "message": "This updates axum-server.\n",
-   "note": "it could not be read: cannot verify the docs-quality job",
+   "note": "it could not be read: git merge-base:",
    "reason": "",
    "rules": "b7ba30b841b8dfccbfe33a718e33c7e1c180f5bb5342e6cd3f3c606e6af2f772",
    "sha": "8b889fc6d9054654581f467916ce254c02322d0a"
@@ -37,7 +37,7 @@
    "message": "",
    "note": "held for geo (an earlier update changed GeoSPARQL answers)",
    "reason": "held for geo (an earlier update changed GeoSPARQL answers)",
-   "rules": "b7ba30b841b8dfccbfe33a718e33c7e1c180f5bb5342e6cd3f3c606e6af2f772",
+   "rules": "d979e4af4de3445f47e4b6eefac2e7b9a35ef322ba209e321e4f66a66846b19a",
    "sha": "1bc93d27cb3836d8ac78272d6446fdb473f48922"
   },
   "8063": {
@@ -45,7 +45,7 @@
    "message": "",
    "note": "held for .github/actions/zk-exact-setup/ (a job of the release train uses this action); held for bench.yml#bench (a job that publishes, signs or can change something uses this pin)",
    "reason": "held for .github/actions/zk-exact-setup/ (a job of the release train uses this action); held for bench.yml#bench (a job that publishes, signs or can change something uses this pin)",
-   "rules": "b7ba30b841b8dfccbfe33a718e33c7e1c180f5bb5342e6cd3f3c606e6af2f772",
+   "rules": "d979e4af4de3445f47e4b6eefac2e7b9a35ef322ba209e321e4f66a66846b19a",
    "sha": "1c5796eb0d95acef41c62cef698017cd1ad75a5b"
   }
  },
