@@ -102,8 +102,8 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
-  # Apply the landing label when a due release needs a refresh,
-  # including while the guest compiler is running. Retry tags with the
+  # Apply the landing label when a merge overtook the version PR and it needs another refresh,
+  # so also while the guest compiler is running. Retry tags with the
   # workflow token. Only the App may touch the proposal or merge it.
   merge:
     needs: decide
@@ -201,8 +201,8 @@ jobs:
           BUILD_ATTEMPT: ${{ needs.build.outputs.attempt }}
         run: python3 scripts/release_train.py propose
 
-  # GitHub can start the schedule hours late, and nothing merges while a release lands. So look again
-  # soon. post-merge.yml also has no merge to start it then, and it repeats suites without a verdict.
+  # GitHub can start the schedule hours late, and main may be green only for a short time. So look again
+  # soon while a release is due or on its way. post-merge.yml also has no merge to start it then, and it repeats suites without a verdict.
   again:
     needs: [decide, build, merge, propose]
     # A failed build waits for the next ordinary run. Other failures here are short API errors.

@@ -268,14 +268,16 @@ export function ZkSparqlCatalog() {
             below needs fewer gates.
           </span>
         </div>
-        <div className="flex items-start gap-2 rounded-lg border bg-card p-2.5">
-          <Layers className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" aria-hidden />
-          <span className="text-muted-foreground">
-            <strong className="text-foreground">scan/join lattice corner</strong> — big for
-            a different reason (the (k,n,r)/(na,nb) lattice). The value lane does not change
-            it.
-          </span>
-        </div>
+        {ZK_SPARQL_CATALOG.some((e) => e.flag === "HIGH_GATE_lattice") && (
+          <div className="flex items-start gap-2 rounded-lg border bg-card p-2.5">
+            <Layers className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+            <span className="text-muted-foreground">
+              <strong className="text-foreground">scan/join lattice corner</strong> — big for
+              a different reason (the (k,n,r)/(na,nb) lattice). The value lane does not change
+              it.
+            </span>
+          </div>
+        )}
         <div className="flex items-start gap-2 rounded-lg border bg-card p-2.5">
           <Ruler className="mt-0.5 size-3.5 shrink-0 text-[var(--warning)]" aria-hidden />
           <span className="text-muted-foreground">

@@ -271,18 +271,26 @@ pub(crate) fn wcoj_global_order<'a>(
     patterns: &[TriplePattern],
     prepared: &[(IdPattern, [Option<Variable>; 3])],
 ) -> Vec<Variable> {
-    let degree = |v: &Variable| prepared.iter().filter(|(_, pv)| pv.iter().flatten().any(|x| x == v)).count();
-    let min_est = |v: &Variable| {
-        prepared
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, pv))| pv.iter().flatten().any(|x| x == v))
-            .map(|(i, (ip, _))| store_for(i).estimate(ip))
-            .min()
-            .unwrap_or(usize::MAX)
+    let estimates: Vec<usize> =
+        prepared.iter().enumerate().map(|(i, (ip, _))| store_for(i).estimate(ip)).collect();
+    order_by_degree(patterns, prepared, &estimates)
+}
+
+/// [`wcoj_global_order`] with the estimate of each pattern, not generic so that
+/// its sort is compiled once.
+fn order_by_degree(
+    patterns: &[TriplePattern],
+    prepared: &[(IdPattern, [Option<Variable>; 3])],
+    estimates: &[usize],
+) -> Vec<Variable> {
+    let rank = |v: &Variable| {
+        let mentions = || {
+            prepared.iter().zip(estimates).filter(|((_, pv), _)| pv.iter().flatten().any(|x| x == v))
+        };
+        (std::cmp::Reverse(mentions().count()), mentions().map(|(_, &e)| e).min().unwrap_or(usize::MAX))
     };
     let mut order_vars = collect_vars(patterns);
-    order_vars.sort_by(|a, b| degree(b).cmp(&degree(a)).then(min_est(a).cmp(&min_est(b))));
+    order_vars.sort_by_key(rank);
     order_vars
 }
 
@@ -372,6 +380,10 @@ pub(super) fn prepare_pattern(graph: &Graph, tp: &TriplePattern) -> Result<(IdPa
         match tp {
             TermPattern::Variable(v) => pos_vars[slot] = Some(v.clone()),
             TermPattern::BlankNode(b) => pos_vars[slot] = Some(bnode_var(b)),
+            // See `extract_quoted_constraints`. A blank node inside is a variable too.
+            TermPattern::Triple(t) if quoted_has_var(t) => {
+                return Err("variable inside a triple term where a term was expected".into())
+            }
             other => match graph.id_of(&term_pattern_to_term(other)?) {
                 Some(id) => id_pat[slot] = Some(id),
                 None => unsat = true,
@@ -1103,8 +1115,15 @@ fn collect_bind_runs(runs: &[(usize, usize)], rows: &[[Id; 3]], col: usize) -> O
     })
 }
 
+/// Sort rows by one column. Every join sorts through here: a sort in place at
+/// each join would add its own copy of the sorting code to the build.
+#[inline(never)]
+pub(super) fn sort_rows(rows: &mut [Row], col: usize) {
+    rows.sort_unstable_by_key(|row| row[col]);
+}
+
 fn sort_bind_rows(rows: &mut [Row], rk: usize) {
-    rows.sort_unstable_by_key(|row| row[rk]);
+    sort_rows(rows, rk);
     #[cfg(test)]
     bind_join_run_grouping::observe_sort();
 }
@@ -1146,6 +1165,29 @@ pub(super) fn bind_join_to(
         sink,
     )
     .map(|result| result.expect("unbounded join cannot decline"))
+}
+
+/// The matches of `pattern`, or the first of them if there are more than `max`.
+pub(super) fn scan_at_most<'a>(
+    store: &'a sparq_core::store::TripleStore,
+    pattern: &IdPattern,
+    max: usize,
+) -> sparq_core::store::Scan<'a> {
+    use std::ops::ControlFlow::{Break, Continue};
+    let (mut rows, mut perm) = (Vec::new(), sparq_core::store::Perm::Spo);
+    let _ = store.scan_batches(pattern, None, |scan| {
+        perm = scan.perm;
+        rows.extend_from_slice(&scan.rows);
+        if rows.len() > max {
+            Break(())
+        } else {
+            Continue(())
+        }
+    });
+    sparq_core::store::Scan {
+        rows: rows.into(),
+        perm,
+    }
 }
 
 /// A speculative plan may discard the whole join before a skewed key
@@ -1291,9 +1333,19 @@ fn bind_join_inner<const TRIAL: bool>(
         } else {
             let mut bound = *id_pat;
             bound[pp] = Some(val);
-            let probe = store.scan(&bound);
+            // A compressed scan would decode every match of the key first.
+            let bounded = TRIAL && store.is_compressed();
+            let probe = if bounded {
+                scan_at_most(store, &bound, max_matches)
+            } else {
+                store.scan(&bound)
+            };
             #[cfg(test)]
-            bind_join_run_grouping::observe_scan(probe.perm);
+            {
+                bind_join_run_grouping::observe_scan(probe.perm);
+                let rows = &bind_join_run_grouping::PROBED_ROWS;
+                rows.set(rows.get() + probe.rows.len());
+            }
             if TRIAL && probe.rows.len() > max_matches {
                 return Ok(None);
             }
@@ -1517,15 +1569,25 @@ pub(super) fn join_bindings_to(
         return hash_join_to(&left, &right, true, sink);
     }
     let mut rows = Vec::new();
-    for lrow in &left.rows {
-        // Coarse budget check once per left row.
-        if budget::exhausted(rows.len()) {
-            break;
-        }
-        for rrow in &right.rows {
-            if compatible(lrow, rrow, &shared) {
-                rows.push(merge_rows(lrow, rrow, &shared, &right_only));
+    // Look up the rows of the smaller side.
+    let swap = left.rows.len() < right.rows.len();
+    let (own, other) = if swap { (&left, &right) } else { (&right, &left) };
+    let pairs = shared.iter().map(|&(lc, rc)| if swap { (lc, rc) } else { (rc, lc) });
+    let mut keys = partial_keys::PartialKeys::new(&own.rows, pairs.collect());
+    let mut found = Vec::new();
+    let mut work = usize::MAX;
+    for row in &other.rows {
+        if work >= 4096 {
+            work = 0;
+            if budget::exhausted(rows.len()) {
+                break;
             }
+        }
+        let listed = keys.find(row, &mut found);
+        work += if listed { 1 + found.len() } else { own.rows.len() };
+        for i in keys.matches(row, listed.then_some(&found)) {
+            let (lrow, rrow) = if swap { (&own.rows[i], row) } else { (row, &own.rows[i]) };
+            rows.push(merge_rows(lrow, rrow, &shared, &right_only));
         }
     }
     Bindings::unsorted(out_vars, rows)
@@ -4941,7 +5003,6 @@ pub(super) fn try_project_scans(
                     || left.vars.first() != Some(subject)
                     || left.col(object).is_some()
                     || (projected && left.vars.len() == Row::new().inline_size())
-                    || graph.store().is_compressed()
                     || left.rows.first().is_some_and(|row| row[0] == NO_ID)
                 {
                     return None;

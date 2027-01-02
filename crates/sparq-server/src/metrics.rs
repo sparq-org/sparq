@@ -162,11 +162,55 @@ mod tests {
     }
 
     #[test]
+    fn the_whole_exposition() {
+        let m = Metrics::default();
+        // A request that takes exactly as long as a bucket's bound counts in that bucket.
+        m.record_request("/sparql", 200, Duration::from_millis(5));
+        m.record_request("/sparql", 503, Duration::from_millis(7_500));
+        m.record_request("/sparql", 503, Duration::from_secs(20));
+        m.record_request("other", 404, Duration::from_secs(1));
+        assert_eq!(
+            m.render(0, 1),
+            "\
+# HELP sparq_http_requests_total Total HTTP requests by endpoint and response status.
+# TYPE sparq_http_requests_total counter
+sparq_http_requests_total{endpoint=\"/sparql\",status=\"200\"} 1
+sparq_http_requests_total{endpoint=\"/sparql\",status=\"503\"} 2
+sparq_http_requests_total{endpoint=\"other\",status=\"404\"} 1
+# HELP sparq_query_duration_seconds Wall time of /sparql requests (query + update operations).
+# TYPE sparq_query_duration_seconds histogram
+sparq_query_duration_seconds_bucket{le=\"0.001\"} 0
+sparq_query_duration_seconds_bucket{le=\"0.005\"} 1
+sparq_query_duration_seconds_bucket{le=\"0.01\"} 1
+sparq_query_duration_seconds_bucket{le=\"0.05\"} 1
+sparq_query_duration_seconds_bucket{le=\"0.1\"} 1
+sparq_query_duration_seconds_bucket{le=\"0.5\"} 1
+sparq_query_duration_seconds_bucket{le=\"1\"} 1
+sparq_query_duration_seconds_bucket{le=\"5\"} 1
+sparq_query_duration_seconds_bucket{le=\"10\"} 2
+sparq_query_duration_seconds_bucket{le=\"+Inf\"} 3
+sparq_query_duration_seconds_sum 27.505
+sparq_query_duration_seconds_count 3
+# HELP sparq_active_subscriptions Currently active WebSocket subscriptions.
+# TYPE sparq_active_subscriptions gauge
+sparq_active_subscriptions 0
+# HELP sparq_graph_triples Triples in the published graph.
+# TYPE sparq_graph_triples gauge
+sparq_graph_triples 1
+# HELP sparq_updates_total Successfully applied SPARQL updates.
+# TYPE sparq_updates_total counter
+sparq_updates_total 0
+"
+        );
+    }
+
+    #[test]
     fn endpoint_labels_are_bounded() {
         assert_eq!(endpoint_label("/sparql"), "/sparql");
         assert_eq!(endpoint_label("/sparql/graph"), "/sparql/graph");
         assert_eq!(endpoint_label("/graphs/foo/bar"), "/graphs");
         assert_eq!(endpoint_label("/subscriptions"), "/subscriptions");
+        assert_eq!(endpoint_label("/health"), "/health");
         assert_eq!(endpoint_label("/metrics"), "/metrics");
         assert_eq!(endpoint_label("/anything/else"), "other");
     }

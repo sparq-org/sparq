@@ -4,23 +4,14 @@
 //! These are the representation BOTH the SPARQL engine's joins and the reasoners'
 //! rule-firing must agree on for a join to be correct (a join is only sound if both sides
 //! agree on term identity — see `research/shared-eval-substrate.md` §6, the single-id-space
-//! soundness keystone). Today the engine defines `Row`/`Key`/`Posting` privately in
-//! `sparq-engine::exec`; this module hoists the *same* aliases into the leaf substrate so a
-//! later phase can move the join kernels here and have both consumers share one definition.
+//! soundness keystone). The engine's private aliases match these types. The shared
+//! join kernels are available with the `join` feature.
 //!
 //! # Zero-overhead intent
 //!
 //! The aliases are concrete monomorphic types (`SmallVec<[Id; N]>`), not generic over a
 //! `dyn` trait. A kernel written over `&[Row]` therefore compiles to one specialised,
 //! inlinable body — no vtable, no `Box<dyn>` between a join's probe and its key comparison.
-//! This scaffold introduces no dynamic dispatch; the kernels themselves arrive in a later
-//! bead of epic sq-qonbz.
-//!
-//! # Scaffold status
-//!
-//! Types and re-exports only — NO join/scan logic lives here yet. The aliases mirror, byte
-//! for byte, the engine's current `exec.rs` definitions so the eventual code-move is a pure
-//! relabelling validated by the existing deterministic ratchets.
 
 use smallvec::SmallVec;
 
@@ -46,9 +37,6 @@ pub use sparq_core::dict::inline_id_of_int;
 /// One solution / fact row: the ids bound to each column. Inlined up to 4 columns (the
 /// common case) so a join produces no heap allocation per row — the dominant cost on large
 /// join results.
-///
-/// Mirrors the engine's private `exec::Row` byte for byte (`SmallVec<[Id; 4]>`) so the
-/// later join-kernel move is a pure code-move.
 pub type Row = SmallVec<[Id; 4]>;
 
 /// A join / group key (the ids of the shared or grouping columns). Inlined up to 2

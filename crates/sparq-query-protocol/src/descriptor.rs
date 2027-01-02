@@ -137,8 +137,8 @@ pub enum ResultContract {
 impl ResultContract {
     /// Reports whether this contract is defined under `mode` (draft §5.2).
     ///
-    /// Selected support asserts no completeness, so it serves only distinct
-    /// sets and true-only ASK; the other contracts need exact evaluation.
+    /// Distinct sets work in both modes. True-only ASK requires selected support.
+    /// All other contracts require exact bounded evaluation.
     #[must_use]
     pub fn supports_mode(self, mode: EvaluationMode) -> bool {
         match self {

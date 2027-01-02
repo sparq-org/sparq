@@ -15,7 +15,9 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import math
+import tempfile
 import sys
 import unittest
 from pathlib import Path
@@ -51,6 +53,13 @@ class WilcoxonTest(unittest.TestCase):
         self.assertEqual(res["n_nonzero"], 30)
         self.assertLess(res["p"], 0.05)
 
+    def test_balanced_ties_are_at_the_null_mean(self):
+        result = ab.wilcoxon_signed_rank([1, -1])
+        self.assertEqual((result["z"], result["p"]), (0, 1))
+
+    def test_tail_probability_is_positive(self):
+        self.assertGreater(ab.wilcoxon_signed_rank([1] * 100)["p"], 0)
+
     def test_zero_deltas_dropped(self):
         res = ab.wilcoxon_signed_rank([0, 0, 0])
         self.assertEqual(res["n_nonzero"], 0)
@@ -58,6 +67,11 @@ class WilcoxonTest(unittest.TestCase):
 
 
 class BootstrapTest(unittest.TestCase):
+    def test_short_interval_keeps_both_tails(self):
+        self.assertEqual(ab.bootstrap_median_ci([0, 10], resamples=2, seed=1), (0, 5))
+        self.assertEqual(ab.bootstrap_median_ci([7], resamples=1), (7, 7))
+        self.assertEqual(ab.bootstrap_median_ci([]), (None, None))
+
     def test_seeded_is_deterministic(self):
         d = [10.0, 12.0, 9.0, 11.0, 13.0, 8.0, 14.0, 10.0]
         lo1, hi1 = ab.bootstrap_median_ci(d, resamples=2000, seed=42)
@@ -72,6 +86,11 @@ class BootstrapTest(unittest.TestCase):
 
 
 class BreakEvenTest(unittest.TestCase):
+    def test_costs_must_be_finite_and_nonnegative(self):
+        for bad in (-1, float("inf"), True):
+            with self.subTest(value=bad), self.assertRaises(ValueError):
+                ab.break_even_n(10, bad, 0)
+
     def test_finite(self):
         # ingest cost 1000, save 100/use -> N* = 10.
         r = ab.break_even_n(c_ingest=1000, c_docread=150, c_query=50)
@@ -191,6 +210,55 @@ class VerdictTest(unittest.TestCase):
         self.assertTrue(v["cache_artifact_only"])
         self.assertFalse(v["token_win"])
         self.assertFalse(v["honest"])
+
+    def test_quality_and_horizon_require_evidence(self):
+        quality = {"exec_acc": {"model_graded": True, "delta_ci_lo": 0},
+                   "hallucination_rate": {"delta": 0}}
+        cost = {"c_ingest": 9, "c_docread": 5, "c_query": 1,
+                "c_maintain_per_use": 1, "realistic_horizon": 3}
+
+        def verdict(q, c):
+            return ab.build_verdict([5] * 30, [4] * 30, quality_delta=q, cost_model=c,
+                                    measurement_fidelity="full-session")
+
+        good = verdict(quality, cost)
+        self.assertTrue(good["recommend_adopt"])
+        self.assertEqual(good["break_even_N"], 3)
+        for q in ({"exec_acc": quality["exec_acc"]},
+                  dict(quality, exec_acc={"model_graded": True}),
+                  dict(quality, hallucination_rate={"delta": 0.1})):
+            with self.subTest(quality=q):
+                self.assertFalse(verdict(q, cost)["recommend_adopt"])
+        for key in ("realistic_horizon", "c_ingest", "c_query"):
+            with self.subTest(missing=key):
+                self.assertFalse(verdict(quality, {k: v for k, v in cost.items() if k != key})
+                                 ["recommend_adopt"])
+        self.assertFalse(verdict(quality, dict(cost, realistic_horizon=2))["recommend_adopt"])
+        self.assertFalse(verdict(quality, dict(cost, realistic_horizon=float("inf")))["recommend_adopt"])
+        missing = verdict({"exec_acc": {"model_graded": True}}, cost)
+        self.assertIsNone(missing["quality_non_regression"])
+        self.assertFalse(missing["honest"])
+
+    def test_unusable_pairs(self):
+        for bad in (float("nan"), float("inf"), -1, True):
+            with self.subTest(value=bad), self.assertRaises(ValueError):
+                ab.build_verdict([1, 2, bad], [1, 1, 1])
+        with self.assertRaises(ValueError):
+            ab.build_verdict([1, 2], [1, 1], nominal_fresh_a=[1], nominal_fresh_b=[1, 1])
+
+    def test_distinct_tasks_with_consistent_measurements(self):
+        row = {"task": "a", "arm_a_eff": 10, "arm_b_eff": 1, "measurement": "full-session"}
+        other = dict(row, task="b")
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "paired rows"
+            for rows in ([], [row, row], [row, dict(other, measurement="read-payload-proxy")],
+                         [row, dict(other, arm_a_fresh=2, arm_b_fresh=1)],
+                         [dict(row, arm_a_eff=True)]):
+                path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+                with self.subTest(rows=rows), self.assertRaises(ValueError):
+                    ab._load_pairs(path)
+            path.write_text(json.dumps(row) + "\n" + json.dumps(other))
+            self.assertEqual(ab._load_pairs(path), ([10, 10], [1, 1], None, None, "full-session"))
 
     def test_paired_length_mismatch_raises(self):
         with self.assertRaises(ValueError):

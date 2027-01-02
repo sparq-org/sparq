@@ -26,12 +26,12 @@ PREFIXES = """@prefix dc: <http://purl.org/dc/terms/> .
 
 
 def literal(text):
-    escaped = text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+    escaped = text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r")
     return f'"{escaped}"'
 
 
 def iri(text):
-    if any(c in text for c in '<>"{}|^`\\ \n'):
+    if any(c <= " " or c in '<>"{}|^`\\' for c in text):
         sys.exit(f"earl-report: not an IRI: {text!r}")
     return f"<{text}>"
 
@@ -39,6 +39,7 @@ def iri(text):
 def read_outcomes(paths, maps):
     outcomes = {}
     for path in paths:
+        found = False
         with open(path, encoding="utf-8") as f:
             for n, line in enumerate(f, 1):
                 line = line.rstrip("\n")
@@ -56,6 +57,9 @@ def read_outcomes(paths, maps):
                 if outcomes.get(published, outcome) != outcome:
                     sys.exit(f"earl-report: {published} reported both passed and failed")
                 outcomes[published] = outcome
+                found = True
+        if not found:
+            sys.exit(f"earl-report: no outcomes in the input {path}")
     if not outcomes:
         sys.exit("earl-report: no outcomes in the input")
     return outcomes

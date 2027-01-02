@@ -40,7 +40,7 @@
 //! # Why the on-disk Vamana index and not the HNSW one
 //!
 //! Filtered traversal needs the graph's **adjacency** to walk it. [`DiskAnnIndex`] owns its
-//! on-disk Vamana adjacency, so filtered traversal lives there. [`crate::ann::VectorIndex`] wraps
+//! on-disk Vamana adjacency, so filtered traversal lives there. `crate::ann::VectorIndex` wraps
 //! `instant-distance`, whose adjacency is **not exposed**, so it cannot do predicate-agnostic
 //! traversal — for it (and as a universal fallback) [`nearest_exact_filtered`] is the filtered
 //! path. This mirrors the crate's existing split: `VectorIndex` is the in-RAM convenience, the
@@ -162,6 +162,10 @@ impl FilterConfig {
 /// An empty mask, or a query with no direction (all-zero), returns no results — the same
 /// degenerate-case contract as [`nearest_exact`](crate::ann::nearest_exact). Ids absent from the
 /// store are silently skipped (a BGP can select an unembedded node).
+///
+/// # Panics
+///
+/// Panics if `query` has the wrong dimension when a vector is scored.
 pub fn nearest_exact_filtered(
     store: &VectorStore,
     query: &[f32],

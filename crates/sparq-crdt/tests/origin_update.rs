@@ -400,6 +400,7 @@ fn iris_under_the_skolem_base_are_accepted_only_once_minted() {
         format!("INSERT {{ ?s :p 1 }} WHERE {{ {mine} }}"),
         format!("INSERT {{ :s ?s 1 }} WHERE {{ {mine} }}"),
         format!("INSERT {{ :s :p ?s }} WHERE {{ {mine} }}"),
+        format!("INSERT {{ :s :p ?d }} WHERE {{ {mine} BIND(STRDT('1', ?s) AS ?d) }}"),
         format!("INSERT {{ GRAPH ?s {{ :s :p 1 }} }} WHERE {{ {mine} }}"),
         // An index that envelope never reached.
         format!("INSERT DATA {{ {unused} :p 1 }}"),
@@ -477,6 +478,11 @@ fn a_request_fails_as_a_whole() {
         try_update(&mut a, "DELETE DATA { :a :p 2 }", Some(&key)),
         Err(UpdateError::Crdt(CrdtError::Oversized { .. }))
     ));
+    let done = try_update(&mut a, "DELETE DATA { :a :p 2 }", Some(&key[1..])).unwrap();
+    drop(a);
+    let mut a = open(&dir, 1);
+    let again = try_update(&mut a, "DELETE DATA { :a :p 2 }", Some(&key[1..])).unwrap();
+    assert_eq!(again, done);
 }
 
 #[test]

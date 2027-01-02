@@ -1,6 +1,6 @@
 //! (sq-o5bi) ONLINE consistent snapshot backup + restore for the serving
 //! store — exporting an already-immutable pinned [`Generation`](crate::Generation) to a
-//! single self-describing artifact WHILE SERVING, and re-hydrating a ring/writer from one.
+//! single self-describing artifact while serving, then reading back a graph and metadata.
 //!
 //! ## What this is (and what it is NOT)
 //!
@@ -18,12 +18,8 @@
 //! v1 follows the Stardog backup-ID model: ONE artifact is the unit of backup/restore. The
 //! file is a small textual header (the recorded *generation number = writer seq*, the
 //! per-pod epoch vectors, the triple count, and an integrity digest of the body) followed by
-//! the full dataset serialised as **N-Quads** (default graph + every named graph — the
-//! self-describing, lossless, format-stable body that round-trips through
-//! `Graph::load_dataset`). Choosing a self-describing body (over reusing the WAL-backed
-//! directory layout) is deliberate: the artifact does not couple to the on-disk persisted
-//! layout, so it stays a stable interchange + the base half of the future change-stream /
-//! point-in-time-recovery companions.
+//! the default and named graph quads as **N-Quads**. Empty named graphs have no
+//! quads and disappear on import. The artifact serves as the base for [`crate::backup_delta`].
 //!
 //! **Out of scope (a separate concern):** at-rest encryption of the artifact. The integrity
 //! digest here is a NON-cryptographic checksum — it detects truncation/corruption/version
@@ -57,19 +53,14 @@ const FORMAT_VERSION: u32 = 1;
 
 /// The consistent point-in-time metadata captured ALONGSIDE the triples in a backup: the
 /// recorded generation number (= the single writer's sequence — the read-your-writes token),
-/// the per-pod epoch vectors at that generation, and the triple count. This is exactly the
-/// "pinned generation (triples + dict + per-pod epoch vectors + writer seq)" the artifact
-/// records so a restore re-establishes the same serving identity.
+/// the per-pod epoch vector at that generation, and the triple count.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BackupMeta {
     /// The generation number the backup was taken at — the single sequenced writer's seq, and
-    /// the read-your-writes token a client round-trips. A restored ring is re-seeded so its
-    /// generation 0 *carries* these epochs (see `import`); the recorded number lets an
-    /// operator/PITR layer correlate the artifact with the writer history it came from.
+    /// the read-your-writes token for the original ring. Use this number to chain deltas.
     pub generation: u64,
-    /// The per-pod epoch vector as of the backed-up generation. Restored verbatim onto the
-    /// re-seeded ring's first generation so cache-invalidation epochs are continuous across a
-    /// restore (a pod's epoch never appears to go backwards).
+    /// The recorded epoch vector. [`import`] returns it separately from the graph.
+    /// A new ring starts at generation zero with an empty epoch vector.
     pub epochs: PodEpochs,
     /// The number of triples in the body (default graph + named graphs). Cross-checked on
     /// import against the actual decoded count — a mismatch fails the restore closed.
@@ -147,7 +138,7 @@ pub(crate) fn body_digest(bytes: &[u8]) -> u64 {
 /// stopping the world**: nothing here touches the ring or the writer, and the caller pins
 /// the generation lock-free.
 ///
-/// The body is the full dataset (default + named graphs) as N-Quads; the header records the
+/// The body contains the quads as N-Quads. Empty named graphs are omitted. The header records
 /// generation/writer-seq, the per-pod epoch vectors, the triple count and the body digest.
 pub fn export<W: Write>(generation: &Generation<Graph>, out: &mut W) -> Result<(), BackupError> {
     let graph = generation.snapshot();

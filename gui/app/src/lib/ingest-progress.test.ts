@@ -4,7 +4,7 @@ import { afterEach, mock, test } from "node:test";
 import assert from "node:assert/strict";
 
 import { describeStep, progressReporter, type ProgressCell } from "./ingest-progress.js";
-import { parseLineDocument } from "./parse-lines.js";
+import { isLineFormat, parseLineDocument } from "./parse-lines.js";
 
 afterEach(() => mock.restoreAll());
 
@@ -94,4 +94,71 @@ test("a quad repeated in another slice is one quad", async () => {
 test("an error is reported against the whole document", async () => {
   const text = `${longDocument(6_000)}bad\n`;
   await assert.rejects(parseLineDocument(text, parseLines, () => {}), /^Error: line 6001$/);
+});
+
+test("only line formats can be sliced, including short names and mixed case", () => {
+  for (const format of ["NT", "ntriples", "N-Triples", "nq", "NQuads", "n-quads"]) {
+    assert.equal(isLineFormat(format), true, format);
+  }
+  for (const format of ["", "ttl", "turtle", "trig", "jsonld"]) {
+    assert.equal(isLineFormat(format), false, format);
+  }
+});
+
+test("a short import reports one parse step and skips empty output lines", async () => {
+  const reports: unknown[] = [];
+  const text = "a\nb\na\n";
+  const quads = await parseLineDocument(text, () => "\na\n\nb\na\n", (...args) => reports.push(args));
+  assert.equal(quads, "a\nb");
+  assert.deepEqual(reports, [["parse", text.length, text.length]]);
+});
+
+test("a progress error is not treated as a syntax error and retried", async () => {
+  const stopped = new Error("stopped");
+  let calls = 0;
+  await assert.rejects(parseLineDocument("a", () => {
+    calls++;
+    return "a";
+  }, () => { throw stopped; }), stopped);
+  assert.equal(calls, 1);
+});
+
+test("slices also end at bare carriage returns and keep CRLF together", async () => {
+  for (const eol of ["\r", "\r\n"]) {
+    const text = longDocument(6000).replaceAll("\n", eol);
+    const slices: string[] = [];
+    const result = await parseLineDocument(text, (chunk) => {
+      slices.push(chunk);
+      return chunk.replaceAll(eol, "\n");
+    }, () => {});
+    assert.ok(slices.length > 1);
+    assert.ok(slices.every((s) => s.endsWith(eol) && !s.startsWith("\n")));
+    assert.equal(result, longDocument(6000).trimEnd());
+  }
+});
+
+test("a repeated reading keeps the clock and a completed step shows no time left", (t) => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const cell: ProgressCell = { current: null };
+  let changes = 0;
+  const report = progressReporter(cell, () => changes++);
+  report("read", 1, 3);
+  now = 500;
+  report("read", 1, 3);
+  assert.equal(changes, 1);
+  assert.deepEqual(describeStep(cell.current!, 1000), { name: "reading", percent: 33, secondsLeft: 2 });
+  report("read", 3, 3);
+  assert.deepEqual(describeStep(cell.current!, 2000), { name: "reading", percent: 100, secondsLeft: 0 });
+});
+
+test("empty and unmeasured steps have a name without a percentage", () => {
+  for (const phase of ["parse", "decompress", "merge"] as const) {
+    for (const total of [0, null]) {
+      const step = describeStep({ phase, done: 0, total, startedAt: 0 }, 1000);
+      assert.ok(step.name.trim());
+      assert.equal(step.percent, null);
+      assert.equal(step.secondsLeft, null);
+    }
+  }
 });

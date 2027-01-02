@@ -366,13 +366,17 @@ pub struct Ontology {
 }
 
 impl Ontology {
-    /// The logical (non-declaration) axioms.
+    /// The logical axioms in stored order, excluding declarations and annotation axioms.
     pub fn logical_axioms(&self) -> impl Iterator<Item = &AxiomRecord> {
         self.axioms.iter().filter(|a| a.axiom.is_logical())
     }
 
     /// Whether axiom `ai` carries an annotation (an `owl:Axiom` reification of one of its
     /// triples).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `ai` is outside `self.axioms`.
     pub fn is_annotated(&self, ai: usize) -> bool {
         let source = &self.axioms[ai].source;
         self.annotations

@@ -9,6 +9,11 @@ car-hire age-gate sub-circuit `zk/compose/filter_int_d2` (committed ACIR at
 `site/public/zk/filter_int_d2.json`) with `@noir-lang/noir_js` +
 `@aztec/bb.js` (Barretenberg `UltraHonkBackend`) entirely in the tab.
 
+> **Update, 2026-12-31.** The circuit has about a third of the gates since then, because it
+> hashes the number's text without the `blake3` blackbox (`compose_core/src/short_literal.nr`).
+> That is a quarter of the size that the prover works on. The keccak proof gets shorter with
+> the size of the circuit, 7616 instead of 8384 bytes. The numbers below are those of the time.
+
 ## 0. Honesty boundary (read first)
 
 - The sparq ZK estate is **research-grade, internally reviewed only, and NOT

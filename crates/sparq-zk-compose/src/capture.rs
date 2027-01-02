@@ -4,28 +4,25 @@
 //!
 //! The `/showcase/zk-car-hire` flagship proves the age-gate FILTER live in the
 //! browser, and offers a *fallback* that fetches a pre-captured manifest and runs a
-//! real `bb.js verifyProof` over its bundled sub-proof in-tab. Today that fallback
-//! bundles ONLY the age-gate (`site/scripts/capture-zk-manifest.mjs`), because the
-//! other family members (scan / join_eq / hidden_issuer / revoke_unset / holder_pok)
-//! need NATIVE witness generation — Poseidon commitments, Schnorr signatures, Merkle
-//! roots — that is not feasible in JS.
+//! real `bb.js verifyProof` over each bundled sub-proof in-tab. The other family
+//! members (scan / join_eq / hidden_issuer / revoke_unset / holder_pok) need NATIVE
+//! witness generation — Poseidon commitments, Schnorr signatures, Merkle roots — that
+//! is not feasible in JS, so `examples/site_car_hire_capture.rs` proves them ahead of
+//! time.
 //!
-//! This module is the crate-side seam that lets the fuller manifest be assembled: it
-//! takes the [`crate::driver::ProofArtifacts`] a [`crate::driver::CircuitProver`]
-//! produces for each member and packages them into the exact JSON shape the site's
-//! fallback consumes — the raw UltraHonk `proof` bytes as a JSON-portable `number[]`,
+//! This module writes that manifest: it takes the [`crate::driver::ProofArtifacts`] a
+//! [`crate::driver::CircuitProver`] produces for each member and packages them into the
+//! exact JSON shape the site's fallback consumes — the raw UltraHonk `proof` bytes as a JSON-portable `number[]`,
 //! and bb's flat `public_inputs` blob split into the `0x`-prefixed 32-byte
 //! big-endian field-hex words bb.js reports as `publicInputs: string[]`.
 //!
 //! # Browser re-verify caveat (target flavour)
-//! bb.js re-verifies under a chosen `verifierTarget` (the car-hire page uses `evm`,
-//! the keccak-oracle flavour). A captured sub-proof re-verifies in-tab ONLY if it was
-//! proved under the matching bb flavour. The default [`crate::driver::CircuitProver`]
-//! proves with the `noir-recursive` target; capturing for the browser fallback
-//! requires proving with the `evm`/keccak flavour. Selecting that native proving
-//! flavour is a separate driver concern (tracked as a follow-up); this module only
-//! packages whatever artifacts it is handed, and asserts nothing about which flavour
-//! produced them.
+//! bb.js re-verifies under a chosen `verifierTarget`. A captured sub-proof re-verifies
+//! in-tab ONLY if it was proved under the matching bb flavour. The default
+//! [`crate::driver::CircuitProver`] proves with the `noir-recursive` target, and the
+//! car-hire page checks captured proofs with that one (it makes its own live proof with
+//! `evm`). This module only packages whatever artifacts it is handed, and asserts
+//! nothing about which flavour produced them.
 //!
 //! # HONESTY (privacy-claims gate)
 //! Research-grade, NOT externally audited (bead `sq-qhy4`). A bundled sub-proof
@@ -278,11 +275,11 @@ mod tests {
     // ---- Browser-consumer CONTRACT ----------------------------------------------------
     // The mirror below is a faithful, field-for-field copy of the TypeScript interfaces
     // the browser fallback deserializes into (`CapturedManifest` / `CapturedSubProof` in
-    // `site/src/lib/zk-prover.ts`). `deny_unknown_fields` + `deny_unknown_fields` on both
+    // `site/src/lib/zk-captured.ts`). `deny_unknown_fields` + `deny_unknown_fields` on both
     // makes deserialization FAIL if the crate ever emits an extra/renamed key or drops
     // one — i.e. this is a real "deserialize through the consumer schema" contract, not a
     // substring check. If you change either side, change BOTH (and the fixture + the
-    // `capture-zk-manifest.mjs` generator) in the same PR.
+    // `examples/site_car_hire_capture.rs`) in the same PR.
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct BrowserSubProof {
