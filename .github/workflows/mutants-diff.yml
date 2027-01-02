@@ -1,0 +1,49 @@
+name: Changed-line mutation advice
+on:
+  pull_request:
+    paths:
+      - 'crates/sparq-core/src/**/*.rs'
+      - 'crates/sparq-engine/src/**/*.rs'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutants-diff-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  core-lines:
+    name: Core changed lines (mutation advisory)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    # The job clock includes checkout, selection, tool installation and baseline.
+    timeout-minutes: 10
+    env:
+      PR_BASE: ${{ github.event.pull_request.base.sha }}
+      PR_HEAD: ${{ github.event.pull_request.head.sha }}
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify the test merge and select core source lines
+        id: plan
+        run: |
+          python3 scripts/tests/test_mutants_diff.py
+          python3 scripts/mutants_diff.py --plan
+      - name: Install cargo-mutants
+        if: steps.plan.outputs.eligible == 'true'
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+        with:
+          tool: cargo-mutants@25.3.1
+      - name: Sample up to four mutations
+        if: steps.plan.outputs.eligible == 'true'
+        timeout-minutes: 8
+        run: python3 scripts/mutants_diff.py --run
+      - name: Report incomplete advice
+        if: failure()
+        run: echo 'Mutation advice incomplete. Inspect the failed step before interpreting results.' >> "$GITHUB_STEP_SUMMARY"
