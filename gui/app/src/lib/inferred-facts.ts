@@ -247,6 +247,24 @@ export function entailedFactsFromClosure(
   return { keys, facts };
 }
 
+/** The part of the reasoning bundle that {@link n3Closure} uses. */
+export interface N3Reasoner {
+  /** Asserted and derived N-Triples, sharing one set of list cell labels. */
+  reasonN3Partition(n3: string): [string, string];
+}
+
+/** Keep the original data alongside the ground facts emitted by the N3 reasoner. */
+export function n3Closure(
+  reasoner: N3Reasoner, rules: string, base: string,
+): EntailedFacts & { closure: string } {
+  const [stated, derived] = reasoner.reasonN3Partition(`${rules}\n${base}`);
+  // A second run over rules alone can assign the same blank label to a different list.
+  // Compare only terms from this run, keeping the store's original RDF spellings too.
+  const asserted = `${base}\n${stated}`;
+  const closure = derived ? `${asserted}\n${derived}` : asserted;
+  return { closure, ...entailedFactsFromClosure(derived, tripleKeysOfNTriples(asserted)) };
+}
+
 /**
  * The ENTAILED triple keys: every key of `closureText` that is not a key of `baseKeys`
  * (set difference — `closureText` is the reasoner's base+entailed output; what remains is

@@ -33,6 +33,8 @@ const { baseTriples, closureTriples, entailed } =
   JSON.parse(Reasoner.materializeStats(turtle, "turtle", "rdfs"));
 // Notation3 rule reasoning ({ … } => { … }) — the full ground closure:
 const derived = Reasoner.reasonN3(n3);
+// One run assigns consistent list cell labels across both N-Triples documents.
+const [stated, added] = Reasoner.reasonN3Partition(n3);
 // eye-js-compat: the newly-derived triples only (EYE --pass-only-new), and the
 // query filter (EYE --query, a CONSTRUCT over the closure). See @sparq-org/eyereasoner-compat.
 const onlyNew = Reasoner.reasonN3New(n3);

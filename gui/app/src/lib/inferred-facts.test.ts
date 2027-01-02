@@ -10,12 +10,14 @@ import { diagnoseReasoning } from "./reason-diagnosis.js";
 
 import { parseNTriples, type SparqlTerm } from "@sparq/client";
 
+import { wasm } from "../../test-support/wasm.js";
 import {
   entailedFactsFromClosure,
   entailedKeysFromClosure,
   inferredFactsMatchingKeys,
   keyOfRdfTerm,
   keyOfSparqlTerm,
+  n3Closure,
   termToNT,
   tripleKeyOfBindings,
   tripleKeyOfTerms,
@@ -288,4 +290,41 @@ test("the key of a nested triple term grows with the term, and stays exact", () 
     keyOfLine(line("<<( <http://ex/s> <a> <bI\\u001Fc> )>>")),
     keyOfLine(line("<<( <http://ex/s> <aI\\u001Fb> <c> )>>")),
   );
+});
+
+test("N3 rules: only derived facts count as inferred, not the ones that somebody stated", async () => {
+  const { Reasoner } = await wasm<{ Reasoner: Parameters<typeof n3Closure>[0] }>("reason");
+  const base = '<urn:a> <urn:p> <urn:b> .\n<urn:a> <urn:name> "\\u00e9" .\n_:x <urn:p> <urn:a> .';
+  const rules = `{ ?x <urn:p> ?y } => { ?y <urn:q> ?x } .
+    <urn:stated> <urn:p> <urn:b> . <urn:b> <urn:q> <urn:a> .`;
+  const { closure, keys, facts } = n3Closure(Reasoner, rules, base);
+  // <urn:b> <urn:q> <urn:a> follows from the data, but a rule document states it too.
+  assert.deepEqual(facts.map((fact) => fact.ntriples).sort(), [
+    "<urn:a> <urn:q> _:x .", "<urn:b> <urn:q> <urn:stated> .",
+  ]);
+  assert.equal(keys.size, 2);
+  const all = tripleKeysOfNTriples(closure);
+  assert.equal(all.size, 7);
+  for (const key of tripleKeysOfNTriples(base)) assert.ok(all.has(key));
+  assert.deepEqual(n3Closure(Reasoner, rules, "").facts.map((fact) => fact.ntriples), ["<urn:b> <urn:q> <urn:stated> ."]);
+  assert.deepEqual(n3Closure(Reasoner, "", base).facts, []);
+  assert.deepEqual(n3Closure(Reasoner, "", ""), { closure: "\n", keys: new Set(), facts: [] });
+});
+
+test("N3 list cells follow the list they belong to when a derived list sorts first", async () => {
+  const { Reasoner } = await wasm<{ Reasoner: Parameters<typeof n3Closure>[0] }>("reason");
+  const rules = `<urn:stated> <urn:list> (<urn:z>) .
+    { ?x <urn:p> ?y } => { ?x <urn:list> (?y) } .`;
+  const { closure, keys, facts } = n3Closure(Reasoner, rules, "<urn:derived> <urn:p> <urn:a> .");
+  const { statements } = parseNTriples(closure);
+  const head = (s: string) => statements.find((row) => row.s.nt === s && row.p.nt === "<urn:list>")!.o.nt;
+  const asserted = head("<urn:stated>");
+  const derived = head("<urn:derived>");
+  assert.notEqual(asserted, derived);
+  assert.deepEqual(facts.map((fact) => fact.ntriples).sort(), [
+    `<urn:derived> <urn:list> ${derived} .`,
+    `${derived} <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> <urn:a> .`,
+    `${derived} <http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> <http://www.w3.org/1999/02/22-rdf-syntax-ns#nil> .`,
+  ].sort());
+  assert.equal(keys.size, 3);
 });
