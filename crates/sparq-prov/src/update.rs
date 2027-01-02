@@ -50,10 +50,9 @@ use crate::{datetime_literal, mint, prov, ProvConfig};
 /// A completed SPARQL UPDATE, with its W3C PROV-O lineage.
 ///
 /// Produced by [`derive_update`]. The update has **already been applied** to the graph
-/// (it is captured from the resolved effect log of the in-place application). The record
-/// carries the concrete triples the update **inserted** ([`inserted`](Self::inserted) —
-/// the *derived* data) and **deleted** ([`deleted`](Self::deleted) — the *retracted*
-/// data); [`prov_graph`](Self::prov_graph) materialises the lineage as PROV-O RDF.
+/// and the record contains its resolved insert and delete operands. Each list
+/// preserves capture order and duplicates across the default and named graphs.
+/// Graph names are discarded. [`prov_graph`](Self::prov_graph) materialises the lineage.
 #[derive(Clone, Debug)]
 pub struct UpdateDerivation {
     inserted: Vec<Triple>,
@@ -73,12 +72,12 @@ pub struct UpdateDerivation {
 }
 
 impl UpdateDerivation {
-    /// The triples the update **inserted** — the newly *generated* (derived) data.
+    /// Resolved inserts, including `INSERT DATA` triples already present.
     pub fn inserted(&self) -> &[Triple] {
         &self.inserted
     }
 
-    /// The triples the update **deleted** — the *retracted* (invalidated) data.
+    /// Resolved deletes, including `DELETE DATA` triples that were absent.
     pub fn deleted(&self) -> &[Triple] {
         &self.deleted
     }
@@ -113,13 +112,11 @@ impl UpdateDerivation {
     /// - `A a prov:Activity`, `A rdfs:label "<kind>"`
     /// - `A prov:qualifiedAssociation/prov:hadPlan P`, `P a prov:Plan ; prov:value "<sparql>"`
     /// - `A prov:startedAtTime "…"^^xsd:dateTime`, `A prov:endedAtTime "…"^^xsd:dateTime`
-    /// - `E a prov:Entity`, `E prov:wasGeneratedBy A` — **only when the update inserted
-    ///   data** (no inserts ⇒ no generated entity, which is the correct PROV reading: a
-    ///   pure-delete update generated nothing)
+    /// - `E a prov:Entity`, `E prov:wasGeneratedBy A` when the insert list is nonempty
     /// - `A prov:used Iᵢ`, `E prov:wasDerivedFrom Iᵢ` (for each input; the
     ///   `wasDerivedFrom` only when there is an `E`)
     /// - `A prov:wasAssociatedWith G` (if an agent is configured)
-    /// - for **deletes**: one fresh blank-node `prov:Entity` per retracted triple,
+    /// - for **deletes** one fresh blank-node `prov:Entity` per delete operand,
     ///   `… prov:wasInvalidatedBy A`. Deletes are invalidations, not derivations, so they
     ///   are never `wasGeneratedBy`/`wasDerivedFrom`.
     ///
@@ -232,13 +229,12 @@ impl UpdateDerivation {
 ///
 /// The update is evaluated through the engine's effect-capturing in-place path
 /// ([`sparq_engine::update_in_place_algebra_capturing`]), so the returned [`UpdateDerivation`]
-/// records the **resolved** triples that were actually inserted (the derived data, a
-/// `prov:Entity` that `wasGeneratedBy` the activity) and deleted (retracted data, each a
-/// `prov:Entity` the activity `wasInvalidatedBy`) — not a re-evaluation of the text.
+/// records resolved operands. An insert can repeat existing data and a delete can
+/// name absent data. The activity uses the input IRIs supplied in [`ProvConfig`].
 ///
-/// On a parse error or a failing non-`SILENT` `LOAD`, `graph` is left in whatever
-/// partially-applied state the update reached (identical to
-/// [`sparq_engine::update_in_place`]) and no derivation is returned.
+/// # Errors
+/// A parse error leaves `graph` unchanged. An execution error, such as a failed
+/// non-`SILENT` `LOAD`, can leave earlier operations applied. Neither returns a derivation.
 ///
 /// ```
 /// use sparq_core::Graph;

@@ -286,8 +286,10 @@ PER_COMMIT_CRATES=(
   sparq-wac-oracle
   sparq-wrapper
   sparq-zk-acir
+  sparq-zk-inference
   sparq-zk-query
   sparq-zk-query-wasm
+  sparq-zk-unlinkable
   sparq-zk-result-wasm
   sparq-zkrdf
 )
@@ -391,8 +393,10 @@ SHARD_GROUPS=(
     sparq-zk
     sparq-zk-acir
     sparq-zk-compose
+    sparq-zk-inference
     sparq-zk-query
     sparq-zk-query-wasm
+    sparq-zk-unlinkable
     sparq-zk-result-wasm
   "
   # shard 3

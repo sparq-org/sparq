@@ -269,9 +269,14 @@ mod tests {
         assert_eq!(scheme_authority_prefix_len("http://ex"), None);
         assert_eq!(scheme_authority_prefix_len("http://ex?q=1"), None);
         assert_eq!(scheme_authority_prefix_len("http://ex#f"), None);
+        // a `/` in the query or fragment doesn't end the authority
+        assert_eq!(scheme_authority_prefix_len("http://ex?q=/a"), None);
+        assert_eq!(scheme_authority_prefix_len("http://ex#/a"), None);
         // Non-hierarchical schemes.
         assert_eq!(scheme_authority_prefix_len("urn:isbn:12345"), None);
         assert_eq!(scheme_authority_prefix_len("mailto:a@b.c"), None);
+        // one slash after the scheme starts a path, not an authority
+        assert_eq!(scheme_authority_prefix_len("file:/a/b"), None);
     }
 
     #[test]
@@ -280,7 +285,7 @@ mod tests {
         assert!(memo.is_empty());
         // First occurrence: oxiri fallback seeds the prefix.
         assert!(memo.validate("http://example.org/a"));
-        assert_eq!(memo.len(), 1);
+        assert_eq!((memo.len(), memo.is_empty()), (1, false));
         // A subsequent IRI sharing the prefix must be provable by the fast path alone.
         assert!(memo.fast_accept("http://example.org/b/c?d=e"));
         assert!(memo.validate("http://example.org/b/c?d=e"));

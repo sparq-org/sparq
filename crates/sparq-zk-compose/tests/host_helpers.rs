@@ -460,6 +460,7 @@ fn circuit_id_package_names_every_member_family() {
     );
     assert_eq!(CircuitId::RevokeUnset { depth: 10 }.package().unwrap(), "revoke_unset_d10");
     assert_eq!(CircuitId::HiddenIssuer { depth: 4 }.package().unwrap(), "hidden_issuer_d4");
+    assert_eq!(CircuitId::HiddenIssuer { depth: 10 }.package().unwrap(), "hidden_issuer_d10");
 }
 
 #[test]

@@ -316,4 +316,91 @@ mod tests {
         assert_eq!(fallback.rows, declined.rows, "guard must restore the prior planner path");
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn a_histogram_has_buckets_of_about_equal_depth() {
+        let bucket = |upper, count, distinct| HistogramBucket {
+            upper,
+            count,
+            distinct,
+        };
+        let of = |freq: &[(Id, u64)], limit| histogram(&freq.iter().copied().collect(), limit);
+        assert_eq!(of(&[], 4), []);
+        // One bucket for each value, as long as there is room.
+        assert_eq!(of(&[(3, 1), (7, 1)], 4), [bucket(3, 1, 1), bucket(7, 1, 1)]);
+        // Eleven rows in two buckets: the first one is full at six rows.
+        let skewed = [(1, 3), (2, 1), (3, 1), (4, 1), (9, 5)];
+        assert_eq!(of(&skewed, 2), [bucket(4, 6, 4), bucket(9, 5, 1)]);
+        assert_eq!(of(&skewed, 1), [bucket(9, 11, 5)]);
+        // A frequent value fills more than its share, and the rest is one last bucket.
+        assert_eq!(
+            of(&[(1, 9), (2, 1), (3, 1)], 3),
+            [bucket(1, 9, 1), bucket(3, 2, 2)]
+        );
+    }
+
+    #[test]
+    fn a_catalog_counts_what_is_in_the_graph() {
+        // 200 subjects with one of 5 objects each, and 70 other predicates with one triple.
+        let mut data = String::new();
+        for i in 0..200 {
+            data.push_str(&format!("<x:s{i}> <x:p> <x:o{}> .\n", i % 5));
+        }
+        for i in 0..70 {
+            data.push_str(&format!("<x:s{i}> <x:q{i}> <x:o0> .\n"));
+        }
+        let graph = Graph::load_str(&data, "ntriples").unwrap();
+        let id = |name: &str| {
+            graph
+                .id_of(&oxrdf::NamedNode::new_unchecked(name).into())
+                .unwrap()
+        };
+        let dir = std::env::temp_dir().join(format!("sparq-stats-counts-{}", std::process::id()));
+        let metrics = analyze(&graph, &dir).unwrap();
+        let catalog = Arc::new(StatsCatalog::load(&dir).unwrap());
+        let size = std::fs::metadata(dir.join(FILE_NAME)).unwrap().len();
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // Two hundred subjects in buckets of four, five objects, and the seventy pairs.
+        let expected = AnalyzeMetrics {
+            triples: 270,
+            predicates: 71,
+            buckets: 50 + 5 + 140,
+            bytes: size,
+        };
+        assert_eq!(metrics, expected);
+        assert_eq!(catalog.encoded_bytes() as u64, size);
+        assert_eq!((catalog.len(), catalog.is_empty()), (71, false));
+        assert!(StatsCatalog::default().is_empty());
+
+        let p = catalog.predicate(id("x:p")).unwrap();
+        assert_eq!(p.count, 200);
+        assert_eq!(
+            p.subjects
+                .iter()
+                .map(|b| (b.count, b.distinct))
+                .collect::<Vec<_>>(),
+            [(4, 4); 50]
+        );
+        assert_eq!(
+            p.objects
+                .iter()
+                .map(|b| (b.count, b.distinct))
+                .collect::<Vec<_>>(),
+            [(40, 1); 5]
+        );
+        assert_eq!(catalog.predicate(id("x:q3")).unwrap().count, 1);
+        assert_eq!(catalog.predicate(id("x:o0")), None);
+
+        // The planner sees these numbers inside the scope only, also in nested ones.
+        let seen = |position| predicate_ndv(id("x:p"), position);
+        assert_eq!(seen(0), None);
+        with_stats_catalog(&catalog, || {
+            assert_eq!([seen(0), seen(1), seen(2)], [Some(200), None, Some(5)]);
+            assert_eq!(predicate_ndv(id("x:o0"), 0), None);
+            with_stats_catalog(&Arc::default(), || assert_eq!(seen(0), None));
+            assert_eq!(seen(0), Some(200));
+        });
+        assert_eq!(seen(0), None);
+    }
 }

@@ -182,6 +182,11 @@ pub use update::{
     ApplyError, UpdateEffect, WriteAuthorizer,
 };
 
+#[cfg(all(feature = "load-http", not(target_arch = "wasm32")))]
+mod load_http;
+#[cfg(all(feature = "load-http", not(target_arch = "wasm32")))]
+pub use load_http::{with_load_http, with_loaded_documents, DocumentError, LoadHttp, LoadedDocuments};
+
 /// Test/measurement hooks for sideways information passing (SIP) — the correlated
 /// graph-pattern join optimisation (bead sq-7d3dj.30.3). SIP is a semantics-preserving
 /// perf optimisation that is always on in normal evaluation; these hooks exist so the

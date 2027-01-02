@@ -38,7 +38,8 @@ fn flat_column_name(variable: &str, field: &str) -> String {
 /// no nested types, so each variable's five-field RDF-term struct becomes the five
 /// columns `var.kind` / `var.value` / `var.datatype` / `var.language` /
 /// `var.direction`. No CSV-specific term encoding is introduced beyond that flattening,
-/// so [`from_csv_bytes`] is a row-for-row inverse. Quoting is RFC 4180: a field is
+/// so [`from_csv_bytes`] restores rows with one cell per variable. Missing cells become
+/// unbound and extra cells are ignored. Quoting follows RFC 4180. A field is
 /// quoted iff it contains a comma, a double quote, CR, or LF, with quotes escaped by
 /// doubling; records are LF-terminated.
 ///
@@ -343,8 +344,8 @@ fn parse_header<'a>(
 ///
 /// # Errors
 ///
-/// Returns [`ArrowError`] if `bytes` do not start with a readable CSV header row or the
-/// header does not follow the `var.kind` … `var.direction` flattened projection.
+/// Returns [`ArrowError`] if any input byte sequence is invalid UTF-8 or the header
+/// is missing, unreadable or inconsistent with the flattened projection.
 pub fn csv_variables_from_bytes(bytes: &[u8]) -> Result<Vec<Variable>, ArrowError> {
     let text = std::str::from_utf8(bytes)
         .map_err(|error| ArrowError::invalid(format!("CSV import failed: {}", error)))?;

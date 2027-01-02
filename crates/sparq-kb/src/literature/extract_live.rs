@@ -5,11 +5,8 @@
 //!
 //! ## What this is (and the honesty invariants it holds)
 //!
-//! `LiveExtractor` turns a batch of `SourceStub`s into candidate `CandidateFinding`s by
-//! shelling out to a Claude Code sub-agent (a headless `claude` invocation — no separate
-//! Anthropic API key is needed on a box where the CLI is already authenticated, per GH
-//! #1139) with a strict JSON-only prompt, then parsing the transcript. It is the ONLY
-//! LLM-in-the-loop step, isolated behind the same trait `RecordedExtractor` implements, so:
+//! `LiveExtractor` sends a JSON-only prompt to an injected runner and parses the
+//! transcript. It implements the same trait as `RecordedExtractor`.
 //!
 //! 1. **CI makes ZERO live model calls.** The pure prompt-build / transcript-parse / cap
 //!    logic is exercised over COMMITTED recorded transcripts; the subprocess seam
@@ -26,9 +23,7 @@
 //!    the fetched→extracted honesty gap (`sq-tx8v9`); the deterministic grounding-resolver
 //!    (`ground`) still independently re-checks every survivor — this boundary check never
 //!    bypasses it.
-//! 3. **Extraction errors surface, never swallowed.** A failed sub-agent invocation, a
-//!    transcript with no JSON, or a malformed candidate is an `Err` — never an empty
-//!    success. A failed batch quarantines at the pipeline; it never silently zeroes findings.
+//! 3. Runner or parsing errors abort the batch before the pipeline creates its sidecar.
 //!
 //! ## The two-layer split (mirrors `connector_core`)
 //!
@@ -156,9 +151,10 @@ pub fn build_batch_prompt(stubs: &[SourceStub]) -> String {
 /// transcript with no JSON object, or a candidate missing a required field, is an `Err`
 /// (a failed batch is never a silent empty success).
 ///
-/// Caps applied to every parsed candidate (defence-in-depth — the pipeline's grounding stage
-/// + SHACL gate + downgrade still run):
-/// - confidence is clamped to `[0, MACHINE_CONFIDENCE_CEILING]` (a NaN becomes `0.0`);
+/// Survivors and rejects each keep transcript order. The last abstract for a DOI
+/// is used. The caller runs SHACL separately.
+///
+/// - Confidence must be numeric and is clamped between zero and `MACHINE_CONFIDENCE_CEILING`.
 /// - any `Proven` assurance is mapped down to `Claimed`;
 /// - a candidate whose justification is not a normalised span of its source abstract (or
 ///   whose source_doi is not in the batch) is REJECTED as a likely hallucination — and
@@ -291,9 +287,9 @@ fn apply_defensive_caps(
 
 /// Recover the JSON object from a raw model transcript. The sub-agent is instructed to emit
 /// ONLY a JSON object, but a real model may wrap it in a fenced ```` ```json ```` block or
-/// surrounding prose; this prefers a fenced block, else takes the span from the first `{` to
-/// the last `}`. Errors if no `{ … }` is present (a failed batch surfaces, never a silent
-/// empty success).
+/// surrounding prose. Returns the first fenced body if it starts with `{` after trimming,
+/// without validating JSON or checking for a closing brace. Otherwise returns the span
+/// from the first `{` to the last `}` or an error if that pair is missing.
 pub fn extract_json_block(transcript: &str) -> Result<&str, String> {
     if let Some(block) = fenced_json_block(transcript) {
         return Ok(block);

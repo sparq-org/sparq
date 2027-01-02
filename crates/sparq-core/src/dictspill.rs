@@ -69,10 +69,11 @@ impl SpillConfig {
     /// Defaults from detected resources: budget = 1/4 of physical RAM (min 64 MiB,
     /// fallback 2 GiB when undetectable), disk floor 1 GiB.
     pub fn detected() -> SpillConfig {
-        let budget = detected_ram_bytes()
-            .map(|r| ((r / 4) as usize).max(64 << 20))
-            .unwrap_or(2 << 30);
-        SpillConfig { mem_budget: budget, disk_floor: 1 << 30 }
+        SpillConfig { mem_budget: Self::budget_for(detected_ram_bytes()), disk_floor: 1 << 30 }
+    }
+
+    fn budget_for(ram: Option<u64>) -> usize {
+        ram.map_or(2 << 30, |ram| ((ram / 4) as usize).max(64 << 20))
     }
 
     /// The env-var gate used by [`Graph::build_external`](crate::Graph::build_external):
@@ -1473,6 +1474,42 @@ mod tests {
         std::fs::remove_dir_all(&tmp).ok();
     }
 
+    /// What a sorter keeps in memory never passes its budget, however the output looks.
+    #[test]
+    fn a_full_buffer_becomes_a_run_and_the_runs_go_with_the_merge() {
+        let tmp = std::env::temp_dir().join(format!("sparq_dsp_runs_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let files = || std::fs::read_dir(&tmp).unwrap().count();
+
+        // Each record counts as 1,000 bytes with what it takes beside its payload.
+        let mut terms = VarSorter::new(VarKey::SeqOnly, 100_000, &tmp, "terms");
+        for seq in 0..250 {
+            terms.push(seq, vec![0; 1000 - VAR_REC_OVERHEAD].into()).unwrap();
+            let pushed = seq as usize + 1;
+            assert_eq!((terms.runs.len(), terms.buf.len()), (pushed / 100, pushed % 100));
+        }
+        let merge = terms.into_merge().unwrap();
+        assert_eq!(files(), 3);
+        drop(merge);
+        assert_eq!(files(), 0);
+
+        let mut pairs = PodSorter::new(5000 * std::mem::size_of::<SeqFinal>(), &tmp, "pairs");
+        for seq in 0..12_000 {
+            pairs.push(SeqFinal { seq, final_id: seq }).unwrap();
+            let pushed = seq as usize + 1;
+            assert_eq!((pairs.runs.len(), pairs.buf.len()), (pushed / 5000, pushed % 5000));
+        }
+        let merge = pairs.into_merge().unwrap();
+        assert_eq!(files(), 3);
+        drop(merge);
+        assert_eq!(files(), 0);
+
+        // A budget too small to be of use is raised.
+        assert_eq!(VarSorter::new(VarKey::SeqOnly, 1, &tmp, "t").budget, 1 << 16);
+        assert_eq!(PodSorter::<SeqFinal>::new(1, &tmp, "t").budget_elems, 1 << 12);
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
     // ---- focused coverage for the previously-untested defensive / config
     // surface of the spilled dictionary (sq-corecov). These are cheap unit tests; the
     // full end-to-end pipeline (intern_batch/consolidate/remap_staged/ShardWindow byte-
@@ -1481,15 +1518,32 @@ mod tests {
     #[test]
     fn spill_config_detected_has_sane_defaults() {
         let c = SpillConfig::detected();
-        assert!(c.mem_budget >= 64 << 20, "budget floors at 64 MiB: {}", c.mem_budget);
+        const MIB: u64 = 1 << 20;
+        for (ram, budget) in [
+            (None, 2048 * MIB),
+            (Some(4096 * MIB), 1024 * MIB),
+            (Some(256 * MIB), 64 * MIB),
+            (Some(100 * MIB), 64 * MIB),
+        ] {
+            assert_eq!(SpillConfig::budget_for(ram) as u64, budget, "{ram:?}");
+        }
+        assert_eq!(c.mem_budget, SpillConfig::budget_for(detected_ram_bytes()));
         assert_eq!(c.disk_floor, 1 << 30, "default disk floor is 1 GiB");
-        // detected_ram_bytes is unix-only and documented to return None when undetectable
-        // (sysconf can legitimately fail on some targets/sandboxes). Only assert positivity
-        // when a value is actually reported, so the test never flakes where detection is
-        // unavailable. (roborev/Copilot 2026-06-14)
-        #[cfg(unix)]
-        if let Some(ram) = detected_ram_bytes() {
-            assert!(ram > 0, "detected physical RAM must be positive when reported");
+        // Within a wide margin of what the kernel reports, and nothing where it can't be asked.
+        #[cfg(target_os = "linux")]
+        {
+            let close = |ours: u64, theirs: u64| ours / 64 <= theirs && theirs / 64 <= ours;
+            let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap();
+            let total = meminfo.lines().find_map(|line| line.strip_prefix("MemTotal:")).unwrap();
+            let kib: u64 = total.trim().trim_end_matches(" kB").parse().unwrap();
+            let ram = detected_ram_bytes().unwrap();
+            assert!(close(ram, kib << 10), "{ram} bytes, {kib} KiB");
+
+            let dir = std::env::temp_dir();
+            let disk = rustix::fs::statvfs(&dir).unwrap();
+            let free = free_disk_bytes(&dir).unwrap();
+            assert!(close(free, disk.f_bavail * disk.f_frsize), "{free} bytes free");
+            assert_eq!(free_disk_bytes(&dir.join("sparq-not-there")), None);
         }
     }
 
@@ -1696,6 +1750,96 @@ mod tests {
         state.staged.flush().unwrap();
         let expected = [a, b, TRIPLE_TT_BASE | 1].map(u64::to_le_bytes).concat();
         assert_eq!(std::fs::read(&state.staged_path).unwrap(), expected);
+    }
+
+    /// The first term of the first shard has the smallest staged id of all, next to the inline
+    /// integers.
+    #[test]
+    fn a_nested_term_may_contain_the_first_term_of_all() {
+        let dir = crate::ScratchDir::create(&std::env::temp_dir(), "spill-first").unwrap();
+        let cfg = SpillConfig { mem_budget: 1 << 20, disk_floor: 0 };
+        let mut state = SpillInterner::new(1, dir.path(), &cfg).unwrap();
+        let mut pd = Dict::new();
+        let s = pd.intern_iri("urn:s");
+        let p = pd.intern_iri("urn:p");
+        let quoted = pd.intern_triple_ids([s, p, s]);
+        state.intern_batch(&[(pd.into_blob(), vec![[s, p, quoted]])]).unwrap();
+        assert_eq!(state.triples, [[STAGED_DICT_BASE, STAGED_DICT_BASE | 1, STAGED_DICT_BASE]]);
+
+        let plan = consolidate(state, dir.path(), dir.path(), &cfg).unwrap();
+        let (mut triples, mut runs) = (Vec::new(), Vec::new());
+        remap_staged(plan, &mut triples, &mut runs, dir.path(), 8).unwrap();
+        let dict = Dict::open_mmap(dir.path(), None).unwrap();
+        let [s, p, quoted] = triples[0];
+        assert!(matches!(dict.term_parts(quoted), TermParts::Triple(ids) if ids == [s, p, s]));
+        assert_eq!(dict.term(s).to_string(), "<urn:s>");
+        assert_eq!(dict.term(p).to_string(), "<urn:p>");
+    }
+
+    #[test]
+    fn a_term_cache_over_its_budget_is_emptied_after_the_batch() {
+        let dir = crate::ScratchDir::create(&std::env::temp_dir(), "spill-cache").unwrap();
+        let new = |shards, mem_budget| {
+            SpillInterner::new(shards, dir.path(), &SpillConfig { mem_budget, disk_floor: 0 }).unwrap()
+        };
+        assert_eq!(new(4, 1 << 20).cache_budget_per_shard, 1 << 17);
+        let mut state = new(1, 1);
+        assert_eq!(state.cache_budget_per_shard, 1 << 12, "the least that is of use");
+
+        let mut batch = |terms: std::ops::Range<usize>, budget: Option<usize>| {
+            let mut pd = Dict::new();
+            let ids: Vec<Id> = terms.map(|i| pd.intern_iri(&format!("urn:{i:04}"))).collect();
+            if let Some(budget) = budget {
+                state.cache_budget_per_shard = budget;
+            }
+            state.intern_batch(&[(pd.into_blob(), vec![[ids[0]; 3]])]).unwrap();
+            let shard = &state.shards[0];
+            (shard.cache.len(), shard.cache_bytes, shard.epochs.clone())
+        };
+        let entry = "urn:0000".len() + 5 + CACHE_ENTRY_OVERHEAD;
+        assert_eq!(batch(0..3, Some(4 * entry)), (3, 3 * entry, vec![(0, 0)]));
+        assert_eq!(batch(2..4, None), (4, 4 * entry, vec![(0, 0)]), "full, not over");
+        assert_eq!(batch(4..5, None), (0, 0, vec![(0, 0), (3, 5)]));
+        assert_eq!(batch(0..1, None), (1, entry, vec![(0, 0), (3, 5)]));
+    }
+
+    /// The result is the same with any budget, so the runs are what shows that it was kept.
+    #[test]
+    fn a_consolidation_sorts_within_its_budget() {
+        const TERMS: usize = 70_000;
+        let mut pd = Dict::new();
+        for i in 0..TERMS {
+            pd.intern_iri(&format!("urn:x/{i:05}"));
+        }
+        let partial = [(pd.into_blob(), Vec::new())];
+        let record = 1 + 4 + "urn:x/00000".len() + VAR_REC_OVERHEAD;
+        for (mem_budget, sort_budget) in [(1, 1 << 20), (3 << 20, 3 << 19)] {
+            let dir = crate::ScratchDir::create(&std::env::temp_dir(), "spill-budget").unwrap();
+            let cfg = SpillConfig { mem_budget, disk_floor: 0 };
+            let mut state = SpillInterner::new(1, dir.path(), &cfg).unwrap();
+            state.intern_batch(&partial).unwrap();
+            let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let names = std::rc::Rc::clone(&seen);
+            crate::fault::observe(move |step, path| {
+                if step == "create-scratch" {
+                    names.borrow_mut().push(path.file_name().unwrap().to_str().unwrap().to_owned());
+                }
+            });
+            consolidate(state, dir.path(), dir.path(), &cfg).unwrap();
+            crate::fault::disarm();
+            let runs = |tag: &str| {
+                let prefix = format!("dsp-{tag}-run");
+                seen.borrow().iter().filter(|name| name.starts_with(&prefix)).count()
+            };
+            let by_bytes = |budget: usize| TERMS.div_ceil(budget.div_ceil(record));
+            let by_size = |budget: usize, size: usize| TERMS.div_ceil(budget / size);
+            // A sorter that works beside another one gets a part of the budget.
+            assert_eq!(runs("s0-byterm"), by_bytes(sort_budget));
+            assert_eq!(runs("s0-byseq"), by_bytes(sort_budget / 2));
+            assert_eq!(runs("hash"), by_size(sort_budget / 4, std::mem::size_of::<HashPair>()));
+            assert_eq!(runs("s0-bymin"), by_size(sort_budget / 2, 8));
+            assert_eq!(runs("s0-final"), by_size(sort_budget / 2, 8));
+        }
     }
 
     #[test]

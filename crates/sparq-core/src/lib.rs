@@ -101,6 +101,8 @@ pub mod shared;
 mod sparse_column;
 pub mod store;
 pub mod strdist;
+#[cfg(all(test, feature = "mmap"))]
+mod storage_step_tests;
 pub mod temporal;
 #[cfg(feature = "untrusted-rdf")]
 pub mod untrusted;
@@ -1843,6 +1845,35 @@ impl Graph {
             sub.try_graph()?.open_all_named()?;
         }
         Ok(())
+    }
+
+    /// [`open_all_named`](Self::open_all_named) for a caller that has the tree to itself: it
+    /// opens several slots at a time. No slot's lock is taken, so waiting for the Rayon pool is
+    /// safe here (`named_slot`).
+    ///
+    /// # Errors
+    /// As for [`open_all_named`](Self::open_all_named), the first slot in the order of the named
+    /// graphs that cannot be opened. Some slots after it may be open then.
+    #[cfg(feature = "mmap")]
+    fn open_all_named_mut(&mut self) -> std::io::Result<()> {
+        fn open((_, sub): &mut (Term, NamedGraph)) -> Option<std::io::Error> {
+            let opened = sub.try_graph_mut().and_then(Graph::open_all_named_mut);
+            opened.err()
+        }
+        #[cfg(feature = "parallel")]
+        {
+            // What a test has armed or records is known to its own thread alone.
+            #[cfg(test)]
+            let one_thread = fault::is_armed() || crash::is_recording();
+            #[cfg(not(test))]
+            let one_thread = false;
+            if !one_thread {
+                use rayon::prelude::*;
+                let failure = self.named.par_iter_mut().find_map_first(open);
+                return failure.map_or(Ok(()), Err);
+            }
+        }
+        self.named.iter_mut().find_map(open).map_or(Ok(()), Err)
     }
 
     /// The first position of the exact name term in [`named`](Self::named), or `None`.
@@ -5102,7 +5133,7 @@ impl Graph {
         self.begin_durable_write()?;
         // A compaction rewrites the whole tree, so every slot is opened (and recovered) first.
         #[cfg(feature = "mmap")]
-        self.open_all_named().map_err(|e| e.to_string())?;
+        self.open_all_named_mut().map_err(|e| e.to_string())?;
         // A directory-backed graph compacts its complete tree in one image swap.
         #[cfg(feature = "mmap")]
         if self.wal.is_durable() {
@@ -5752,7 +5783,7 @@ impl Graph {
         self.begin_durable_write()?;
         // A vacuum re-interns the whole tree, so every slot is opened (and recovered) first.
         #[cfg(feature = "mmap")]
-        self.open_all_named().map_err(|e| e.to_string())?;
+        self.open_all_named_mut().map_err(|e| e.to_string())?;
         #[cfg(feature = "mmap")]
         self.checkpoint_before_base_rewrite().map_err(|e| e.to_string())?;
         // Re-intern the whole live dataset into a fresh graph with an EMPTY dictionary, so any
@@ -5958,6 +5989,7 @@ impl Drop for FreshFile {
 /// file or link already there is unlinked first, never written through.
 #[cfg(feature = "mmap")]
 pub(crate) fn create_scratch(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    fault_point("create-scratch", path)?;
     match std::fs::remove_file(path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

@@ -54,18 +54,14 @@ use sparq_core::dict::Id;
 /// (sq-ip3a) A nearest-neighbour backend the filtered over-fetch path searches through:
 /// it returns a ranked `(Id, cosine)` candidate list of a requested `fetch` size, **best-first**.
 ///
-/// The result must be a *prefix-stable* ranking: asking for a larger `fetch` returns a superset
-/// (in rank order) of a smaller one, so [`nearest_filtered_overfetch`]'s doubling only ever adds
-/// candidates. Both shipped impls satisfy this (the exact scan trivially; the approximate index by
-/// widening its beam with `fetch`).
+/// [`ExactBackend`] preserves the previous ranking as a prefix when `fetch` increases.
+/// A wider approximate search can change the ranking. Each probe replaces the last result.
 pub trait AnnBackend {
     /// Top-`fetch` candidates by cosine to `query`, best-first. An all-zero query (no direction)
     /// returns no candidates — the shared degenerate contract of every searcher in this crate.
     fn candidates(&self, query: &[f32], fetch: usize) -> Vec<(Id, f32)>;
 
-    /// The number of vectors the backend ranks over — the ceiling a `fetch` is clamped to and the
-    /// point at which the candidate list is *complete for this backend* (so a still-short
-    /// post-filter result is the genuine answer, not an over-fetch artefact).
+    /// The number of indexed vectors. This caps the requested fetch size.
     fn len(&self) -> usize;
 
     /// Is the backend empty?
@@ -99,10 +95,8 @@ impl AnnBackend for ExactBackend<'_> {
 }
 
 /// (sq-ip3a) The **approximate** backend over the on-disk Vamana graph
-/// ([`DiskAnnIndex`](crate::DiskAnnIndex)). Recall is `< 1.0`: it returns a *bounded, approximate*
-/// candidate list (a greedy beam search), so post-filtering can under-fill — which is exactly why
-/// [`nearest_filtered_overfetch`] iterates. The beam is widened with the requested `fetch` so a
-/// larger fetch is a (super)set in rank order. Gated behind `approx-ann`.
+/// ([`DiskAnnIndex`](crate::DiskAnnIndex)). The beam grows with `fetch`. Each probe
+/// can find different candidates, so earlier hits may drop out. Requires `approx-ann`.
 ///
 /// Not answer-exact — the recall floor is a *measured* test assertion, never claimed as exactness.
 #[cfg(feature = "approx-ann")]
@@ -140,10 +134,8 @@ impl AnnBackend for ApproxBackend<'_> {
 ///    candidates (the average-selectivity estimate),
 /// 2. keep only mask-admitted ids, take `k`,
 /// 3. **if fewer than `k` survive AND the fetch was below the backend size, double the fetch and
-///    retry** — up to the backend size (a complete fetch) or `max_rounds` probes.
-///
-/// When the fetch reaches the backend size the candidate list is complete *for that backend*, so a
-/// still-short result means the mask genuinely admits `< k` vectors (the correct short answer).
+///    retry** up to the backend size or `max_rounds` probes. A zero limit still allows
+///    the first probe. The result contains only survivors from the last probe.
 ///
 /// # Recall (honest)
 ///
@@ -155,6 +147,10 @@ impl AnnBackend for ApproxBackend<'_> {
 /// approximate index's inherent misses.
 ///
 /// Empty mask, all-zero query, or `k == 0` → no results (the shared degenerate contract).
+///
+/// # Panics
+///
+/// The built-in backends panic if a probe scores a vector of the wrong dimension.
 pub fn nearest_filtered_overfetch(
     backend: &impl AnnBackend,
     query: &[f32],

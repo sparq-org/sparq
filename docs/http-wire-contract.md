@@ -216,15 +216,16 @@ on full message text.
 | `400` | malformed query / update / RDF body; missing `query=` or more than one operation; a `graph` that is not one absolute IRI; bad `generation` token | permanent | — |
 | `401` | missing/wrong Bearer token on a gated surface | permanent | — (see §5 headers) |
 | `403` | *(feature: `service`)* non-`SILENT` `SERVICE` to a host the default-deny egress allowlist refuses | permanent (policy refusal) | `egress allowlist` |
+| `403` | *(feature: `load-http`)* `LOAD <http://…>` without `SILENT` from a host that `--load-allow` doesn't name | permanent (policy refusal) | `LOAD refused` |
 | `404` | unknown route; `DELETE` of an absent named graph (a `GET` serves the empty graph instead, §3); a compiled-but-flag-disabled opt-in route | permanent | `not found` (unknown route) |
 | `405` | method not allowed on a route | permanent | — (carries `Allow`) |
 | `406` | present-but-unsatisfiable `Accept` (both result classes, §2) | permanent | — |
 | `410` | `?generation=N` aged out of the retention window (default build: the ring's concurrency-retention window; wider under the `time-travel` feature) | permanent | `aged out` |
-| `413` | body over cap; result row/byte working-set cap; gzip ratio cap | permanent for the identical request (honest refusal, never truncation) | `row limit` / `byte limit` |
+| `413` | body over cap; result row/byte working-set cap; gzip ratio cap; *(feature: `load-http`)* the documents of an update over `--load-max-bytes` | permanent for the identical request (honest refusal, never truncation) | `row limit` / `byte limit` |
 | `415` | unsupported request `Content-Type` (§1, §3) | permanent | — |
 | `429` | concurrency cap: request shed **before it ran** | **transient** | — |
 | `500` | caught handler panic / unclassified internal error | defect — surface, do not hot-retry | — |
-| `503` | query/update timeout; durable-write refusal (write **not** applied); subscription capacity | **transient** | `timed out` (timeout case) |
+| `503` | query/update timeout, also while a `LOAD` reads its document; durable-write refusal (write **not** applied); subscription capacity | **transient** | `timed out` (timeout case) |
 
 **Transient = `429` and `503` only; everything else is permanent.** The full
 transient-vs-permanent rationale, per-condition, is the versioned `status_contract` rustdoc
