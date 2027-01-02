@@ -345,6 +345,13 @@ class TheRealList(unittest.TestCase):
         self.assertEqual([p for p in sorted(patterns)
                           if not any(side_checks.matches(path, [p]) for path in self.TRACKED)], [])
 
+    def test_contributor_guide_readers_start_the_ingest_suite(self):
+        suite = "python3 scripts/tests/test_ingest_pkg.py"
+        for path in ("AGENTS.md", "docs/contributing/checks.md", "docs/branch-protection.md",
+                     "bench/pkg-dogfood/run.py", "bench/pkg-dogfood/grade.py",
+                     "bench/pkg-dogfood/tasks/tasks.jsonl"):
+            self.assertIn(suite, chosen(path), path)
+
     def test_no_command_swallows_its_failure(self):
         for command in LIST:
             with self.subTest(command.line):

@@ -11,8 +11,8 @@
 # right past it — that is exactly the gap G6 closes.
 #
 # sq-ncvq.10 doc-sync: this gate is the "Enforced by: **G6**" cell of
-# the "public config key / CLI flag / env var" row in the AGENTS.md "Post-batch
-# re-evaluation checklist" table. That table row and this docstring are the two
+# the "public config key / CLI flag / env var" row in the
+# docs/contributing/checks.md table. That table row and this docstring are the two
 # halves of the same rule — change one and update the other; the divergence is
 # what sq-ncvq.10 exists to prevent.
 #
