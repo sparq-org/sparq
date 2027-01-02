@@ -13,7 +13,7 @@
 //!
 //! The original path (bead sq-2te, the LOW/EASY route) round-tripped through a
 //! TEMPORARY N-Triples file: it rendered the whole graph as N-Triples text on disk,
-//! then re-parsed it through [`hdt::Hdt::read_nt`] (re-interning every term and
+//! then re-parsed it through `hdt::Hdt::read_nt` (re-interning every term and
 //! re-sorting the triples sparq already had) before serialising. That materialised
 //! the whole graph as text and re-did sparq's ingest work; the direct encoder skips
 //! both the temp file and the text parse. The upstream-backed reader

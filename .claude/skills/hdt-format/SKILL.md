@@ -68,25 +68,25 @@ a rebuild hint. Two deliberate reasons (documented in `sparq-cli/Cargo.toml`):
    is declared per-crate.
 2. The HDT decode stack is dead weight on non-HDT paths.
 
-**Version pin: `hdt = "0.4"`.** Do NOT bump to 0.6 casually — 0.6 pulls `qwt`,
-whose default `prefetch` feature needs **nightly** rustc on aarch64 (tracked in
-beads — `bd list -l area:sparq-hdt`). Native-only by design (the reader spawns
-threads; the use case is bulk ingest).
+**Version pin: `hdt = "0.7"`.** 0.8 needs a newer Rust than the workspace
+(`crates/sparq-hdt/UPSTREAM.md` says what else it changes). Native-only by design
+(the reader spawns threads; the use case is bulk ingest).
+
+## Writing
+
+`sparq_hdt::save(&graph, path)` (feature `write`) encodes the sections straight from
+the graph's dictionary and triple ids (`src/encode.rs`), with no text in between. The
+`hdt` crate's own builder, `Hdt::read_nt`, needs an N-Triples file and its `nt`
+feature; only the tests use it, to build fixtures and to compare the bytes.
 
 ## Known gaps
 
-- **Write support is DEFERRED (upstream-blocked).** As of `hdt` 0.6.0 there is
-  still no in-memory triples → FourSectionDictionary builder API. `Hdt::read_nt`
-  takes a file *path* (builds dicts from files via a lasso interner), so
-  `Graph → .hdt` would mean serializing to a temp N-Triples file first — not
-  cheap. The `sophia` dev-dep feature provides that NT→HDT writer ONLY for
-  building round-trip / benchmark fixtures in tests, not for production write.
 - Only the standard layout is read: FourSectionDictionary (PFC) + BitmapTriples,
   SPO order — what hdt-cpp / hdt-java emit.
 
 ## Quick checklist
 
-1. Don't bump the `hdt` pin past 0.4 without re-checking the qwt/nightly issue.
+1. Before a bump of the `hdt` pin, check its minimum Rust version and `UPSTREAM.md`.
 2. Keep HDT out of `sparq-core` and the wasm build — it lives only in `sparq-hdt`.
 3. Translate at the id level (three lookups), never through sophia terms.
 4. Detect compression by magic bytes, not extension.

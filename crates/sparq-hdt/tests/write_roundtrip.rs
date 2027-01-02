@@ -197,7 +197,8 @@ fn save_empty_graph() {
 #[test]
 fn save_round_trips_escaped_literals_exactly() {
     // Raw lexical forms: he said "hi" and \ done  /  trailing quote " (langtagged).
-    let nt = "<http://example.org/s> <http://example.org/p> \"he said \\\"hi\\\" and \\\\ done\" .\n\
+    let nt =
+        "<http://example.org/s> <http://example.org/p> \"he said \\\"hi\\\" and \\\\ done\" .\n\
               <http://example.org/s> <http://example.org/q> \"trailing quote \\\"\"@en .\n";
     let original = Graph::load_str(nt, "ntriples").unwrap();
     let dir = scratch_dir();
@@ -219,8 +220,8 @@ fn save_round_trips_escaped_literals_exactly() {
 
 /// sq-bif: `save` MUST fail closed on a graph carrying an RDF 1.2 triple
 /// term (`<<( s p o )>>`). Standard HDT's dictionary has no quoted-triple representation,
-/// so `hdt_term_string` returns `Error::Term` rather than silently emitting a malformed /
-/// lossy archive — a documented contract (`save`'s rustdoc + `encode::hdt_term_string`)
+/// so `push_hdt_term` returns `Error::Term` rather than silently emitting a malformed /
+/// lossy archive — a documented contract (`save`'s rustdoc + `encode::push_hdt_term`)
 /// that no test exercised. The triple-term object is loaded through sparq's own N-Triples
 /// parser (which accepts `<<( … )>>` in object position), so this drives the REAL encode
 /// path, not a hand-built dict.
@@ -364,6 +365,56 @@ fn save_is_idempotent_on_content() {
     assert_eq!(triple_set(&g2), triple_set(&original));
 }
 
+/// The bytes of `graph` as an HDT file.
+fn saved(graph: &Graph) -> Vec<u8> {
+    let dir = scratch_dir();
+    let path = dir.path().join("saved.hdt");
+    sparq_hdt::save(graph, &path).unwrap();
+    std::fs::read(&path).unwrap()
+}
+
+/// The same triples give the same bytes, also when the graph numbers its terms otherwise.
+#[test]
+fn the_same_triples_give_the_same_bytes() {
+    let original = Graph::load_str(ZOO, "ntriples").unwrap();
+    let bytes = saved(&original);
+    let lines: Vec<&str> = ZOO.lines().rev().collect();
+    let reversed = Graph::load_str(&lines.join("\n"), "ntriples").unwrap();
+    let reloaded = sparq_hdt::load_reader(std::io::Cursor::new(&bytes[..])).unwrap();
+    for graph in [&original, &reversed, &reloaded] {
+        assert!(saved(graph) == bytes);
+    }
+    let info = format!(
+        "$HDT\x04<http://purl.org/HDT/hdt#triplesBitmap>\0numTriples={};order=1;\0",
+        original.len()
+    );
+    assert!(find_subslice(&bytes, info.as_bytes(), 0).is_some());
+}
+
+/// Terms that no triple uses stay out of the file, and two terms of the graph with the same
+/// text in HDT become one.
+#[test]
+fn a_file_has_each_term_of_the_triples_once() {
+    let mut dict = sparq_core::dict::Dict::new();
+    dict.intern_iri("http://example.org/unused");
+    let blank = dict.intern_blank("b");
+    let like_blank = dict.intern_iri("_:b");
+    let p = dict.intern_iri("http://example.org/p");
+    let o = dict.intern_iri("http://example.org/o");
+    let after = dict.intern_iri("http://example.org/z");
+    let triples = vec![[blank, p, o], [like_blank, p, o], [after, p, o]];
+    let bytes = saved(&Graph::from_parts(dict, triples));
+    let stats = sparq_hdt::stats_reader(std::io::Cursor::new(&bytes[..])).unwrap();
+    assert_eq!(stats.triples, 2);
+    assert_eq!((stats.shared, stats.subjects_only), (0, 2));
+    assert_eq!((stats.objects_only, stats.predicates), (1, 1));
+    let loaded = sparq_hdt::load_reader(std::io::Cursor::new(&bytes[..])).unwrap();
+    let expected = "_:b <http://example.org/p> <http://example.org/o> .
+        <http://example.org/z> <http://example.org/p> <http://example.org/o> .";
+    let expected = Graph::load_str(expected, "ntriples").unwrap();
+    assert_eq!(triple_set(&loaded), triple_set(&expected));
+}
+
 /// sq-ashy: the DIRECT encoder writes NO temporary N-Triples scratch
 /// file at all (the old path round-tripped through one; this one encodes the HDT
 /// sections straight from sparq's in-memory dict + triples). Many saves must leave
@@ -409,13 +460,28 @@ fn count_scratch_nt() -> usize {
 /// PAYLOAD (`bitmap_y` / `bitmap_z` / `sequence_y` / `sequence_z`). The global preamble
 /// and header are skipped (ours is file-path-independent; `read_nt`'s embeds a
 /// canonical `file://` IRI + size metadata). The triples CONTROL-INFO preamble is
-/// compared field-wise rather than byte-wise because the upstream
-/// `ControlInfo::bitmap_triples` stores its `order` / `numTriples` properties in a
-/// `HashMap` whose serialisation order — and therefore the preamble bytes + its
-/// CRC16 — is run-to-run non-deterministic on BOTH encoders (they share that writer).
+/// left out because the upstream `ControlInfo::bitmap_triples` stores its `order` /
+/// `numTriples` properties in a `HashMap`, which writes them in another order on every run.
 #[test]
 fn direct_encode_matches_upstream_builder() {
-    let original = Graph::load_str(ZOO, "ntriples").unwrap();
+    assert_matches_upstream(ZOO);
+    // Enough triples for several words in both bitmaps, and for ids of more than 8 bits.
+    const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
+    let mut many = String::new();
+    for i in 0..1000 {
+        let (s, p, o) = (i % 90, i % 7, i * i % 311);
+        many += &format!(
+            "<http://example.org/n/{s}> <http://example.org/p/{p}> <http://example.org/n/{o}> .\n"
+        );
+        many += &format!(
+            "<http://example.org/n/{s}> <http://example.org/p/{o}> \"{o}\"^^<{XSD_INTEGER}> .\n"
+        );
+    }
+    assert_matches_upstream(&many);
+}
+
+fn assert_matches_upstream(nt: &str) {
+    let original = Graph::load_str(nt, "ntriples").unwrap();
     let dir = scratch_dir();
 
     // Ours: the direct in-memory encoder.

@@ -1849,7 +1849,6 @@ version = "0.2.2"
 dependencies = [
  "crc",
  "hdt",
- "rayon",
  "sparq-codec",
  "sparq-core",
 ]

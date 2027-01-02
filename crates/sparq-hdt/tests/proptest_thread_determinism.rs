@@ -1,4 +1,4 @@
-//! Property tests for concurrent HDT dictionary decode and fixed-order remapping.
+//! Property tests for loading HDT files on different numbers of threads.
 
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngSeed};
@@ -84,9 +84,9 @@ proptest! {
     })]
 
     // sq-agrtc: this witnesses both the native-loader equivalence law and
-    // invariance of concurrent section decode/fixed-order merge under pool width.
+    // invariance of the loaded graph under pool width.
     #[test]
-    fn concurrent_decode_is_equivalent_and_thread_deterministic(
+    fn decode_is_equivalent_and_thread_deterministic(
         triples in prop::collection::vec(triple_strategy(), 1..24)
     ) {
         let nt = render_nt(&triples);

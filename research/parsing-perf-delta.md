@@ -20,7 +20,7 @@ in-memory HDT encoder `sq-ashy`, HDT write `sq-2te`, zlib-ng `sq-i3xc`) also lan
 remains is a single algorithmic lever the plan filed as measure-first C-tier (**T4** — Turtle's parallel
 dict merge is still the *serial* `merge_remap`, not the sharded merge proven on the N-Triples path),
 plus two small tooling/honesty gaps (bench per-stage granularity; rdf-turtle suite not explicitly pinned).
-**H7** (CRC skip) is absent but the plan itself rates it marginal and measure-first.
+**H7** (CRC skip) was measured later and not built (see §A).
 
 ---
 
@@ -32,8 +32,8 @@ plus two small tooling/honesty gaps (bench per-stage granularity; rdf-turtle sui
 | **H3** | PFC block-sequential dict decode into a reusable buffer (O(N) not O(N·block)) | **LANDED.** `decode_section` walks each PFC block once into one reusable buffer. | `decode.rs` (`decode_section`, doc `:28-40`) |
 | **H4** | Intern from borrowed `&str`, drop the per-id `String` round-trip | **LANDED.** Each decoded term interned from a borrowed view; only the dict's own `Box<str>` allocates. | `decode.rs:40-46` doc + impl |
 | **H5** | `.hdt.gz` already streamed; add zstd + bzip2 sniffing + zlib-ng backend | **LANDED.** Magic-byte sniff for gz/zst/bz2 (streaming, never materialized); `zlib-ng` opt-in feature. | `Cargo.toml` (`zstd`,`bzip2`,`zlib-ng` feature); gate `tests/roundtrip.rs::all_codecs_decode_to_identical_triple_set` |
-| **H6** | Parallelize the four dict sections' DECODE (not just CRC); merge via sharded path | **LANDED** (`sq-s506`, PR #100). Four independent PFC blobs decoded concurrently on rayon, each into its own partial `Dict`, merged via `merge_remap` in fixed section order → bit-for-bit identical ids. | `decode.rs:48-60,320,357`; commits `0a17b07`,`6500056` |
-| **H7** | **Opt-in** "trusted input" CRC32 skip | **ABSENT.** CRCs always verified; no `verify`/`skip_crc` flag. Plan rates this *small / measure-first* (CRC already partly threaded). | `decode.rs:34` ("CRCs are still verified"), `:149-175` |
+| **H6** | Parallelize the four dict sections' DECODE (not just CRC); merge via sharded path | **REPLACED.** Landed first (`sq-s506`, PR #100): each section into its own partial `Dict` on rayon, then `merge_remap` in section order. That merge looks up every term again on one thread and took longer than the parallel part saved. The sections now go one after the other straight into the final `Dict`, with the same ids, which is faster on one thread and on several. | `decode.rs` (`decode_dict`) |
+| **H7** | **Opt-in** "trusted input" CRC32 skip | **MEASURED, NOT BUILT** (#3517). The checksums are a noticeable part of a load, but nearly all of that time goes away with a faster table in the `crc` crate while every check stays. An unchecked load would add nothing to that. | `crates/sparq-hdt/UPSTREAM.md` item 4 |
 
 **Differential gate (verified present):** `tests/roundtrip.rs` asserts the direct decoder yields an
 identical `BTreeSet<[String;3]>` to `graph_from_hdt(&Hdt::read(...))` on the same bytes
@@ -42,7 +42,7 @@ identical `BTreeSet<[String;3]>` to `graph_from_hdt(&Hdt::read(...))` on the sam
 plus `.hdt.gz`/`.hdt.zst`/`.hdt.bz2` == plain (`all_codecs_decode_to_identical_triple_set` `:384`) and
 truncation/bit-flip rejection-oracle tests. This is exactly the §4 gate the plan demanded.
 
-**HDT conclusion:** H1–H6 done and gated. Only **H7** is open, and it is a weak candidate (see §D).
+**HDT conclusion:** H1–H5 done and gated, H6 replaced by a simpler decode, H7 measured and not built.
 
 ---
 
@@ -116,7 +116,7 @@ is met retroactively and correctly.
 
 | Candidate | Verdict |
 |---|---|
-| **H7 — opt-in CRC32 skip** | NOT beaded. Plan itself rates it *small + measure-first*; CRC is already partly threaded and is a fraction of multi-GB load. Trusted-input flag also widens the silent-corruption surface. No measurement yet justifies it; do not add speculative knobs. Revisit only if a canonical profile shows CRC is a top stage. |
+| **H7 — opt-in CRC32 skip** | Measured for #3517 and not built: a faster checksum table gives nearly the same time and keeps the checks (`crates/sparq-hdt/UPSTREAM.md` item 4). |
 | **rdf-turtle suite explicit pin** | NOT beaded as perf. The suite IS fetched (rides the whole-repo `w3c/rdf-tests` clone, `scripts/fetch-conformance.sh`) and IS run; it just lacks a named fetch line. Cosmetic CI hygiene, not parse-perf, and out of sq-4wo scope. |
 | **Deeper T1** (own lexer, drop `oxrdf` term types entirely) | NOT beaded. The plan caps the serial leg at ≤1.9× and that erodes under 8-thread fan-out; the borrowed-`&str` interning (the cheap 80%) already landed. The remaining tail is a large/treacherous grammar surface (the `\#`-in-local review-1398 bug proves even the splitter is subtle) for sub-2×-on-the-serial-leg upside. The plan's own conclusion: abandon if it doesn't clear the ceiling. Do not write a from-scratch Turtle grammar parser. |
 | **HDT 0.4→0.6 upgrade** | Deferred (plan + `Cargo.toml`): 0.6 pulls `qwt` (needs nightly on aarch64) and adds *more* unused query structure — widening, not closing, the gap our direct decoder already bypasses. |
@@ -128,9 +128,9 @@ is met retroactively and correctly.
 
 ## E. Summary for the orchestrator
 
-- **HDT:** H1–H6 landed, wired as default, gated by the `BTreeSet` differential oracle across
-  multi-block/shared-section/all-codec fixtures. Only **H7** open — and it's a marginal, measure-first
-  knob, NOT beaded.
+- **HDT:** H1–H5 landed, wired as default, gated by the `BTreeSet` differential oracle across
+  multi-block/shared-section/all-codec fixtures. H6 landed and was replaced by a decode straight into
+  one dictionary; H7 was measured and not built.
 - **Turtle:** T1–T3 landed and gated (including the W3C TurtleTests positive+negative oracle the plan
   required before T1/T3). **T4 (sharded merge) is the one genuine algorithmic remainder** → **M1**.
 - **Tooling:** `bench-hdt` lacks the plan's 3-way stage split + NT A/B → **M2** (lower priority).
