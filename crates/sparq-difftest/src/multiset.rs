@@ -49,14 +49,17 @@ pub fn rdf_multiset_equal(a: &[Solution], b: &[Solution]) -> bool {
     if a.len() != b.len() {
         return false;
     }
-    let mut remaining: Vec<_> = b.iter().collect();
-    for row in a {
-        let Some(i) = remaining.iter().position(|other| {
-            row.len() == other.len()
-                && row
-                    .iter()
-                    .all(|(k, t)| other.get(k).is_some_and(|u| term_equal_rdf(t, u)))
-        }) else {
+    let same = |row: &Solution, other: &Solution| {
+        row.len() == other.len()
+            && row
+                .iter()
+                .all(|(k, t)| other.get(k).is_some_and(|u| term_equal_rdf(t, u)))
+    };
+    // Mostly both have the same order. Only the other rows need a search.
+    let (rows, mut remaining): (Vec<_>, Vec<_>) =
+        a.iter().zip(b).filter(|(x, y)| !same(x, y)).unzip();
+    for row in rows {
+        let Some(i) = remaining.iter().position(|other| same(row, other)) else {
             return false;
         };
         remaining.swap_remove(i);
@@ -159,6 +162,16 @@ mod tests {
             &[row("2"), row("1")]
         ));
         assert!(!rdf_multiset_equal(&[row("01")], &[row("1")]));
+        // Some rows are at the same place in both.
+        let rows = |all: [&'static str; 3]| all.map(row);
+        assert!(rdf_multiset_equal(
+            &rows(["1", "2", "3"]),
+            &rows(["1", "3", "2"])
+        ));
+        assert!(!rdf_multiset_equal(
+            &rows(["1", "1", "2"]),
+            &rows(["1", "2", "2"])
+        ));
         assert!(!rdf_multiset_equal(
             &[row("1"), row("1")],
             &[row("1"), row("2")]

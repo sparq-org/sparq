@@ -9,6 +9,7 @@
 mod functions;
 mod graphs;
 mod jena;
+mod large;
 mod oracle;
 mod patterns;
 pub(crate) mod replay;
@@ -50,6 +51,13 @@ const PINNED: std::ops::Range<u64> = 4695..6895;
 
 /// The data and the query of a seed. The data has named graphs if the query reads them.
 fn case(seed: u64, category: &str) -> (String, String) {
+    if !(matches!(category, "equality" | "filter") && PINNED.contains(&seed)) {
+        // Otherwise `all` and `bgp` would have the same large cases.
+        let own = category.bytes().fold(0x8197, |h, b| h * 31 + u64::from(b));
+        if let Some(case) = large::case(&mut Rng(Rng::new(seed).next() ^ own), category) {
+            return case;
+        }
+    }
     let (turtle, query) = turtle_case(seed, category);
     let mut rng = Rng(Rng::new(seed).next() ^ 0x8161);
     (graphs::dataset(turtle, &query, &mut rng), query)
@@ -1481,8 +1489,9 @@ ex:n4 ex:val "s2" .
                      LIVE — that needs its own adjudication first\n{q}"
                 );
                 if *cat == "subquery" {
+                    let (groups, _window) = q.rsplit_once('}').unwrap();
                     assert!(
-                        !q.contains("LIMIT"),
+                        !groups.contains("LIMIT"),
                         "category {cat}: a LIMIT inside a joined sub-select makes the \
                          row CHOICE arbitrary, so two conformant engines may return \
                          different (equally valid) counts\n{q}"
@@ -1554,6 +1563,9 @@ ex:n4 ex:val "s2" .
                 q.contains("OPTIONAL {") && q.contains("FILTER(!bound(?"),
                 "seed {seed}: not the OPTIONAL+!bound idiom\n{q}"
             );
+            if ttl.contains(" ex:up ") {
+                continue; // a case of `large.rs`, with more parts than the idiom
+            }
             let g = sparq_core::Graph::load_str(&ttl, "turtle").unwrap();
             let ex = sparq_engine::explain(&g, &q)
                 .unwrap_or_else(|e| panic!("seed {seed}: EXPLAIN failed: {e}\n{q}"));
