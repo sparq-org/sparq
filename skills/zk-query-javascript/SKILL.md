@@ -325,3 +325,19 @@ program as the native runner from the fixture ID, query and optional
 `signed_profile` and `rows_per_table` fields. A signed profile selects
 credential authentication. The response includes `planHash`, `name` and
 `files`. The live agreement test checks all three against native generation.
+
+## Optional local device approval
+
+Research grade and not externally audited. Import the separate Node entry point
+only when the holder has a trusted local P-256 provider.
+
+```js
+import { deviceHolder } from '@sparq-org/zk-query/device-holder';
+const approve = deviceHolder(enrolledPublicKey, bytes => device.sign(bytes));
+const body = await approve(stored, presentation);
+```
+
+Use the stored, checked request and the unmodified presentation from `prove`.
+Send only `body` on success. Stop on rejection. Keep the existing verifier,
+nonce store and holder binding checks. This adds a local signing step only.
+See [provider and privacy assumptions](../../js/zk-query/README.md#local-device-approval).
