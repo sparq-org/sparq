@@ -552,7 +552,9 @@ relay.
 #req("RL-3", broker)[
   When a relay processes an epoch advance, it #must stop accepting announcements on the old topic and
   #must tell its subscribers that the topic is retired and which commit is the transition commit. It
-  #mustnot name the new topic to them, because a removed member may be among them.
+  #mustnot name the new topic to them, because a removed member may be among them. It #must process an
+  epoch advance also when the new topic is retired already, because another device of the administrator may
+  have ended that epoch first.
 ]
 
 #req("RL-4", broker)[

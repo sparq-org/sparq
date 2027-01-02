@@ -864,6 +864,41 @@ fn an_epoch_advance_makes_the_old_topic_read_only() {
 }
 
 #[test]
+fn an_epoch_can_end_after_the_one_that_follows_it() {
+    // One device of the admin was offline while another one ended the next epoch.
+    let ends = [(true, true), (true, false), (false, true)];
+    for (release_first, release_second) in ends {
+        let w = World::new(BrokerConfig {
+            unpinned_ttl_secs: 10,
+            ..BrokerConfig::default()
+        });
+        let first = Repo::new();
+        let mut p = w.publisher(&first);
+        let root = first.block(b"x");
+        p.publish(&first, &root);
+        p.ok(first.pin(true));
+        let (second, late) = first.next_epoch(release_first);
+        let (third, advance) = second.next_epoch(release_second);
+        w.publisher(&second);
+        p.ok(Request::EpochAdvance(advance.clone()));
+        p.ok(Request::EpochAdvance(late.clone()));
+        p.ok(Request::EpochAdvance(late.clone()));
+
+        let page = w.reader(&first).page(&first, None);
+        assert_eq!(page.retired_by, Some(late.transition_commit));
+        let page = w.reader(&second).page(&second, None);
+        assert_eq!(page.retired_by, Some(advance.transition_commit));
+        let pinned = [&first, &second, &third].map(|r| match w.reader(r).call(r.status()) {
+            Ok(Response::PinStatus { pinned, .. }) => pinned,
+            other => panic!("{other:?}"),
+        });
+        // As if they had ended in order.
+        assert_eq!(pinned, [!release_first, !release_second, true]);
+        w.publisher(&third).publish(&third, &third.block(b"y"));
+    }
+}
+
+#[test]
 fn an_advance_needs_a_current_epoch_and_a_fresh_or_matching_topic() {
     let w = world();
     let r = Repo::new();
