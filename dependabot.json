@@ -3,7 +3,7 @@
   "7797": {
    "cargo": true,
    "failed": {
-    "at": "2027-01-02T15:59:04.351241+00:00",
+    "at": "2027-01-02T17:57:19.242733+00:00",
     "note": "ci-fast ended as failure"
    },
    "message": "This updates quick-xml.\n",
@@ -27,7 +27,7 @@
   "7799": {
    "cargo": true,
    "message": "This updates axum-server.\n",
-   "note": "it could not be read: cannot verify the docs-quality job",
+   "note": "it could not be read: git merge-tree f008ad75cc2588a9618f70cd4b222aa4c16bc55f 8b889fc6d9054654581f467916ce254c02322d0a: fatal: refusing to merge unrelated histories",
    "reason": "",
    "rules": "dbf61cfd0abf205f8c1abbcaf0ba18a2bc5babc68a9eda078cd93f259d00c2f0",
    "sha": "8b889fc6d9054654581f467916ce254c02322d0a"
