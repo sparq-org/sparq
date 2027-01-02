@@ -9,6 +9,7 @@
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "",
- "side_check_ok": ""
+ "note": "could not check it, try again: Command '['gh', 'api', 'repos/sparq-org/sparq/actions/workflows/docs-quality.yml/runs?head_sha=dbbae60e21a3b262ef7c5cc2e7b9d33aeb4f9d4d&event=pull_request&per_page=100&page=1']' returned non-zero exit status 1. error connecting to api.github.com\ncheck your internet con",
+ "side_check_ok": "",
+ "state": "waiting"
 }
