@@ -16,6 +16,10 @@ use sparq_mpc::{
     FEDERATED_PRIVATE_INPUT,
 };
 
+#[cfg(all(feature = "odrl-attestation", not(target_arch = "wasm32")))]
+#[path = "signed_plan/attestation.rs"]
+mod attestation;
+
 const NAMES: [&str; 3] = ["alice", "bob", "carol"];
 const FACTS: [&str; 3] = ["http://ex/rent", "http://ex/city", "http://ex/landlord"];
 const SALARY: &str = FEDERATED_PRIVATE_INPUT;
@@ -235,6 +239,78 @@ fn exchange_commitments(terms: &[RunTerms; 3]) -> Result<(), BindingError> {
         .map(|i| commit_inputs(&terms[i], &HolderId::new(NAMES[i]), &keys[i], &[40_000]).unwrap())
         .unzip();
     accept_commitments(&terms[0], &commitments, &openings[0], &keys[0]).map(drop)
+}
+
+#[cfg(feature = "odrl-disclosure")]
+#[test]
+fn local_disclosure_checks_preserve_the_signed_run() {
+    use sparq_fedplan_mpc::disclosure::accept;
+    use sparq_policy::parse_policy_str;
+    let view = View::agreed();
+    let plan = view.plan();
+    let permissions = FACTS
+        .map(|p| {
+            let action = sparq_fedplan_mpc::disclosure::DISCLOSE;
+            format!("o:permission [o:action <{action}>; o:target <{p}>; o:assignee <urn:reader>]")
+        })
+        .join("; ");
+    let policy = parse_policy_str(
+        &format!("@prefix o: <http://www.w3.org/ns/odrl/2/> . <urn:set> a o:Set; {permissions} ."),
+        "turtle",
+    )
+    .unwrap();
+    let policies = NAMES
+        .map(|name| (SourceId::new(name), policy.clone()))
+        .into();
+    let inputs = view.inputs();
+    let accepted = [0, 1, 2].map(|i| {
+        let party = PlanParty::Holder {
+            source: &view.sources[i],
+            privacy: &view.privacy[i],
+        };
+        accept(&inputs, &plan.commitment, party, &policies, "urn:reader").unwrap()
+    });
+    exchange_commitments(&accepted.map(|p| view.terms(&p))).unwrap();
+    let verifier = || PlanParty::Verifier {
+        max_disclosed_operands: None,
+    };
+    let parameters = accept(
+        &inputs,
+        &plan.commitment,
+        verifier(),
+        &policies,
+        "urn:reader",
+    )
+    .unwrap();
+    assert_eq!(
+        parameters.as_parameters(),
+        view.accept_as_verifier(&plan.commitment)
+            .unwrap()
+            .as_parameters()
+    );
+    let limited = PlanParty::Verifier {
+        max_disclosed_operands: Some(1),
+    };
+    assert!(matches!(
+        accept(&inputs, &plan.commitment, limited, &policies, "urn:reader"),
+        Err(SeamError::PlanNotRatified(
+            RatificationOutcome::VerifierRejected { .. }
+        ))
+    ));
+    let signed = run(&accepted[0]);
+    verify(&view, &parameters, &signed).unwrap();
+    assert_eq!(signed.response.routing, plan.routing.routing);
+    assert!(signed.response.verdict());
+    assert!(matches!(
+        accept(
+            &inputs,
+            &plan.commitment,
+            verifier(),
+            &policies,
+            "urn:guest"
+        ),
+        Err(SeamError::RunRoutedDifferently { index: 0 })
+    ));
 }
 
 #[test]

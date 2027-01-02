@@ -17,15 +17,19 @@
 # Fields: name (required -> check-run name), crate (required), features (required,
 # non-empty comma list), test (bool — run `cargo test` for the leg).
 
-# sq-vm6jj: sparq-fedplan-mpc had NO leg here. The crate is `default = []` and every
-# module (and therefore every `#[cfg(feature = "fedplan-mpc")] mod tests`) is behind
-# the single `fedplan-mpc` feature, so ci.yml's featureless workspace archive compiled
-# it EMPTY and listed ZERO of its in-src `#[test]`s. `fedplan-mpc` is the crate's only
-# feature and it enables the whole surface (it also turns on `sparq-fedplan/fedplan`),
-# so ONE leg covers everything there is to cover. Verified on this checkout:
-# `cargo test -p sparq-fedplan-mpc --features fedplan-mpc` => 64 tests run, 64 passed,
-# while the default-off `cargo test -p sparq-fedplan-mpc` runs 0 (the crate stays empty).
+# Keep the original planner tests independent of the optional policy features.
 - name: "sparq-fedplan-mpc (fedplan-mpc)"
   crate: "sparq-fedplan-mpc"
   features: "fedplan-mpc"
+  test: true
+
+- name: "sparq-fedplan-mpc (odrl-disclosure)"
+  crate: "sparq-fedplan-mpc"
+  features: "fedplan-mpc,odrl-disclosure"
+  test: true
+
+# Native attestation also enables odrl-disclosure and fedplan-mpc.
+- name: "sparq-fedplan-mpc (odrl-attestation)"
+  crate: "sparq-fedplan-mpc"
+  features: "odrl-attestation"
   test: true

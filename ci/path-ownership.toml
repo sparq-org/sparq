@@ -593,7 +593,8 @@ crates = ["sparq-zk-query"]
 # (zk/noir-query/core, zk/compose/compose_core, zk/dual-leaf-v2) from the zk root.
 [[map]]
 pattern = "zk"
-crates = ["sparq-zk-query", "sparq-zk-acir"]
+# The federated attestation test passes this root to the query compiler.
+crates = ["sparq-zk-query", "sparq-zk-acir", "sparq-fedplan-mpc"]
 
 [[map]]
 pattern = "zk/compose/compose_core/**"

@@ -6227,7 +6227,11 @@ version = "0.2.2"
 dependencies = [
  "oxrdf 0.3.3",
  "sparq-fedplan",
+ "sparq-merkle-suite",
  "sparq-mpc",
+ "sparq-policy",
+ "sparq-query-protocol",
+ "sparq-zk-query",
 ]
 
 [[package]]

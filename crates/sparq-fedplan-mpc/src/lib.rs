@@ -243,3 +243,7 @@ pub use signed_plan::{
     accept_plan, plan_query, PlanInputs, PlanParameters, PlanParty, QueryPlan,
     DESCRIPTOR_DOMAIN_TAG,
 };
+
+/// Experimental, unaudited ODRL disclosure planning.
+#[cfg(feature = "odrl-disclosure")]
+pub mod disclosure;
