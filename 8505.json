@@ -1,0 +1,17 @@
+{
+ "pr": 8505,
+ "sha": "06a510e6f85f01f5294765046b0e5736967bda38",
+ "title": "build(deps): bump the npm-minor-patch group with 2 updates",
+ "message": "This updates readable-stream and types/readable-stream.\n",
+ "thread": "",
+ "joined": "2027-01-02T10:14:49.108517+00:00",
+ "hold_from": "2027-01-02T10:14:49.108517+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": "",
+ "dependabot": {
+  "cargo": false
+ }
+}
