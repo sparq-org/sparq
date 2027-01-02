@@ -13,6 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gives the solutions in that order. The first solutions leave earlier, and `LIMIT` ends the
   join early (#2811).
 
+### Fixed
+
+- **sparq-shacl:** an annotation on one constraint, such as
+  `sh:minCount 1 {| sh:severity sh:Info |}`, now works for every kind of constraint. Before,
+  counts, lengths, ranges, patterns, lists, comparisons, `sh:closed`, queries and custom
+  components ignored its severity, its messages and `sh:deactivated true`.
+
 ## [0.2.2] - 2027-01-01
 
 ### Added

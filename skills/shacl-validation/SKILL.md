@@ -529,9 +529,12 @@ constraint's results; `{| sh:severity sh:Warning |}` sets `sh:resultSeverity` fo
 constraint's violations. The `{| … |}` is parsed by oxttl's rdf-12 Turtle support and stored
 as `_:r rdf:reifies <<( ex:S sh:datatype xsd:integer )>> . _:r sh:deactivated|message|severity V`;
 the override resolves per occurrence from that reifier (`misc/{deactivated-003,message-002,
-severity-003}`). Supported on single-statement Core constraints (`sh:datatype`, `sh:nodeKind`,
-`sh:class`, `sh:hasValue`, `sh:rootClass`, `sh:node`, `sh:property`, `sh:not`, `sh:someValue`,
-`sh:memberShape`); list-/path-valued operands are not single statements and carry no override.
+severity-003}`). Annotate the statement that declares the constraint, including
+when its object is a list or a path. For example, `sh:in (1 2) {| sh:severity sh:Info |}`
+sets the severity of the membership check, and
+`sh:equals (ex:q ex:q) {| sh:message "Values differ" |}` sets the message for the path
+comparison. For a constraint with several parameters, any parameter can carry the
+annotation. For example, annotate either `sh:pattern` or `sh:flags` for a pattern check.
 On a RECURSING composite (`sh:node` / `sh:not` / `sh:someValue` / `sh:memberShape`) the
 message/severity override governs the composite component's OWN result and survives the
 nested shape evaluation (sq-1jemy); it does NOT govern the nested shape's results — those
