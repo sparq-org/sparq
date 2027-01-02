@@ -227,12 +227,13 @@ from http_sparql_adapter import parse_sparql_json, scalar_count
 with open(path, encoding="utf-8") as f:
     data = urllib.parse.urlencode({"query": f.read()}).encode()
 best = float("inf")
+count = None
 for _ in range(int(runs)):
     req = urllib.request.Request(url, data, {"Accept": "application/sparql-results+json"})
     start = time.perf_counter()
     with urllib.request.urlopen(req, timeout=float(cap)) as response:
         parsed = parse_sparql_json(response.read())
-        count = scalar_count(parsed) if scalar == "1" else parsed["count"]
+        count = scalar_count(parsed, count) if scalar == "1" else parsed["count"]
     best = min(best, (time.perf_counter() - start) * 1e6)
 print(f"{engine}\t{count}\t{best:.1f}")
 PY

@@ -76,12 +76,15 @@ def parse_sparql_json(text):
     return {"count": len(bindings), "boolean": None, "count_value": count_value}
 
 
-def scalar_count(parsed):
+def scalar_count(parsed, previous=None):
     """Read the numeric answer of a COUNT wrapper, which returns one binding."""
     value = parsed["count_value"]
     if not isinstance(value, str) or not value.isdecimal():
         raise ValueError("expected a single nonnegative COUNT value")
-    return int(value)
+    count = int(value)
+    if previous is not None and count != previous:
+        raise ValueError("count drifted across iterations: %d vs %d" % (previous, count))
+    return count
 
 
 def do_query(endpoint, query, accept="application/sparql-results+json", timeout=300):
@@ -94,18 +97,21 @@ def do_query(endpoint, query, accept="application/sparql-results+json", timeout=
         return r.read().decode("utf-8")
 
 
-def run_http_sparql(endpoint, query, engine="engine", iters=1, timeout=300):
+def run_http_sparql(endpoint, query, engine="engine", iters=1, timeout=300, *, count_value=False):
     """Run a query `iters` times (min wall-clock), parse the JSON result.
 
     Returns {"engine","count","boolean","count_value","query_us"}.
     Raises on transport/parse error."""
     best_us = None
     parsed = None
+    previous = None
     for _ in range(max(1, iters)):
         t0 = time.perf_counter()
         body = do_query(endpoint, query, timeout=timeout)
         dt_us = (time.perf_counter() - t0) * 1e6
         parsed = parse_sparql_json(body)
+        if count_value:
+            previous = parsed["count"] = scalar_count(parsed, previous)
         if best_us is None or dt_us < best_us:
             best_us = dt_us
     return {
@@ -166,7 +172,7 @@ def _profile_once(conn, path, body, headers):
 
 def profile_http_sparql(
     endpoint, query, engine="engine", iters=1, timeout=300,
-    accept="application/sparql-results+json",
+    accept="application/sparql-results+json", *, count_value=False,
 ):
     """Measure the query in keep-alive AND fresh-connect regimes with TTFB.
 
@@ -181,8 +187,18 @@ def profile_http_sparql(
         "Accept": accept,
         "Content-Type": "application/x-www-form-urlencoded",
     }
-    counts = set()
+    previous = None
     parsed = None
+
+    def parse_sample(text):
+        nonlocal previous
+        result = parse_sparql_json(text)
+        if count_value:
+            result["count"] = scalar_count(result, previous)
+        elif previous is not None and previous != result["count"]:
+            raise ValueError("count drifted across iterations: %d vs %d" % (previous, result["count"]))
+        previous = result["count"]
+        return result
 
     # --- keep-alive: ONE connection reused across iters (reconnect on server close) ---
     ka_best = ka_ttfb = None
@@ -199,8 +215,7 @@ def profile_http_sparql(
                 conn = http.client.HTTPConnection(host, port, timeout=timeout)
                 reconnects += 1
                 ttfb_us, full_us, text = _profile_once(conn, path, body, headers)
-            parsed = parse_sparql_json(text)
-            counts.add(parsed["count"])
+            parsed = parse_sample(text)
             ka_best = full_us if ka_best is None else min(ka_best, full_us)
             ka_ttfb = ttfb_us if ka_ttfb is None else min(ka_ttfb, ttfb_us)
     finally:
@@ -214,13 +229,10 @@ def profile_http_sparql(
             ttfb_us, full_us, text = _profile_once(conn, path, body, headers)
         finally:
             conn.close()
-        parsed = parse_sparql_json(text)
-        counts.add(parsed["count"])
+        parsed = parse_sample(text)
         fr_best = full_us if fr_best is None else min(fr_best, full_us)
         fr_ttfb = ttfb_us if fr_ttfb is None else min(fr_ttfb, ttfb_us)
 
-    if len(counts) != 1:
-        raise ValueError("count drifted across iterations: %s" % sorted(counts))
     return {
         "engine": engine,
         "count": parsed["count"],
@@ -295,9 +307,7 @@ def main(argv):
         return 2
     if want_profile:
         try:
-            res = profile_http_sparql(endpoint, query, engine=engine, iters=iters)
-            if want_scalar:
-                res["count"] = scalar_count(res)
+            res = profile_http_sparql(endpoint, query, engine=engine, iters=iters, count_value=want_scalar)
         except Exception as e:  # noqa: BLE001 — adapter boundary
             sys.stderr.write("http_sparql_adapter: %s\n" % e)
             return 1
@@ -309,9 +319,7 @@ def main(argv):
             sys.stderr.write(json.dumps(res) + "\n")
         return 0
     try:
-        res = run_http_sparql(endpoint, query, engine=engine, iters=iters)
-        if want_scalar:
-            res["count"] = scalar_count(res)
+        res = run_http_sparql(endpoint, query, engine=engine, iters=iters, count_value=want_scalar)
     except Exception as e:  # noqa: BLE001 — adapter boundary
         sys.stderr.write("http_sparql_adapter: %s\n" % e)
         return 1

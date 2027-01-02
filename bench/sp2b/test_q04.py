@@ -22,12 +22,18 @@ DATA = """
 
 # Both adapter transports send form data. Only replace the connection.
 TRANSPORT = """
-import http.client, io, os, subprocess, urllib.parse, urllib.request
+import http.client, io, json, os, subprocess, urllib.parse, urllib.request
+
+counts = iter(os.environ.get("Q04_REPLIES", "").split(","))
 
 def response(body):
     query = urllib.parse.parse_qs(body)["query"][0]
     data = subprocess.check_output([os.environ["CLI"], "query", "data.ttl", "turtle",
                                     query, "--format", "json"])
+    if os.environ.get("Q04_REPLIES"):
+        obj = json.loads(data)
+        obj["results"]["bindings"][0]["n"]["value"] = next(counts)
+        data = json.dumps(obj).encode()
     reply = io.BytesIO(data)
     reply.status = 200
     return reply
@@ -57,10 +63,12 @@ class Q04(unittest.TestCase):
         (self.work / "queries").mkdir()
         shutil.copy(ROOT / "bench/sp2b/queries/q04.rq", self.work / "queries")
 
-    def run_query(self, mode, compute=False):
+    def run_query(self, mode, compute=False, counts=None):
         env = dict(os.environ, PYTHONPATH=str(self.work), ROOT=str(ROOT),
                    CLI=str(ROOT / "target/debug/sparq-cli"), HTTP_PROFILE="0")
         env.pop("SP2B_Q04_COMPUTE", None)
+        env["Q04_REPLIES"] = ",".join(counts or [])
+        env["Q04_ITERS"] = "2" if counts else "1"
         if compute:
             env["SP2B_Q04_COMPUTE"] = "1"
         result = subprocess.run(["bash", "-c", """
@@ -69,13 +77,29 @@ source "$ROOT/scripts/lib/same-box.sh"
 sb_init test
 TMP=$PWD
 ENDPOINT=http://example.test/
-ITERS=1
+ITERS=$Q04_ITERS
 QUERIES_DIR=queries
 OUT_TSV=out.tsv
 sb_http_queries test 15 "$1"
 """, "test", mode], env=env, cwd=self.work, capture_output=True, text=True)
+        if counts:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("q04_count\tERROR\t", (self.work / "out.tsv").read_text())
+            return (self.work / "adapter.err").read_text()
         self.assertEqual(result.returncode, 0, result.stderr)
         return (self.work / "out.tsv").read_text().strip().split("\t")
+
+    def test_wrong_intermediate_count_never_gets_a_timing(self):
+        for mode, counts in (
+            ("plain", ["0", "3"]),
+            ("decimal", ["0", "3"]),
+            ("profile", ["0", "3", "3", "3"]),
+            ("profile", ["3", "3", "0", "3"]),
+            ("profile", ["0", "0", "3", "3"]),
+        ):
+            with self.subTest(mode=mode, counts=counts):
+                error = self.run_query(mode, compute=True, counts=counts)
+                self.assertIn("count drifted across iterations", error)
 
     def test_count_of_distinct_pairs(self):
         original = self.run_query("plain")
