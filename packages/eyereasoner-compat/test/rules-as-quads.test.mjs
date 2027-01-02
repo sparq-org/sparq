@@ -203,3 +203,27 @@ test('a long list round-trips without passing every cell as a function argument'
   assert.equal(quads.length, 2 * n + 1);
   assert.equal(writeQuads(quads), input);
 });
+
+for (const object of ['42', '-3.25', '1.2e+3', '.5', '2.E-1', '"a"@en', '"_:b"@en-GB', '"_:b"', '( 42 )']) {
+  test(`joined documents keep blank nodes separate after ${object}`, async () => {
+    const first = '_:b a <urn:A>.';
+    const rule = '{ ?x a <urn:A>, <urn:B> } => { <urn:same> <urn:node> ?x }.';
+    for (const gap of [' ', '', '# _:b in a comment\n']) {
+      const second = `<urn:s> <urn:p> ${object}.${gap}_:b a <urn:B>. ${rule}`;
+      assert.equal(await n3reasoner([first, second]), '', second);
+      // Repeated labels within the second document still denote one node.
+      const both = second.replace('_:b a <urn:B>', '_:b a <urn:A>. _:b a <urn:B>');
+      assert.match(await n3reasoner([first, both]), /^<urn:same> <urn:node> _:/);
+    }
+  });
+}
+
+test('joined documents preserve prefixed names, escapes and opaque text', async () => {
+  const names = String.raw`@prefix a._: <http://ex/>. @prefix : <http://ex/>.
+<urn:s> <urn:p> a._:b, :x._:b, :x\#_:b, :y\._:b, <urn:_:b>, "_:b". # _:b
+_:b a <urn:B>.`;
+  const facts = await n3reasoner(['_:b a <urn:A>.', names], undefined, { output: 'deductive_closure' });
+  for (const term of ['<http://ex/b>', '<http://ex/x._:b>', '<http://ex/x#_:b>', '<http://ex/y._:b>', '<urn:_:b>', '"_:b"']) {
+    assert.ok(facts.includes(`<urn:s> <urn:p> ${term} .`), facts);
+  }
+});

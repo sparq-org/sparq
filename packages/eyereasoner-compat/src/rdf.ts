@@ -100,10 +100,12 @@ const PN_CHARS_BASE =
   'A-Za-z\\u00C0-\\u00D6\\u00D8-\\u00F6\\u00F8-\\u02FF\\u0370-\\u037D\\u037F-\\u1FFF'
   + '\\u200C-\\u200D\\u2070-\\u218F\\u2C00-\\u2FEF\\u3001-\\uD7FF\\uF900-\\uFDCF\\uFDF0-\\uFFFD'
   + '\\u{10000}-\\u{EFFFF}';
-const PN_CHARS = `${PN_CHARS_BASE}_:\\-0-9\\u00B7\\u0300-\\u036F\\u203F-\\u2040`;
+const PN_NAME = `${PN_CHARS_BASE}_\\-0-9\\u00B7\\u0300-\\u036F\\u203F-\\u2040`;
+const PN_CHARS = `${PN_NAME}:`;
 const BLANK_NODE_LABEL = new RegExp(`^[${PN_CHARS_BASE}_:0-9](?:[${PN_CHARS}.]*[${PN_CHARS}])?$`, 'u');
 const VARIABLE_NAME = new RegExp(`^[${PN_CHARS_BASE}_0-9](?:[${PN_CHARS}.]*[${PN_CHARS}])?$`, 'u');
-const LANGTAG = /^[a-zA-Z]+(?:-[a-zA-Z0-9]+)*$/;
+const LANGTAG_TOKEN = '[a-zA-Z]+(?:-[a-zA-Z0-9]+)*';
+const LANGTAG = new RegExp(`^${LANGTAG_TOKEN}$`);
 const ECHAR: Record<string, string> = {
   '\b': '\\b', '\t': '\\t', '\n': '\\n', '\f': '\\f', '\r': '\\r', '"': '\\"', '\\': '\\\\',
 };
@@ -283,12 +285,18 @@ function closingQuote(text: string, from: number, quote: string): number {
   return text.length;
 }
 
-// A blank node in N3 text, or the start of a token in which `_:` is something else: a string (1),
-// an IRI, a comment or an escape in a name.
-// A dot can end a statement immediately before _:b (as in <o>._:b), but
-// a dot following a name character can still belong to a prefix like a._:b.
+// Consume whole tokens before looking for another blank node. In the N3 grammar
+// (crates/sparq-reason/grammar/n3.shuttle), dots can be internal to a prefixed
+// name such as a._:b, but the dot in 42._:b or "a"@en._:b ends a statement.
+const PN_PREFIX = `[${PN_CHARS_BASE}](?:[${PN_NAME}.]*[${PN_NAME}])?`;
+const PLX = String.raw`(?:%[0-9a-fA-F]{2}|\\[_~.\-!$&'()*+,;=/?#@%])`;
+const PN_LOCAL = `(?:[${PN_CHARS_BASE}_:0-9]|${PLX})(?:[${PN_CHARS}.]|${PLX})*`;
+const BLANK_LABEL = `[${PN_CHARS_BASE}_0-9](?:[${PN_NAME}.]*[${PN_NAME}])?`;
+const NUMBER = String.raw`[+-]?(?:\d+\.(?=[eE])|\d*\.\d+|\d+)(?:[eE][+-]?\d+)?`;
 const BLANK_NODE_OR_OPAQUE = new RegExp(
-  String.raw`("""|'''|"|')|<[^<>"{}|^\x60\s]*>|#[^\r\n]*|\\.|(?<![${PN_CHARS}])(?<![${PN_CHARS}.]\.)_:`,
+  String.raw`("""|'''|"|')|<[^<>"{}|^\x60\s]*>|#[^\r\n]*`
+  + `|@${LANGTAG_TOKEN}|${NUMBER}|\\?[${PN_NAME}]+`
+  + `|(?:${PN_PREFIX})?:(?:${PN_LOCAL})?|(_:)(?:${BLANK_LABEL})?`,
   'gu',
 );
 
@@ -298,12 +306,13 @@ function prefixBlankNodes(document: string, prefix: string): string {
   let copied = 0;
   const tokens = new RegExp(BLANK_NODE_OR_OPAQUE);
   for (let token = tokens.exec(document); token; token = tokens.exec(document)) {
-    const [text, quote] = token;
+    const [, quote, blank] = token;
     if (quote) {
       tokens.lastIndex = closingQuote(document, tokens.lastIndex, quote) + quote.length;
-    } else if (text === '_:') {
-      out += document.slice(copied, tokens.lastIndex) + prefix;
-      copied = tokens.lastIndex;
+    } else if (blank) {
+      const label = token.index + blank.length;
+      out += document.slice(copied, label) + prefix;
+      copied = label;
     }
   }
   return out + document.slice(copied);
