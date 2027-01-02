@@ -34,12 +34,7 @@ function palette(page: Page) {
   return page.getByRole("dialog", { name: "Command palette" });
 }
 
-// The site ships the coi-serviceworker shim (public/coi-serviceworker.js, registered in
-// app/layout.tsx): on a FRESH visit it registers and reloads the tab ONCE to take effect.
-// That reload tears down any open dialog and resets React state, so a test that opens the
-// palette before the reload settles would race it. Wait for the network to go idle (the
-// post-reload document) before interacting — the same one-time-reload absorption the
-// zk-prewarm spec performs via its readiness pill.
+// The palette's keyboard shortcut works once the shell is hydrated.
 async function gotoSettled(page: Page): Promise<void> {
   await page.goto(ROUTE, { waitUntil: "domcontentloaded" });
   await waitForAppReady(page);

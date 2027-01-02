@@ -55,7 +55,7 @@ pub enum WhyNotError {
     InvalidSubject(Term),
     /// Substitution produced a term that is not an IRI in predicate position.
     InvalidPredicate(Term),
-    /// A report was requested with a target other than the one that grounded it.
+    /// The supplied target grounds a retained pattern to a different triple.
     TargetMismatch,
 }
 
@@ -86,9 +86,9 @@ impl Error for WhyNotError {}
 /// Explains why a fully-ground target binding is absent from one BGP's answers.
 ///
 /// Each BGP triple pattern is grounded with `target`. The returned vector
-/// contains a pattern if and only if its concrete triple is absent from `graph`,
-/// preserving the BGP's order. An empty vector therefore means every conjunct
-/// is present and the target would be an answer to this BGP.
+/// contains each occurrence whose concrete triple is absent from the default graph,
+/// in BGP order. Pattern blank nodes are matched by identifier. An empty vector
+/// means all grounded triples are present, including the case of an empty BGP.
 ///
 /// This bounded API deliberately accepts only [`GraphPattern::Bgp`]. `OPTIONAL`,
 /// `UNION`, `FILTER`, property paths, named graphs, and all other algebra return
@@ -121,7 +121,7 @@ pub fn why_not(
 /// `missing` is the vector returned by [`why_not`] for `target`. Each entry
 /// becomes one `prov:Entity` whose `rdf:reifies` is the exact grounded triple as
 /// an RDF 1.2 triple term. The entity also carries
-/// `urn:sparq:prov:absent true`, its zero-based BGP position, and a canonical
+/// `urn:sparq:prov:absent true`, its zero-based position in `missing`, and a canonical
 /// target-binding literal. Entries and their metadata retain `missing` order.
 ///
 /// The target is applied to every retained original pattern again before any
@@ -524,6 +524,60 @@ mod tests {
             why_not_report_ntriples(&mismatched, &missing),
             Err(WhyNotError::TargetMismatch)
         );
+    }
+
+    /// The report states the whole target once per entry, sorted by variable name, so two
+    /// reports about the same answer carry the same literal.
+    #[test]
+    fn why_not_report_states_the_target_binding_in_variable_order() {
+        let algebra = GraphPattern::Bgp {
+            patterns: vec![
+                pattern(variable_term("x"), "p", variable_term("y")),
+                pattern(variable_term("x"), "q", variable_term("n")),
+            ],
+        };
+        let target = HashMap::from([
+            (variable("y"), Term::NamedNode(iri("b"))),
+            (variable("n"), Term::Literal(Literal::from(3))),
+            (variable("x"), Term::NamedNode(iri("a"))),
+        ]);
+        let missing = why_not(&Graph::default(), &algebra, &target).unwrap();
+
+        let objects = |triples: &[Triple], predicate: &str| -> Vec<String> {
+            triples
+                .iter()
+                .filter(|triple| triple.predicate.as_str() == predicate)
+                .map(|triple| match &triple.object {
+                    Term::Literal(literal) => literal.value().to_owned(),
+                    other => panic!("{predicate} takes a literal, got {other}"),
+                })
+                .collect()
+        };
+        let report = why_not_report_graph(&target, &missing).unwrap();
+        let binding = "?n=\"3\"^^<http://www.w3.org/2001/XMLSchema#integer>; \
+                       ?x=<http://example.com/a>; ?y=<http://example.com/b>";
+        assert_eq!(objects(&report, TARGET_BINDING), [binding, binding]);
+        assert_eq!(objects(&report, POSITION), ["0", "1"]);
+
+        let single = HashMap::from([(variable("x"), Term::NamedNode(iri("a")))]);
+        assert_eq!(canonical_target(&single), "?x=<http://example.com/a>");
+        assert_eq!(canonical_target(&HashMap::new()), "");
+    }
+
+    #[test]
+    fn errors_name_what_is_wrong_with_the_target() {
+        let subject = Term::Literal(Literal::new_simple_literal("not a subject"));
+        let predicate = Term::BlankNode(oxrdf::BlankNode::new_unchecked("b0"));
+        for (error, names) in [
+            (WhyNotError::UnsupportedAlgebra, "one basic graph pattern"),
+            (WhyNotError::MissingBinding(variable("name")), "?name"),
+            (WhyNotError::InvalidSubject(subject), "\"not a subject\""),
+            (WhyNotError::InvalidPredicate(predicate), "_:b0"),
+            (WhyNotError::TargetMismatch, "does not reproduce"),
+        ] {
+            let message = error.to_string();
+            assert!(message.contains(names), "{error:?}: {message}");
+        }
     }
 
     #[test]

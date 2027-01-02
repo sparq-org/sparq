@@ -26,6 +26,7 @@ const LITERAL: u64 = 3;
 const NUMERIC: u64 = LITERAL + LiteralKind::Numeric as u64;
 const STRING: u64 = LITERAL + LiteralKind::String as u64;
 const LANG: u64 = LITERAL + LiteralKind::Lang as u64;
+const OTHER_TIME: u64 = LITERAL + LiteralKind::OtherTime as u64;
 const OTHER: u64 = LITERAL + LiteralKind::Other as u64;
 const BODY: u32 = 60;
 
@@ -49,6 +50,7 @@ enum Body<'a> {
     Unbound,
     Number(f64),
     Time(ExactTemporal<'a>),
+    OtherTime(OtherTime<'a>),
     Text(Text<'a>),
 }
 
@@ -166,6 +168,7 @@ impl<'a> Column<'a> {
             Body::Unbound => 0,
             Body::Number(f) => number_key(f) >> (64 - BODY),
             Body::Time(t) => temporal_key(&t),
+            Body::OtherTime(t) => t.sort_key(BODY),
             Body::Text(text) => text_key(&self.shared[rank as usize], text),
         };
         Some(rank << BODY | body)
@@ -246,6 +249,9 @@ impl<'a> Column<'a> {
             };
             return Some((LITERAL + kind as u64, Body::Time(t)));
         }
+        if let Some(t) = OtherTime::of_lit(value, datatype) {
+            return Some((OTHER_TIME, Body::OtherTime(t)));
+        }
         // Numbers outside the cache still need a numeric key. Invalid literals keep their text.
         let stored;
         let value = match cell {
@@ -282,6 +288,13 @@ impl<'a> Column<'a> {
                     _ => Err(None),
                 })?;
                 self.sort_values(entries, times, |a, b| ExactTemporal::compare_total(*a, *b), sort, start, ties)
+            }
+            Body::OtherTime(_) => {
+                let times = read_all(entries, sort.limits, |row| match body(row)? {
+                    Body::OtherTime(t) => Ok(t),
+                    _ => Err(None),
+                })?;
+                self.sort_values(entries, times, |a, b| OtherTime::compare_total(*a, *b), sort, start, ties)
             }
             Body::Text(_) => {
                 let text = |row| match body(row)? {

@@ -117,6 +117,9 @@ impl Bgp {
     /// Whether patterns `i` and `j` share a variable (i.e. they join). Two patterns
     /// with no shared variable form a Cartesian product, which the planner avoids
     /// while any connected candidate remains.
+    ///
+    /// # Panics
+    /// Panics if either index is outside `patterns`.
     pub fn shares_var(&self, i: usize, j: usize) -> bool {
         let vi = self.patterns[i].vars();
         self.patterns[j].vars().iter().any(|v| vi.contains(v))

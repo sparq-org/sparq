@@ -1014,7 +1014,12 @@ fn an_inbox_has_room_for_the_largest_commit() {
     }
     add(&mut inbox, &c.sealed.operations[0]);
     assert_eq!(dropped(&mut inbox), 0, "the older one is still there");
-    assert_eq!(inbox.take_ready().len(), 1);
+    let ready = inbox.take_ready();
+    assert_eq!(ready.len(), 1);
+    assert_eq!(
+        (ready[0].1.rejection(), ready[0].1.unreadable()),
+        (None, None)
+    );
 }
 
 /// A delta commit names at most one operation object and a transition exactly one.
@@ -1202,6 +1207,49 @@ fn records_beyond_the_fixed_limits_are_rejected() {
         Rejection::Malformed(Error::LimitExceeded(_))
     );
     assert_eq!(repo.admit(most.open()).status, Status::Accepted);
+
+    // The number of octets counts with what a reader ignores.
+    let with_len = |len: usize| {
+        let mut record = most_draft.payloads[0].clone();
+        record[0] += 1;
+        record.extend(ignored_string(len - record.len() - 6));
+        assert_eq!(record.len(), len);
+        let record = seal_object(&k, &ctx, &ObjectId::random(), &record).unwrap();
+        with_object(&most_draft, record, &admin())
+    };
+    let mut repo = new_repo();
+    for more in [1, 2] {
+        assert_rejects!(
+            &mut repo,
+            &with_len(MAX_RECORD_LEN + more),
+            Rejection::Malformed(Error::LimitExceeded(_))
+        );
+    }
+    let exact = with_len(MAX_RECORD_LEN);
+    assert_eq!(repo.admit(exact.open()).status, Status::Accepted);
+}
+
+#[test]
+fn a_commit_is_not_sealed_if_no_reader_accepts_its_record() {
+    let mut draft = new_repo().draft(vec![]).unwrap();
+    let commit = Sealed::new(&draft, &publisher(0)).open();
+    let mut commit = commit.commit().unwrap().clone();
+    // Long enough that the length itself takes as many octets as it will below.
+    commit.crdt_kind = "k".repeat(100_000);
+    let rest = commit.encode().len() - commit.crdt_kind.len();
+    let mut seal = |kind_len: usize| {
+        draft.kind = "k".repeat(kind_len);
+        draft.seal(&k_read(Epoch(0)), &publisher(0))
+    };
+    assert!(seal(MAX_RECORD_LEN - rest).is_ok());
+    for more in [1, 2] {
+        let sealed = seal(MAX_RECORD_LEN - rest + more);
+        assert!(matches!(sealed, Err(Error::LimitExceeded(_))));
+    }
+    let long = vec![0; MAX_OPERATION_LEN + 2];
+    let draft = new_repo().draft(vec![long]).unwrap();
+    let sealed = draft.seal(&k_read(Epoch(0)), &publisher(0));
+    assert!(matches!(sealed, Err(Error::LimitExceeded(_))));
 }
 
 fn wide(i: usize) -> CommitId {
@@ -1386,6 +1434,37 @@ fn transitions_are_checked() {
         draft.seal(&k_read(Epoch(3)), &admin()).is_err(),
         "not the secret it names"
     );
+}
+
+/// No commit can name more parents, so an epoch cannot end at more heads.
+#[test]
+fn many_heads_are_merged_before_an_epoch_ends() {
+    let mut repo = new_repo();
+    let first = repo.draft(vec![]).unwrap();
+    let mut branch_off = |n: usize| {
+        let payloads = vec![n.to_be_bytes().to_vec()];
+        let draft = CommitDraft {
+            payloads,
+            ..first.clone()
+        };
+        let c = Sealed::new(&draft, &publisher(0));
+        assert_eq!(repo.admit(c.open()).status, Status::Accepted);
+        let policy = HistoryPolicy::ForwardOnly;
+        repo.draft_transition(&admin(), topic(1), &k_read(Epoch(1)), vec![], policy)
+    };
+    (0..MAX_PARENTS - 1).for_each(|n| drop(branch_off(n)));
+    let all = branch_off(MAX_PARENTS).unwrap();
+    assert_eq!(all.parents.len(), MAX_PARENTS);
+    assert!(matches!(
+        branch_off(MAX_PARENTS + 1),
+        Err(Error::LimitExceeded(_))
+    ));
+    let merge = repo.draft(vec![]).unwrap();
+    assert_eq!(merge.parents.len(), MAX_PARENTS);
+    let merge = Sealed::new(&merge, &publisher(0));
+    assert_eq!(repo.admit(merge.open()).status, Status::Accepted);
+    assert_eq!(repo.heads().len(), 2);
+    assert_eq!(rotation(&repo, &[0]).parents.len(), 2);
 }
 
 #[test]
@@ -2108,7 +2187,9 @@ fn an_inbox_bounds_what_is_ready() {
     add(&mut inbox, &commits[0].sealed.operations[0]);
     let ready: Vec<CommitId> = inbox.take_ready().iter().map(|(_, c)| c.id()).collect();
     let mut done = ready.len();
-    assert!((1..=4).contains(&done), "{done} are ready");
+    // Each has the payload and its block of 256 KiB.
+    let most = 1_500_000 / (200_000 + (256 << 10));
+    assert!((1..=most).contains(&done), "{done} are ready");
     let first: Vec<CommitId> = commits[..done].iter().map(Sealed::id).collect();
     assert_eq!(ready, first);
     assert!(dropped(&mut inbox) > 0);
@@ -2200,16 +2281,17 @@ fn a_full_quarantine_still_makes_progress() {
     };
     let mut repo = new_repo_with(limits);
     let head = chain.last().unwrap();
-    let mut rounds = 0;
+    let (mut rounds, mut most) = (0, 0);
     while repo.label() != writer.label() {
         repo.admit(head.open());
         while let Some(id) = next_missing(&repo) {
             repo.admit(by_id[&id].open());
-            assert!(repo.quarantined() <= limits.max_quarantined);
+            most = most.max(repo.quarantined());
         }
         rounds += 1;
         assert!(rounds < 10, "no progress");
     }
+    assert_eq!(most, limits.max_quarantined);
 }
 
 #[test]
@@ -2359,31 +2441,35 @@ fn the_memory_of_rejections_is_bounded_and_only_a_cache() {
     for b in &bad {
         repo.admit(b.open());
     }
-    let news: Vec<usize> = bad
-        .iter()
-        .map(|b| repo.admit(b.open()).rejected.len())
-        .collect();
-    assert_eq!(news[0], 1, "forgotten, so judged again");
-    let last = repo.admit(bad[3].open());
-    assert!(matches!(last.status, Status::Rejected(_)) && last.rejected.is_empty());
+    // The last two are known, and stay so. The others were forgotten, so they are judged again.
+    for (n, news) in [(3, 0), (2, 0), (0, 1), (1, 1)] {
+        let report = repo.admit(bad[n].open());
+        assert!(matches!(report.status, Status::Rejected(_)));
+        assert_eq!(report.rejected.len(), news, "{n}");
+    }
 }
 
 #[test]
 fn resealed_commits_are_one_commit() {
     let mut writer = new_repo();
+    assert_eq!((writer.len(), writer.is_empty()), (0, true));
     let a = write(&mut writer, 0, b"a");
     let b = write(&mut writer, 0, b"b");
+    assert_eq!((writer.len(), writer.is_empty()), (2, false));
     let mut repo = new_repo();
     // The reader's copy arrives first, then a child of the original.
     let copy = a.reseal();
     assert_ne!(copy.id(), a.id());
     assert_eq!(repo.admit(copy.open()).status, Status::Accepted);
     assert_eq!(repo.admit(b.open()).status, Status::Quarantined);
+    let known = |repo: &Repo| [&copy, &a, &b].map(|c| repo.contains(&c.id()));
+    assert_eq!(known(&repo), [true, false, false]);
     let report = repo.admit(a.open());
     assert_eq!(
         (report.status, report.accepted),
         (Status::Duplicate, vec![b.id()])
     );
+    assert_eq!(known(&repo), [true; 3]);
     for _ in 0..3 {
         assert_eq!(repo.admit(a.reseal().open()).status, Status::Duplicate);
     }
@@ -2734,7 +2820,9 @@ fn the_first_missing_commit_is_an_ancestor_of_the_newest() {
     let x = write(&mut other, 1, b"x");
     let y = write(&mut other, 1, b"y");
 
-    for (one, two) in [([&c, &b], [&y, &x]), ([&y, &x], [&c, &b])] {
+    // Often enough that no other order gives this by chance.
+    let orders = [([&c, &b], [&y, &x]), ([&y, &x], [&c, &b])];
+    for (one, two) in orders.into_iter().cycle().take(40) {
         let mut repo = new_repo();
         repo.admit(one[0].open());
         assert_eq!(next_missing(&repo), Some(one[1].id()));
@@ -3371,6 +3459,7 @@ fn a_newcomer_joins_at_a_transition_or_a_published_snapshot() {
             .open_snapshot(&k, c.sealed.snapshot.as_ref().unwrap(), limits)
     };
     let s = snapshot_of(&t).unwrap();
+    let len = s.encode().len();
     let mut inbox = Inbox::new(REPO, BRANCH, 1 << 30);
     inbox.add_read_secret(Epoch(1), k_read(Epoch(1)));
     let object = t.sealed.snapshot.as_ref().unwrap();
@@ -3389,6 +3478,15 @@ fn a_newcomer_joins_at_a_transition_or_a_published_snapshot() {
     assert!(matches!(wrong, Err(Error::Integrity(_))));
     let (sealed_snapshot, read) = inbox.snapshot(&t.open(), limits).unwrap().unwrap();
     assert_eq!(read, s);
+    for (max_plaintext_len, allowed) in [(len, true), (len - 1, false), (len - 2, false)] {
+        let limits = ObjectLimits {
+            max_plaintext_len,
+            ..limits
+        };
+        assert_eq!(inbox.snapshot(&t.open(), limits).is_ok(), allowed);
+        let opened = t.open().open_snapshot(&k, object, limits);
+        assert_eq!(opened.is_ok(), allowed);
+    }
     // What is handed out can be stored and opened again: the exact signed blocks.
     let digests = |o: &SealedObject| -> Vec<_> { o.blocks.iter().map(|b| b.digest()).collect() };
     assert_eq!(digests(&sealed_snapshot), digests(object));

@@ -27,3 +27,10 @@ test("other keys are left to the browser", () => {
   assert.equal(nextMark("Tab", 0, 3), null);
   assert.equal(nextMark("Enter", 0, 3), null);
 });
+
+test("an incomplete last row keeps focus when there is no adjacent mark", () => {
+  assert.equal(nextMark("ArrowDown", 2, 5, 3), 2);
+  assert.equal(nextMark("ArrowLeft", 4, 5, 3), 3);
+  assert.equal(nextMark("ArrowRight", 4, 5, 3), 4);
+  assert.equal(nextMark("ArrowUp", 3, 5, 3), 0);
+});

@@ -309,26 +309,22 @@ pub fn run_suite_actions(
     suite_root: &Path,
 ) -> Result<DiffReport, String> {
     let manifest = suite_root.join("manifest.ttl");
-    let g = crate::rdf::MiniGraph::load(&manifest)?;
+    let documents = crate::manifest::documents(&manifest)?;
     let mf_action = "http://www.w3.org/2001/sw/DataAccess/tests/test-manifest#action";
     let mut report = DiffReport::default();
     let mut seen = std::collections::HashSet::new();
-    for t in &g.triples {
+    for t in documents.iter().flat_map(|(_, g)| &g.triples) {
         if t.predicate.as_str() != mf_action {
             continue;
         }
         let oxrdf::Term::NamedNode(n) = &t.object else {
-            continue;
+            return Err("invalid suite action".into());
         };
-        let Some(path) = crate::rdf::iri_to_path(n.as_str()) else {
-            continue;
-        };
+        let path = crate::rdf::iri_to_path(n.as_str()).ok_or("nonlocal suite action")?;
         if !seen.insert(path.clone()) {
             continue;
         }
-        let Ok(bytes) = std::fs::read(&path) else {
-            continue;
-        };
+        let bytes = std::fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
         let text = String::from_utf8_lossy(&bytes).into_owned();
         let base = crate::rdf::file_iri(&path);
         let outcome = compare_doc(candidate, incumbent, &text, &base);

@@ -67,6 +67,10 @@ pub mod service_eval;
 // loopback port (no engine egress involved), so it does not widen the SSRF allowlist.
 #[cfg(feature = "service-loopback")]
 pub mod http_protocol;
+// The W3C manifests of the Protocol and the Graph Store HTTP Protocol, run against the same
+// loopback server. The gating runner is `tests/http_protocol_suite.rs`.
+#[cfg(feature = "service-loopback")]
+pub mod protocol_manifests;
 // sq-1uuxz (epic sq-my8wd) — the SPARQL 1.1 **Service-Description** (SD) +
 // **Graph-Store Protocol** (GSP) conformance lane. Drives raw HTTP requests DIRECTLY at the
 // in-process loopback server's bound `127.0.0.1:0` port — (A) fetching the `GET /sparql` (no

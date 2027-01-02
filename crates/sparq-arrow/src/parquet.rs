@@ -29,13 +29,21 @@ fn decode_error(error: ArrowLibraryError) -> ArrowError {
 ///
 /// The Parquet file contains the exact Arrow batch produced by [`to_record_batch`]: one
 /// nullable five-field RDF-term struct per variable. No Parquet-specific term encoding
-/// is introduced, so [`from_parquet_bytes`] is a row-for-row inverse.
+/// is introduced. [`from_parquet_bytes`] restores the projected rows. Missing cells
+/// become unbound and extra cells are ignored.
 ///
 /// # Errors
 ///
 /// Returns [`ArrowExportError`] if the result cannot be projected to the RDF-term Arrow
-/// schema or the Parquet writer rejects or fails to finalize the batch.
+/// schema, if it has rows but no variables (a Parquet file without columns has no rows, unlike
+/// an IPC stream), or if the Parquet writer rejects or fails to finalize the batch.
 pub fn to_parquet_bytes(result: &QueryResult) -> Result<Vec<u8>, ArrowExportError> {
+    if result.vars.is_empty() && !result.rows.is_empty() {
+        return Err(ArrowExportError::Arrow(ArrowLibraryError::ParquetError(
+            "the rows of a zero-variable SELECT result cannot be represented in Parquet"
+                .to_string(),
+        )));
+    }
     let batch = to_record_batch(result)?;
     let mut writer =
         ArrowWriter::try_new(Vec::new(), batch.schema(), None).map_err(export_error)?;
@@ -65,12 +73,16 @@ pub fn parquet_variables_from_bytes(bytes: &[u8]) -> Result<Vec<Variable>, Arrow
 ///
 /// # Errors
 ///
-/// Returns [`ArrowError`] if `bytes` do not contain readable Parquet metadata.
+/// Returns [`ArrowError`] if `bytes` do not contain readable Parquet metadata, or if the row
+/// count there is negative.
 // Keep the metadata-only path separate from full row decoding.
 pub fn parquet_row_count_from_bytes(bytes: &[u8]) -> Result<usize, ArrowError> {
     let builder = ParquetRecordBatchReaderBuilder::try_new(Bytes::copy_from_slice(bytes))
         .map_err(import_error)?;
-    Ok(builder.metadata().file_metadata().num_rows() as usize)
+    let rows = builder.metadata().file_metadata().num_rows();
+    usize::try_from(rows).map_err(|_| {
+        ArrowError::invalid(format!("Parquet import failed: impossible row count {rows}"))
+    })
 }
 
 /// Deserialize Parquet bytes containing this crate's RDF-term Arrow projection.

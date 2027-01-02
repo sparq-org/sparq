@@ -19,8 +19,9 @@
 >
 > This runbook documents the engine **mechanism** the operator drives, and is **honest about
 > the caveats** — notably that a logical SPARQL `DELETE` is **not** a physical, crypto-grade
-> erasure (the `--persist` write-ahead log and any operator backups retain superseded data
-> until rotated; sparq has **no built-in crypto-erase**). The operator must close those gaps.
+> erasure (the `--persist` files retain superseded data until compacted, the running server keeps
+> its last generations, and operator backups retain data until rotated; sparq has **no built-in
+> crypto-erase**). The operator must close those gaps.
 
 ## 0. Who does what (read first)
 
@@ -31,7 +32,7 @@
 | **Rectify** | `DELETE { old } INSERT { new } WHERE { … }` (atomic) | Supplies the corrected values |
 | **Export** (access/portability) | `SELECT`/`CONSTRUCT`/`DESCRIBE` → standard RDF/result serialisations | Scopes + delivers to the subject |
 | **Retention enforcement** | (no built-in scheduler) — operator scripts a periodic `DELETE WHERE` | Owns the retention period + the schedule + the legal basis |
-| **Durable-store erasure-completeness** | `--persist` WAL is append/replay; **must be rotated** | **Owns** WAL rotation + backup purge + at-rest encryption / crypto-erase |
+| **Durable-store erasure-completeness** | `POST /admin/compact` / `sparq-cli compact` rewrites the `--persist` store without the deleted values | **Owns** running the compaction + backup purge + at-rest encryption / crypto-erase |
 
 **Honesty anchor.** Everything in the left column is a *mechanism* the engine genuinely
 provides (cited below). Everything in the right column is the **operator's** job — the engine
@@ -251,8 +252,23 @@ wants a brand-new directory inode (e.g. to combine with crypto-erase of the old 
    `--persist` dir).
 3. **Destroy the old persist directory** (see §7c for at-rest/physical destruction).
 
-Tracked as **PR-G3** in [`gap-register.md`](./gap-register.md) (now CLOSED by sq-x32t for the
+Tracked as **PR-G3** in [`gap-register.md`](./gap-register.md) (closed by sq-x32t for the
 engine-side purge; the off-box-residue portion stays with §7b/§7c).
+
+**The running server's older generations.** Every commit publishes a new generation, and the server
+keeps the last ones in memory so that a client can pin a read to one (`?generation=N`, see
+[`skills/http-server`](../../skills/http-server/SKILL.md)). A pinned read of a generation from
+before the erasure still returns the erased data, also after a compaction, which publishes no
+generation. The default is the four generations before the current one
+(`sparq_serve::ring::DEFAULT_RETAIN`), so such a generation is gone after four further commits. A
+build with the `time-travel` feature keeps more (`--time-travel-generations`, and
+`--time-travel-max-age` for an age limit). To drop them at once, restart the server after the
+compaction.
+
+**A change-stream log.** With the `change-stream` feature and `--change-stream DIR`, the server also
+writes every change to a log in `DIR`, deletions and the triples they removed included. The
+compaction does not touch it. The operator's retention of that directory, and of any consumer that
+read `GET /streams`, belongs to the erasure scope.
 
 ### 7b. Operator backups retain data until rotated
 
@@ -279,12 +295,13 @@ confidentiality and any crypto-erase strategy are the **operator's** responsibil
 
 ### 7d. Request logs and metrics
 
-Request logging is **off by default**; `--verbose` enables `TraceLayer` lines that can include
-SPARQL query text (which may embed an identifier, e.g. `FILTER(?email = "alice@…")`) — gap
-**PR-G4** (bead **sq-toze.34**). Prometheus `/metrics` are **aggregate-only** (counts, no
-content). If `--verbose` is enabled, the operator must include those logs in the erasure scope
-and apply the operator's log-retention/redaction policy. See [`controls.md`](./controls.md)
-P-12 / P-2 and [`../data-flow.md`](../data-flow.md).
+Request logging is **off by default**. `--verbose` enables `TraceLayer` lines, in which a
+placeholder with a length and a fingerprint replaces the query string (**PR-G4**, bead
+**sq-toze.34**). With `--log-full-requests` the lines include the SPARQL query text, which may
+embed an identifier, e.g. `FILTER(?email = "alice@…")`. Prometheus `/metrics` are
+**aggregate-only** (counts, no content). If `--verbose` is enabled, the operator must include
+those logs in the erasure scope and apply the operator's log-retention/redaction policy. See
+[`controls.md`](./controls.md) P-12 / P-2 and [`../data-flow.md`](../data-flow.md).
 
 ## 8. Retention-period enforcement (Art. 5(1)(e) storage limitation)
 
@@ -312,8 +329,8 @@ Operationalising:
 - The operator runs this from its **own scheduler** (cron, systemd timer, k8s CronJob) against
   the authenticated write endpoint (§3e). sparq does not schedule anything itself.
 - Treat each scheduled deletion as an erasure for §7 purposes: if `--persist` is on, the deleted
-  values persist in the WAL until the next re-seed/compaction; fold a periodic re-seed (§7a)
-  into the retention job cadence.
+  values stay on disk until the next compaction; let the retention job end with
+  `POST /admin/compact` (§7a).
 - **`<FILL-IN>`** the retention period(s), the per-category cutoff(s), the legal basis, and the
   schedule — these are deployment/policy values this runbook deliberately does not assume.
 
@@ -325,8 +342,8 @@ Operationalising:
 3. **Export** a copy if access/portability is owed — §2.
 4. **Erase** with the narrowest operation (`DELETE WHERE` / `DROP GRAPH`), atomically — §3.
 5. **Verify** logical absence with `ASK`/`SELECT` returning empty — §5.
-6. **Purge the durable store** if `--persist` is on: re-seed from the erased snapshot + destroy
-   the old WAL directory — §7a.
+6. **Purge the durable store** if `--persist` is on: `POST /admin/compact` or `sparq-cli compact`.
+   Then restart the server, or wait until the older generations have aged out — §7a.
 7. **Propagate to backups**: ensure the subject's data ages out of backups within the documented
    window, or purge on request — §7b.
 8. **Address at-rest residue**: rely on the operator's full-disk encryption / crypto-erase /
@@ -340,13 +357,13 @@ Operationalising:
 These are **engine-side capability gaps** that would reduce operator burden — recorded honestly
 in [`gap-register.md`](./gap-register.md), not claimed as present:
 
-- **PR-G3** — `--persist` WAL is not erasure-complete; no built-in `compact`/`vacuum` admin
-  command. This runbook (bead **sq-toze.33**) documents the manual purge procedure in §7a; the
-  optional `compact`/`vacuum` command is the **deferred** code fix, bead **sq-x32t**.
-- **PR-G4** — no request-log redaction control (bead **sq-toze.34**) — affects §7d.
-- A built-in **crypto-erase** / per-tenant key-destruction primitive is a deferred,
-  out-of-scope engine feature (bead **sq-du24**); today crypto-erase is the operator's
-  storage-layer concern (§7c).
+- **PR-G3** — closed by bead **sq-x32t**: `POST /admin/compact` and `sparq-cli compact` purge the
+  persisted store (§7a).
+- **PR-G4** — closed by bead **sq-toze.34**: request-log redaction is on by default (§7d). Full
+  request lines need `--log-full-requests`.
+- A built-in **crypto-erase** / per-tenant key-destruction primitive was investigated (bead
+  **sq-du24**, [`research/crypto-erase-at-rest.md`](../../research/crypto-erase-at-rest.md)) but not
+  built; today crypto-erase is the operator's storage-layer concern (§7c).
 
 ## References
 

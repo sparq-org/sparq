@@ -113,8 +113,8 @@ pub fn many<'g, T, E>(
 
 /// Creates a live mapped collection over `(focus, predicate, ?object)`.
 ///
-/// The returned view borrows an owned [`Store`] mutably. Each read re-traverses
-/// that store, while inserts, removals, and clears write through to it.
+/// The view borrows a [`Store`] mutably and reads it on each call. Writes
+/// require an owned graph. A borrowed graph rejects mutations.
 pub fn live_mapped<'store, 'graph, T, Decode, Encode>(
     store: &'store mut Store<'graph>,
     focus: impl Into<Term>,
@@ -132,7 +132,7 @@ pub fn live_mapped<'store, 'graph, T, Decode, Encode>(
     }
 }
 
-/// A live mapped collection backed by outgoing triples in an owned store.
+/// A live mapped collection backed by outgoing triples in a store.
 ///
 /// The decoder maps RDF nodes to application values. The encoder maps an
 /// application value back to its RDF object term. Conversion is completed

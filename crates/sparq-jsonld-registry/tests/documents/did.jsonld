@@ -1,0 +1,16 @@
+{
+  "@context": "https://www.w3.org/ns/did/v1",
+  "id": "did:example:123",
+  "controller": "did:example:456",
+  "verificationMethod": {
+    "id": "did:example:123#key-1",
+    "type": "https://w3id.org/security#Multikey",
+    "controller": "did:example:123"
+  },
+  "authentication": "did:example:123#key-1",
+  "service": {
+    "id": "did:example:123#pod",
+    "type": "https://service.example/vocab#Pod",
+    "serviceEndpoint": "https://pod.example/ada/"
+  }
+}
