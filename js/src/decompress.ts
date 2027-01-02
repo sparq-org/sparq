@@ -49,8 +49,8 @@ async function gunzip(bytes: Uint8Array): Promise<Uint8Array> {
 }
 
 /**
- * Decompresses a payload. `codec` defaults to sniffing the magic number;
- * pass it explicitly for payloads from unlabelled sources you already trust.
+ * An explicit `codec` overrides detection. Without one, the promise rejects
+ * if the payload has no recognised magic number.
  */
 export async function decompress(bytes: Uint8Array, codec?: CompressionCodec): Promise<Uint8Array> {
   const resolved = codec ?? sniffCodec(bytes);

@@ -79,27 +79,11 @@ function normalizeOidc(value) {
 }
 
 /**
- * Start a loopback-only Solid/LDP development server.
- *
- * The default fixed-owner mode is deliberately not authentication. With `oidc: true`, the Node
- * host verifies each credential and anonymous requests remain anonymous.
- * The returned Node server owns one in-memory wasm pod until `server.close()` completes.
- *
- * ## Trap recovery (sq-250si)
- *
- * A Rust panic or allocation failure inside the wasm module raises a `WebAssembly.RuntimeError`
- * that permanently poisons the current `SolidServer` instance. When this happens, the host
- * automatically frees the poisoned instance, allocates a fresh one (state loss is acceptable for
- * the ephemeral development server), and responds to the triggering request with HTTP 503. The
- * next request is served by the new instance — a single trap no longer bricks the process
- * indefinitely. Trap events are logged to `console.error`.
- */
-/**
  * Create one in-memory wasm Solid pod behind a transport-agnostic dispatcher, without any
  * listener attached — for hosts that already own a transport (the `./fastify` plugin, an
  * embedded harness, a service-worker `fetch` handler bundled for Node).
  *
- * [FABLE-5] #2323: `dispatch({ method, url, rawHeaders, body })` resolves to
+ * `dispatch({ method, url, rawHeaders, body })` resolves to
  * `{ status, headers, body }` and owns the whole host contract — the 2 MiB body ceiling (413),
  * trap recycle (503, a later request is never served by a poisoned instance), wasm-response
  * copy + free, and repeated-header preservation in both directions. `url` is the origin-form
@@ -128,6 +112,14 @@ export async function createSolidPod(options = {}) {
   return { baseUrl, dispatch, free, ownerWebid };
 }
 
+/**
+ * Start a loopback listener. Solid defaults to a Node HTTP server with a fixed-owner
+ * wasm pod. Set `oidc: true` for credential verification. A trap returns 503 and
+ * discards the pod's data. Closing the server releases the pod.
+ *
+ * LWS or `native: true` returns a native child handle and rejects `oidc` and
+ * `ownerWebid`. Only native mode accepts an AbortSignal.
+ */
 export async function startSolidServer(options = {}) {
   const protocol = options.protocol ?? 'solid';
   if (!['solid', 'lws'].includes(protocol)) {

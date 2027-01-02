@@ -46,7 +46,7 @@ export interface EndpointConfig {
   /**
    * Optional Bearer token. The server's write gate (`--auth-token`) and read gate
    * (`--auth-token-read`) are one shared secret with no per-user identity; this is sent
-   * verbatim as `Authorization: Bearer <token>`. Empty / whitespace-only is treated as
+   * after trimming as `Authorization: Bearer <token>`. Empty / whitespace-only is treated as
    * "no token".
    */
   token?: string;
@@ -430,13 +430,10 @@ export async function readAnswer(resp: Response): Promise<string> {
 }
 
 /**
- * Run a SPARQL operation against the configured endpoint over `fetch`. Classifies the
- * form, builds the request, sends it, and parses the response per form:
- * - SELECT → `{ kind: "select", results }` (parses the SPARQL-results JSON; an ASK that
- *   was classified as SELECT still surfaces as a boolean when the body carries one).
- * - ASK → `{ kind: "boolean", value }`.
- * - CONSTRUCT/DESCRIBE → `{ kind: "graph", ntriples }` (the N-Triples body).
- * - Update → `{ kind: "update" }` on the server's `204`.
+ * Sends a direct POST using the optional fetch implementation. All results
+ * include HTTP `status`. Successful updates return `kind: "update"` for any 2xx.
+ * Graph results contain trimmed N-Triples. A JSON boolean yields `kind: "boolean"`,
+ * otherwise the parsed JSON is returned as `kind: "select"`.
  *
  * Throws an {@link EndpointError} on any non-2xx (with the server's error class), on a
  * transport failure (CORS block, DNS, refused connection) with an honest hint, on an answer

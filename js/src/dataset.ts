@@ -1,38 +1,12 @@
 /**
- * [OPUS-4.8] sq-lii76 (#981) / #1047 — `Dataset`: a full RDF/JS **`Dataset`** surface (the
- * complete set algebra, not just `DatasetCore`) over the sparq wasm engine, so the import the
- * issue's `<script type="module">` snippet uses by name —
+ * `Dataset` wraps {@link SparqStore} with the RDF/JS `Dataset` interface.
+ * Import it from `@sparq-org/sparq`.
  *
- *     import { Dataset } from "https://esm.sh/@sparq-org/sparq"
+ * Binary set operations accept any iterable of RDF/JS quads. The async factories
+ * initialise wasm on first use. After initialisation, the set operations are
+ * synchronous and `import(stream)` returns a promise.
  *
- * — resolves to a real, spec-shaped entry, not just the low-level `Store` class. It is a thin
- * wrapper over {@link SparqStore} (which already wraps the engine): the `DatasetCore` members
- * (`add` / `delete` / `has` / `match` / `size` / `[Symbol.iterator]`) map onto the store's
- * existing quad-level delta / `match` / count bindings, and the `Dataset` set algebra
- * (`union` / `intersection` / `difference` / `addAll` / `contains` / `equals` / `filter` /
- * `map` / `forEach` / `some` / `every` / `reduce` / `import` / `toStream` / `toCanonical` / …)
- * is built on top of those primitives.
- *
- * INTEROP (#1047, the maintainer's hard requirement). The binary set ops — `union`,
- * `intersection`, `difference`, `addAll`, `contains`, `equals` — accept an operand that is
- * EITHER another sparq `Dataset` OR a FOREIGN RDF/JS dataset/store (e.g. an `N3.Store`, an
- * `@rdfjs/dataset`). The operand's source is detected through the one member every RDF/JS
- * dataset exposes — `[Symbol.iterator]` (mandated by `DatasetCore`) — so a sparq {@link Dataset}
- * iterates the SAME way an `N3.Store` does; a sparq `Dataset` additionally takes a FAST NATIVE
- * path on {@link union} (its quads bulk-serialise once through the engine). Both paths produce a
- * sparq `Dataset` result, so the engine stays the source of truth for the set semantics.
- *
- * LAZY WASM INIT (the #981 posture). `Dataset`'s instance methods are SYNCHRONOUS by the RDF/JS
- * spec, so the wasm must already be instantiated by the time an instance exists. The `Dataset`
- * constructor is therefore PRIVATE; you obtain one through the async factories
- * {@link Dataset.create} / {@link Dataset.fromString} / {@link Dataset.fromQuads}, each of which
- * `await`s the engine's (memoised) `init()` FIRST. Until you call one of them the ~MB wasm binary
- * is never fetched. The cold start is paid at most once across the whole page (the underlying
- * `init()` is memoised), so two datasets created in the same tab share one engine instance.
- *
- * This is a SUPERSET-by-reference, not a fork: a `Dataset` exposes its backing
- * {@link Dataset.store} so the full SPARQL surface (`queryBindings`, `update`, `queryQuads`,
- * SHACL `validate`, streaming cursors, …) stays one accessor away.
+ * Use {@link Dataset.store} for SPARQL queries, updates and SHACL validation.
  */
 import type * as RDF from '@rdfjs/types';
 import { quadsToNQuads, termToNT } from './sparql.js';
@@ -52,8 +26,8 @@ type QuadSource = Iterable<RDF.Quad>;
 /**
  * An RDF/JS **`Dataset`** backed by the sparq wasm engine. Construct via the async factories
  * ({@link Dataset.create} / {@link Dataset.fromString} / {@link Dataset.fromQuads}), which
- * lazily instantiate the wasm engine on first use; thereafter the `Dataset` members are
- * synchronous per the spec. Mutations (`add` / `delete` / `addAll` / `deleteMatches`) go through
+ * lazily instantiate the wasm engine on first use; set operations are synchronous. {@link Dataset.import} returns
+ * a promise. Mutations (`add` / `delete` / `addAll` / `deleteMatches`) go through
  * the engine's O(batch) delta overlay — no index rebuild.
  */
 export class Dataset implements RDF.Dataset {
@@ -67,9 +41,8 @@ export class Dataset implements RDF.Dataset {
 
   /**
    * An EMPTY dataset. Awaits the (memoised) wasm `init()` first — this is the lazy-load point:
-   * the engine binary is fetched here, not when the module is imported. The dataset is created
-   * with named-graph awareness so the set algebra round-trips quads in any graph faithfully;
-   * pass `{ dataset: false }` to fold named graphs into the default graph.
+   * the engine binary is fetched here, not when the module is imported. The `dataset` option affects loading only.
+   * Later inserts preserve graph names even with `{ dataset: false }`.
    */
   static async create(options: SparqStoreOptions = {}): Promise<Dataset> {
     return new Dataset(await SparqStore.fromString('', 'ntriples', { dataset: true, ...options }));
@@ -205,10 +178,8 @@ export class Dataset implements RDF.Dataset {
   // --- Dataset: set algebra (interop-aware) ------------------------------------------------------
 
   /**
-   * Returns a NEW dataset that is the union of this dataset and `quads`. INTEROP: `quads` may be
-   * another sparq {@link Dataset} (FAST native path — its quads are bulk-serialised once) or any
-   * FOREIGN RDF/JS dataset / `Quad[]` (GENERIC quad-stream path); either way the engine
-   * deduplicates as a set.
+   * Builds an independent union from this dataset and any iterable of quads.
+   * Both inputs are materialised. The engine removes duplicate quads.
    */
   union(quads: QuadSource): Dataset {
     const out = SparqStore.fromQuadsSync(this.#store.match(null, null, null, null), { dataset: true });

@@ -122,9 +122,8 @@ export type SubscriptionEvent =
  * frame) into a tagged {@link SubscriptionEvent}. The SSE `event:` NAME is advisory — the
  * envelope key (`subscribed` / `notification` / `unsubscribed` / `error`) is the source of
  * truth, exactly as the WebSocket transport speaks the same JSON (the WS transport in
- * `ws-subscriptions.ts` reuses this parser verbatim; `unsubscribed` is WS-only). A malformed /
- * unrecognised payload becomes an `unknown` event (the caller decides whether to surface it),
- * never a throw.
+ * `ws-subscriptions.ts` reuses this parser verbatim; `unsubscribed` is WS-only). Invalid JSON and
+ * unknown envelopes yield `unknown`. Recognised envelopes are not fully validated.
  */
 export function parseSubscriptionData(data: string): SubscriptionEvent {
   let parsed: unknown;
@@ -180,11 +179,8 @@ export function parseSubscriptionData(data: string): SubscriptionEvent {
 // ---------------------------------------------------------------------------
 
 /**
- * The canonical identity key of a solution row, matching the server's diff key: the binding
- * object serialised with its keys in sorted order. The server keys on
- * `serde_json::Value::to_string()` of the binding object (variables in `serde_json` map
- * order, which is sorted), so we reproduce that ordering here so a row added in one
- * notification and removed in a later one collapses to the SAME key.
+ * Serialises a binding after sorting its variable names. Nested term objects
+ * keep their original property order.
  */
 export function rowKey(binding: SparqlBinding): string {
   const keys = Object.keys(binding).sort();
@@ -194,9 +190,8 @@ export function rowKey(binding: SparqlBinding): string {
 }
 
 /**
- * The live, accumulated result set of a subscription: the projected variables plus the
- * current rows keyed by their canonical {@link rowKey}. The view renders `vars` + the row
- * VALUES; the map de-duplicates exactly as the server's set-semantics diff does.
+ * The projected variables and current rows of a subscription. Each distinct
+ * {@link rowKey} occupies one entry.
  */
 export interface LiveResultSet {
   vars: string[];
@@ -209,16 +204,9 @@ export function emptyLiveResultSet(): LiveResultSet {
 }
 
 /**
- * [OPUS-4.8] sq-9ij6 — apply one {@link SubscriptionNotification} diff to a {@link
- * LiveResultSet}, returning the NEW set (pure — the input is not mutated, so a React state
- * setter can compare identities). Removed rows are deleted first, then added rows inserted,
- * keyed by the canonical {@link rowKey} (so a re-added row replaces, and a removed-then-added
- * row nets correctly). The variable list is refreshed from the notification's `addedResults`
- * head when it carries one (the head is identical across a subscription's lifetime, but the
- * sequence-0 snapshot is where it first lands).
- *
- * Returns the counts of rows actually added / removed so the diff LOG can report the real
- * deltas (an added key already present, or a removed key absent, does not double-count).
+ * Apply removals before additions to a copy of the row map. Count successful
+ * deletions and new keys. Use the added results' head, falling back to the
+ * removed results' head if absent. Keep the old variables for an empty head.
  */
 export function applyNotification(
   set: LiveResultSet,
@@ -258,7 +246,7 @@ export function liveResults(set: LiveResultSet): SparqlResults {
 export interface SubscriptionHandlers {
   /** A parsed event arrived (subscribed ack / notification diff / terminating error). */
   onEvent: (event: SubscriptionEvent) => void;
-  /** The stream opened (the HTTP response is 200 and the body is flowing). */
+  /** SSE received a successful response with a body, or WebSocket sent the subscribe frame. */
   onOpen?: () => void;
   /**
    * The stream closed. `error` is set when it closed because of a transport failure or a
@@ -324,13 +312,10 @@ function authHeaders(token?: string): Record<string, string> {
  * client uses. `fetch` (not native `EventSource`) is used precisely BECAUSE it can set that
  * header (native `EventSource` cannot, so it could never reach an authenticated server).
  *
- * Lifecycle is reported honestly: `onOpen` once the 200 stream is flowing; `onEvent` per
- * parsed frame; `onClose(error)` with an HONEST classified message on a non-2xx (401 → auth
- * required; 413 → result too large; 503 → capacity/timeout, retry; transport failure → the
- * CORS/reachability hint), or `onClose()` on a clean end (server stream ended, or the caller
- * aborted). A registration refusal is a non-2xx HTTP status BEFORE the stream opens (the SSE
- * endpoint sets a real status then, mirroring `/sparql`), so it surfaces as an `onClose`
- * error, never a silent dead stream.
+ * Options set an alias or override `fetchImpl`. Invalid URLs call `onClose(error)`
+ * immediately. A 2xx with a body calls `onOpen`, then `onEvent` for each data frame.
+ * Registration and transport failures call `onClose(error)`. An error envelope
+ * is an event. EOF or cancellation calls `onClose()`.
  *
  * Returns a {@link SubscriptionHandle}; `close()` aborts the fetch, which drops the
  * server-side subscription (its `ConnSlots` `Drop` releases the global slot — no leak).

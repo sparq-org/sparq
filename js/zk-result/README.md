@@ -1,6 +1,6 @@
 # @sparq-org/zk-result
 
-Successful-result proofs for Node, using sparq's method-bound commitment-signed
+Successful-result proofs for Node 24+ (ESM), using sparq's method-bound commitment-signed
 credential format. Research grade and **not externally audited**. These are not
 standard VCs. There is no answer or wallet completeness, absence proof, or holder
 identity guarantee. Issuer identities, capacities and result size are observable.
@@ -12,7 +12,21 @@ The runtime explicitly selects the bb.js WASM backend; it never falls back to a
 native executable.
 
 ```js
-import { prove, verify } from '@sparq-org/zk-result';
+import { randomBytes } from 'node:crypto';
+import { issuerKeygen, issue, prove, verify } from '@sparq-org/zk-result';
+
+const issuer = issuerKeygen();
+const graphNQuads = '<https://example.org/alice> <https://example.org/degree> <https://example.org/BSc> .';
+const status = { status_list: 'https://example.org/status', version: 1, index: 0 };
+const credentials = [issue({ issuer, graphNQuads, status })];
+const query = 'SELECT DISTINCT ?p WHERE { ?p <https://example.org/degree> <https://example.org/BSc> }';
+const policy = {
+  trustedIssuers: [issuer.publicKey],
+  snapshots: [{ status_list: status.status_list, version: 1, bits: [0] }],
+  minVersion: 1, maxVersion: 1,
+};
+const nonce = '0x' + randomBytes(31).toString('hex');
+const seenNonces = new Set(); // Single-process example only.
 
 const { presentation, result } = await prove({ query, credentials, policy, nonce });
 const checked = await verify({
@@ -33,7 +47,7 @@ and serialize consumption across processes in the application's shared store.
 then independently reconstructs the statement from the expected query and policy,
 then requires the member's exact proof length and checks the proof against those
 public inputs. It consumes the nonce after
-those checks succeed. Rejection returns no released rows. A reason describes
+those checks succeed. Refusals resolve to `{ verified: false, released: [], reason }`. A reason describes
 canonical-key, statement, proof-encoding, cryptographic-proof, replay or store failure.
 
 The admitted query is a bounded positive `SELECT DISTINCT` basic graph pattern.
@@ -81,7 +95,7 @@ states the native relation's limits.
 Policy shape:
 
 ```ts
-{
+type Policy = {
   trustedIssuers?: string[],
   issuers?: { [iri: string]: string },
   trustMembers?: { issuer: string, verificationMethod: string, publicKey: string }[],
@@ -93,18 +107,14 @@ Policy shape:
 
 `trustedIssuers` retains its existing key list, and `issuers` maps issuer IRIs to
 compressed public keys. Optional `trustMembers` accepts the same roster shape as
-`@sparq-org/zk-query`, so an adapter can use one policy object for both packages:
+`@sparq-org/zk-query`, so both packages can share the roster. Set it before proving and verifying.
 
 ```js
-const policy = {
-  trustedIssuers: [issuer.publicKey],
-  trustMembers: [{
-    issuer: 'urn:issuer:a',
-    verificationMethod: 'urn:issuer:a#key',
-    publicKey: issuer.publicKey,
-  }],
-  snapshots, minVersion, maxVersion,
-};
+policy.trustMembers = [{
+  issuer: 'urn:issuer:a',
+  verificationMethod: 'urn:issuer:a#key',
+  publicKey: issuer.publicKey,
+}];
 ```
 
 Each member requires absolute issuer and verification-method IRIs and a canonical
@@ -175,12 +185,6 @@ hex and wrong lengths. `issue` also checks that `publicKey` matches the secret.
 Serialized key objects can be restored by the caller and passed directly to `issue`.
 Exported strings and JavaScript memory are not automatically erased.
 
-```js
-import { issuerKeygen, issue } from '@sparq-org/zk-result';
-const issuer = issuerKeygen(); // Store issuer securely before issuing credentials.
-const credential = issue({ issuer, graphNQuads, status });
-```
-
 `issue({ issuer, graphNQuads, status })` is the documented form; the older
 `issue(issuer, graphNQuads, statusRef)` remains accepted. Both accept either key
 format and reject objects mixing seed and secret fields. No option to `issue`
@@ -195,10 +199,12 @@ parties.
 
 ## Reproducible test issuance
 
+Reuse `graphNQuads` and `status` from the first example.
+
 ```js
 import { testIssuerKeygen, testIssue } from '@sparq-org/zk-result';
-const issuer = testIssuerKeygen('a1');
-const credential = testIssue({ issuer, graphNQuads, status, seedHex: 'c3' });
+const testIssuer = testIssuerKeygen('a1');
+const credential = testIssue({ issuer: testIssuer, graphNQuads, status, seedHex: 'c3' });
 ```
 
 Both seeds are hexadecimal unsigned `u64` values (one to sixteen hex digits,
@@ -226,7 +232,7 @@ fresh platform CSPRNG entropy.
 Only successful `verify` calls return `report`:
 
 ```ts
-{
+type VerificationReport = {
   rule: { query: string, member: string },
   issuers: string[],
   trustMembers?: { issuer: string, verificationMethod: string, publicKey: string }[],

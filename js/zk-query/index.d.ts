@@ -14,6 +14,7 @@ export interface Policy {
   bounds: Bounds; trustedIssuers: string[]; trustMembers: TrustMember[]; audience: string;
   /** Defaults to hidden. Revealed mode discloses linkable issuer signature evidence. */
   signatureMode?: SignatureMode;
+  /** Unix seconds. Defaults to request creation and one hour after creation. */
   notBefore?: number; notAfter?: number; credentialQuadBounds?: number[];
   inputCommitment?: string; maxPresentationBytes?: number; maxResultSize?: number;
   /** Holder binding: omit `issuers` to bind every credential; a present list is nonempty. */
@@ -83,7 +84,9 @@ export interface VerificationReport {
 export type Verification =
   | { verified: true; released: QueryResult; report: VerificationReport }
   | { verified: false; released: []; reason: string; report?: never };
+/** Consume a nonce synchronously and atomically. Throw on storage failure. */
 export interface ChallengeStore { consume(nonce: string): 'fresh' | 'alreadyConsumed' }
+/** Defaults to native. Only catalogue entries marked `wasmProving` accept wasm. */
 export type Backend = 'native' | 'wasm' | { type: 'native'; nargoPath?: string; bbPath?: string; presentationSaltHex?: string } | { type: 'wasm'; presentationSaltHex?: string };
 export function issuerKeygen(): ProductionIssuer;
 export function testIssuerKeygen(seedHex: string): TestIssuer;
@@ -92,6 +95,7 @@ export function testHolderKeygen(seedHex: string): HolderKey;
 export function statusSnapshot(list: StatusList): { digest: string; root: string; depth: number; bitLength: number };
 export function issue(input: { issuer: ProductionIssuer | TestIssuer; graphNQuads: string; status: ProofConfiguration }): Credential;
 export function testIssue(input: { issuer: TestIssuer; graphNQuads: string; status: ProofConfiguration; seedHex: string }): Credential;
+/** Build a catalogued request with a 32-byte hex nonce. Keep this copy for verification. */
 export function request(input: { query: string; policy: Policy; nonce: string }): Request;
 export function prove(input: {
   request: Request;
@@ -105,4 +109,5 @@ export function prove(input: {
    */
   onCapacityDiagnostic?: (reason: string) => void;
 }): Promise<{ presentation: Presentation; result: QueryResult }>;
+/** Resolves with the released result and report on success, or an empty array and reason on refusal. */
 export function verify(input: { request: Request; presentation: Presentation; seenNonces: ChallengeStore | Set<string> }): Promise<Verification>;

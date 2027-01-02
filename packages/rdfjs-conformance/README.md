@@ -26,13 +26,14 @@ a deliberately-broken impl.
 
 ## 🚀 Quickstart
 
-Author a test file and run it with `node --test`:
+In the workspace with `n3` installed, write a test file and run it with `node --test`.
 
 ```js
 // test/conformance.test.mjs
-import { DataFactory, Store } from 'n3';
+import N3 from 'n3';
 import { runDataFactoryTests, runDatasetTests } from '@rdfjs-test/conformance';
 
+const { DataFactory, Store } = N3;
 await runDataFactoryTests({ factory: DataFactory, label: 'n3' });
 await runDatasetTests({
   factory: DataFactory,
@@ -42,7 +43,7 @@ await runDatasetTests({
 ```
 
 ```bash
-node --test "test/*.test.mjs"
+node --test test/conformance.test.mjs
 ```
 
 Run the same suites against the sparq WASM engine (`@sparq-org/sparq`) — anything
@@ -72,14 +73,14 @@ so they are framework-agnostic in spirit (default: `node:test`):
   **lowercasing** + datatype defaults (`xsd:string` plain, `rdf:langString`
   lang-tagged), the quad default graph, fresh blank-node uniqueness, and
   `fromTerm`/`fromQuad` deep-copy — **including copying a foreign plain-object
-  term**. `variable` is skipped gracefully if absent.
+  term**. `variable`, `fromTerm` and `fromQuad` are skipped if absent.
 - **`runDatasetTests({ factory, datasetFactory, label })`** — the **DatasetCore**
-  surface (`size`, `add` idempotent + returns this, `delete`, `has`, all `match`
+  surface (`size`, `add` idempotent + returns this, `delete`, `has`, several `match`
   wildcard combos + empty result + a new independent result, `[Symbol.iterator]`)
   and the **Dataset algebra** (`addAll`, `deleteMatches`, `union`,
   `intersection`, `difference`, `contains`, `equals`, `filter`, `map`,
   `forEach`, `some`, `every`, `reduce`, `toArray`, `toCanonical`, `toString`,
-  `import`, `toStream`). Each algebra method is **feature-detected and probed**,
+  `import`, `toStream`). Missing methods are skipped,
   so a DatasetCore-only impl (e.g. `@rdfjs/dataset`) still passes the core part.
 - **`runStreamTests({ source, sink, factory, label })`** — the **optional**
   Stream/Source/Sink surface; a no-op-with-skip when no `source`/`sink` is given.

@@ -133,9 +133,10 @@ captured by FILTER, BIND or an OPTIONAL condition. A LIMIT 1 on an outer
 OPTIONAL that supplies only unrelated columns can preserve the captured
 bindings and row count. The compiler checks the condition and later captures
 together. A join on a captured group key can return an unrelated MAX.
-REDUCED keeps duplicate rows through release. A private sort key or a sorted
-slice requires a catalogue entry with the corresponding circuit. Numeric keys
-compare exact decimals with the rounded values of float and double literals.
+The query prover treats REDUCED as DISTINCT, including in subqueries.
+A private sort key or a sorted slice requires a catalogue entry with the
+corresponding circuit. Numeric keys compare exact decimals with the rounded
+values of float and double literals.
 NaN precedes negative infinity in ascending numeric order. Complete ties
 use the canonical projected row, then occurrence index for identical rows.
 MIN and MAX use the same term order, breaking equal keys by canonical input order.

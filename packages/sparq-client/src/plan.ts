@@ -68,7 +68,7 @@ function asNullableNumber(v: unknown, field: string): number | null {
   throw new Error(`plan node field "${field}" is not a number/null`);
 }
 
-/** Validate one parsed JSON value as a {@link PlanNode} tree (recursive; throws on shape drift). */
+/** Parse a plan recursively. Missing metrics default to null and missing children to an empty array. Invalid fields throw. */
 export function parsePlanNode(value: unknown): PlanNode {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     throw new Error("plan node is not an object");

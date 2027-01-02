@@ -13,11 +13,7 @@ import type {
   Stream,
 } from '@rdfjs/types';
 
-/**
- * A pluggable test API. Defaults to `node:test`'s `describe`/`test` when omitted.
- * Typed loosely (`unknown` args) so any compatible runner — including the
- * `{ skip }`-bearing `node:test` signature — satisfies it.
- */
+/** Supply both callbacks to override the default `node:test` runner. */
 export interface TestApi {
   describe: (name: string, fn: () => void) => unknown;
   test: (...args: unknown[]) => unknown;
@@ -66,12 +62,11 @@ export function runDataFactoryTests(options: DataFactoryTestOptions): Promise<vo
 export function runDatasetTests(options: DatasetTestOptions): Promise<void>;
 
 /**
- * Register the OPTIONAL RDF/JS Stream/Source/Sink conformance sub-suite. A
- * no-op-with-skip when neither `source` nor `sink` is provided.
+ * Test source.match events. Testing sink.import also requires a source.
  */
 export function runStreamTests(options: StreamTestOptions): Promise<void>;
 
-/** Run whichever suites are wired in `impl`. */
+/** Register tests for a factory, a factory with a dataset builder, or a source or sink. */
 export function runAll(impl: RunAllOptions): Promise<void>;
 
 declare const _default: {

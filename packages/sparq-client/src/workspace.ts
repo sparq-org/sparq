@@ -66,7 +66,7 @@ export interface WorkspaceSourceMeta {
   fileId?: string;
 }
 
-/** Which engine the editor was driving when the workspace was saved. */
+/** The editor's query mode when the workspace was saved. */
 export type WorkspaceRunMode = "run" | "explain" | "analyze";
 
 /**

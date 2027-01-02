@@ -8,7 +8,7 @@ export type { SolidPodOptions };
 /**
  * Fastify plugin: mount one in-memory wasm Solid pod on this Fastify context.
  * Register with `await fastify.register(solidPod, { baseUrl, ownerWebid, oidc })`.
- * The `instance` parameter is the FastifyInstance (v4/v5); typed structurally here.
+ * The optional Fastify peer range is `^5.12.10`.
  */
 export function solidPod(
   instance: object,

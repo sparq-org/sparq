@@ -247,7 +247,7 @@ export function paginateTable(
 /**
  * A bounded read-ahead cache over a paginated {@link ResultTable}. {@link PageCache.get} returns
  * the requested page (computing + memoising its slice on first access) and, as a side effect,
- * WARMS the next `readAhead` pages so a forward ⏭ is already materialised. The cache keeps at
+ * warms up to `readAhead` pages in each direction so a forward ⏭ is already materialised. The cache keeps at
  * most `1 + 2·readAhead` page slices live (the current page, `readAhead` ahead, `readAhead`
  * behind) and evicts the page furthest from the last-requested one — so paging through a large
  * result never holds more than that bounded window of shaped slices in memory at once.
@@ -265,10 +265,8 @@ export interface PageCache {
 
 /**
  * [OPUS-4.8] sq-9w4t — build a {@link PageCache} over `table`. `pageSize` is the rows-per-page;
- * `readAhead` (default 2 — the maintainer's "~2 pages ahead") is how many pages forward to warm
- * on each `get`, and also bounds the retained window. The slices are computed lazily by
- * {@link paginateTable}, so constructing the cache shapes NOTHING — only the pages actually
- * visited (and their read-ahead) are ever materialised.
+ * `readAhead` (default 2) is floored and clamped at zero. It controls how many
+ * pages to warm on either side of the requested page.
  */
 export function createPageCache(
   table: ResultTable,

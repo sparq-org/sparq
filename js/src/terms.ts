@@ -1,6 +1,5 @@
 /**
- * Minimal, spec-compliant RDF/JS data model (hand-rolled to keep the package
- * dependency-free at runtime; typed against `@rdfjs/types`).
+ * RDF/JS data model typed against `@rdfjs/types`.
  */
 import type * as RDF from '@rdfjs/types';
 

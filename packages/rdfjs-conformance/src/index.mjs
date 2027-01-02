@@ -705,7 +705,7 @@ export async function runStreamTests(options) {
 /* ───────────────────────── Convenience runner ───────────────────────── */
 
 /**
- * Run whichever suites are wired in `impl`.
+ * Register tests for a factory, a factory with a dataset builder, or a source or sink.
  *
  * @param {object} impl
  * @param {import('@rdfjs/types').DataFactory} [impl.factory]

@@ -336,10 +336,11 @@ async function unzipFirstRdfMember(
 }
 
 /**
- * Decompresses browser dataset bytes, selecting the codec by payload magic first and the source
- * filename extension second. Pass `codec` only when neither signal is available. ZIP archives
- * yield their first RDF-looking member; other codecs report the suffix-stripped source name.
- *
+ * Uses the explicit codec first, then payload magic, then the filename.
+ * Rejects unknown formats. ZIP selects the first RDF-looking file or the first
+ * file if none match. An archive with no files rejects. Other codecs strip the
+ * compression suffix. Missing names and .tgz, .tbz or .tbz2 yield a null innerName.
+
  * gzip and ZIP use native browser APIs. zstd and bzip2 load `fzstd` and
  * `seek-bzip`, respectively, through lazy ESM `import()` calls on first use.
  *

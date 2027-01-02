@@ -18,10 +18,8 @@
  *
  * fzstd (this package's bundled decoder) cannot decode dictionary frames, so
  * dictionary-compressed bodies need a dict-capable decoder via
- * `decodeWithDictionary` (e.g. zstd-wasm, or `node:zlib`'s
- * `zstdDecompressSync(body, { dictionary })` in Node). Without the hook the
- * client still works — it simply never advertises dictionaries, keeping every
- * response plain.
+ * `decodeWithDictionary`. Without the hook, warm-ups still run but the
+ * client does not add dictionary IDs to requests.
  */
 import { decompress, sniffCodec } from './decompress.js';
 
@@ -36,8 +34,8 @@ export interface SparqDictionaryClientOptions {
   fetch?: typeof fetch;
   /**
    * Dict-capable zstd decoder. REQUIRED for the dictionary path to engage:
-   * without it the client never advertises held dictionaries (and so never
-   * receives a dictionary-compressed body).
+   * without it the client adds no dictionary headers. A response naming
+   * a dictionary rejects if the hook or the dictionary is missing.
    */
   decodeWithDictionary?: DictionaryDecoder;
   /** Resolves the dictionary-fetch URL. Default: `<origin>/dictionary/<dict-id>`. */
@@ -68,7 +66,7 @@ export async function verifyDictId(bytes: Uint8Array, claimed: string): Promise<
  * The 32-bit `Dictionary_ID` a zstd frame header names (RFC 8878 §3.1.1), so
  * a client can detect that a frame needs a (trained) dictionary before asking
  * the server which: `0` = the frame names none (plain, or a raw-content
- * dictionary); `null` = not a zstd frame. The Sparq-Dictionary response
+ * dictionary); `null` = missing frame magic, descriptor or dictionary ID bytes. The Sparq-Dictionary response
  * header remains the protocol's authoritative signal.
  */
 export function parseZstdDictId(frame: Uint8Array): number | null {
@@ -117,7 +115,7 @@ export class SparqDictionaryClient {
     this.#dictionaryUrl = options.dictionaryUrl ?? ((origin, id) => `${origin}/dictionary/${encodeURIComponent(id)}`);
   }
 
-  /** The dict-ids this client currently holds (advertised on each request). */
+  /** The dict-ids this client currently holds (advertised when a decoder is configured). */
   get dictionaryIds(): string[] {
     return [...this.#dictionaries.keys()];
   }
@@ -178,7 +176,7 @@ export class SparqDictionaryClient {
     return { body: sniffCodec(raw) ? await decompress(raw) : raw, response };
   }
 
-  /** Resolves when every in-flight dictionary warm-up has settled. */
+  /** Waits for all warm-ups, including failed ones. Failures can be retried on later requests. */
   async idle(): Promise<void> {
     while (this.#warmups.size > 0) await Promise.allSettled([...this.#warmups.values()]);
   }

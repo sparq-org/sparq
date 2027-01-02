@@ -4,14 +4,14 @@
 
 `sparq_wasm.d.ts` in this directory is a **verbatim, machine-generated artifact**: it is the
 `wasm-pack`-emitted TypeScript declaration for the site's WASM bundle
-(`cd js && npm run build:wasm` → `crates/sparq-wasm` built with `--features shacl,jsonld`).
+(`cd js && npm run build:wasm` with the features in `js/package.json`).
 **Do not edit it by hand.**
 
 ## Why it is tracked here
 
 The live build output lives in the git-ignored `js/wasm/` tree (`js/.gitignore`), so it does
 not exist until someone runs the wasm build. `@sparq/client` re-exports the generated `Store`
-class as the **single source of truth** for the WASM `Store` surface — replacing the
+type as the **single source of truth** for the WASM `Store` surface — replacing the
 hand-redeclared `WasmStore` mirror that `research/gui-design.md` §0/§4 flagged as the drift
 hazard ("kill the hand-redeclared `WasmStore` drift"). For the bare-package `tsc` (the
 `gui.yml` typecheck, which runs before any wasm build) to resolve those types, a copy of

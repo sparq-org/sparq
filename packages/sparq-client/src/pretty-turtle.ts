@@ -56,12 +56,11 @@ export interface RdfStatement {
 /** Options for {@link prettyTurtle}. */
 export interface PrettyTurtleOptions {
   /** Extra prefix bindings to consider for abbreviation, ahead of {@link COMMON_PREFIXES}.
-   * Typically the prefixes the user's query DECLARES (see `declaredPrefixes` + an IRI map). */
+   * Use `declaredPrefixBindings(query)`. The longest matching namespace wins. */
   prefixes?: readonly PrefixBinding[];
   /** Indent unit for predicate/object continuation lines. Default two spaces. */
   indent?: string;
-  /** When `false`, no `@prefix` header is emitted and IRIs stay in full `<…>` form. Default
-   * `true`. */
+  /** Emit prefixes by default. With `false`, `rdf:type` still renders as `a` in predicate position. */
   abbreviate?: boolean;
 }
 
@@ -207,13 +206,9 @@ class TermReader {
 }
 
 /**
- * Parse an N-Triples / N-Quads document into statements. Lines that do not parse cleanly as a
- * statement are returned in `passthrough` (verbatim, including their original text) so the
- * caller can emit them unchanged rather than dropping or mangling them. NEVER throws.
- *
- * The parser is statement-oriented but newline-tolerant: it reads term-by-term and consumes the
- * `.` terminator, so a statement split across lines (or several statements on one line) is still
- * handled. A `passthrough` chunk is a maximal run of input we could not interpret.
+ * Reads one N-Triples or N-Quads statement per line. Skips blank lines and
+ * full-line comments. Lines that fail to parse, including multiple statements
+ * on one line, are returned verbatim in `passthrough`.
  */
 export function parseNTriples(input: string): {
   statements: RdfStatement[];
@@ -408,8 +403,8 @@ function predicateSortKey(p: RdfTerm): string {
  *
  * - Subjects are grouped into one block each; predicate-object pairs are joined with `;` and a
  *   shared predicate's objects with `,`.
- * - IRIs are abbreviated against the caller's `prefixes` (e.g. the query's declarations) then
- *   {@link COMMON_PREFIXES}; the `@prefix` header lists only the prefixes actually USED.
+ * - Caller prefixes take precedence on conflicts. The longest usable namespace
+ *   wins and only used prefixes appear in the header.
  * - `rdf:type` renders as `a` and sorts first within a block.
  * - Literals, blank nodes, datatype/lang tags and RDF 1.2 triple terms `<<( s p o )>>` are
  *   reproduced losslessly (the round-trip property: re-parsing the output yields the same

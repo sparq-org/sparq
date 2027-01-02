@@ -488,11 +488,9 @@ export function extractCapabilities(statements: RdfStatement[]): CapabilitiesSum
 // ---------------------------------------------------------------------------
 
 /**
- * The outcome of reading ONE operational endpoint. `"ok"` carries the parsed payload;
- * `"not-exposed"` is the server's honest `404` (the opt-in feature is OFF — the panel says
- * so, it is not an error); `"unauthorized"` is a `401` (the read gate needs a token);
- * `"error"` is any other HTTP failure or a transport failure (CORS / refused / mixed-content)
- * with an honest message. A discriminated union so the UI renders each state distinctly.
+ * A successful read carries parsed data. HTTP 404 (also 400 for the service
+ * description) maps to `not-exposed`, 401 to `unauthorized`. Other HTTP,
+ * transport and parsing failures map to `error`.
  */
 export type FetchOutcome<T> =
   | { status: "ok"; data: T }
@@ -504,7 +502,7 @@ export type FetchOutcome<T> =
 export interface ServerHealth {
   /** `GET /health` — plaintext `ok` when live. */
   health: FetchOutcome<{ body: string }>;
-  /** `GET /metrics` — the parsed Prometheus exposition. `not-exposed` is not used (always on). */
+  /** `GET /metrics` — the parsed Prometheus exposition. A 404 yields `not-exposed`. */
   metrics: FetchOutcome<ParsedMetrics>;
   /** `GET /.well-known/void` — the VoID dataset summary (opt-in; `not-exposed` when the feature is off). */
   voidDescriptor: FetchOutcome<VoidSummary>;
@@ -580,7 +578,7 @@ async function fetchOutcome<T>(
 
 const MAX_DESCRIPTOR_BYTES = 128 * 1024;
 
-/** Two unauthenticated GETs. Keep the RDF intact for the federation client's discovery parser. */
+/** Fetch both RDF texts without credentials or redirects. Invalid endpoint URLs reject. Each read has a 128 KiB limit. */
 export async function fetchPlanningDescriptors(
   url: string, signal?: AbortSignal, fetchImpl: typeof fetch = fetch,
 ): Promise<{ serviceDescription: FetchOutcome<string>; void: FetchOutcome<string> }> {
@@ -640,19 +638,9 @@ async function parseDescriptor<T>(
 }
 
 /**
- * [OPUS-4.8] sq-he72 — read the connected server's full operational surface: `/health`,
- * `/metrics`, the opt-in `/.well-known/void` and the opt-in Service Description (a
- * `GET /sparql` with no `query`). Each is fetched independently off the configured endpoint's
- * ORIGIN (not under `/sparql`) so one disabled feature never blocks the others, and each is
- * outcome-tagged so the UI can render "live / not exposed / unauthorized / error" honestly.
- *
- * The bearer token (if configured) is sent only in the `Authorization: Bearer` header — the
- * channel the server's read gate validates — and is never logged. Descriptors are requested
- * as `application/n-triples` (the server serialises it) so this client parses one wire shape.
- *
- * Throws only if the configured endpoint URL is not a valid absolute http(s) URL (a caller
- * should gate on `connectionSafetyWarnings` first); every reachable-but-failing case is folded
- * into a {@link FetchOutcome} rather than thrown.
+ * Fetches health, metrics and VoID from the origin root. The service description
+ * GET uses the configured URL unchanged, so supply it without a query string.
+ * Invalid endpoint URLs reject. Each concurrent read has its own {@link FetchOutcome}.
  */
 export async function fetchServerHealth(
   config: EndpointConfig,
