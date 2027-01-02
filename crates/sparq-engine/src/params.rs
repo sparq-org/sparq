@@ -38,7 +38,8 @@
 //! aggregate/`GROUP BY`/`BIND`-target output, or named in a `VALUES` header —
 //! binding such a variable would silently change the result shape rather than
 //! pin a value, so the caller is told to rename the placeholder instead.
-//! A plain `SELECT` or `DESCRIBE` variable can be bound: its column holds the value.
+//! A bound `SELECT` or `DESCRIBE` variable keeps its value at each projection that
+//! contains the substituted placeholder, including inside a subquery.
 //!
 //! A blank node in a query pattern is a variable, so a bound one would match every
 //! term. It is refused there and only accepted in a CONSTRUCT or INSERT template,
@@ -410,8 +411,18 @@ impl<'a> Subst<'a> {
                     }
                 }
             }
-            GraphPattern::Project { inner, .. }
-            | GraphPattern::Distinct { inner }
+            GraphPattern::Project { inner, variables } => {
+                // A substitution in a sibling cannot fill this subquery's columns.
+                let previous = std::mem::take(&mut self.hit);
+                self.pattern(inner);
+                if self.hit {
+                    if let Some(v) = variables.iter().find(|v| self.matches(v)) {
+                        self.project(inner, v);
+                    }
+                }
+                self.hit |= previous;
+            }
+            GraphPattern::Distinct { inner }
             | GraphPattern::Reduced { inner }
             | GraphPattern::Slice { inner, .. } => self.pattern(inner),
             GraphPattern::Group {
@@ -429,35 +440,25 @@ impl<'a> Subst<'a> {
         }
     }
 
-    /// Gives the column of a substituted SELECT or DESCRIBE variable its value.
-    fn project(&mut self, pattern: &mut GraphPattern) {
-        match pattern {
-            GraphPattern::Distinct { inner }
-            | GraphPattern::Reduced { inner }
-            | GraphPattern::Slice { inner, .. } => self.project(inner),
-            GraphPattern::Project { inner, variables } => {
-                let Some(variable) = variables.iter().find(|v| self.matches(v)).cloned() else {
-                    return;
-                };
-                let mut inner = &mut **inner;
-                while let GraphPattern::OrderBy { inner: below, .. } = inner {
-                    inner = below;
-                }
-                match self.bound.expression(self.name) {
-                    Ok(expression) if self.hit => {
-                        let body = std::mem::take(inner);
-                        *inner = GraphPattern::Extend {
-                            inner: Box::new(body),
-                            variable,
-                            expression,
-                        };
-                    }
-                    Ok(_) => {}
-                    Err(e) => self.fail(e),
-                }
-            }
-            _ => {}
+    /// Restore a substituted column at each SELECT or DESCRIBE boundary.
+    /// A nested projection can already supply this column. Joining a single
+    /// VALUES row fills missing bindings and keeps one copy of a shared column.
+    fn project(&mut self, mut inner: &mut GraphPattern, variable: &Variable) {
+        let Ok(value) = GroundTerm::try_from(self.bound.term.clone()) else {
+            self.fail(BindError::BlankNodeNotAllowed(self.name.to_string()));
+            return;
+        };
+        while let GraphPattern::OrderBy { inner: below, .. } = inner {
+            inner = below;
         }
+        let body = std::mem::take(inner);
+        *inner = GraphPattern::Join {
+            left: Box::new(body),
+            right: Box::new(GraphPattern::Values {
+                variables: vec![variable.clone()],
+                bindings: vec![vec![Some(value)]],
+            }),
+        };
     }
 
     fn aggregate(&mut self, agg: &mut AggregateExpression) {
@@ -480,11 +481,9 @@ fn subst_query(mut query: Query, name: &str, bound: &Bound) -> Result<Query, Bin
         err: None,
     };
     match &mut query {
-        Query::Ask { pattern, .. } => s.pattern(pattern),
-        Query::Select { pattern, .. } | Query::Describe { pattern, .. } => {
-            s.pattern(pattern);
-            s.project(pattern);
-        }
+        Query::Ask { pattern, .. }
+        | Query::Select { pattern, .. }
+        | Query::Describe { pattern, .. } => s.pattern(pattern),
         Query::Construct {
             template, pattern, ..
         } => {
@@ -981,6 +980,87 @@ mod tests {
         }
         let described = bind("DESCRIBE ?s WHERE { ?s <http://ex/name> ?n }");
         assert_eq!(crate::describe_prepared(&g(), &described).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn bound_subqueries_keep_the_shared_column_for_minus() {
+        let run = |rhs: &str| {
+            let text = format!(
+                "SELECT ?x WHERE {{
+                    {{ SELECT DISTINCT ?s ?x WHERE {{ ?s <http://ex/name> ?x }} ORDER BY ?x LIMIT 1 }}
+                    MINUS {{ SELECT ?s ?y WHERE {{ {rhs} }} }}
+                }}"
+            );
+            let query = PreparedQuery::parse(&text)
+                .unwrap()
+                .bind("s", value::iri("http://ex/alice").unwrap())
+                .unwrap();
+            query_prepared(&g(), &query).unwrap().rows
+        };
+        // Both subqueries project the same bound subject, so MINUS removes the row.
+        assert!(run("?s <http://ex/knows> ?y").is_empty());
+        // A projection alone in the sibling subquery does not bind its missing ?s.
+        assert_eq!(
+            run("<http://ex/alice> <http://ex/knows> ?y"),
+            [[Some(value::string("Alice"))]]
+        );
+    }
+
+    #[test]
+    fn bound_projection_survives_multiple_select_levels() {
+        let alice = value::iri("http://ex/alice").unwrap();
+        let query = PreparedQuery::parse(
+            "SELECT ?s ?x WHERE {
+                { SELECT ?s ?x WHERE {
+                    { SELECT ?s ?x WHERE { ?s <http://ex/name> ?x FILTER(BOUND(?s)) } }
+                } }
+            }",
+        )
+        .unwrap()
+        .bind("s", alice.clone())
+        .unwrap();
+        assert_eq!(
+            query_prepared(&g(), &query).unwrap().rows,
+            [[Some(alice), Some(value::string("Alice"))]]
+        );
+    }
+
+    #[test]
+    fn optional_subquery_keeps_the_parameter_on_unmatched_rows() {
+        let alice = value::iri("http://ex/alice").unwrap();
+        let query = PreparedQuery::parse(
+            "SELECT ?s ?x WHERE {
+                ?u <http://ex/name> ?x
+                OPTIONAL { SELECT ?s ?z WHERE { ?s <http://ex/missing> ?z } }
+            }",
+        )
+        .unwrap()
+        .bind("s", alice.clone())
+        .unwrap();
+        let results = query_prepared(&g(), &query).unwrap();
+        assert_eq!(results.rows.len(), 3);
+        assert!(results.rows.iter().all(|row| row[0].as_ref() == Some(&alice)));
+    }
+
+    #[test]
+    fn ask_and_update_preserve_projected_parameters_in_minus() {
+        let body = "WHERE {
+            { SELECT ?s ?x WHERE { ?s <http://ex/name> ?x } }
+            MINUS { SELECT ?s ?y WHERE { ?s <http://ex/knows> ?y } }
+        }";
+        let alice = value::iri("http://ex/alice").unwrap();
+        let query = PreparedQuery::parse(&format!("ASK {body}"))
+            .unwrap()
+            .bind("s", alice.clone())
+            .unwrap();
+        assert!(!crate::ask_prepared(&g(), &query).unwrap());
+        let update = PreparedUpdate::parse(&format!(
+            "INSERT {{ <http://ex/out> <http://ex/value> ?x }} {body}"
+        ))
+        .unwrap()
+        .bind("s", alice)
+        .unwrap();
+        assert_eq!(update_prepared(&g(), &update).unwrap().len(), g().len());
     }
 
     // Fail-closed: binding an AGGREGATE output variable is rejected (it is computed).

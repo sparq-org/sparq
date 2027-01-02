@@ -408,7 +408,10 @@ Prepared (parse/plan once, execute many):
   **algebra rewrite** (`Variable` -> term node), NEVER string concatenation, so a hostile bound
   value cannot alter query structure. Convenience term constructors: `params::value::{iri, string,
   lang_string, typed, blank}`. A bound `SELECT` or `DESCRIBE` variable keeps its column, which
-  holds the value. Fail-closed (rejects an unknown placeholder, a `BIND`/aggregate/`VALUES`
+  holds the value. Nested `SELECT` queries that use the placeholder also return the value
+  in their projected column, so two such queries can still share that column in `MINUS`.
+  Projecting the same name in an unrelated subquery does not bind it there.
+  Fail-closed (rejects an unknown placeholder, a `BIND`/aggregate/`VALUES`
   output, or a blank node anywhere but in a CONSTRUCT or INSERT template: in a pattern
   SPARQL reads it as a variable). The placeholder name may be written
   `who`, `?who`, or `$who`. **Always prefer this over building a query string from untrusted input.**
