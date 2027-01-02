@@ -219,7 +219,7 @@ fn main() {
 
     // ---- Phase-4 PROVENANCE-WEIGHTING: all three design-§USE-1 integration points --------------
     // sq-w2af4. The `w(t)` reader feeds three points, each with its OWN paired ablation:
-    //   (1) the TRAINING axis  — `run_weight_ablation`  (sq-2489d.4): scale each positive's SGD step;
+    //   (1) the TRAINING axis  — `run_weight_ablation`  (sq-2489d.4): scale each positive's step;
     //   (2) the POOLING  axis  — `run_pooling_ablation` (sq-w2af4):  structural-sketch pooling of
     //       a node's neighbours weighted by each ASSERTION's w(t), instead of the uniform mean. It
     //       can only move where the graph carries STATEMENT-level provenance (a reified statement);

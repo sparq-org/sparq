@@ -22,6 +22,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in a short string, a sign in `\u+123`, `?` without a name and `_a:b`. In an implication
   premise, only the boolean `true` can stand for an empty formula. (#2874)
 
+- **Link prediction in `sparq-vectors`** (feature `kge`): the harness splits off the test triples
+  before it closes the graph, so a test triple no longer leaves its inverse or types in the training
+  data. The trainer uses AdaGrad; with a fixed step size most runs on a graph with a schema ended in
+  numbers that are not numbers, and the harness gave those a perfect score. Such a model now ranks
+  last. Results differ from earlier versions (#3247).
 - **sparq-reason:** the RIF/XML importer reads the superclass of a `<Subclass>` formula from
   `<super>`, as the recommendation has it. Before, it refused such a document and wanted
   `<sup>`. The strict Turtle reader no longer takes N3's `@true` and `@false`.

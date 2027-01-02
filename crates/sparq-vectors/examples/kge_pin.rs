@@ -84,7 +84,7 @@ fn main() {
             let mut d = Digest::new();
 
             // (a) Raw model bytes: closure + preset trainer over the full graph (exercises
-            // collect_positives, the sampler pools, and the SGD float path directly).
+            // collect_positives, the sampler pools, and the float path directly).
             let closed = close_for_vectorise(ttl, "turtle", template.profile)
                 .expect("synthetic slice must parse");
             let graph = &closed.graph;
