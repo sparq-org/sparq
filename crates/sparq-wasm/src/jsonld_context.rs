@@ -133,9 +133,9 @@ impl Store {
     /// carry is an `Err` (`JsError`) naming that URL — the module has no network, so it
     /// cannot and does not go and get it. The supplied map is the whole allowlist.
     /// Consequently this method never performs I/O; it is the *parse* half of a
-    /// fetch-then-parse split forced by a synchronous `DocumentLoader`
-    /// (see the module docs). A malformed `contexts` element (not a 2-string array) also
-    /// throws rather than being skipped.
+    /// fetch-then-parse split forced by a synchronous `DocumentLoader`.
+    /// Each entry must be an array starting with two strings. Extra elements are
+    /// ignored. For duplicate URLs the last document wins.
     ///
     /// This folds named graphs into the default graph, like [`load`](Self::load).
     /// Use [`loadDatasetWithContexts`](Self::load_dataset_with_contexts) to keep them.

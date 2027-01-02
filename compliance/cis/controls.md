@@ -25,7 +25,7 @@ Verified **against the actual `Dockerfile`** (read in full, lines 1–106) — n
 | D-4.1 | **Create a user for the container** (do not run as root). | **PASS** | Runtime stage `FROM gcr.io/distroless/cc-debian13:nonroot@sha256:1472…` (`Dockerfile:88`). The `:nonroot` distroless variant runs as UID **65532** (non-root) by default — no `USER root` override anywhere in the runtime stage; the `ENTRYPOINT` (`Dockerfile:135`) inherits that UID. | sparq |
 | D-4.2 | **Use trusted base images** (pin by digest, minimal). | **PASS** | Both stages pinned **by digest**: builder `rust:1.88-slim-bookworm@sha256:38bc…` (`Dockerfile:51`), runtime `distroless/cc-debian13:nonroot@sha256:1472…` (`Dockerfile:88`). Runtime is distroless (glibc + libgcc only). Scorecard `PinnedDependencies` covers this. | sparq |
 | D-4.3 | **Do not install unnecessary packages** (minimise the image). | **PASS** | Runtime stage installs nothing: it is distroless (no `apt`, no package manager, no shell). Only artifact copied in is the single static-ish server binary (`COPY --from=builder … /usr/local/bin/sparq-server`, `Dockerfile:96`). Builder packages stay in the discarded builder stage. | sparq |
-| D-4.4 | **Scan and rebuild images to include security patches.** | **OPEN-gap** (GX-12) | No Trivy/Grype image-CVE scan lane in CI (verified: `grep -rIl -E 'trivy\|grype' .github/` → only false-positive comment hits). Daily `dependency-monitoring.yml` watches *cargo* advisories, and SHA-pinned bases are bumped deliberately, but the *image's OS layer* is not CVE-scanned. Bead **sq-toze.31**. | sparq |
+| D-4.4 | **Scan and rebuild images to include security patches.** | **PASS** (was GX-12, closed by sq-toze.31) | `container-scan.yml` builds the server image and scans its OS and library layers with Trivy: nightly, on dispatch and after a merge that changes the Dockerfile. It fails on a fixable HIGH/CRITICAL finding; accepted findings are in `.trivyignore`, each with a reason. It is not a pull-request check. SHA-pinned bases are bumped deliberately. | sparq |
 | D-4.5 | **Enable Content Trust / verify image provenance.** | **PASS** | Pushed image carries buildkit max-mode SLSA provenance + an embedded SBOM (`release.yml` `docker:` job — `provenance: mode=max`, `sbom: true`). Verifiable with `gh attestation verify` / cosign. (Full SLSA-level claim lives in the `slsa` slice.) | sparq |
 | D-4.6 | **Add HEALTHCHECK instruction to the container image.** | **PASS** (was GX-13, closed by sq-toze.36) | The `Dockerfile` declares `HEALTHCHECK … CMD ["/usr/local/bin/sparq-server", "--health-probe"]`. Distroless has no shell/`curl`/`wget`, so the check is the server binary probing its own loopback `/health` (`crates/sparq-server/src/health_probe.rs`) and exiting 0/non-zero; exec-form (no shell). Bead **sq-toze.36** (RESOLVED). | sparq |
 | D-4.7 | **Do not use `latest` tag** (use a versioned/pinned tag for FROM). | **PASS** | Both `FROM`s are digest-pinned (D-4.2). The *published* image gets a `latest` tag for consumers (`release.yml` metadata `type=raw,value=latest`) **alongside** semver tags — that is the consumer-facing tag, not a `FROM`; the build itself never depends on a floating tag. | sparq |
@@ -53,7 +53,7 @@ estate (accounts, network, endpoints, the Docker host). Each is mapped, not drop
 | C-6.8 | **6.8 Define & maintain role-based access control — for the *project's* CI/repo.** | **PASS (project-side)** | `CODEOWNERS` mandates review by owners; branch protection requires the `ci-fast` check (per `feedback-pr-workflow`); GitHub permissions are least-privilege (`permissions: contents: read` default in `ci.yml`, scoped opt-ins per job, e.g. `release.yml` `docker:` only adds `packages: write`). | sparq |
 | C-7.1 | **7.1 Establish & maintain a vulnerability-management process.** | **PASS** | `SECURITY.md` (GHSA + email, response targets) + RFC 9116 `.well-known/security.txt`; the `cra` slice maps the coordinated-disclosure obligation. Disclosure channel is machine-discoverable. | sparq |
 | C-7.3 | **7.3 Perform automated OS/application patch management — for the *delivered artifact's deps*.** | **PASS** | Dependabot (4 ecosystems, `.github/dependabot.yml`) opens dependency-bump PRs; SHA-pinned actions/bases are bumped deliberately. | sparq |
-| C-7.5/7.6 | **7.5/7.6 Perform automated application + infrastructure *vulnerability scanning*.** | **PARTIAL** | *Application/dependency* side PASS: `cargo-deny check advisories` GATING (`supply-chain.yml#deny`, un-degraded — GX-1 closed) + daily `dependency-monitoring.yml` advisory watchdog + CodeQL SAST (`codeql.yml`, gating). **Container-IMAGE** side **OPEN-gap** — no Trivy/Grype image scan (GX-12, bead **sq-toze.31**). | sparq |
+| C-7.5/7.6 | **7.5/7.6 Perform automated application + infrastructure *vulnerability scanning*.** | **PASS** | *Application/dependency* side PASS: `cargo-deny check advisories` GATING (`supply-chain.yml#deny`, un-degraded — GX-1 closed) + daily `dependency-monitoring.yml` advisory watchdog + CodeQL SAST (`codeql.yml`, gating). **Container-IMAGE** side PASS: nightly Trivy image scan (`container-scan.yml`; GX-12 closed, bead **sq-toze.31**). | sparq |
 | C-7.7 | **7.7 Remediate detected vulnerabilities.** | **AUDIT-READY** | Process documented (`SECURITY.md` response targets, `compliance/policies/` vuln-management template); the *evidence of an SLA met over time* is an organisational record an external assessor reviews. | sparq + operator |
 | C-16.1 | **16.1 Establish & maintain a secure application-development process (SSDLC).** | **PASS (cross-ref)** | Full SSDLC mapping in the `ssdf` slice (NIST SP 800-218); gates: clippy `-D warnings`, conformance/SHACL/inference ratchets, coverage ratchet, Miri, fuzz, the unsafe register check — all in `ci.yml`/`fuzz.yml`/`miri.yml`. `research/threat-model.md` (STRIDE). | sparq |
 | C-16.11 | **16.11 Leverage vetted modules/services (supply-chain).** | **PASS** | `cargo-vet` per-dependency audit attestations GATING (`supply-chain.yml#vet`). | sparq |
@@ -65,12 +65,12 @@ estate (accounts, network, endpoints, the Docker host). Each is mapped, not drop
 
 ## Summary
 
-- **Docker Benchmark §4:** 10 PASS, 1 OPEN-gap (D-4.4 image-CVE-scan = GX-12; D-4.6 HEALTHCHECK =
-  GX-13 now CLOSED by sq-toze.36 via the in-binary `--health-probe`), §5 runtime N/A-operator. The
-  image is genuinely hardened; the one remaining hole is *scanning*, not hardening.
+- **Docker Benchmark §4:** every item is PASS (D-4.4 image scan = GX-12, closed by sq-toze.31;
+  D-4.6 HEALTHCHECK = GX-13, closed by sq-toze.36 via the in-binary `--health-probe`), §5 runtime
+  N/A-operator.
 - **CIS v8 (artifact-applicable):** the software-inventory (2.x), secure-config of the artifact
-  (4.1), vuln-management/disclosure (7.1/7.3), CI access-control (6.8), and SSDLC/SAST/threat-model/
-  fuzz (16.x) Safeguards are PASS; 7.5/7.6 is PARTIAL pending GX-12; the org/endpoint/network
+  (4.1), vuln-management/disclosure (7.1/7.3), vulnerability scanning (7.5/7.6), CI access-control
+  (6.8), and SSDLC/SAST/threat-model/fuzz (16.x) Safeguards are PASS; the org/endpoint/network
   families are honestly N/A-operator.
-- **The single material technical gap is GX-12** (no container-image CVE scan + no Dockerfile
-  linter). Everything else is PASS, AUDIT-READY, or N/A-operator with a pointer.
+- **No technical gap is open** in this slice. Everything is PASS, AUDIT-READY, or N/A-operator with
+  a pointer.

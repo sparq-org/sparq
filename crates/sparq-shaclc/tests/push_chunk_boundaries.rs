@@ -169,6 +169,27 @@ macro_rules! push_parser_suite {
             }
 
             #[test]
+            fn what_is_not_read_yet_is_pending() {
+                let mut parser = raw::PushParser::new(Some(super::BASE), |_| {});
+                assert_eq!(parser.pending(), 0);
+                parser
+                    .push(super::INCOMPLETE_DOCUMENT)
+                    .expect("a valid start");
+                assert_eq!(parser.pending(), super::INCOMPLETE_DOCUMENT.len());
+            }
+
+            #[test]
+            fn errors_name_their_code() {
+                let e = raw::parse(super::INCOMPLETE_DOCUMENT, None, |_| {})
+                    .map(drop)
+                    .expect_err("cut off");
+                assert_eq!(
+                    e.to_string(),
+                    "[UNEXPECTED_TOKEN] expected IRIREF but got <eof> at line 1:11"
+                );
+            }
+
+            #[test]
             fn incomplete_final_input_has_stable_error_without_partial_success() {
                 let expected = (
                     "expected IRIREF but got <eof> at line 1:11".to_owned(),

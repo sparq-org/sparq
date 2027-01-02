@@ -59,8 +59,8 @@ and verification are outside that interval. This isolates the hardware
 comparison. Applications that also generate keys should measure their full
 workflow. No speedup is assumed.
 
-The inputs are filter_int_d1, scan_k2_n64_r8 and the authenticated-smoke
-fixture through both the generated Noir and direct ACIR compilers.
+The input is the authenticated-smoke fixture through both the generated Noir
+and direct ACIR compilers.
 The runner checks the catalogue key for the generated ZK program, pins the
 stock key per statement for every run, compares public inputs and verifies
 both proofs with stock bb. An altered witness must yield an explicit stock

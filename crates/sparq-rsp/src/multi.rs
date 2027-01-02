@@ -201,9 +201,10 @@ impl ContinuousMultiQuery {
     /// rewritten to `GRAPH`) is validated as a SELECT, and one window machine is
     /// created per `FROM NAMED WINDOW` declaration.
     ///
-    /// Errors: a malformed RSP-QL header, a non-SELECT embedded query, fewer
-    /// than two windows (use [`ContinuousQuery`](crate::ContinuousQuery) for
-    /// one), or a `WINDOW <w>` in the `WHERE` with no matching declaration.
+    /// # Errors
+    /// Rejects malformed declarations, invalid or non-SELECT SPARQL, fewer than two
+    /// windows and undeclared constant graph names found by the graph pattern walk.
+    /// This includes ordinary `GRAPH` patterns. The walk skips expressions.
     pub fn register(rspql_text: &str) -> Result<Self, String> {
         let parsed = RspqlQuery::parse(rspql_text)?;
         Self::from_rspql(&parsed, rspql_text)
@@ -322,9 +323,10 @@ impl ContinuousMultiQuery {
     /// declared `ON` this stream; `on_result` fires once per synchronized
     /// evaluation tick this push triggers (zero or more), oldest first.
     ///
-    /// A push on a stream no window reads is accepted and ignored (it still does
-    /// not advance any window — only timestamps on a window's own stream do, per
-    /// that window's S2R).
+    /// The timestamp advances every other window's clock, even when no window reads
+    /// this stream. Each push groups newly closed windows by end time. With different
+    /// delays, later pushes can report the same or an earlier end time.
+    /// On evaluation error, remaining ticks from this push are discarded.
     pub fn push(
         &mut self,
         stream: &NamedNode,
@@ -349,8 +351,8 @@ impl ContinuousMultiQuery {
         self.drain(false, on_result)
     }
 
-    /// End-of-stream: flushes every window to its last seen timestamp and
-    /// delivers the final ticks.
+    /// Flushes all windows and delivers the final ticks in end-time order.
+    /// An evaluation error discards the remaining ticks.
     pub fn flush(&mut self, on_result: impl FnMut(WindowResult)) -> Result<(), String> {
         self.drain(true, on_result)
     }

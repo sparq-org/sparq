@@ -3,7 +3,7 @@
 How sparq should represent its term dictionary as it scales from the M1 toy store
 to (a) a native billion-triple engine and (b) a small-bundle browser engine over
 a 2–4 GB graph. This document is the dictionary-specific complement to
-`ARCHITECTURE.md` §3.1 and `data-structures-discovery.md` §"Dictionary".
+`architecture-blueprint.md` §3.1 and `data-structures-discovery.md` §"Dictionary".
 
 Sources are tagged `[measured]` (a paper/impl reports the number on real data),
 `[claimed]` (authors assert, not independently reproduced), `[literature]`
@@ -37,7 +37,7 @@ already true that the prompt's framing pre-dates — they change the priority or
 
 So the honest current state is: **strings stored once but as fat uncompressed
 `Term`s; only `xsd:integer` inlined; ids are u32 and insertion-ordered (NOT
-lexicographic / NOT order-preserving)**. The `ARCHITECTURE.md` end-state (tagged
+lexicographic / NOT order-preserving)**. The `architecture-blueprint.md` end-state (tagged
 64-bit ValueId + sorted front-coded vocab, §3.1) is the M4 target this plan
 sequences toward.
 
@@ -97,7 +97,7 @@ space column is the measured ratio vs raw UTF-8 where available.
   HashDAC-rp). Halve-or-better the string bytes, **not order-preserving**, random
   access intact. FSST is the pure-Rust, lowest-risk member.
 - **Order-preserving sorted/sealed structures** (PFC, HTFC, FST, tries, MMPHF).
-  Best space *and* the range-scan win sparq's `ARCHITECTURE.md` wants — but they
+  Best space *and* the range-scan win sparq's `architecture-blueprint.md` wants — but they
   trade O(1) intern for log-n locate and demand a **freeze** (lexicographic id
   assignment after the full term set is known). Right home: a post-load sealed tier.
 - **Research endgame** (XBW, CoCo-trie, RDFCSA-as-vocab): smallest, slowest,
@@ -105,11 +105,11 @@ space column is the measured ratio vs raw UTF-8 where available.
 
 The crucial tension for sparq is **order-preservation vs O(1) intern**. The
 current insertion-order ids are O(1) to intern but give **no** range pruning on
-strings; the `ARCHITECTURE.md` plan is to make ids the **lexicographic rank** so
+strings; the `architecture-blueprint.md` plan is to make ids the **lexicographic rank** so
 range FILTER → block metadata pruning works (the same lever inline integers already
 give). Everything order-preserving requires a freeze; everything hash-fast is not
 order-preserving. **This is resolved by the bulk-load-then-freeze model QLever uses
-and `ARCHITECTURE.md` §3.1 already commits to**: a build-time hash map for dedup,
+and `architecture-blueprint.md` §3.1 already commits to**: a build-time hash map for dedup,
 then sort + assign ranks + drop the map.
 
 ---
@@ -170,7 +170,7 @@ range-pruning sparq already gets from integers to dates and doubles.
 *Cost:* **the one real piece of work is the id-width decision.** sparq's u32 inline
 range `[2^30, 2^31)` is nearly full and integers already consume it, so you cannot
 add four more datatypes in u32 without shrinking dictionary capacity. **Widen `Id`
-to u64 with a QLever-style high-bit datatype tag** (the `ARCHITECTURE.md` §3.1
+to u64 with a QLever-style high-bit datatype tag** (the `architecture-blueprint.md` §3.1
 ValueId end-state). This is an M4 commitment but the *design* should be locked now
 because it constrains every index column width (u32→u64 doubles permutation index
 bytes — a real cost to weigh against the dictionary savings).
@@ -215,14 +215,14 @@ https://www.rdfhdt.org/hdt-internals/). Also the scaffolding that lets each clas
 use its best codec (prefix-factoring on IRIs, A2 on numerics, FSST/Re-Pair on
 literals, a tiny cache-resident table on the ~tens-of-thousands of predicates).
 *Speed:* neutral-to-positive (smaller homogeneous maps). *Order:* enables the
-contiguous SO id range that shrinks join domains (`ARCHITECTURE.md` §3.1).
+contiguous SO id range that shrinks join domains (`architecture-blueprint.md` §3.1).
 *Cost:* moderate — requires the shared-set pass and id-range bookkeeping; **best
 done at the freeze step, bundled with the sorted-rank assignment** (it is the same
 two-phase commit). *Gate:* the SO-overlap fraction on the target dataset justifies
 the bulk-load complexity.
 
 **B3. The freeze → sorted lexicographic-rank vocab + PFC (the order-preserving
-endgame's first half).** This is the structural pivot the `ARCHITECTURE.md` M3/M4
+endgame's first half).** This is the structural pivot the `architecture-blueprint.md` M3/M4
 plan already commits to: keep the FxHashMap **only during bulk load** for dedup;
 at end-of-load, sort terms by Unicode codepoint, assign dense ids = rank (now
 **order-preserving** → string range FILTER maps to block pruning, ORDER BY is free),
@@ -261,7 +261,7 @@ string-range pruning should show an analogous drop).
 - **Oxigraph 128-bit-hash ids.** Solves str→id-map removal but is **not
   order-preserving** (kills range scans) and **inflates every permutation column
   from u32/u64 to u128** — and sparq's whole storage win over Oxigraph (8 GB vs
-  67 GB on DBLP-390M, `ARCHITECTURE.md` §1) *depends* on narrow ids. Mine it only
+  67 GB on DBLP-390M, `architecture-blueprint.md` §1) *depends* on narrow ids. Mine it only
   as a guide for widening inline-value tags (A2), not as the dictionary.
 - **MARISA / Xcdat / PDT / CoCo-trie.** Each fails a hard requirement: MARISA is
   C++-only and not order-preserving by default; Xcdat only ~2× and C++; PDT/CoCo
@@ -335,7 +335,7 @@ findings already worth flagging from the baseline run:
    dictionary is ~half of memory; confirm it, then watch it fall.
 2. **Load throughput (intern hot path must not regress).** triples/s and terms/s
    end-to-end on the bulk loader — the `dict-baseline bench` row, median of 3 (bar:
-   QLever ~1.7M triples/s on DBLP-390M, `ARCHITECTURE.md` §2). A1 adds a `memchr`
+   QLever ~1.7M triples/s on DBLP-390M, `architecture-blueprint.md` §2). A1 adds a `memchr`
    split + a tiny prefix probe per IRI; confirm the regression is in the noise on an
    idle box. This is the guard that A1 did not quietly slow ingest.
 3. **Query latency (the order/materialisation side).** Per-query mean/median on the
@@ -364,7 +364,7 @@ adopt-now layer (A1–A3) serves both, but the prototype/endgame choices split.
 
 - **Binding constraint: total RAM and build throughput**, not bundle size. The
   dictionary is a dominant component (QLever: cold Wikidata vocab ~206 GB,
-  `ARCHITECTURE.md` §3.1).
+  `architecture-blueprint.md` §3.1).
 - **u64 ValueId is mandatory** (A2): 2^30 inline + 2^30 dictionary is nowhere near
   20B terms; widen and accept the index-column cost.
 - **Internal/external vocab split is available here and ONLY here.** Push the rare/
@@ -375,13 +375,13 @@ adopt-now layer (A1–A3) serves both, but the prototype/endgame choices split.
   storage** and breaks strict global order across the in/out boundary — fine
   natively, impossible in the browser.
 - **Endgame: freeze → sorted ranks + PFC (→ HTFC) + FSST hot tier**, exactly the
-  `ARCHITECTURE.md` §3.1 M3/M4 plan (PFC M1–M3, FSST upgrade M4). At this scale the
+  `architecture-blueprint.md` §3.1 M3/M4 plan (PFC M1–M3, FSST upgrade M4). At this scale the
   **offset array itself is large** → DAC/Elias-Fano on offsets becomes worth it.
 - **MPHF (PtrHash) for the hot str→id half** is most justified here, where 37 ns/key
   + batch prefetch matches the scan/join hot loops and the keyless map saves the most
   absolute bytes.
 - Build throughput bar: QLever vocab 0.4 h + global-id 0.2 h on Wikidata
-  (`ARCHITECTURE.md` §2); the freeze + sort + front-code must fit that envelope via
+  (`architecture-blueprint.md` §2); the freeze + sort + front-code must fit that envelope via
   the external merge-sort partial-vocab pipeline already designed (§3.1).
 
 ### Browser / WASM (Solid/RDFJS, 2–4 GB graph, small bundle)
@@ -400,12 +400,12 @@ adopt-now layer (A1–A3) serves both, but the prototype/endgame choices split.
 - **Ship a prebuilt sealed `.sparq` index** (sorted front-coded dict + permutations,
   zero-copy `bytemuck`-castable from the fetched `ArrayBuffer`) rather than parsing
   client-side — so the *freeze* runs offline on the server and the browser only ever
-  does the cheap id→term decode (`ARCHITECTURE.md` §6). This neatly sidesteps the
+  does the cheap id→term decode (`architecture-blueprint.md` §6). This neatly sidesteps the
   freeze's intern-regression problem in the one place it would hurt most.
 - **u64 vs u32 id width is a real bundle/RAM tradeoff at 2–4 GB:** a few-hundred-
   million-term browser graph may fit u32 dictionary ids + a 32-bit inline scheme,
   keeping the permutation indexes half the size. Consider a **u32 browser profile /
-  u64 native profile** behind the existing feature gating (`ARCHITECTURE.md` §6
+  u64 native profile** behind the existing feature gating (`architecture-blueprint.md` §6
   already feature-gates the wasm build). The order-preserving range win (B3) is *more*
   valuable in the browser because there is no cold tier to fall back on.
 
@@ -427,7 +427,7 @@ bit-level succinct structures.
   bool (A2); intern lang-tags + datatype IRIs (A3); finish the arena migration (A0).
 - **Prototype (gated):** FSST over the arena (B1); typed sub-dicts + HDT shared-SO
   (B2); the **freeze → sorted-rank + PFC** order-preserving endgame (B3, = the
-  `ARCHITECTURE.md` M3/M4 vocab plan), fronted by a build-time hash map or
+  `architecture-blueprint.md` M3/M4 vocab plan), fronted by a build-time hash map or
   PtrHash/MMPHF so intern does not regress.
 - **Shelf:** HTFC/Re-Pair, Oxigraph 128-bit hash, MARISA/Xcdat/PDT/CoCo (C++/no
   Rust or not order-preserving), XBW/FM-index, zstd-block, `fst`-as-primary.

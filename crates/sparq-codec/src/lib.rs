@@ -20,6 +20,8 @@ pub enum Codec {
 /// Bytes read off the front of a stream to recognise its codec: the bzip2 signature is the
 /// longest.
 const HEAD_LEN: usize = 10;
+const BZIP2_BLOCK: [u8; 6] = [0x31, 0x41, 0x59, 0x26, 0x53, 0x59];
+const BZIP2_END: [u8; 6] = [0x17, 0x72, 0x45, 0x38, 0x50, 0x90];
 
 impl Codec {
     /// The codec named by the path's extension, in any letter case.
@@ -39,8 +41,6 @@ impl Codec {
     fn sniff(head: &[u8]) -> Option<Codec> {
         // `BZh` alone could start a CSV header, so bzip2 also has to show the marker of its
         // first block, or of the end of an empty stream.
-        const BZIP2_BLOCK: [u8; 6] = [0x31, 0x41, 0x59, 0x26, 0x53, 0x59];
-        const BZIP2_END: [u8; 6] = [0x17, 0x72, 0x45, 0x38, 0x50, 0x90];
         match head {
             [0x1f, 0x8b, ..] => Some(Codec::Gzip),
             // A data frame, or a skippable frame, which pzstd writes first. The formats before
@@ -64,7 +64,13 @@ impl Codec {
     fn is_cut_off(self, head: &[u8]) -> bool {
         match self {
             Codec::Gzip => head.len() < 2,
-            Codec::Bzip2 => head.len() < 3 || head.starts_with(b"BZh"),
+            Codec::Bzip2 => match head {
+                b"BZh" => true,
+                [b'B', b'Z', b'h', b'1'..=b'9', marker @ ..] => {
+                    BZIP2_BLOCK.starts_with(marker) || BZIP2_END.starts_with(marker)
+                }
+                _ => head.len() < 3,
+            },
             Codec::Zstd => head.len() < 4,
         }
     }
@@ -88,18 +94,23 @@ enum Decoder<R: Read> {
     Zstd(zstd::stream::read::Decoder<'static, BufReader<Source<R>>>),
 }
 
-/// A stream decompressed on the fly when its content is gzip, bzip2 or zstd, and passed
-/// through unchanged otherwise.
+/// A stream decoded on the fly when its prefix identifies gzip, bzip2 or zstd.
+/// Unrecognised input passes through unless [`open`] selects a codec by name.
 ///
-/// Concatenated gzip members, bzip2 streams and zstd frames read as one stream. The
-/// decompressed bytes are never all held at once.
+/// Concatenated gzip members, bzip2 streams and zstd frames read as one stream.
+/// Use incremental reads to avoid collecting the whole output in memory.
 pub struct Reader<R: Read> {
     decoder: Decoder<R>,
 }
 
 impl<R: Read> Reader<R> {
-    /// Detects the codec from the first bytes of `inner`, which may arrive in reads of any
-    /// size. A zstd frame may use a window of up to 128 MiB, the library's default limit.
+    /// Reads up to ten bytes from `inner` for detection, across short reads. An empty
+    /// stream or incomplete signature passes through unchanged. The zstd window limit
+    /// is 128 MiB.
+    ///
+    /// # Errors
+    /// Returns an error if reading the prefix or setting up the decoder fails.
+    /// Invalid compressed data can cause an error on a later read.
     pub fn new(inner: R) -> io::Result<Self> {
         Self::detect(inner, None)
     }
@@ -158,12 +169,28 @@ impl<R: Read> Read for Reader<R> {
 
 /// Opens a file as a [`Reader`].
 ///
-/// Content decides, so a misnamed file still loads. An empty or cut-off file whose name says
-/// it is compressed is read with that codec, which reports the truncation. Frames written
-/// with `zstd --long` (windows of up to 2 GiB) are accepted.
+/// A recognised signature takes precedence over the name. Otherwise the extension
+/// selects gzip, bzip2 or zstd for inputs shorter than two, three or four bytes,
+/// respectively. A `.bz2` file starting with `BZh` also selects bzip2.
+///
+/// # Errors
+/// Opening the file, reading the prefix or configuring the decoder can fail.
+/// The 2 GiB zstd window limit requires a 64-bit target. On 32-bit targets
+/// setting this limit fails even for small zstd files. Truncation can surface
+/// when reading from the returned reader.
 pub fn open(path: impl AsRef<Path>) -> io::Result<Reader<File>> {
     let path = path.as_ref();
-    let mut reader = Reader::detect(File::open(path)?, Codec::from_path(path))?;
+    read_file(File::open(path)?, Codec::from_path(path))
+}
+
+/// Like [`open`], for a file that is open already, such as standard input. It is read from
+/// its current position.
+pub fn from_open_file(file: File) -> io::Result<Reader<File>> {
+    read_file(file, None)
+}
+
+fn read_file(file: File, name: Option<Codec>) -> io::Result<Reader<File>> {
+    let mut reader = Reader::detect(file, name)?;
     if let Decoder::Zstd(decoder) = &mut reader.decoder {
         decoder.window_log_max(31)?;
     }
@@ -202,7 +229,8 @@ impl<W: Write> Writer<W> {
         Ok(Writer { encoder })
     }
 
-    /// Writes the trailer and returns the inner writer, which is not flushed.
+    /// Finishes compressed output and returns the inner writer without flushing it.
+    /// Plain output returns the writer directly. Trailer write errors are propagated.
     pub fn finish(self) -> io::Result<W> {
         match self.encoder {
             Encoder::Plain(w) => Ok(w),

@@ -58,7 +58,7 @@ export const SPECS: Spec[] = [
     date: "2026-07-25",
     editors: "Jesse Wright · the sparq project",
     blurb:
-      "Proving SPARQL query answers over committed RDF graphs in zero knowledge, transcribed from the sparq codebase — an explicit threat model, the committed data model (RDFC-1.0 + Poseidon2/BN254 sponge, Schnorr/Baby-Jubjub attestation), a scoped query fragment and circuit family with a per-construct disposition table plus phase-gated property-path and expression extensions, the ProofManifest member schema, and the fail-closed verifier obligations and four audit gates. Research-grade and NOT externally audited (sq-qhy4).",
+      "Archived design, replaced by SPARQL Query Answers over Verifiable Credentials: its implementation is not sound and is no longer part of sparq. Proving SPARQL query answers over committed RDF graphs in zero knowledge — an explicit threat model, the committed data model (RDFC-1.0 + Poseidon2/BN254 sponge, Schnorr/Baby-Jubjub attestation), a scoped query fragment and circuit family with a per-construct disposition table plus phase-gated property-path and expression extensions, the ProofManifest member schema, and the fail-closed verifier obligations and four audit gates. Research-grade and NOT externally audited (sq-qhy4).",
   },
   {
     slug: "zksparql-answers",

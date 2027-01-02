@@ -7,10 +7,8 @@
 //! tiny [`JoinKeys`] descriptor (the column layout) rather than the engine's
 //! private `Bindings` struct. The engine keeps its planner, `Bindings`,
 //! `LocalVocab` interning and `ScanCmp` filter pushdown private and wraps these
-//! kernels with a thin adapter (`research/shared-eval-substrate.md` §2.3, Phase 3
-//! of epic sq-qonbz). A future reasoner can drive the *same* kernels with its own
-//! adapter, so both consumers share one join body without either depending on the
-//! other.
+//! kernels with a thin adapter. The reasoner uses them for rule evaluation and,
+//! with `substrate-join`, for RDFS and OWL.
 //!
 //! # Zero-overhead intent (the load-bearing contract)
 //!
@@ -47,9 +45,9 @@ use std::cmp::Ordering;
 /// so the probe loop pays no vtable.
 pub trait Budget {
     /// Whether the join has produced enough output to stop (a sticky row/byte/time
-    /// cap, or an external cancellation). `rows` is the output length through
-    /// the last completed group. Returning `true` cleanly truncates the
-    /// result at a key-group boundary.
+    /// cap, or an external cancellation). `rows` usually counts buffered rows.
+    /// A merge can poll within a group. [`delta::DeltaTable::probe_emit`] counts
+    /// matches emitted since the start of the call.
     fn exhausted(&self, rows: usize) -> bool;
 
     /// Allow extra `exhausted` calls during a merge group, every
@@ -101,10 +99,8 @@ impl BudgetSnapshot for NoBudget {
     }
 }
 
-/// The column layout for combining a left (build) row with a right (probe) row:
-/// which columns form the equi-join key on each side, which already-bound columns
-/// must additionally agree (a repeated non-key shared variable), and which right
-/// columns are appended to the output.
+/// The hash join key projections and the right columns to append. Merge joins
+/// take their key, extra shared columns and output columns separately.
 ///
 /// This is the **descriptor** the design calls `JoinKeys`: it captures the
 /// row→key projection and the combine layout as plain index data (built by the
@@ -113,19 +109,15 @@ impl BudgetSnapshot for NoBudget {
 /// No part of it is a trait object.
 #[derive(Clone, Debug, Default)]
 pub struct JoinKeys {
-    /// `(left_col, right_col)` index pairs whose ids form the equi-join key — the
-    /// columns hashed / merged on. For a hash join these are split into the build
-    /// and probe key projections; for a merge join this is the single sorted
-    /// variable. Build and probe must agree on the order of these pairs so the key
-    /// tuples line up.
+    /// `(left_col, right_col)` pairs in the order used to build both key tuples.
     pub key_cols: Vec<(usize, usize)>,
-    /// The right-side columns appended (in order) after the left row's columns to
-    /// form the combined output row.
+    /// The right-side columns to append after the left row. Pass these separately
+    /// to probes as `probe_only`. Key projection reads only `key_cols`.
     pub right_only: Vec<usize>,
 }
 
 impl JoinKeys {
-    /// The left-side key column indices, in `key_cols` order.
+    /// The left row’s key ids in `key_cols` order.
     ///
     /// **Single-column fast path (sq-4r8uy).** The overwhelmingly
     /// common join is on ONE variable (`key_cols.len() == 1`). For it, building the
@@ -139,6 +131,10 @@ impl JoinKeys {
     /// The result is IDENTICAL to the general path in every case — same length,
     /// same ids, same order — so the join semantics are unchanged; only the
     /// single-column key derivation is cheaper.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an accessed column is out of bounds.
     #[inline]
     pub fn left_key(&self, row: &[Id]) -> Key {
         if let [(lc, _)] = self.key_cols.as_slice() {
@@ -147,7 +143,7 @@ impl JoinKeys {
         self.key_cols.iter().map(|&(lc, _)| row[lc]).collect()
     }
 
-    /// The right-side key column indices, in `key_cols` order — projected to the
+    /// The right row’s key ids in `key_cols` order, projected to the
     /// SAME key tuple shape as [`left_key`](JoinKeys::left_key) so build and probe
     /// keys are equal exactly when the join columns are equal.
     ///
@@ -157,6 +153,10 @@ impl JoinKeys {
     /// `iter().collect()`. The single-column result is IDENTICAL to the general
     /// path, so a build key and a probe key still compare equal exactly when the
     /// join columns agree — the hash-join correctness invariant is preserved.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an accessed column is out of bounds.
     #[inline]
     pub fn right_key(&self, row: &[Id]) -> Key {
         if let [(_, rc)] = self.key_cols.as_slice() {
@@ -252,6 +252,10 @@ pub type JoinTable = HashMap<Key, Posting, FxBuildHasher>;
 /// `out_vars` layout. Polls between groups and optionally within large products, and asks
 /// [`Budget::refuses`] before a large product of known size. If a poll stops the join
 /// mid-group, only previously completed groups are retained.
+///
+/// # Panics
+///
+/// Panics if an accessed column is out of bounds.
 // The column-layout arguments are the price of operating on plain row slices instead of the
 // engine's private `Bindings` struct — the whole point of the move (zero-overhead, shareable).
 #[allow(clippy::too_many_arguments)]
@@ -270,7 +274,12 @@ pub fn merge_join<B: Budget>(
 }
 
 /// As [`merge_join`], with an opportunity to drain `out` after each match.
-/// Return true to stop, including in the middle of a key group.
+/// Return true to stop and keep even a partial group. Budget cancellation cannot
+/// retract rows already drained.
+///
+/// # Panics
+///
+/// Panics if an accessed column is out of bounds.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub fn merge_join_blocks<B: Budget>(
@@ -291,61 +300,80 @@ pub fn merge_join_blocks<B: Budget>(
         if budget.exhausted(out.len()) {
             break;
         }
-        let (lv, rv) = (l[i][lk], r[j][rk]);
-        match lv.cmp(&rv) {
-            Ordering::Less => i += 1,
-            Ordering::Greater => j += 1,
-            Ordering::Equal => {
-                let mut i2 = i;
-                while i2 < l.len() && l[i2][lk] == lv {
-                    i2 += 1;
-                }
-                let mut j2 = j;
-                while j2 < r.len() && r[j2][rk] == rv {
-                    j2 += 1;
-                }
-                let start = out.len();
-                // Without a second shared column every pair is a row.
-                let exact = extra_shared.is_empty();
-                let pairs = (i2 - i).saturating_mul(j2 - j);
-                if exact && pairs > GROUP_POLL && budget.refuses(start.saturating_add(pairs)) {
-                    return;
-                }
-                let mut until_poll = GROUP_POLL;
-                for lrow in &l[i..i2] {
-                    for rrow in &r[j..j2] {
-                        // Count candidate pairs even if another shared column
-                        // rejects most of them. Keep the group boundary contract.
-                        if until_poll == 0 {
-                            let rows = if exact { start } else { out.len() };
-                            if budget.poll_within_group() && budget.exhausted(rows) {
-                                out.truncate(start);
-                                return;
-                            }
-                            until_poll = GROUP_POLL;
+        let (i2, j2, equal) = merge_step(l, i, |row| row[lk], r, j, |row| row[rk]);
+        if equal {
+            let start = out.len();
+            // Without a second shared column every pair is a row.
+            let exact = extra_shared.is_empty();
+            let pairs = (i2 - i).saturating_mul(j2 - j);
+            if exact && pairs > GROUP_POLL && budget.refuses(start.saturating_add(pairs)) {
+                return;
+            }
+            let mut until_poll = GROUP_POLL;
+            for lrow in &l[i..i2] {
+                for rrow in &r[j..j2] {
+                    // Count candidate pairs even if another shared column
+                    // rejects most of them. Keep the group boundary contract.
+                    if until_poll == 0 {
+                        let rows = if exact { start } else { out.len() };
+                        if budget.poll_within_group() && budget.exhausted(rows) {
+                            out.truncate(start);
+                            return;
                         }
-                        until_poll -= 1;
-                        if extra_shared.iter().all(|&(lc, rc)| lrow[lc] == rrow[rc]) {
-                            let mut row = lrow.clone();
-                            for &rc in right_only {
-                                row.push(rrow[rc]);
-                            }
-                            out.push(row);
-                            if drain(out) {
-                                return;
-                            }
+                        until_poll = GROUP_POLL;
+                    }
+                    until_poll -= 1;
+                    if extra_shared.iter().all(|&(lc, rc)| lrow[lc] == rrow[rc]) {
+                        let mut row = lrow.clone();
+                        for &rc in right_only {
+                            row.push(rrow[rc]);
+                        }
+                        out.push(row);
+                        if drain(out) {
+                            return;
                         }
                     }
                 }
-                i = i2;
-                j = j2;
             }
+        }
+        (i, j) = (i2, j2);
+    }
+}
+
+/// Where a merge join continues after rows `i` and `j`, and whether the rows it passes on both
+/// sides all have the same key. If not, they have no match. Proved in `kani_proofs`.
+#[inline(always)]
+fn merge_step<R>(
+    left: &[R],
+    i: usize,
+    left_key: impl Fn(&R) -> Id,
+    right: &[R],
+    j: usize,
+    right_key: impl Fn(&R) -> Id,
+) -> (usize, usize, bool) {
+    let key = left_key(&left[i]);
+    match key.cmp(&right_key(&right[j])) {
+        Ordering::Less => (i + 1, j, false),
+        Ordering::Greater => (i, j + 1, false),
+        Ordering::Equal => {
+            let (mut i, mut j) = (i, j);
+            while i < left.len() && left_key(&left[i]) == key {
+                i += 1;
+            }
+            while j < right.len() && right_key(&right[j]) == key {
+                j += 1;
+            }
+            (i, j, true)
         }
     }
 }
 
 /// Build one [`JoinTable`] for all rows, mapping each key to its matching
 /// row indices in ascending order.
+///
+/// # Panics
+///
+/// Panics if a build row lacks a selected key column.
 #[inline]
 pub fn build_table(build: &[Row], keys: &JoinKeys) -> JoinTable {
     let mut table = JoinTable::default();
@@ -380,6 +408,11 @@ pub fn build_table_from_indices(
 
 /// Build [`JOIN_PARTS`] ordered tables from per-row tags, ignoring out-of-range
 /// tags. For pre-grouped indices use [`build_table_from_indices`] per partition.
+/// Use the same hash partition as the probe for each key or matches can be missed.
+///
+/// # Panics
+///
+/// Panics if `parts` is shorter than `build` or an indexed row lacks a key column.
 #[inline]
 pub fn build_partitioned(build: &[Row], keys: &JoinKeys, parts: &[u8]) -> Vec<JoinTable> {
     let mut tables: Vec<_> = (0..JOIN_PARTS).map(|_| JoinTable::default()).collect();
@@ -393,6 +426,10 @@ pub fn build_partitioned(build: &[Row], keys: &JoinKeys, parts: &[u8]) -> Vec<Jo
 
 /// Borrow matching indices in posting order, or an empty slice on a miss.
 /// Supply one serial table or all [`JOIN_PARTS`] partitions.
+///
+/// # Panics
+///
+/// Panics if the probe row lacks a key column or the selected table is missing.
 #[inline]
 pub fn probe_matches<'a>(prow: &Row, keys: &JoinKeys, tables: &'a [JoinTable]) -> &'a [usize] {
     let key = keys.right_key(prow);
@@ -407,6 +444,10 @@ pub fn probe_matches<'a>(prow: &Row, keys: &JoinKeys, tables: &'a [JoinTable]) -
 /// [`probe_matches`] shares one hash between routing and lookup (sq-7d3dj.19).
 /// Serial and parallel probes both reserve space for the entire posting
 /// before materializing its rows (sq-pntvh M4).
+///
+/// # Panics
+///
+/// Panics on invalid columns, missing tables or out-of-bounds build indices.
 #[inline]
 pub fn probe_emit(
     prow: &Row,
@@ -421,6 +462,10 @@ pub fn probe_emit(
 }
 
 /// Append a run (or a slice of a run) returned by [`probe_matches`].
+///
+/// # Panics
+///
+/// Panics if a build index or probe column is out of bounds.
 #[inline]
 pub fn emit_matches(
     prow: &Row,
@@ -448,7 +493,9 @@ pub fn emit_matches(
 /// partition and drives `raw_entry().from_hash` — the partitioned probe path pays
 /// exactly one hash operation, identical to the serial path.
 ///
-/// sq-7d3dj.19
+/// # Panics
+///
+/// Panics under the same conditions as [`probe_matches`].
 #[inline]
 pub fn probe_gather_indices(
     prow: &Row,
@@ -463,6 +510,10 @@ pub fn probe_gather_indices(
 /// `budget` is polled once per probe row (the engine's pre-move per-row check).
 /// The build table(s) and the layout are the caller's; this is the probe hot loop.
 /// Delegates per-row emission to [`probe_emit`] (single-hash + batch-reserve).
+///
+/// # Panics
+///
+/// Panics under the same conditions as [`probe_emit`].
 #[inline]
 pub fn hash_probe_serial<B: Budget>(
     probe: &[Row],
@@ -482,12 +533,12 @@ pub fn hash_probe_serial<B: Budget>(
     }
 }
 
-/// Index-nested-loop **bind join** combine step: given the groups of result rows
-/// keyed by the join value and, for one distinct value, the projected new-variable
-/// tuples of the matching scanned triples, append one combined row per
-/// (result-row, match) pair. The scan + filter pushdown stay with the caller (the
-/// engine), which owns the store and the `ScanCmp`; this is the pure id-tuple
-/// combine that produced the per-value output rows.
+/// For one scanned match, append `new_vals` to each selected result row and push
+/// it to `out` in `ris` order, including repeats. The caller scans and filters.
+///
+/// # Panics
+///
+/// Panics if an index in `ris` is outside `result_rows`.
 #[inline]
 pub fn bind_combine(result_rows: &[Row], ris: &[usize], new_vals: &[Id], out: &mut Vec<Row>) {
     for &ri in ris {
@@ -790,6 +841,12 @@ impl Leapfrog {
 /// (sticky, so it also unwinds the enclosing recursion levels) — the engine's
 /// pre-move per-key check, threaded as a generic type so the recursion carries no
 /// vtable.
+/// At `level == n_levels`, append `current` once, even for zero levels.
+///
+/// # Panics
+///
+/// Panics on an empty participant list at a visited level or an out-of-bounds
+/// level, iterator index or tuple column.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub fn lftj_recurse<B: Budget>(
@@ -829,6 +886,10 @@ pub fn lftj_recurse<B: Budget>(
 /// SPARQL solution compatibility on the shared columns: an unbound (`NO_ID`) value
 /// never conflicts; two bound values must be equal. Used by the OPTIONAL / UNION /
 /// VALUES-UNDEF fallback nested loop the engine drives.
+///
+/// # Panics
+///
+/// Panics if an accessed column is out of bounds.
 #[inline]
 pub fn compatible(lrow: &[Id], rrow: &[Id], shared: &[(usize, usize)]) -> bool {
     shared.iter().all(|&(lc, rc)| {
@@ -839,6 +900,10 @@ pub fn compatible(lrow: &[Id], rrow: &[Id], shared: &[(usize, usize)]) -> bool {
 
 /// Combines two compatible rows: left's row extended with the right-only columns,
 /// filling any shared column that was unbound on the left from the right side.
+///
+/// # Panics
+///
+/// Panics if an accessed column is out of bounds.
 #[inline]
 pub fn merge_rows(lrow: &[Id], rrow: &[Id], shared: &[(usize, usize)], right_only: &[usize]) -> Row {
     let mut row = Row::from_slice(lrow);
@@ -854,6 +919,10 @@ pub fn merge_rows(lrow: &[Id], rrow: &[Id], shared: &[(usize, usize)], right_onl
 }
 
 /// Whether any row leaves any of the given columns unbound (`NO_ID`).
+///
+/// # Panics
+///
+/// Panics if an accessed column is out of bounds.
 #[inline]
 pub fn any_unbound(rows: &[Row], cols: &[usize]) -> bool {
     rows.iter().any(|r| cols.iter().any(|&c| r[c] == NO_ID))
@@ -916,6 +985,10 @@ pub mod delta {
         ///
         /// Shares the same hashing and keying discipline as the static `build_table`
         /// kernel so there is exactly one keying convention in the crate.
+        ///
+        /// # Panics
+        ///
+        /// Panics if a build row lacks a selected key column.
         #[inline]
         pub fn build(rows: &[Row], keys: &JoinKeys) -> Self {
             let mut t = DeltaTable {
@@ -932,9 +1005,12 @@ pub mod delta {
 
         /// Append a round's Δ rows to the arena and index.
         ///
-        /// Per-round cost is O(|Δ|): existing rows are never rehashed or copied, so the
-        /// asymptotic cost matches the hand-rolled `FxHashMap` adjacency the OWL-RL
-        /// closure uses today.
+        /// Use the same build key projection as before. Only new rows are indexed,
+        /// though the underlying collections may grow and move existing entries.
+        ///
+        /// # Panics
+        ///
+        /// Panics if a new row lacks a build key column.
         #[inline]
         pub fn extend(&mut self, delta_rows: &[Row], keys: &JoinKeys) {
             self.arena.reserve(delta_rows.len());
@@ -952,6 +1028,10 @@ pub mod delta {
         /// `rebuild` at the same program points where the hand-rolled code rebuilt its
         /// adjacency map. The seam is policy-free — it neither observes the `UnionFind`
         /// nor decides when to rebuild.
+        ///
+        /// # Panics
+        ///
+        /// Panics if a build row lacks a selected key column.
         #[inline]
         pub fn rebuild(&mut self, rows: &[Row], keys: &JoinKeys) {
             self.arena.clear();
@@ -987,6 +1067,10 @@ pub mod delta {
         /// exposes the cooperative poll; it does not track fixpoint-global progress. A budget
         /// whose exhaustion depends solely on the passed count (e.g. a bare max-rows cap)
         /// will therefore reset each pass — such a caller must feed its own running total.
+        ///
+        /// # Panics
+        ///
+        /// Panics if a probed row lacks a selected key column.
         #[inline]
         pub fn probe_emit<B: Budget, F: FnMut(&Row, &Row)>(
             &self,
@@ -1678,6 +1762,41 @@ mod tests {
         assert_eq!(lk, rk); // equal exactly when the join columns agree
     }
 
+    /// What `kani_proofs` leaves out: the loop around `merge_step` and the pairs of a block.
+    #[test]
+    fn merge_join_equals_a_nested_loop() {
+        // Every ascending list of up to four keys out of 0, 1 and 2.
+        let mut sides: Vec<Vec<Row>> = vec![vec![]];
+        for len in 0..4 {
+            let shorter: Vec<_> = sides
+                .iter()
+                .filter(|side| side.len() == len)
+                .cloned()
+                .collect();
+            for side in shorter {
+                for key in side.last().map_or(0, |last| last[0])..3 {
+                    let mut longer = side.clone();
+                    longer.push(row(&[key, len as Id % 2, 100 + len as Id]));
+                    sides.push(longer);
+                }
+            }
+        }
+        assert_eq!(sides.len(), 35);
+        for left in &sides {
+            for right in &sides {
+                let mut expected = Vec::new();
+                for l in left {
+                    for r in right.iter().filter(|r| l[..2] == r[..2]) {
+                        expected.push(row(&[l[0], l[1], l[2], r[2]]));
+                    }
+                }
+                let mut out = Vec::new();
+                merge_join(left, 0, right, 0, &[(1, 1)], &[2], &NoBudget, &mut out);
+                assert_eq!(out, expected, "{left:?} {right:?}");
+            }
+        }
+    }
+
     #[test]
     fn merge_join_greater_arm_advances_the_right_cursor() {
         // left's first key (3) EXCEEDS right's first key (1), so the Ordering::Greater arm
@@ -2322,5 +2441,54 @@ mod tests {
         dt.probe_emit(&probe, &keys, &NoBudget, &mut |b, _p| delta_out.push(b.clone()));
 
         assert_eq!(static_out, delta_out, "delta and static single-column joins must agree under the fast path");
+    }
+}
+
+// Run with `cargo kani -p sparq-substrate --features join`.
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    const ROWS: usize = 8;
+
+    /// Up to `ROWS` keys in ascending order.
+    fn sorted(keys: &[Id; ROWS]) -> &[Id] {
+        let len = kani::any_where(|len| *len <= ROWS);
+        for i in 1..ROWS {
+            kani::assume(keys[i - 1] <= keys[i]);
+        }
+        &keys[..len]
+    }
+
+    /// Whether no row before `i` or `j` can match a row from `i` or `j` on.
+    fn clean(left: &[Id], i: usize, right: &[Id], j: usize) -> bool {
+        (i == 0 || j == right.len() || left[i - 1] < right[j])
+            && (j == 0 || i == left.len() || right[j - 1] < left[i])
+    }
+
+    /// The merge join finds each pair of rows with equal keys exactly once: it starts `clean`,
+    /// and from there each step moves forward, stays `clean`, and passes the matches of the
+    /// rows it leaves behind as one block.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn a_merge_step_misses_no_match() {
+        let (left, right) = (kani::any(), kani::any());
+        let (left, right) = (sorted(&left), sorted(&right));
+        let (i, j): (usize, usize) = (kani::any(), kani::any());
+        kani::assume(i < left.len() && j < right.len() && clean(left, i, right, j));
+
+        let (i2, j2, equal) = merge_step(left, i, |k| *k, right, j, |k| *k);
+        assert!(i <= i2 && i2 <= left.len() && j <= j2 && j2 <= right.len() && i + j < i2 + j2);
+        assert!(clean(left, i2, right, j2));
+
+        let (x, y): (usize, usize) = (kani::any(), kani::any());
+        kani::assume(i <= x && x < left.len() && j <= y && y < right.len());
+        let passed = x < i2 && y < j2;
+        if equal && passed {
+            assert!(left[x] == right[y]);
+        }
+        if left[x] == right[y] {
+            assert!(equal && passed || i2 <= x && j2 <= y);
+        }
     }
 }

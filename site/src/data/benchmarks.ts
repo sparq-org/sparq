@@ -327,11 +327,11 @@ export const FAMILIES: Family[] = [
   {
     key: "zk",
     title: "Zero-knowledge (commit · trace · circuit)",
-    // HONESTY (privacy-claims gate, sq-qhy4): the v1 ZK query-proof verifier is research-grade
-    // and has NOT been externally audited; any figures here are indicative micro-benchmarks of
+    // HONESTY (privacy-claims gate, sq-qhy4): the ZK query proofs are research-grade
+    // and have NOT been externally audited; any figures here are indicative micro-benchmarks of
     // the commitment / trace / circuit machinery, NOT an externally-verified soundness claim.
     blurb:
-      "Commitment, trace-capture and circuit micro-benchmarks for the research-grade ZK estate (commit · canonicalisation · trace · circuit gates). Research-grade only — the v1 verifier is not externally audited, so these are indicative engineering numbers, not an audited cryptographic guarantee.",
+      "Commitment, trace-capture and circuit micro-benchmarks for the research-grade ZK estate (commit · canonicalisation · trace · circuit gates). Research-grade only — nothing here is externally audited, so these are indicative engineering numbers, not an audited cryptographic guarantee.",
     suites: ["zk", "zk-trace", "zk trace", "zk-compose", "zk compose", "zero-knowledge"],
     prefixes: ["zk", "zktrace", "zkcompose", "poseidon2", "rdfc10", "commitment"],
   },

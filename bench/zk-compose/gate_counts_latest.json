@@ -1,146 +1,41 @@
 {
-  "timestamp": "2026-11-13T13:13:52Z",
+  "timestamp": "2026-12-30T23:57:24Z",
   "tool": "bb gates -s ultra_honk",
   "bb_version": "5.0.0-nightly.20260324",
   "nargo_version": "nargo version = 1.0.0-beta.21",
   "benchmarks": {
-    "filter_decimal_i3_f2": {
-      "circuit_size": 17416
+    "derivation_k1_n16_m4": {
+      "circuit_size": 6159
     },
-    "filter_f64": {
-      "circuit_size": 3634
+    "derivation_k1_n16_m8": {
+      "circuit_size": 8033
     },
-    "filter_f64_d1": {
-      "circuit_size": 17416
+    "holder_set_once_d10": {
+      "circuit_size": 2532
     },
-    "filter_f64_d2": {
-      "circuit_size": 17416
+    "holder_set_once_d4": {
+      "circuit_size": 2062
     },
-    "filter_f64_d3": {
-      "circuit_size": 17416
+    "n3_k1_n16_r2_p2_c1_m4_v4": {
+      "circuit_size": 10630
     },
-    "filter_f64_d4": {
-      "circuit_size": 17416
+    "n3_k1_n16_r2_p3_c1_m4_v4_o4": {
+      "circuit_size": 39014
     },
-    "filter_int_d1": {
-      "circuit_size": 17416
-    },
-    "filter_int_d2": {
-      "circuit_size": 17416
-    },
-    "filter_int_d3": {
-      "circuit_size": 17416
-    },
-    "filter_int_d4": {
-      "circuit_size": 17416
-    },
-    "filter_signed_int_d2": {
-      "circuit_size": 17416
-    },
-    "filter_signed_int_d4": {
-      "circuit_size": 17416
-    },
-    "filter_value_dl_bool": {
-      "circuit_size": 3032
-    },
-    "filter_value_dl_decimal": {
-      "circuit_size": 3070
-    },
-    "filter_value_dl_datetime": {
-      "circuit_size": 3070
-    },
-    "filter_value_dl_f64": {
-      "circuit_size": 4502
-    },
-    "filter_value_dl_int": {
-      "circuit_size": 3033
-    },
-    "hidden_issuer_d4": {
-      "circuit_size": 24452
-    },
-    "holder_pok": {
-      "circuit_size": 10334
-    },
-    "holder_set_d4": {
-      "circuit_size": 10650
-    },
-    "join_eq_na16_nb16": {
-      "circuit_size": 7025
-    },
-    "join_eq_na16_nb64": {
-      "circuit_size": 12885
-    },
-    "join_eq_na64_nb16": {
-      "circuit_size": 12885
-    },
-    "join_eq_na64_nb64": {
-      "circuit_size": 18681
-    },
-    "join_eq_v2dl_na16_nb16": {
-      "circuit_size": 45233
-    },
-    "path_reach_d2_k1_n16": {
-      "circuit_size": 5156
-    },
-    "path_reach_d4_k1_n16": {
-      "circuit_size": 5497
-    },
-    "path_reach_d4_k2_n16": {
-      "circuit_size": 8322
-    },
-    "path_reach_d8_k1_n16": {
-      "circuit_size": 6180
-    },
-    "revoke_hidden_ref_d10_a4": {
-      "circuit_size": 4308
-    },
-    "revoke_unset_d10": {
-      "circuit_size": 899
-    },
-    "scan_k1_n16_r4": {
-      "circuit_size": 5991
-    },
-    "scan_k1_n16_r8": {
-      "circuit_size": 7038
-    },
-    "scan_k1_n64_r4": {
-      "circuit_size": 14923
-    },
-    "scan_k1_n64_r8": {
-      "circuit_size": 18850
-    },
-    "scan_k2_n16_r4": {
-      "circuit_size": 9254
-    },
-    "scan_k2_n16_r8": {
-      "circuit_size": 11261
-    },
-    "scan_k2_n64_r4": {
-      "circuit_size": 27054
-    },
-    "scan_k2_n64_r8": {
-      "circuit_size": 34821
-    },
-    "scan_v2dl_k1_n16_r4": {
-      "circuit_size": 25095
-    },
-    "result_v1_k2_n16_p3_r4_f0": {
-      "circuit_size": 59101
-    },
-    "result_v5_k2_n16_p3_r4_f0_d10": {
-      "circuit_size": 59104
-    },
-    "result_v1_k2_n16_p3_r4_f2": {
-      "circuit_size": 95775
+    "n3_k1_n16_r4_p3_c1_m8_v4": {
+      "circuit_size": 22629
     },
     "result_v1_k1_n16_p3_r4_f0": {
       "circuit_size": 32288
     },
-    "result_v5_k1_n16_p3_r4_f0_d10": {
-      "circuit_size": 32290
-    },
     "result_v1_k1_n16_p3_r4_f2": {
       "circuit_size": 68963
+    },
+    "result_v1_k2_n16_p3_r4_f0": {
+      "circuit_size": 59101
+    },
+    "result_v1_k2_n16_p3_r4_f2": {
+      "circuit_size": 95775
     },
     "result_v2_k1_n16_p3_r4_f0_i0_d17": {
       "circuit_size": 32836
@@ -226,8 +121,14 @@
     "result_v4_k2_n16_p3_r4_f0_d10": {
       "circuit_size": 58022
     },
+    "result_v5_k1_n16_p3_r4_f0_d10": {
+      "circuit_size": 32290
+    },
     "result_v5_k1_n16_p3_r4_f1_date_d10": {
       "circuit_size": 44473
+    },
+    "result_v5_k1_n16_p3_r4_f1_in_d10": {
+      "circuit_size": 32821
     },
     "result_v5_k1_n16_p3_r4_f2_i64_d10": {
       "circuit_size": 107642
@@ -238,8 +139,14 @@
     "result_v5_k1_n16_p3_r4_f2_i64_d20": {
       "circuit_size": 108425
     },
+    "result_v5_k2_n16_p3_r4_f0_d10": {
+      "circuit_size": 59104
+    },
     "result_v5_k2_n16_p3_r4_f1_date_d10": {
       "circuit_size": 71285
+    },
+    "result_v5_k2_n16_p3_r4_f1_in_d10": {
+      "circuit_size": 59635
     },
     "result_v5_k2_n16_p3_r4_f2_i64_d10": {
       "circuit_size": 134455
@@ -250,11 +157,17 @@
     "result_v5_k2_n16_p3_r4_f2_i64_d20": {
       "circuit_size": 136021
     },
-    "result_v5_k1_n16_p3_r4_f1_in_d10": {
-      "circuit_size": 32821
+    "sameas_k1_n16_u4": {
+      "circuit_size": 6170
     },
-    "result_v5_k2_n16_p3_r4_f1_in_d10": {
-      "circuit_size": 59635
+    "sameas_k1_n16_u8": {
+      "circuit_size": 7933
+    },
+    "unlinkable_claims_n16_c4_i4_d10_a4": {
+      "circuit_size": 9329
+    },
+    "unlinkable_delegated_n16_c4_i4_d10_a4": {
+      "circuit_size": 13083
     }
   }
 }

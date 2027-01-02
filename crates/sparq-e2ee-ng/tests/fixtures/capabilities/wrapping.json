@@ -1,0 +1,175 @@
+{
+  "id": "capabilities/wrapping",
+  "requirements": ["CORE-6", "BR-4"],
+  "why": "One good capability for Bob, wrapped in different ways. Where the commitment is to another key, the tag matches, so only the comparison of the commitment finds it. With an ephemeral key of small order, anybody can compute the shared secret, which is zero.",
+  "branches": ["a"],
+  "cases": {
+    "for Bob": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "accepted": {"epoch": 1, "branches": ["a"], "reads": ["a"]}
+    },
+    "for somebody else": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "wrappedFor": "carol",
+      "accepted": false
+    },
+    "for another purpose": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "purpose": "urn:jeswr:w3id:e2ee-ng:draft:2026-07 another-purpose v0",
+      "accepted": false
+    },
+    "with a commitment to another key": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "commitsTo": "another key",
+      "accepted": false
+    },
+    "with an ephemeral key of small order": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "ephemeralKey": "of small order",
+      "accepted": false
+    },
+    "with another nonce": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "changed": "nonce",
+      "accepted": false
+    },
+    "with another ciphertext": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "changed": "ciphertext",
+      "accepted": false
+    },
+    "with another commitment": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "changed": "commitment",
+      "accepted": false
+    },
+    "another version of the wrapping": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "wrapping": {"fields": {"1": 1}},
+      "accepted": false
+    },
+    "a short nonce": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "wrapping": {"fields": {"3": {"octets": 23}}},
+      "accepted": false
+    },
+    "no commitment": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "wrapping": {"fields": {"5": null}},
+      "accepted": false
+    },
+    "wrapping: an integer in 2 octets": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "wrapping": {"encoding": "an integer in 2 octets"},
+      "accepted": false
+    },
+    "wrapping: an integer in 3 octets": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "wrapping": {"encoding": "an integer in 3 octets"},
+      "accepted": false
+    },
+    "wrapping: an integer in 5 octets": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "wrapping": {"encoding": "an integer in 5 octets"},
+      "accepted": false
+    },
+    "wrapping: an integer in 9 octets": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "wrapping": {"encoding": "an integer in 9 octets"},
+      "accepted": false
+    },
+    "wrapping: keys out of order": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "wrapping": {"encoding": "keys out of order"},
+      "accepted": false
+    },
+    "wrapping: a key twice": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "wrapping": {"encoding": "a key twice"},
+      "accepted": false
+    },
+    "wrapping: an unknown key": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "wrapping": {"encoding": "an unknown key"},
+      "accepted": false
+    },
+    "wrapping: an indefinite length": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "wrapping": {"encoding": "an indefinite length"},
+      "accepted": false
+    },
+    "wrapping: a trailing octet": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "wrapping": {"encoding": "a trailing octet"},
+      "accepted": false
+    },
+    "wrapping: the last octet is missing": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "wrapping": {"encoding": "the last octet is missing"},
+      "accepted": false
+    }
+  }
+}

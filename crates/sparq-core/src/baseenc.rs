@@ -206,6 +206,13 @@ mod tests {
     }
 
     #[test]
+    fn decode_errors_say_what_is_wrong() {
+        let message = |s| base64url_decode(s).unwrap_err().to_string();
+        assert_eq!(message("Zg=="), "character '=' is not in the alphabet");
+        assert_eq!(message("Zh"), "non-canonical padding bits or length");
+    }
+
+    #[test]
     fn round_trips() {
         let mut seed = 0x9E37_79B9u32;
         // A step of 7 keeps every residue of the leading-zero count.

@@ -12,6 +12,7 @@
 //!                [--max-subscriptions N] [--max-subscriptions-per-conn N]
 //!                [--complete]
 //!                [--service-allow HOST|*.SUFFIX]... [--service-allow-file PATH]
+//!                [--load-allow HOST|*.SUFFIX]... [--load-max-bytes N]
 //!                [--jsonld-document IRI PATH]...
 //!                [--cors-allow-origin ORIGIN]... [--cors-allow-origin-file PATH]
 //!                [--tls-cert FILE --tls-key FILE]
@@ -34,6 +35,8 @@
 //! `SPARQ_SERVICE_ALLOW` env var (comma/whitespace-separated). This is an SSRF guard: a
 //! `SERVICE` clause turns attacker-controlled query text into an outbound request from this
 //! host. See crates/sparq-server/README.md -> "SERVICE federation (egress allowlist)".
+//! `LOAD <http://…>` (`load-http` build feature) is the same, with a list of its own:
+//! `--load-allow` (repeatable) and `SPARQ_LOAD_ALLOW`.
 //!
 //! CORS (sq-o7o0, ASVS V14.5.3): by default the server emits NO CORS headers — it is a SPARQL
 //! DATA API, so a cross-origin browser `fetch` simply cannot read its responses (the safe
@@ -143,6 +146,10 @@
 //!                             query (the `K:<name>` keyword layer over canonical SPARQL), the server
 //!                             returns the CANONICAL SPARQL it expands to (it never executes it). Off
 //!                             by default                                 [off, env SPARQ_TERSE=1]
+//!   --terse-vectors FILE      (feature `terse-vectors`) the `.spqv` vector store for a
+//!                             `V("phrase")` that no label matches. Needs `--terse` and a
+//!                             `--persist` directory that already holds the database the vectors
+//!                             were built from                  [none, env SPARQ_TERSE_VECTORS]
 //!   --templates               [sq-lsp7k.10] (feature `templates`) serve the OPT-IN named
 //!                             parameterized-template REST surface: `GET /templates` lists,
 //!                             `PUT`/`GET`/`DELETE /templates/{name}` manage one definition,
@@ -180,6 +187,15 @@
 //!                             the full query text or token, the #241 posture —, decision,
 //!                             status/rows, duration). Route it with RUST_LOG. Off by default.
 //!                             [env SPARQ_AUDIT_LOG=1]
+//!
+//! Structured access audit (opt-in `access-audit` cargo feature — see skills/http-server/SKILL.md
+//! "Structured access-audit sink"):
+//!   --access-audit TARGET     append one JSON record per request on /sparql and the Graph Store
+//!                             routes to a file, or to `stderr`       [off, env SPARQ_ACCESS_AUDIT]
+//!   --access-audit-graphs     also record which graphs each query on /sparql reads
+//!                                                          [off, env SPARQ_ACCESS_AUDIT_GRAPHS=1]
+//!   --audit-webid-header NAME record the user that a trusted proxy names in this header
+//!                                                          [off, env SPARQ_AUDIT_WEBID_HEADER]
 //!
 //! Subscription limits (T23, the /subscriptions WebSocket — see SUBSCRIPTIONS.md):
 //!   --max-subscriptions N           server-wide active subscriptions [256, env SPARQ_MAX_SUBSCRIPTIONS]
@@ -267,6 +283,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         env_number("SPARQ_SLOW_QUERY_MS").unwrap_or(0),
         env_number("SPARQ_SLOW_QUERY_RING").unwrap_or(32),
     );
+    #[cfg(feature = "access-audit")]
+    let mut audit_graphs = std::env::var("SPARQ_ACCESS_AUDIT_GRAPHS").is_ok_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+    });
     #[cfg(feature = "shacl")]
     let mut shacl_shapes_path = std::env::var_os("SPARQ_SHACL_SHAPES").map(std::path::PathBuf::from);
     // sq-4w18: collect SERVICE egress allowlist entries from the CLI; they
@@ -428,6 +448,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 config.access_audit = Some(sparq_server::access_audit::SinkTarget::parse(&target));
             }
+            // Also record which graphs each query on /sparql reads.
+            #[cfg(feature = "access-audit")]
+            "--access-audit-graphs" => audit_graphs = true,
             // sq-ljfz (sq-gos8 follow-up): trust a fronting auth layer's forwarded
             // WebID header so the access-audit actor is the real authenticated subject
             // (Actor::WebId) rather than the coarse Bearer-token fingerprint. NAME the header a
@@ -561,6 +584,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             // (it never executes it). Off by default (env SPARQ_TERSE=1).
             #[cfg(feature = "terse")]
             "--terse" => config.terse = true,
+            #[cfg(feature = "terse-vectors")]
+            "--terse-vectors" => {
+                let file = args.next().ok_or("--terse-vectors requires a file path")?;
+                config.terse_vectors = Some(file.into());
+            }
             // sq-lsp7k.10: OPT-IN named-parameterized-template REST surface — the
             // /templates store (list / PUT-GET-DELETE one definition / POST-invoke with typed
             // JSON arguments). Query invocations are read-gated; template writes and UPDATE
@@ -604,6 +632,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--service-allow-file" => {
                 service_allow_file =
                     Some(args.next().ok_or("--service-allow-file requires a path")?);
+            }
+            // A host that `LOAD <http://…>` may read from. Repeatable, like --service-allow.
+            #[cfg(feature = "load-http")]
+            "--load-allow" => {
+                let host = args.next().ok_or("--load-allow requires a host/pattern")?;
+                config.load_allow.add(&host).map_err(|e| format!("--load-allow: {e}"))?;
+            }
+            #[cfg(feature = "load-http")]
+            "--load-max-bytes" => {
+                config.load_max_bytes = parse_flag(&mut args, "--load-max-bytes")?;
             }
             // A JSON-LD context or frame that requests may name in a Link header. Repeatable.
             #[cfg(feature = "jsonld")]
@@ -673,6 +711,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     ""
                 };
+                let access_audit = if cfg!(feature = "access-audit") {
+                    " [--access-audit FILE|stderr [--access-audit-graphs]] [--audit-webid-header NAME]"
+                } else {
+                    ""
+                };
                 // sq-hj4n: surface the OPT-IN N3-Patch PATCH dialect flag (feature n3-patch).
                 let n3_patch = if cfg!(feature = "n3-patch") {
                     " [--n3-patch]"
@@ -680,7 +723,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     ""
                 };
                 // sq-vczh2: surface the OPT-IN terse-transpiler endpoint flag (feature terse).
-                let terse = if cfg!(feature = "terse") {
+                let terse = if cfg!(feature = "terse-vectors") {
+                    " [--terse [--terse-vectors FILE]]"
+                } else if cfg!(feature = "terse") {
                     " [--terse]"
                 } else {
                     ""
@@ -718,7 +763,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                      [--max-subscriptions N] \
                      [--max-subscriptions-per-conn N]{time_travel}{service}{jsonld}{facets}{complete}{brtpf}{shacl}{n3_patch}{terse}{templates}{backup}{change_stream} \
                      [--cors-allow-origin ORIGIN]... [--cors-allow-origin-file PATH] [--verbose] \
-                     [--log-full-requests]{slow_query}{http3} [DATA_FILE]\n  \
+                     [--log-full-requests]{slow_query}{access_audit}{http3} [DATA_FILE]\n  \
                      or: sparq-server --health-probe [--health-probe-addr HOST:PORT]\n\n  \
                      HEALTH-PROBE: --health-probe (the container HEALTHCHECK) connects to an \
                      already-running server's /health on 127.0.0.1:3030 (override with \
@@ -745,6 +790,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                      SERVICE <iri> reaches NOTHING unless the host is allowlisted via \
                      --service-allow / --service-allow-file / SPARQ_SERVICE_ALLOW \
                      (exact host or *.suffix wildcard) — an SSRF guard.\n  \
+                     LOAD <http://…> in an update (the `load-http` build feature) reads only \
+                     from the hosts in --load-allow / SPARQ_LOAD_ALLOW, with the same syntax \
+                     and checks, and at most --load-max-bytes (env SPARQ_LOAD_MAX_BYTES) for \
+                     one update.\n  \
                      RESTORE (the `backup` build feature): --restore FILE (env SPARQ_RESTORE) \
                      rehydrates the store from a backup artifact on start. Without --persist it is \
                      in-memory only. With --persist DIR, ADD --restore-persist (env \
@@ -778,6 +827,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             other => data_file = Some(other.to_string()),
         }
+    }
+
+    #[cfg(feature = "access-audit")]
+    if audit_graphs && config.access_audit.is_none() {
+        return Err("--access-audit-graphs needs a target: set --access-audit too".into());
     }
 
     // sq-oprna.6: TCP TLS is selected by a complete credential pair. Reject a lone
@@ -1107,6 +1161,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         "SERVICE egress allowlist: {}",
         config.service_allow.display()
     );
+    #[cfg(feature = "load-http")]
+    if config.load_allow.is_empty() {
+        eprintln!("LOAD over HTTP: refused, no --load-allow host");
+    } else {
+        let (hosts, bytes) = (config.load_allow.display(), config.load_max_bytes);
+        eprintln!("LOAD over HTTP: from {hosts}, at most {bytes} bytes for one update");
+    }
     // sq-o7o0: surface the CORS posture at startup. Empty (the default) = no CORS
     // headers; configured = the exact first-party origins a browser may read responses from.
     eprintln!("CORS first-party origin allowlist: {}", config.cors_allow.display());
@@ -1184,6 +1245,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // sq-7cxr: `try_with_config` surfaces a durable-open error (corrupt persist dir,
     // unwritable path) as a clean startup error + non-zero exit, rather than panicking.
     let state = AppState::try_with_config(graph, config)?;
+    #[cfg(feature = "access-audit")]
+    let state = if audit_graphs { state.with_graph_read_audit() } else { state };
     #[cfg(feature = "explain-json")]
     let state = if slow_query_ms > 0 {
         state.with_slow_query_log(Duration::from_millis(slow_query_ms), slow_query_ring)

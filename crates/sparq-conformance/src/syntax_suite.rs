@@ -1,7 +1,7 @@
 //! Shared manifest execution for the RDF 1.1 and RDF 1.2 syntax suites.
 
 use crate::inference::report::{Outcome, TestResult};
-use crate::rdf::{as_node, iri_to_path, MiniGraph};
+use crate::rdf::{as_node, iri_to_path};
 use oxrdf::dataset::CanonicalizationAlgorithm;
 use oxrdf::{Dataset, Term};
 use sparq_core::Graph;
@@ -20,7 +20,8 @@ pub(crate) fn run_manifest(
     parse: Parse,
 ) -> Result<Vec<(String, TestResult)>, String> {
     let manifest = manifest.canonicalize().map_err(|e| e.to_string())?;
-    let g = MiniGraph::load(&manifest)?;
+    let documents = crate::manifest::documents(&manifest)?;
+    let g = &documents[0].1;
     let declared_base = g.triples.iter().find_map(|t| {
         (t.predicate.as_str() == format!("{MF}assumedTestBase"))
             .then_some(&t.object)
@@ -35,18 +36,19 @@ pub(crate) fn run_manifest(
     let root = manifest.parent().ok_or("manifest has no directory")?;
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for head in g
-        .triples
-        .iter()
-        .filter(|t| t.predicate.as_str() == format!("{MF}entries"))
-    {
+    for (g, head) in documents.iter().flat_map(|(_, g)| {
+        g.triples
+            .iter()
+            .filter(|t| t.predicate.as_str() == format!("{MF}entries"))
+            .map(move |t| (g, t))
+    }) {
         for entry in g.checked_list(&head.object)? {
             let node = as_node(&entry).ok_or("manifest entry is not a resource")?;
             if !seen.insert(node.clone()) {
                 continue;
             }
             if g.objects(&node, &format!("{RDFT}approval")).iter().any(
-                |o| matches!(o, Term::NamedNode(n) if n.as_str() == format!("{RDFT}Withdrawn")),
+                |o| matches!(o, Term::NamedNode(n) if matches!(n.as_str().strip_prefix(RDFT), Some("Withdrawn" | "Rejected"))),
             ) {
                 continue;
             }
@@ -79,10 +81,8 @@ pub(crate) fn run_manifest(
             } else {
                 match file("action") {
                     Some(action) => {
-                        let action_base = match action.strip_prefix(root) {
-                            Ok(relative) => format!("{base}{}", relative.display()),
-                            Err(_) => crate::rdf::file_iri(&action),
-                        };
+                        let action_base =
+                            crate::rdf::published_iri(&crate::rdf::file_iri(&action), root, base);
                         evaluate(
                             &action,
                             file("result").as_deref(),
@@ -202,14 +202,14 @@ fn evaluate(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::line_syntax::{self, LineSuite};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    struct Fixture(std::path::PathBuf);
+    pub(crate) struct Fixture(pub(crate) std::path::PathBuf);
     impl Fixture {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
             let path = std::env::temp_dir().join(format!(
                 "sparq-earl-{}-{}",
@@ -219,7 +219,7 @@ mod tests {
             std::fs::create_dir_all(&path).unwrap();
             Self(path)
         }
-        fn write(&self, name: &str, bytes: impl AsRef<[u8]>) -> std::path::PathBuf {
+        pub(crate) fn write(&self, name: &str, bytes: impl AsRef<[u8]>) -> std::path::PathBuf {
             let path = self.0.join(name);
             std::fs::write(&path, bytes).unwrap();
             path

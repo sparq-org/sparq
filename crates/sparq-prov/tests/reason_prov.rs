@@ -242,7 +242,7 @@ fn shared_subfacts_stitch_across_proofs() {
 }
 
 #[test]
-fn clock_and_agent_are_recorded_on_activities() {
+fn clock_and_agent_are_recorded() {
     let (g, dict, fact) = dog_setup();
     let proof = g.why(&dict, fact).unwrap();
 
@@ -255,12 +255,12 @@ fn clock_and_agent_are_recorded_on_activities() {
     };
     let prov = prov_from_proof(&proof, &cfg);
 
-    // generatedAtTime on the activity, typed xsd:dateTime = 2023-11-14T22:13:20Z.
+    // generatedAtTime on the fact, typed xsd:dateTime = 2023-11-14T22:13:20Z.
     let ts = prov
         .iter()
         .find(|t| t.predicate.as_str() == format!("{PROV}generatedAtTime"))
         .map(|t| t.object.to_string())
-        .expect("activity is time-stamped");
+        .expect("the generated fact is time-stamped");
     assert!(ts.contains("2023-11-14T22:13:20Z"), "got {ts}");
     assert!(ts.contains(xsd::DATE_TIME.as_str()));
 
@@ -474,18 +474,18 @@ fn transitive_rule_records_all_three_premises() {
     assert_eq!(used, derived_from, "used == wasDerivedFrom for the result");
 }
 
-/// `ProvProofConfig::with_clock` is the constructor that turns on activity timestamps.
-/// Verify it time-stamps every rule activity (and that an empty/default-namespaced
+/// `ProvProofConfig::with_clock` is the constructor that turns on timestamps.
+/// Verify it time-stamps the fact of every rule firing (and that an empty/default-namespaced
 /// config does NOT) — covering both the timestamped and timestamp-free branches.
 #[test]
-fn with_clock_constructor_timestamps_all_activities() {
+fn with_clock_constructor_timestamps_all_generated_facts() {
     fn fixed() -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(1_700_000_000)
     }
     let (g, dict, fact) = dog_setup();
     let proof = g.why(&dict, fact).unwrap();
 
-    // With a clock: each rule Activity carries a generatedAtTime.
+    // With a clock: the fact of each rule Activity carries a generatedAtTime.
     let timed = prov_from_proof(&proof, &ProvProofConfig::with_clock(fixed));
     let activities = timed
         .iter()
@@ -500,7 +500,7 @@ fn with_clock_constructor_timestamps_all_activities() {
     assert!(activities >= 1, "at least one rule firing");
     assert_eq!(
         timestamps, activities,
-        "every activity is time-stamped under with_clock"
+        "every generated fact is time-stamped under with_clock"
     );
     // The namespace defaults to SPARQ_PROV_NS.
     assert!(timed

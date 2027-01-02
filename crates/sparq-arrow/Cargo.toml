@@ -40,7 +40,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 # (a separate leaf crate
 # off the default workspace build), and the Arrow dependency is opt-in on top of that.
 default = []
-arrow = ["dep:arrow-array", "dep:arrow-schema", "dep:arrow-buffer"]
+arrow = ["dep:arrow-array", "dep:arrow-schema", "dep:arrow-buffer", "dep:sparq-core"]
 # Parquet is a second opt-in layer over the Arrow term-struct projection.
 # Enabling it necessarily enables `arrow`; without it, the Parquet dependency is absent.
 parquet = ["arrow", "dep:bytes", "dep:parquet"]
@@ -59,7 +59,10 @@ csv = ["arrow"]
 # The SELECT result we project (`QueryResult { vars, rows }`). Always present — the
 # crate's whole job is to read it. default-features=false keeps the edge lean (we need
 # only the result type + its `oxrdf::Term` rows, no engine features).
-sparq-engine = { path = "../sparq-engine", version = "0.2.0", default-features = false }
+sparq-engine = { path = "../sparq-engine", version = "0.2.2", default-features = false }
+# The N-Triples reader for terms that `oxrdf` cannot parse. sparq-engine depends on this crate
+# anyway. Only behind the `arrow` feature.
+sparq-core = { path = "../sparq-core", version = "0.2.2", default-features = false, optional = true }
 # The RDF term model (`Term`, `Literal`, `NamedNode`, …). workspace-pinned so the term
 # type is byte-identical to sparq-engine's. Always present (used to classify each cell).
 oxrdf.workspace = true

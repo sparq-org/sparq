@@ -1,0 +1,30 @@
+[
+  {
+    "@id": "https://people.example/ada",
+    "http://schema.org/image": [
+      {
+        "@value": "https://people.example/ada.png"
+      }
+    ],
+    "http://schema.org/knows": [
+      {
+        "http://schema.org/name": [
+          {
+            "@value": "Charles Babbage"
+          }
+        ],
+        "@type": [
+          "http://schema.org/Person"
+        ]
+      }
+    ],
+    "http://schema.org/name": [
+      {
+        "@value": "Ada Lovelace"
+      }
+    ],
+    "@type": [
+      "http://schema.org/Person"
+    ]
+  }
+]

@@ -25,7 +25,7 @@ operator's**. It deliberately maps *what the code can touch*, not an idealised d
 | **In-transit** | Serves plaintext HTTP | **Owns** TLS termination (gateway/reverse proxy) |
 | **Who may query** | Optional Bearer auth; `sparq-solid` graph-level authz (fail-closed) | **Configures** auth; owns identity/session if no `sparq-solid` |
 | **Logging / audit** | OFF by default; opt-in `--verbose` request trace; aggregate-only metrics | **Decides** whether to log; owns log retention/redaction |
-| **Erasure / retention** | Provides SPARQL `DELETE`/`DROP`/`CLEAR` + WAL (must rotate) | **Owns** the retention policy + runs erasure + rotates WAL |
+| **Erasure / retention** | Provides SPARQL `DELETE`/`DROP`/`CLEAR` + a compaction that purges the persisted store | **Owns** the retention policy + runs erasure + compaction |
 | **Egress (federation)** | `SERVICE` deny-all by default; explicit allowlist | **Decides** the allowlist; owns the trust in remote endpoints |
 | **Cross-border transfer / DPA / consent / RoPA / breach notice** | — (no such concept in the engine) | **Wholly owns** |
 
@@ -36,7 +36,7 @@ operator's**. It deliberately maps *what the code can touch*, not an idealised d
 | **RDF file / stdin / HTTP body** | parse → in-memory graph | `sparq_core::Graph::load_str` / `load_dataset` / `load_reader` (`crates/sparq-core/src/lib.rs:632,767,994`); CLI `open_reader` (`crates/sparq-cli/src/main.rs:775`) | The dataset is whatever the operator ingests — **may be entirely personal data** | **Operator** chooses; engine parses |
 | **Compressed RDF (gzip/zstd/bzip2)** | fused decompress → parse | `sparq-core` fused-decompress ingest | Same as above (just compressed on the wire/disk) | **Operator** |
 | **SPARQL query text** | HTTP `/sparql` (GET/POST), CLI, WASM | `sparq-server` `http.rs`; `spargebra` parse | Query *predicates/filters* can embed personal data (e.g. an email literal in a `FILTER`) | Caller supplies; engine evaluates |
-| **SPARQL UPDATE (`INSERT`/`DELETE`/`LOAD`)** | HTTP `/sparql` write, CLI | `sparq-engine/src/update.rs` | Writes personal data into the store; `LOAD <url>` pulls a remote document | **Operator** gates writes (auth/solid) |
+| **SPARQL UPDATE (`INSERT`/`DELETE`/`LOAD`)** | HTTP `/sparql` write, CLI | `sparq-engine/src/update.rs` | Writes personal data into the store; `LOAD <url>` pulls a remote document (feature `load-http` + allowlisted) | **Operator** gates writes (auth/solid) |
 | **`SERVICE` federation fetch** | outbound to a remote endpoint | `sparq-engine-service/src/service.rs` (feature-gated) | Could *exfiltrate* a sub-query / pull remote personal data — **deny-all by default** (SSRF/exfil guard) | **Operator** sets the allowlist |
 | **On-disk index (mmap)** | load a persisted store | `sparq-core` mmap loader (boundary B5) | The persisted dataset re-enters memory; a *tampered* file is a memory-safety risk (covered by `compliance/memsafety/`) | **Operator** controls the file |
 
@@ -45,14 +45,15 @@ operator's**. It deliberately maps *what the code can touch*, not an idealised d
 | State | Where | Default | Encryption | Erasure | Owner |
 |---|---|---|---|---|---|
 | **In-memory graph (Dict/index)** | process RAM | always | — (RAM) | gone on process exit | engine holds; operator runs the process |
-| **`--persist DIR` write-ahead log** | operator filesystem | **OFF** (in-memory only) | **none (plaintext)** — operator's disk encryption | `DELETE`/`DROP` + **must rotate/compact the WAL** (see PR-G3) | **Operator** (encryption, FS perms, rotation) |
+| **`--persist DIR` write-ahead log** | operator filesystem | **OFF** (in-memory only) | **none (plaintext)** — operator's disk encryption | `DELETE`/`DROP` + **`POST /admin/compact` or `sparq-cli compact`** (see PR-G3) | **Operator** (encryption, FS perms, running the compaction) |
 | **Compressed `.spq` / HDT archive** | operator filesystem | — | none | re-generate / delete the file | **Operator** |
 
 > **Erasure caveat (privacy-critical).** The `--persist` WAL is **append/replay**. A `DELETE`d
-> triple may remain in earlier WAL segments until the operator **compacts/rotates** the directory.
-> A complete GDPR Art. 17 erasure of the *persisted* store therefore requires both the SPARQL
-> `DELETE`/`DROP` **and** a WAL rotation. Tracked: `compliance/privacy/gap-register.md` PR-G3
-> (bead **sq-toze.33**, a retention/erasure operator runbook).
+> triple may remain on disk until the operator **compacts** the directory. A complete GDPR Art. 17
+> erasure of the *persisted* store therefore requires both the SPARQL `DELETE`/`DROP` **and** a
+> compaction (`POST /admin/compact` or `sparq-cli compact`, bead **sq-x32t**). The running server
+> also keeps its last generations for pinned reads. The steps, and what compaction cannot reach,
+> are in `compliance/privacy/retention-erasure-runbook.md` §7.
 
 ## 3 — Data in transit (TRANSPORT)
 
@@ -67,10 +68,10 @@ operator's**. It deliberately maps *what the code can touch*, not an idealised d
 
 | Sink | Default | Content | Personal-data risk |
 |---|---|---|---|
-| **Request log (`TraceLayer`)** | **OFF** (opt-in `--verbose`) | full request lines incl. **SPARQL query text** when on | **Query text can embed personal data** when enabled — redaction gap PR-G4 (bead sq-toze.34) |
+| **Request log (`TraceLayer`)** | **OFF** (opt-in `--verbose`) | method, path, status and timing when on; a placeholder with a length and a fingerprint replaces the query string | **Query text can embed personal data** and is logged only with the opt-out `--log-full-requests` (PR-G4, bead sq-toze.34, closed) |
 | **Startup banner (`eprintln!`)** | on | triple counts, persist/auth/bind posture | **no per-request data, no PII** |
 | **Prometheus `/metrics`** | on (scrape) | **aggregate counters + latency histogram + gauges only** | **no query text, rows, IPs, or identifiers** — static route labels only |
-| **Error responses** | on | **generic structured JSON** ("not found", "internal server error", budget limits) | **no data echoed** — one residual: UPDATE *parse* errors echo a query fragment (PR-G1, bead sq-toze.32) |
+| **Error responses** | on | **generic structured JSON** ("not found", "internal server error", budget limits) | the detail goes to the server log, as a length and a fingerprint unless `--log-full-requests` is set (PR-G1, bead sq-cz89, closed) |
 
 **Net minimisation posture:** *off by default.* Absent operator opt-in, sparq logs **no**
 per-request content and **no** personal data; metrics are aggregate-only; errors are generic. See
@@ -82,7 +83,7 @@ per-request content and **no** personal data; metrics are aggregate-only; errors
 |---|---|---|---|
 | **Query results** | every read | the operator's auth/solid authz decides who receives them | operator |
 | **`SERVICE` outbound** | feature on + allowlisted | **deny-all default** allowlist (SSRF/exfil) | operator |
-| **`LOAD <url>`** | UPDATE write | a remote fetch — operator gates writes | operator |
+| **`LOAD <url>`** | feature on + allowlisted | **deny-all default** allowlist (SSRF/exfil); operator gates writes | operator |
 | **Telemetry / analytics** | **never** | the engine has **no** phone-home / analytics egress | — |
 
 ## 6 — ZK/MPC privacy story (explicitly NOT a guarantee)

@@ -463,9 +463,116 @@ mod log {
             assert_eq!(node.operator, "(more operators not kept)");
         }
 
+        /// A plan as deep as allowed is whole, and what is cut is cut in the branch it is in.
+        #[test]
+        fn a_plan_within_its_limits_is_whole() {
+            let node = |operator: &str, children| PlanNode {
+                children,
+                ..leaf(operator)
+            };
+            let plan = || {
+                let left = node("Filter", vec![node("BGP", vec![leaf("Scan")])]);
+                node("Join", vec![left, leaf("Values")])
+            };
+            let labels = |depth, mut left| {
+                fn write(plan: &PlanNode, out: &mut String) {
+                    out.push_str(&plan.operator);
+                    for child in &plan.children {
+                        out.push('(');
+                        write(child, out);
+                        out.push(')');
+                    }
+                }
+                let mut out = String::new();
+                write(&bounded(plan(), false, depth, &mut left), &mut out);
+                out.replace("(more operators not kept)", "…")
+            };
+            assert_eq!(labels(4, 5), "Join(Filter(BGP(Scan)))(Values)");
+            assert_eq!(labels(3, 5), "Join(Filter(BGP(…)))(Values)");
+            assert_eq!(labels(2, 5), "Join(Filter(…))(Values)");
+            assert_eq!(labels(1, 5), "Join(…)");
+            assert_eq!(labels(4, 4), "Join(Filter(BGP(Scan)))(…)");
+            assert_eq!(labels(4, 2), "Join(Filter(…))(…)");
+        }
+
+        fn entry(sparql: &str, total_nanos: u64) -> SlowQuery {
+            SlowQuery {
+                sparql: sparql.into(),
+                plan: leaf("BGP"),
+                total_nanos,
+                total_rows: 0,
+            }
+        }
+
+        #[test]
+        fn a_full_ring_admits_only_what_is_slower_than_its_last() {
+            let log = SlowQueryLog::new(Duration::ZERO, 2, false);
+            assert!(log.admits(0));
+            log.ring().push(entry("a", 7));
+            assert!(log.admits(0), "there is room");
+            log.ring().push(entry("b", 5));
+            assert_eq!([4, 5, 6, 8].map(|n| log.admits(n)), [false, false, true, true]);
+        }
+
+        #[test]
+        fn the_ring_size_is_kept_in_bounds() {
+            for (asked, kept) in [(0, 1), (1, 1), (MAX_RING, MAX_RING), (MAX_RING + 1, MAX_RING)] {
+                assert_eq!(SlowQueryLog::new(Duration::ZERO, asked, false).capacity, kept);
+            }
+        }
+
+        #[test]
+        fn the_list_and_the_counter_are_written_out() {
+            let log = SlowQueryLog::new(Duration::from_millis(250), 3, false);
+            let empty = r#"{"thresholdMs":250,"capacity":3,"queries":[]}"#;
+            assert_eq!(log.to_json(), empty);
+            log.ring().push(entry("ASK { \"x\" }", 1_234_567));
+            log.ring().push(entry("SELECT", 2_000_000_000));
+            let mut json: serde_json::Value = serde_json::from_str(&log.to_json()).unwrap();
+            for query in json["queries"].as_array_mut().unwrap() {
+                let at = query.as_object_mut().unwrap().remove("recordedUnixMs");
+                assert!(at.unwrap().as_u64().unwrap() > 1_600_000_000_000);
+                assert_eq!(query["plan"]["operator"], "BGP");
+                query.as_object_mut().unwrap().remove("plan");
+            }
+            assert_eq!(
+                json["queries"],
+                serde_json::json!([
+                    { "query": "SELECT", "durationMs": 2000.0 },
+                    { "query": "ASK { \"x\" }", "durationMs": 1.235 }
+                ])
+            );
+            log.total.store(4, Ordering::Relaxed);
+            let mut metrics = String::new();
+            log.render_metrics(&mut metrics);
+            assert_eq!(
+                metrics,
+                "# HELP sparq_slow_queries_total Queries and updates slower than --slow-query-ms.\n\
+                 # TYPE sparq_slow_queries_total counter\n\
+                 sparq_slow_queries_total 4\n"
+            );
+        }
+
         fn state() -> AppState {
             let graph = sparq_core::Graph::load_str("", "turtle").unwrap();
             AppState::new(graph).with_slow_query_log(Duration::from_nanos(1), 8)
+        }
+
+        /// The time a worker waited for the client is not the query's.
+        #[test]
+        fn waiting_for_the_client_is_taken_off() {
+            let log = SlowQueryLog::new(Duration::from_secs(60), 2, false);
+            let started = Instant::now() - Duration::from_secs(100);
+            let took = |waited: u64| {
+                let mut timer = log.time_update("");
+                timer.started = started;
+                timer.stall_counter().store(waited * 1_000_000_000, Ordering::Relaxed);
+                // The same counter again, not a new one.
+                timer.stall_counter().fetch_add(1_000_000_000, Ordering::Relaxed);
+                timer.hold().map(|Held(_, nanos)| nanos / 1_000_000_000)
+            };
+            assert!(took(9).is_some_and(|seconds| (90..100).contains(&seconds)));
+            assert_eq!(took(99), None);
         }
 
         #[test]

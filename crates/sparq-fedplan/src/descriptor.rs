@@ -30,8 +30,8 @@ pub const CS_NS: &str = "http://sparq.dev/ns/cs#";
 /// hint. Consumed by the planner as a STATIC, advisory hint only. [FABLE-5] sq-222my.
 pub const RETRIEVAL_NS: &str = "http://sparq.dev/ns/retrieval#";
 
-/// A stable identifier for a federated source (conventionally its endpoint URL). Used
-/// as the deterministic tie-break key throughout the planner.
+/// A stable identifier for a federated source (conventionally its endpoint URL).
+/// Source selection breaks ties by position in the input slice.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SourceId(pub String);
 
@@ -109,7 +109,9 @@ pub struct CharSet {
 ///
 /// Served under the [`RETRIEVAL_NS`] vocab next to the VoID partitions:
 ///
-/// ```ntriples
+/// ```turtle
+/// @prefix sret: <http://sparq.dev/ns/retrieval#> .
+/// @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
 /// <src> sret:retrievalCapability _:r .
 /// _:r a sret:RetrievalCapability .
 /// _:r sret:vectorEndpoint "true"^^xsd:boolean .
@@ -672,6 +674,38 @@ mod tests {
     use super::*;
 
     use crate::{plan_bgp, select_sources, Bgp, PlanOptions, Term, TriplePattern, Var};
+
+    #[test]
+    fn every_partition_is_listed_once() {
+        let mut builder = SourceDescriptor::builder(SourceId::new("http://s/"));
+        for (predicate, triples) in [("http://ex/name", 5), ("http://ex/knows", 7)] {
+            builder = builder.predicate(PredPartition {
+                predicate: predicate.into(),
+                triples,
+                distinct_subjects: 3,
+                distinct_objects: 2,
+            });
+        }
+        for (class, entities) in [("http://ex/Person", 5), ("http://ex/Agent", 6)] {
+            builder = builder.class(ClassPartition {
+                class: class.into(),
+                entities,
+            });
+        }
+        let descriptor = builder.build();
+        let mut predicates: Vec<_> = descriptor
+            .predicates()
+            .map(|p| (p.predicate.as_str(), p.triples))
+            .collect();
+        predicates.sort_unstable();
+        assert_eq!(predicates, [("http://ex/knows", 7), ("http://ex/name", 5)]);
+        let mut classes: Vec<_> = descriptor
+            .classes()
+            .map(|c| (c.class.as_str(), c.entities))
+            .collect();
+        classes.sort_unstable();
+        assert_eq!(classes, [("http://ex/Agent", 6), ("http://ex/Person", 5)]);
+    }
 
     #[test]
     fn char_sets_completeness_is_an_independent_builder_opt_in() {

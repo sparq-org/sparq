@@ -405,6 +405,7 @@
     {"id": "PQX-22", "document": "zksparql-exact-pq-method", "section": "sec-pqx-bytes", "classes": ["H", "V"], "level": "MUST"},
     {"id": "PQX-23", "document": "zksparql-exact-pq-method", "section": "sec-pqx-supports", "classes": ["H", "V"], "level": "MUST"},
     {"id": "PQX-24", "document": "zksparql-exact-pq-method", "section": "sec-pqx-relation", "classes": ["H", "V"], "level": "MUST"},
+    {"id": "PQX-31", "document": "zksparql-exact-pq-method", "section": "sec-pqx-checks", "classes": ["I", "H", "V"], "level": "MUST"},
     {"id": "PQX-25", "document": "zksparql-exact-pq-method", "section": "sec-pqx-commit", "classes": ["H", "V"], "level": "MUST"},
     {"id": "PQX-26", "document": "zksparql-exact-pq-method", "section": "sec-pqx-statement", "classes": ["H", "V"], "level": "MUST"},
     {"id": "PQX-27", "document": "zksparql-exact-pq-method", "section": "sec-pqx-prove", "classes": ["H"], "level": "MUST"},

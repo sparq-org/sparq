@@ -215,14 +215,18 @@ async fn read_plan_matches_legacy_query_for_partial_and_malformed_records() {
     }
 }
 
-// Count actual metadata BGP evaluations from the existing engine execution trace. Query
-// capture is test-only and records the exact query used by the public read_plan call.
-async fn metadata_evaluations(client: &EmbeddedSparqClient) -> usize {
+// Count actual metadata BGP evaluations of the query that the HTTP backend sends for this plan,
+// from the engine's execution trace.
+async fn metadata_evaluations(
+    client: &EmbeddedSparqClient,
+    target: &str,
+    candidates: &[String],
+) -> usize {
+    let query = sparql::select_read_plan(target, candidates).unwrap();
     client
         .actor
-        .call(|g| {
-            let trace =
-                sparq_engine::explain_analyze(g, g.read_plan_query.as_ref().unwrap()).unwrap();
+        .call(move |g| {
+            let trace = sparq_engine::explain_analyze(g, &query).unwrap();
             Ok(trace
                 .split("Execution trace (operator → output rows, wall time):")
                 .nth(1)
@@ -249,7 +253,7 @@ async fn read_plan_evaluates_only_distinct_requested_graphs() {
         names[9].clone(),
     ];
     let plan = client.read_plan(target, &candidates).await.unwrap();
-    let evaluations = metadata_evaluations(&client).await;
+    let evaluations = metadata_evaluations(&client, target, &candidates).await;
     assert_eq!(
         evaluations, 9,
         "each distinct requested graph evaluates its required and optional metadata patterns once"
@@ -276,7 +280,7 @@ async fn read_plan_evaluates_only_distinct_requested_graphs() {
         .unwrap();
     assert_eq!(client.read_plan(target, &candidates).await.unwrap(), plan);
     assert_eq!(
-        metadata_evaluations(&client).await,
+        metadata_evaluations(&client, target, &candidates).await,
         evaluations,
         "unrelated graphs must not add metadata evaluations"
     );
@@ -336,28 +340,119 @@ async fn read_plan_long_paths_match_legacy_query_with_linear_name_probes() {
         assert_eq!(expected.acls[count / 2].1.as_deref(), Some("middle-tag"));
         assert_eq!(expected.acls[count - 1].1.as_deref(), Some("root-tag"));
         let before = client.engine_round_trips();
-        sparql::READ_PLAN_NAME_PROBES.set(0);
         assert_eq!(
             client.read_plan(&target, &candidates).await.unwrap(),
             expected,
             "long-path legacy parity at candidate count {count}"
         );
+        assert_eq!(client.engine_round_trips() - before, 1, "one snapshot job");
+        sparql::READ_PLAN_NAME_PROBES.set(0);
+        let query = sparql::select_read_plan(&target, &candidates).unwrap();
         let probes = sparql::READ_PLAN_NAME_PROBES.get();
         let names = count + 1;
         assert!(
             (names..=4 * names).contains(&probes),
             "work to deduplicate {names} graph names was {probes} probes"
         );
-        assert_eq!(client.engine_round_trips() - before, 1, "one snapshot job");
-        let used_values = client
-            .actor
-            .call(|g| Ok(g.read_plan_query.as_ref().unwrap().contains("VALUES ?g {")))
-            .await
-            .unwrap();
         assert_eq!(
-            used_values,
+            query.contains("VALUES ?g {"),
             count > boundary,
             "long-path query form at candidate count {count}"
         );
+    }
+}
+
+/// The other direct lookups give what the queries of the HTTP backend give, malformed records and
+/// containers that lost members included.
+#[tokio::test]
+async fn direct_lookups_match_their_queries() {
+    let (mut graph, mut names) = fixture();
+    for (container, members, gone) in [
+        ("empty", 0, 0),
+        ("full", 5, 0),
+        ("left", 4, 3),
+        ("all", 2, 2),
+    ] {
+        let name = format!("https://pod.example/{container}/");
+        let edge = |i| {
+            format!("<urn:pss:index#record> <http://www.w3.org/ns/ldp#contains> <{name}m{i}> .")
+        };
+        let edges = |n: usize| (0..n).map(edge).collect::<String>();
+        let record = "<urn:pss:index#record> <urn:pss:index#contentType> \"text/turtle\" ;
+            <urn:pss:index#blobKey> \"b\" ; <urn:pss:index#etag> \"e\" .";
+        for update in [
+            format!(
+                "INSERT DATA {{ GRAPH <{name}> {{ {record} {} }} }}",
+                edges(members)
+            ),
+            format!("DELETE DATA {{ GRAPH <{name}> {{ {} }} }}", edges(gone)),
+        ] {
+            sparq_engine::update_in_place(&mut graph, &update).unwrap();
+        }
+        names.push(name);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    graph.save(dir.path()).unwrap();
+    for client in [
+        EmbeddedSparqClient::over(graph).unwrap(),
+        EmbeddedSparqClient::open(dir.path()).unwrap(),
+    ] {
+        for name in &names {
+            let asked = name.clone();
+            let (meta, exists, children) = client
+                .actor
+                .call(move |g| {
+                    let plan = legacy_plan(g, &asked, &[]);
+                    let exists = sparq_engine::ask(g, &sparql::ask_exists(&asked)?).unwrap();
+                    let children =
+                        sparq_engine::query(g, &sparql::select_children(&asked)?).unwrap();
+                    let children: Vec<_> = children
+                        .rows
+                        .iter()
+                        .map(|row| term_value(row[0].as_ref()))
+                        .collect();
+                    Ok((plan.map(|plan| plan.target), exists, children))
+                })
+                .await
+                .unwrap();
+            // The read plan's query refuses a record with any value that no record holds.
+            let found = match client.get_meta(name).await {
+                Err(SparqError::NotFound) => Ok(None),
+                found => found.map(Some),
+            };
+            let found = found.map_err(|e| e.to_string().replace("meta row", "read-plan row"));
+            assert_eq!(found, meta, "{name}");
+            assert_eq!(client.exists(name).await.unwrap(), exists, "{name}");
+            let listed = client.list_children(name).await.unwrap();
+            let listed: Vec<_> = listed.into_iter().map(Some).collect();
+            assert_eq!(listed, children, "{name}");
+        }
+        for (container, outcome) in [
+            ("full", DeleteOutcome::NotEmpty),
+            ("left", DeleteOutcome::NotEmpty),
+            ("all", DeleteOutcome::Deleted),
+            ("empty", DeleteOutcome::Deleted),
+            ("absent", DeleteOutcome::NotFound),
+        ] {
+            let name = format!("https://pod.example/{container}/");
+            assert_eq!(
+                client.delete_meta_if_empty(&name, None).await.unwrap(),
+                outcome
+            );
+        }
+        // Not an IRI: refused, never taken for something that isn't there.
+        for name in [
+            "https://pod.example/a b",
+            "https://pod.example/<x>",
+            "relative",
+        ] {
+            let rules = [name.to_owned()];
+            let plan = client.read_plan("https://pod.example/x", &rules).await;
+            assert!(plan.is_err(), "{name}");
+            let error = client.get_meta(name).await.unwrap_err();
+            assert!(!matches!(error, SparqError::NotFound), "{name}");
+            assert!(client.exists(name).await.is_err(), "{name}");
+            assert!(client.list_children(name).await.is_err(), "{name}");
+        }
     }
 }

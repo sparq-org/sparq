@@ -22,8 +22,8 @@ all-features = true
 # sq-mqvm (epic sq-3183): vendor-parity graph analytics (Neptune ships 25+;
 # sparq shipped none). This is a SEPARATE, OPT-IN crate so the core engine carries ZERO
 # analytics code — it consumes ONLY sparq-core's PUBLIC read API (the borrowing triple-id
-# iterator + dict lookups), holds no graph state of its own, and nothing in the workspace
-# depends on it (the default engine build does not even compile it). The algorithms project
+# iterator + dict lookups), holds no graph state of its own, and only the optional `rank`
+# feature of sparq-text uses it (the default engine build does not even compile it). The algorithms project
 # the RDF graph onto a directed adjacency view keyed by dictionary ids; PageRank, the
 # centralities, and the connected-component / label-propagation community pass all run over
 # that view, so the engine, planner and wasm bundle remain completely unaware of analytics.
@@ -40,7 +40,7 @@ topology = []
 [dependencies]
 # `version` alongside `path`: cargo uses the path locally and the version on crates.io
 # (required to publish — crates.io strips `path`).
-sparq-core = { path = "../sparq-core", version = "0.2.0" }
+sparq-core = { path = "../sparq-core", version = "0.2.2" }
 oxrdf.workspace = true
 rustc-hash.workspace = true
 
