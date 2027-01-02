@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Pull results (or partials) off the box into bench/wikidata-8b/results/.
 # Safe to run repeatedly. DRY-RUN by default; EXECUTE=1 to act.
-set -uo pipefail
+set -euo pipefail
 . "$(dirname "$0")/config.sh"
 banner
 
@@ -18,8 +18,9 @@ XS "fetch results.tgz (falls back to raw ~/r for partials)" "
   || scp $SSHO -r ubuntu@$IP:r '$DEST/r-partial'"
 XS "verify tarball + show build tail" "
   if [ -f '$DEST/results.tgz' ]; then
-    tar -tzf '$DEST/results.tgz' >/dev/null && tar -xzf '$DEST/results.tgz' -C '$DEST' &&
-    tail -5 '$DEST/r/build-8B.log' 2>/dev/null; fi; true"
+    tar -tzf '$DEST/results.tgz' >/dev/null && tar -xzf '$DEST/results.tgz' -C '$DEST' || exit 1
+    if [ -f '$DEST/r/build-8B.log' ]; then tail -5 '$DEST/r/build-8B.log'; fi
+  fi"
 
 echo
 echo "Collected to $DEST. Verify build-8B.log ends with the built-indexes line"

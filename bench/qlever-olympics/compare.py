@@ -21,6 +21,7 @@ in-process.
 Prereqs: `qlever start` running on PORT; sparq-cli built --release.
 """
 import json
+import math
 import subprocess
 import sys
 import urllib.parse
@@ -45,10 +46,7 @@ def http(data):
 
 
 def clear_cache():
-    try:
-        http({"cmd": "clear-cache", "access-token": ACCESS_TOKEN})
-    except Exception:
-        pass
+    http({"cmd": "clear-cache", "access-token": ACCESS_TOKEN})
 
 
 def qlever_run(sparql):
@@ -56,23 +54,35 @@ def qlever_run(sparql):
     best = float("inf")
     size = None
     count_val = None
-    for _ in range(ITERS):
+    for i in range(ITERS):
+        previous = size, count_val
         clear_cache()
         obj = json.loads(http({"query": sparql, "action": "json_export"}))
         meta = obj.get("meta", {})
         size = meta.get("result-size-total")
-        bindings = obj.get("results", {}).get("bindings", [])
+        bindings = obj.get("results", {}).get("bindings")
+        if size is None and bindings is None:
+            sys.exit("QLever response lacks a result size and bindings")
         if size is None:
             size = len(bindings)
         # A COUNT(*) query has one binding `?c` whose value is the count.
-        if len(bindings) == 1 and len(bindings[0]) == 1:
+        count_val = None
+        if bindings and len(bindings) == 1 and len(bindings[0]) == 1:
             count_val = next(iter(bindings[0].values())).get("value")
-        best = min(best, float(meta.get("query-time-ms", 0)))
+        if i and (size, count_val) != previous:
+            sys.exit("QLever results changed between runs")
+        try:
+            elapsed = float(meta["query-time-ms"])
+        except (KeyError, TypeError, ValueError):
+            sys.exit("QLever response lacks a valid query-time-ms")
+        if not math.isfinite(elapsed) or elapsed < 0:
+            sys.exit("Invalid QLever query-time-ms")
+        best = min(best, elapsed)
     return size, count_val, best
 
 
 def sparq_bench(queries_dir, mode):
-    """Runs sparq-cli bench; returns ({name:(rows,micros)}, load_line). Fails hard."""
+    """Return the result size and time per query. JSON mode measures size in bytes."""
     proc = subprocess.run(
         [str(SPARQ_CLI), "bench", str(DATA), "ntriples", str(queries_dir), str(ITERS), mode],
         capture_output=True, text=True,
@@ -83,10 +93,13 @@ def sparq_bench(queries_dir, mode):
     out = {}
     for line in proc.stdout.splitlines():
         parts = line.split("\t")
-        if len(parts) == 3:
-            out[parts[0]] = (parts[1], parts[2])
+        if len(parts) != 3 or parts[0] in out or not parts[1].isdigit():
+            sys.exit(f"Malformed or duplicate sparq-cli result: {line}")
+        out[parts[0]] = (parts[1], parts[2])
     if not out:
         sys.exit(f"sparq-cli produced no results:\n{proc.stdout}\n{proc.stderr}")
+    if set(out) != {p.stem for p in queries_dir.glob("*.rq")}:
+        sys.exit("sparq-cli results differ from the requested query set")
     return out, load
 
 
@@ -99,12 +112,16 @@ def geomean(xs):
 
 def report(rows):
     """rows: list of (name, sparq_n, qlever_n, ok, sparq_ms, qlever_ms)."""
+    if not rows:
+        sys.exit("No query results to compare")
+    mismatches = sum(not row[3] for row in rows)
+    if mismatches:
+        sys.exit(f"WARNING: {mismatches} correctness mismatch(es) vs QLever")
     hdr = f"{'query':<26} {'sparq#':>9} {'qlever#':>9} {'match':>6} {'sparq':>10} {'qlever':>10} {'speedup':>8}"
     print(hdr)
     print("-" * len(hdr))
-    speedups, mismatches = [], 0
+    speedups = []
     for name, sn, qn, ok, sms, qms in rows:
-        mismatches += 0 if ok else 1
         spd = qms / sms if sms and sms > 0 else float("nan")
         if spd == spd:
             speedups.append(spd)
@@ -114,18 +131,17 @@ def report(rows):
     g = geomean(speedups)
     print(f"geomean (qlever_time / sparq_time): {g:.2f}x  "
           f"({'sparq faster' if g > 1 else 'QLever faster'})")
-    if mismatches:
-        sys.exit(f"WARNING: {mismatches} correctness mismatch(es) vs QLever")
 
 
 def run_endtoend():
     print(f"# end-to-end (both serialise full SPARQL JSON) — min of {ITERS} cold runs\n")
     sparq, load = sparq_bench(HERE / "queries", "json")
+    counts, _ = sparq_bench(HERE / "queries", "count")
     print(f"sparq:  {load}\nqlever: Docker server on :{PORT}\n")
     rows = []
     for path in sorted((HERE / "queries").glob("*.rq")):
         name = path.stem
-        srows, smicros = sparq.get(name, ("MISSING", "nan"))
+        srows, smicros = counts[name][0], sparq[name][1]
         qsize, _, qms = qlever_run(path.read_text())
         sms = float(smicros) / 1000.0 if smicros not in ("nan", "ERROR", "MISSING") else float("nan")
         ok = str(srows) == str(qsize)

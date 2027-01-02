@@ -64,7 +64,6 @@ for e in sparq pyoxigraph rdflib; do
     "$PY" "$ADAPTER" --engine "$e" --mode workload --input "$CORPUS" --format turtle \
       --queries "$QDIR" --iters "$ITERS" --load-iters "$LOAD_ITERS" \
       --json "$SCRATCH/$e.json" >/dev/null
-    cp "$SCRATCH/$e.json" "$OUTDIR/python-bindings-$e-$STAMP.json"
     PRESENT+=("$e"); JSONS+=("$SCRATCH/$e.json")
   else
     echo "[pybench] SKIP $e: not importable via $PY (see install notes in this script's header)" >&2
@@ -87,7 +86,6 @@ fi
 if [ -n "$CLI" ] && [ -x "$CLI" ]; then
   echo "[pybench] native reference: $CLI bench (materialize, $ITERS iters)" >&2
   "$CLI" bench "$CORPUS" turtle "$QDIR" "$ITERS" materialize --json "$SCRATCH/cli.json" >/dev/null
-  cp "$SCRATCH/cli.json" "$OUTDIR/python-bindings-sparq-cli-$STAMP.json"
   CLIARG=(--cli "$SCRATCH/cli.json")
 else
   echo "[pybench] NOT-RUN native reference: no sparq-cli binary found (build with" >&2
@@ -95,7 +93,27 @@ else
 fi
 
 # ---- agreement gate + combined report (exits 1 on any row-count disagreement) -----
-"$PY" "$ADAPTER" --compare "${JSONS[@]}" "${CLIARG[@]}"
+# Each participating engine must return every requested query exactly once.
+"$PY" - "$QDIR" "$SCRATCH"/*.json <<'PY'
+import json
+from pathlib import Path
+import sys
+
+expected = sorted(p.stem for p in Path(sys.argv[1]).glob("*.rq"))
+for path in sys.argv[2:]:
+    doc = json.loads(Path(path).read_text())
+    queries = (doc if Path(path).name == "cli.json" else doc["results"])["queries"]
+    if sorted(q["name"] for q in queries) != expected or any(q.get("rows") is None for q in queries):
+        sys.exit(f"{path}: missing, duplicate or unexpected query results")
+PY
+"$PY" "$ADAPTER" --compare "${JSONS[@]}" "${CLIARG[@]}" > "$SCRATCH/report"
+cat "$SCRATCH/report"
+for e in "${PRESENT[@]}"; do
+  cp "$SCRATCH/$e.json" "$OUTDIR/python-bindings-$e-$STAMP.json"
+done
+if [ "${#CLIARG[@]}" -gt 0 ]; then
+  cp "$SCRATCH/cli.json" "$OUTDIR/python-bindings-sparq-cli-$STAMP.json"
+fi
 
 # ---- binding-overhead isolation micro-benchmarks (full mode only) -----------------
 if [ "$MICRO" = 1 ]; then

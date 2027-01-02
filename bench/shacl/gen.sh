@@ -25,7 +25,8 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 
 # Reuse the LUBM generator for the deterministic ABox; it emits two lines (data, ontology).
-mapfile -t LUBM_ARTS < <("$ROOT/bench/lubm/gen.sh" "$UNIV" "$SEED")
+generated=$("$ROOT/bench/lubm/gen.sh" "$UNIV" "$SEED")
+mapfile -t LUBM_ARTS <<< "$generated"
 DATA="${LUBM_ARTS[0]}"
 
 echo "$DATA"

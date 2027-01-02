@@ -116,7 +116,7 @@ mon() { # min-of-N wall seconds: mon <runs> <cmd…>
   for _ in $(seq 1 "$runs"); do
     local t0 t1 t
     t0=$(python3 -c 'import time; print(time.time())')
-    "$@" > /dev/null 2>&1
+    "$@" > /dev/null 2>&1 || return $?
     t1=$(python3 -c 'import time; print(time.time())')
     t=$(python3 -c "print(f'{$t1-$t0:.3f}')")
     if [ -z "$best" ] || python3 -c "exit(0 if $t < $best else 1)"; then best="$t"; fi

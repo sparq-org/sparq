@@ -31,7 +31,8 @@ if [ ! -x "$BIN" ]; then
 fi
 
 # ---- 1. resolve the pinned corpus parameters (gen.sh emits two lines: N then seed) -------
-mapfile -t PARAMS < <("$GEN" "${FTS_N:-}" "${FTS_SEED:-}" 2>/dev/null || "$GEN")
+generated=$("$GEN" "${FTS_N:-}" "${FTS_SEED:-}")
+mapfile -t PARAMS <<< "$generated"
 N="${PARAMS[0]}"
 SEED="${PARAMS[1]}"
 echo "[fts] corpus: N=$N seed=$SEED iters=$ITERS" >&2
@@ -42,6 +43,10 @@ trap 'rm -rf "$TMP"' EXIT
 "$BIN" "$N" "$SEED" "$ITERS" > "$TMP/fts.tsv"
 
 # ---- 3. assert the DETERMINISTIC count column vs expected.tsv (exit 1 on any mismatch) ---
+awk -F'\t' 'NF != 3 || /(^|\t)(\t|$)/ || seen[$1]++ {
+  print "ERROR: malformed or duplicate row: " $0 > "/dev/stderr"; exit 1
+}' "$TMP/fts.tsv"
+
 fail=0
 seen=0
 while IFS=$'\t' read -r name count us; do
@@ -56,7 +61,7 @@ while IFS=$'\t' read -r name count us; do
   seen=$((seen+1))
   # ---- 4. forward the 3-column hook contract on STDOUT (count = the asserted value) ----
   printf '%s\t%s\t%s\n' "$name" "$count" "$us"
-done < "$TMP/fts.tsv"
+done < "$TMP/fts.tsv" > "$TMP/checked.tsv"
 
 # Every expected workload must have run (a vanished workload is itself a regression).
 exp_workloads=$(grep -cvE '^#|^$' "$EXP")
@@ -65,6 +70,7 @@ if [ "$seen" != "$exp_workloads" ]; then
 fi
 
 if [ "$fail" = 0 ]; then
+  cat "$TMP/checked.tsv"
   echo "[fts] OK: all $seen workloads match expected.tsv (hit counts + bytes_per_doc)" >&2
 else
   echo "[fts] FAILED: one or more values diverged from expected.tsv" >&2

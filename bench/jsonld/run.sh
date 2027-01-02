@@ -60,6 +60,10 @@ done
 # ---- 4. deterministic anchors vs expected.tsv --------------------------------
 seen=0
 for n in "${FIXTURES[@]}"; do
+  "$BIN" counts "$FIX/$n.jsonld" > "$TMP/counts.tsv"
+  awk -F'\t' 'NF != 2 || seen[$1]++ {
+    print "ERROR: malformed or duplicate anchor: " $0 > "/dev/stderr"; exit 1
+  }' "$TMP/counts.tsv"
   while IFS=$'\t' read -r key val; do
     exp="$(awk -F'\t' -v k="${n}_${key}" '$1==k{print $2}' "$EXP")"
     if [ -z "$exp" ]; then
@@ -69,7 +73,7 @@ for n in "${FIXTURES[@]}"; do
       echo "[jsonld] ERROR: ${n}_${key}=$val expected=$exp (structure regression)" >&2; fail=1
     fi
     seen=$((seen+1))
-  done < <("$BIN" counts "$FIX/$n.jsonld")
+  done < "$TMP/counts.tsv"
 done
 exp_rows=$(grep -cvE '^#|^$' "$EXP")
 if [ "$seen" != "$exp_rows" ]; then
@@ -95,6 +99,8 @@ done
 # ---- 6. NEGATIVE self-test: the gate must be able to FAIL --------------------
 if "$BIN" equal "$FIX/expected/wdc-product.expanded.jsonld" "$FIX/expected/people-graph.expanded.jsonld" >/dev/null; then
   echo "[jsonld] ERROR: comparator judged two DIFFERENT documents equal — gate is vacuous" >&2; fail=1
+elif [ "$?" != 1 ]; then
+  echo "ERROR: comparator failed during the negative check" >&2; fail=1
 fi
 # The gate for corpora names the lines that differ. A refused document (null) never agrees.
 printf '%s\n' '[{"@id":"urn:a","urn:p":[{"@value":8.2}]}]' '[{"@id":"urn:b"}]' null >"$TMP/a.ndjson"

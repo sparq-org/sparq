@@ -60,16 +60,21 @@ trap 'rm -rf "$TMP"' EXIT
 }
 
 # ---- 2. extract the DETERMINISTIC counts (pure function of N + the synthetic schema) -------
-emit() { printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$TMP/nlq.tsv"; }
+emit() {
+  if [[ "$2" == *$'\n'* ]]; then
+    echo "ERROR: duplicate metric $1" >&2; exit 1
+  fi
+  printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$TMP/nlq.tsv"
+}
 : > "$TMP/nlq.tsv"
 
 # "synthetic graph: <N> entities, <T> triples"
-triples=$(grep -oE 'synthetic graph: [0-9]+ entities, [0-9]+ triples' "$TMP/nlq.out" | grep -oE '[0-9]+ triples' | grep -oE '[0-9]+' | head -1)
+triples=$(grep -oE 'synthetic graph: [0-9]+ entities, [0-9]+ triples' "$TMP/nlq.out" | grep -oE '[0-9]+ triples' | grep -oE '[0-9]+')
 # "  prompt: <C> chars"
-prompt_chars=$(grep -oE 'prompt: [0-9]+ chars' "$TMP/nlq.out" | grep -oE '[0-9]+' | head -1)
+prompt_chars=$(grep -oE 'prompt: [0-9]+ chars' "$TMP/nlq.out" | grep -oE '[0-9]+')
 # "  answered in <R> repair round(s); result rows = <X>"
-repairs=$(grep -oE 'answered in [0-9]+ repair round' "$TMP/nlq.out" | grep -oE '[0-9]+' | head -1)
-result_rows=$(grep -oE 'result rows = [0-9]+' "$TMP/nlq.out" | grep -oE '[0-9]+' | head -1)
+repairs=$(grep -oE 'answered in [0-9]+ repair round' "$TMP/nlq.out" | grep -oE '[0-9]+')
+result_rows=$(grep -oE 'result rows = [0-9]+' "$TMP/nlq.out" | grep -oE '[0-9]+')
 
 [ -n "$triples" ]      && emit nlq_synth_triples   "$triples"      count
 [ -n "$prompt_chars" ] && emit nlq_prompt_chars    "$prompt_chars" chars
@@ -90,7 +95,7 @@ while IFS=$'\t' read -r metric value unit; do
   fi
   seen=$((seen+1))
   printf '%s\t%s\t%s\n' "$metric" "$value" "$unit"
-done < "$TMP/nlq.tsv"
+done < "$TMP/nlq.tsv" > "$TMP/checked.tsv"
 
 # Every expected metric must have been emitted (a vanished count = a parse break or regression).
 exp_rows=$(grep -cvE '^#|^$' "$EXP")
@@ -99,6 +104,7 @@ if [ "$seen" != "$exp_rows" ]; then
 fi
 
 if [ "$fail" = 0 ]; then
+  cat "$TMP/checked.tsv"
   echo "[nlq] OK: all $seen offline NL->SPARQL counts match expected.tsv (triples/prompt-chars/rows/repairs at N=$N)" >&2
 else
   echo "[nlq] FAILED: one or more offline-loop counts diverged from expected.tsv" >&2

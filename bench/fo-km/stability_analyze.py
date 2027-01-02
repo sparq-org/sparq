@@ -410,6 +410,15 @@ def main(argv: list[str]) -> int:
 
     graded = {f"{m}|{a}": grade_cell(ss, probes) for (m, a), ss in sorted(cells.items())}
 
+    incomplete = {k: (g["unparsed_lines"], g["missing_answers"]) for k, g in graded.items()
+                  if g["unparsed_lines"] or g["missing_answers"]}
+    if incomplete and args.strict:
+        print("\n--strict: refusing to report over incomplete cells "
+              "(unparsed lines, missing answers):")
+        for key, (bad, miss) in sorted(incomplete.items()):
+            print(f"  {key}: {bad} unparsed, {miss} missing")
+        return 1
+
     print(f"\n{'model':26s} {'arm':11s} {'K':>2s} {'cs':>5s} {'dis':>5s} {'ws':>5s} "
           f"{'und':>5s} {'cs_dec':>6s} {'adh':>5s}   cs SC/US")
     for key, g in graded.items():
@@ -424,14 +433,6 @@ def main(argv: list[str]) -> int:
             json.dump(graded, fh, indent=2, sort_keys=True)
         print(f"\nwrote {args.json_out}")
 
-    incomplete = {k: (g["unparsed_lines"], g["missing_answers"]) for k, g in graded.items()
-                  if g["unparsed_lines"] or g["missing_answers"]}
-    if incomplete and args.strict:
-        print("\n--strict: refusing to report over incomplete cells "
-              "(unparsed lines, missing answers):")
-        for key, (bad, miss) in sorted(incomplete.items()):
-            print(f"  {key}: {bad} unparsed, {miss} missing")
-        return 1
     return 0
 
 

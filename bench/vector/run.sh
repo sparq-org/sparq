@@ -37,7 +37,8 @@ fi
 # ---- 1. resolve the pinned corpus parameters (gen.sh emits two lines: N then seed) ----------
 # Guard explicitly: under `set -u` a failed/short gen.sh would otherwise crash with an opaque
 # "unbound variable" on ${PARAMS[0]}/[1]. Check it produced the expected >=2 lines and fail clearly.
-mapfile -t PARAMS < <("$GEN" "${VEC_N:-}" "${VEC_SEED:-}" 2>/dev/null || "$GEN")
+generated=$("$GEN" "${VEC_N:-}" "${VEC_SEED:-}")
+mapfile -t PARAMS <<< "$generated"
 if [ "${#PARAMS[@]}" -lt 2 ]; then
   echo "[vector] ERROR: gen.sh did not produce the expected 2 lines (N + seed); got ${#PARAMS[@]}" >&2
   echo "[vector]   gen.sh: $GEN — check it runs and emits N then seed on separate lines" >&2
@@ -70,6 +71,10 @@ floor_for() {
 }
 
 # ---- 3. assert the DETERMINISTIC deficit column vs expected.tsv (exit 1 on any mismatch) ----
+awk -F'\t' 'NF != 3 || /(^|\t)(\t|$)/ || seen[$1]++ {
+  print "ERROR: malformed or duplicate row: " $0 > "/dev/stderr"; exit 1
+}' "$TMP/vector.tsv"
+
 fail=0
 seen=0
 seen_names=""
@@ -100,6 +105,9 @@ while IFS=$'\t' read -r name count us; do
   # so a deficit EQUAL to the floor corresponds to EXACTLY the floor recall and must PASS — only a
   # STRICTLY GREATER deficit (recall strictly below the floor) is a failure. (`-ge` here would make
   # the gate one milli-deficit stricter than the documented `recall >= floor` condition.)
+  if ! [[ "$count" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: invalid deficit for $name: $count" >&2; fail=1; continue
+  fi
   floor="$(floor_for "$name")"
   if [ -n "$floor" ] && [ "$count" -gt "$floor" ]; then
     echo "[vector] ERROR: $name deficit=$count > floor $floor (recall below the crate gate)" >&2; fail=1
@@ -108,7 +116,7 @@ while IFS=$'\t' read -r name count us; do
   seen_names="$seen_names$name"$'\n'
   # ---- 4. forward the 3-column hook contract on STDOUT (count = the asserted deficit) ----
   printf '%s\t%s\t%s\n' "$name" "$count" "$us"
-done < "$TMP/vector.tsv"
+done < "$TMP/vector.tsv" > "$TMP/checked.tsv"
 
 # Every expected workload must have run. Compare the SET of DISTINCT workload names against the
 # expected set — NOT the line count: a count check is fooled by a vanished+duplicated pair (one
@@ -127,6 +135,7 @@ if [ "$exp_names" != "$got_names" ]; then
 fi
 
 if [ "$fail" = 0 ]; then
+  cat "$TMP/checked.tsv"
   echo "[vector] OK: all $seen recall workloads match expected.tsv (deficits) + clear their floors" >&2
 else
   echo "[vector] FAILED: one or more recall deficits diverged from expected.tsv / breached a floor" >&2

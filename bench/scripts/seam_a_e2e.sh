@@ -117,6 +117,18 @@ echo "[seam-a-e2e] running feature-ON measurements (iters=${ITERS})..." >&2
     > "$BENCH_TMP/on.tsv" 2>/dev/null
 
 # ---- 6. Emit metric_us lines -------------------------------------------------
+# Both builds must report the same two result sizes before comparing times.
+awk -F'\t' '
+    NF != 3 || $1 !~ /^(filter|groupby)$/ || $2 !~ /^[0-9]+$/ ||
+        $3 !~ /^[0-9]+([.][0-9]+)?$/ || seen[FILENAME,$1]++ { bad=1 }
+    NR==FNR { rows[$1]=$2; next }
+    !($1 in rows) || rows[$1]!=$2 { bad=1 }
+    END { if (bad || NR!=4 || FNR!=2) exit 1 }
+' "$BENCH_TMP/off.tsv" "$BENCH_TMP/on.tsv" || {
+    echo "ERROR: missing, invalid or inconsistent query results" >&2
+    exit 1
+}
+
 # Emit for both feature states; suffix denotes the state.
 emit_metrics() {
     local suffix="$1" tsv="$2"

@@ -97,13 +97,14 @@ for TIER in $TIERS; do
 done
 
 # Parse every tier's output, assert closure fixtures, emit metric TSV + the envelope.
-if ! RD_TMP="$TMP" RD_EXP="$EXP" RD_TIERS="$ran_tiers" RD_JSON_OUT="$JSON_OUT" \
+if ! RD_FAILED="$fail" RD_TMP="$TMP" RD_EXP="$EXP" RD_TIERS="$ran_tiers" RD_JSON_OUT="$JSON_OUT" \
      RD_SPARQ_REV="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)" \
-     python3 "$ROOT/bench/reason-deletion/parse_and_assert.py"; then
+     python3 "$ROOT/bench/reason-deletion/parse_and_assert.py" > "$TMP/metrics.tsv"; then
   fail=1
 fi
 
 if [ "$fail" = 0 ]; then
+  cat "$TMP/metrics.tsv"
   echo "[reasondel] OK: differential correctness + closure fixtures green ($ran_tiers )" >&2
   echo "[reasondel] envelope: $JSON_OUT" >&2
 else

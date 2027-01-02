@@ -22,15 +22,20 @@ def main() -> int:
     parser.add_argument("--profile", required=True, choices=("debug", "release"))
     args = parser.parse_args()
     raw = args.input.read_text(encoding="utf-8")
-    measurements = {name.lower(): int(value) for name, value in MEASUREMENT.findall(raw)}
-    delta_match = DELTA.search(raw)
-    if set(measurements) != {"before", "after"} or delta_match is None:
+    pairs = MEASUREMENT.findall(raw)
+    measurements = {name.lower(): int(value) for name, value in pairs}
+    deltas = DELTA.findall(raw)
+    if len(pairs) > 2 or len(deltas) > 1:
+        print("invalid microbench output: duplicate measurements", file=sys.stderr)
+        return 2
+    if set(measurements) != {"before", "after"} or not deltas:
         print("invalid microbench output: missing allocation measurements", file=sys.stderr)
         return 2
-    saved, percent = (int(value) for value in delta_match.groups())
+    saved, percent = (int(value) for value in deltas[0])
     if saved != max(measurements["before"] - measurements["after"], 0):
         print("invalid microbench output: inconsistent allocation delta", file=sys.stderr)
         return 2
+    flags = " --release" if args.profile == "release" else ""
     envelope = {
         "schema_version": 1,
         "benchmark": "lws-core-read-response-allocation-path",
@@ -40,7 +45,7 @@ def main() -> int:
         "source_revision": args.revision,
         "rustc": args.rustc,
         "profile": args.profile,
-        "command": "cargo run -p sparq-lws-core --example read_response_alloc_microbench",
+        "command": f"cargo run -p sparq-lws-core{flags} --example read_response_alloc_microbench",
         "correctness_gate": "byte_identical_headers_asserted_by_example",
         "measurements": {**measurements, "saved": saved, "percent_fewer": percent},
         "raw_output": raw.splitlines(),
