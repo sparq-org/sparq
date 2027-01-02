@@ -16,6 +16,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **sparq-engine:** a streamed SELECT with `ORDER BY` skips the sort if the last join already
   gives the solutions in that order. The first solutions leave earlier, and `LIMIT` ends the
   join early (#2811).
+- **sparq-serve, sparq-server:** a full backup (feature `backup`) is written in pieces. It no longer
+  holds every triple and the whole text in memory first. A store with a triple that could not be
+  restored, such as one with a literal as predicate, gives an error instead of a panic.
+
+- **sparq-serve, sparq-server:** a commit with the change log on (feature `change-stream`), and an
+  incremental backup, no longer write both states of the dataset out as text to find what changed.
+  They compare the pending changes, or the triples as numbers after a compaction. In Rust,
+  `Graph::changes_since` of `sparq-core` gives the changes.
+
 - **sparq-core:** dropping a named graph during journal replay avoids checking every other
   graph for writes. Later positions still shift, and the name index periodically renumbers
   its entries. (#7274)

@@ -20,16 +20,15 @@
 //!
 //! This is the **opt-in `change-stream` feature** (default OFF). The serving core (ring +
 //! sequenced writer) builds, clips, and tests byte-identically without it; turning it on
-//! pulls only `sparq-engine/serialize-rdf` (the N-Quads serialiser already used by
-//! `backup`) — no new external dependency, no HTTP, no async runtime
-//! (library-first §6.1).
+//! adds no dependency, no HTTP, no async runtime (library-first §6.1).
 //!
 //! ## Where the change-set comes from (same-lineage quad diff)
 //!
 //! A change record is computed exactly like a `backup_delta`:
-//! the **quad-set difference** of two consecutive same-lineage generations' N-Quads
-//! serialisations — a quad in `to` but not `from` is an insert, a quad in `from` but not
-//! `to` is a delete. This is correct precisely because the two generations share a writer
+//! the **quad-set difference** of two consecutive same-lineage generations — a quad in `to`
+//! but not `from` is an insert, a quad in `from` but not `to` is a delete. Two generations with
+//! the same base are compared by their pending changes alone, graph by graph, so a commit does
+//! not read the data. After a compaction the triples of both are read once. This is correct precisely because the two generations share a writer
 //! lineage (the writer forks a generation and applies updates, preserving every surviving
 //! term's blank-node identity). The load-bearing boundary is identical to `backup_delta`'s:
 //! diffing snapshots from two unrelated load paths is NOT supported and is not what the
@@ -90,6 +89,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sparq_core::Graph;
 
 use crate::backup::{body_digest, BackupError};
+use crate::changed_quads::changed_quads;
 use crate::ring::Generation;
 
 /// Magic line that opens every change-stream SEGMENT file — distinct from the backup /
@@ -131,8 +131,7 @@ impl ChangeOp {
 }
 
 /// One quad-level change: a [`ChangeOp`] plus the affected quad as a single N-Quads line
-/// (default graph or named graph — the line is rendered verbatim by the serialiser, so the
-/// graph term, if any, is its fourth position).
+/// (default graph or named graph — the graph term, if any, is its fourth position).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
     /// Whether this quad was inserted or deleted in the commit.
@@ -542,7 +541,7 @@ impl ChangeLog {
             }
         }
 
-        let changes = diff_changes(from.snapshot(), to.snapshot());
+        let changes = diff_changes(from.snapshot(), to.snapshot())?;
         let timestamp_unix_nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -1094,39 +1093,13 @@ fn decode_record_body(body: &str, path: &Path) -> Result<ChangeRecord, BackupErr
     })
 }
 
-/// Computes the inserts + deletes between two same-lineage generations as the quad-set
-/// difference of their N-Quads serialisations (same approach + same-lineage boundary as
-/// [`backup_delta`](crate::backup_delta)). Deterministic order: inserts (sorted) first, then
-/// deletes (sorted).
-fn diff_changes(from: &Graph, to: &Graph) -> Vec<Change> {
-    use sparq_engine::serialize::graph_to_nquads;
-    use std::collections::BTreeSet;
-
-    let from_lines: BTreeSet<String> = graph_to_nquads(from)
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(String::from)
-        .collect();
-    let to_lines: BTreeSet<String> = graph_to_nquads(to)
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(String::from)
-        .collect();
-
-    let mut changes = Vec::new();
-    for line in to_lines.difference(&from_lines) {
-        changes.push(Change {
-            op: ChangeOp::Insert,
-            quad: line.clone(),
-        });
-    }
-    for line in from_lines.difference(&to_lines) {
-        changes.push(Change {
-            op: ChangeOp::Delete,
-            quad: line.clone(),
-        });
-    }
-    changes
+/// The change-set between two same-lineage generations (same comparison and same-lineage
+/// boundary as `backup_delta`). Deterministic order: inserts (sorted)
+/// first, then deletes (sorted).
+fn diff_changes(from: &Graph, to: &Graph) -> Result<Vec<Change>, BackupError> {
+    let (inserts, deletes) = changed_quads(from, to)?;
+    let changes = |op, quads: Vec<String>| quads.into_iter().map(move |quad| Change { op, quad });
+    Ok(changes(ChangeOp::Insert, inserts).chain(changes(ChangeOp::Delete, deletes)).collect())
 }
 
 // --- segment file helpers ---

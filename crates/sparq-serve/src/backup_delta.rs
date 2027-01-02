@@ -35,15 +35,16 @@
 //!   <inserts N-Quads body><deletes N-Quads body>   ← inserts first, then deletes
 //! ```
 //!
-//! The delta is computed as the **quad-set difference** of the two generations' N-Quads
-//! serialisations: a quad in `to` but not in `from` is an insert; a quad in `from` but not in
-//! `to` is a delete. This stays inside the Option-A spirit — self-describing, lossless,
+//! The delta is the **quad-set difference** of the two generations: a quad in `to` but not in
+//! `from` is an insert; a quad in `from` but not in `to` is a delete.
+//! [`Graph::changes_since`](sparq_core::Graph::changes_since) finds it, and only the changed
+//! quads become text. This stays inside the Option-A spirit — self-describing, lossless,
 //! format-stable RDF that round-trips through [`Graph::apply_delta_nquads`](sparq_core::Graph::apply_delta_nquads).
 //!
 //! ## Load-bearing boundary: SAME-LINEAGE deltas only (honest scope)
 //!
-//! A quad-set diff of two N-Quads serialisations is correct **only when blank-node labels are
-//! stable between the two snapshots** — i.e. the two generations come from the **same ring
+//! The comparison is correct **only when blank-node labels are stable between the two
+//! snapshots** — i.e. the two generations come from the **same ring
 //! lineage** (the writer forks a generation and applies updates, preserving every surviving
 //! term's identity, blank nodes included). That is exactly the PITR use case: a delta is always
 //! taken between two points of one writer history, and replayed onto the base from THAT history.
@@ -65,13 +66,12 @@
 //! authenticity. The digests are the SAME non-cryptographic FNV-1a checksum the base uses — they
 //! detect truncation/corruption/version-mismatch, not tampering.
 
-use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
 
 use sparq_core::Graph;
-use sparq_engine::serialize::graph_to_nquads;
 
 use crate::backup::{body_digest, parse_u64, read_line, total_quads, BackupError, BackupMeta};
+use crate::changed_quads::changed_quads;
 use crate::epoch::{Epoch, PodEpochs, PodId};
 use crate::ring::Generation;
 
@@ -106,18 +106,6 @@ pub struct DeltaMeta {
     pub deletes: u64,
 }
 
-/// The N-Quads line sets of a graph's full dataset (default + named graphs), one `String` per
-/// quad, in a `BTreeSet` so set-difference is deterministic and the result is stably ordered.
-/// Blank-node labels are rendered verbatim by the serialiser, so this is a faithful per-quad set
-/// WITHIN a lineage (see the module's same-lineage boundary).
-fn quad_lines(graph: &Graph) -> BTreeSet<String> {
-    graph_to_nquads(graph)
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(String::from)
-        .collect()
-}
-
 /// Computes the change-set between `from` and `to` (both same-lineage generations) and writes a
 /// single self-describing DELTA artifact to `out`. `to` must be strictly later than `from`
 /// (`to.number() > from.number()`); a non-increasing range is a caller error
@@ -137,27 +125,13 @@ pub fn export_delta<W: Write>(
             to.number()
         )));
     }
-    from.snapshot().open_all_named()?;
-    to.snapshot().open_all_named()?;
-    let from_lines = quad_lines(from.snapshot());
-    let to_lines = quad_lines(to.snapshot());
-
-    // Inserts = in `to` but not `from`; deletes = in `from` but not `to`. BTreeSet difference is
-    // sorted+deterministic, so the bodies (and thus the digests) are reproducible.
-    let mut inserts = String::new();
-    let mut n_inserts: u64 = 0;
-    for line in to_lines.difference(&from_lines) {
-        inserts.push_str(line);
-        inserts.push('\n');
-        n_inserts += 1;
-    }
-    let mut deletes = String::new();
-    let mut n_deletes: u64 = 0;
-    for line in from_lines.difference(&to_lines) {
-        deletes.push_str(line);
-        deletes.push('\n');
-        n_deletes += 1;
-    }
+    // Sorted, so the bodies (and thus the digests) are reproducible.
+    let (inserts, deletes) = changed_quads(from.snapshot(), to.snapshot())?;
+    let (n_inserts, n_deletes) = (inserts.len() as u64, deletes.len() as u64);
+    let body = |quads: Vec<String>| -> String {
+        quads.into_iter().flat_map(|quad| [quad, "\n".to_owned()]).collect()
+    };
+    let (inserts, deletes) = (body(inserts), body(deletes));
 
     let ins_bytes = inserts.as_bytes();
     let del_bytes = deletes.as_bytes();
@@ -443,6 +417,7 @@ mod tests {
     use super::*;
     use crate::backup::{export as export_base, import as import_base};
     use crate::ring::GenerationRing;
+    use sparq_engine::serialize::graph_to_nquads;
 
     fn graph_with(nq: &str) -> Graph {
         Graph::load_dataset(nq, "nquads").expect("seed parses")

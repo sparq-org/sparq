@@ -72,6 +72,8 @@ pub mod change_sink;
 /// the module docs for the delta artifact format and the same-lineage boundary.
 #[cfg(feature = "backup")]
 pub mod backup_delta;
+#[cfg(any(feature = "backup", feature = "change-stream"))]
+mod changed_quads;
 mod epoch;
 mod footprint;
 mod ring;

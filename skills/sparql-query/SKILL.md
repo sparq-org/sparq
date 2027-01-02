@@ -70,7 +70,9 @@ With your own `SparqlParser`, keep them via
 Read named members through `Graph::named()` (pairs of name and `NamedGraph`, which
 derefs to `Graph` and opens a store slot on first access) or indexed `named_graph(&name)`;
 `named_graph_index(&name)` returns the first matching Vec position for
-`apply_delta_to_named` (re-resolve it after membership changes; it is not a durable slot ID). Direct field access is unavailable. Build in-memory datasets with the fallible named graph
+`apply_delta_to_named` (re-resolve it after membership changes; it is not a durable slot ID).
+`newer.changes_since(&older)?` lists what an updated `fork()` gained and lost, one
+`GraphChanges { name, inserts, deletes }` per graph that differs. Direct field access is unavailable. Build in-memory datasets with the fallible named graph
 methods documented in [data formats](../data-formats/named-accessors.md).
 
 ## Quickstart

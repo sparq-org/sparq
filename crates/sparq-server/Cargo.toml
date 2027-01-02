@@ -368,7 +368,7 @@ terse-vectors = ["terse", "sparq-terse/vectors", "dep:sparq-vectors"]
 # (sq-kqofk) with a configured log directory, every published group-commit generation
 # appends one ordered record on the writer thread (possibly covering several concurrent SPARQL
 # Updates), so the endpoint serves a live, resumable feed without serialising submitters. It turns on
-# `sparq-serve/change-stream` (the segmented log + N-Quads same-lineage quad-set diff + the backup
+# `sparq-serve/change-stream` (the segmented log + same-lineage quad-set diff + the backup
 # family's self-contained FNV-1a digest — std-only IO, NO new external dependency, no extra HTTP/
 # async beyond the already-present axum + serde_json). STILL OFF AT RUNTIME by default even when
 # compiled in — the operator must additionally point the server at a log directory via
