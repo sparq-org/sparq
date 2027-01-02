@@ -19,6 +19,7 @@ import re
 import sys
 import tomllib
 from bisect import bisect_right
+from decimal import Decimal
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -47,8 +48,8 @@ def read_findings(path: Path) -> list[dict]:
             for row in json.loads(path.read_text(encoding="utf-8"))["results"]["bindings"]]
     seen = set()
     for row in rows:
-        row["confidence"] = float(row["confidence"])
-        if not 0 <= row["confidence"] <= 1:
+        row["confidence"] = Decimal(row["confidence"])
+        if not row["confidence"].is_finite() or not 0 <= row["confidence"] <= 1:
             sys.exit(f"{row['finding']}: the confidence {row['confidence']} is not between 0 and 1")
         if row["finding"] in seen:
             sys.exit(f"{row['finding']}: two rows; a finding needs one confidence and one source")
@@ -77,11 +78,18 @@ def write_sheet(rows: list[dict], out) -> None:
 def read_labels(path: Path, rows: list[dict]) -> dict[str, str]:
     """Finding -> label. The sheet must have each finding of the sample once, with a label."""
     with path.open(encoding="utf-8", newline="") as file:
-        sheet = list(csv.DictReader(file))
+        reader = csv.DictReader(file)
+        if reader.fieldnames != COLUMNS:
+            sys.exit(f"{path}: expected the columns written by `analyze.py sheet`")
+        sheet = list(reader)
     names = [line["finding"] for line in sheet]
-    if len(set(names)) != len(names) or set(names) != {row["finding"] for row in rows}:
+    expected = {row["finding"]: row for row in rows}
+    if len(set(names)) != len(names) or set(names) != expected.keys():
         sys.exit(f"{path}: not the sample that `analyze.py sheet` draws from these findings")
     for line in sheet:
+        row = expected[line["finding"]]
+        if None in line or any(line[key] != row.get(key, "") for key in ("title", "statement", "source", "place")):
+            sys.exit(f"{path}: {line['finding']}: not the sample described on this sheet")
         if line["label"] not in LABELS or not (line["auditor"] or "").strip():
             sys.exit(f"{path}: {line['finding']}: needs an auditor and one of {', '.join(sorted(LABELS))}")
     return {line["finding"]: line["label"] for line in sheet}
@@ -97,20 +105,23 @@ def wilson(correct: int, n: int) -> tuple[float, float]:
 
 def score(rows: list[dict], labels: dict[str, str], rules: dict) -> tuple[str, str]:
     """(the verdict, the table and the reason as Markdown)."""
-    edges = rules["edges"]
+    edges = [Decimal(str(edge)) for edge in rules["edges"]]
     bins: list[list[dict]] = [[] for _ in edges[1:]]
     for row in rows:
         if labels[row["finding"]] != "undecidable":
-            bins[min(bisect_right(edges, row["confidence"]), len(bins)) - 1].append(row)
+            value = Decimal(str(row["confidence"]))
+            bins[min(bisect_right(edges, value), len(bins)) - 1].append(row)
 
     lines = ["| confidence | n | mean confidence | correct | 95 % interval | |", "|---|--:|--:|--:|---|---|"]
-    states, error = [], 0.0
+    states, error = [], Decimal(0)
     for low, high, members in zip(edges, edges[1:], bins):
         name, n = f"{low:.2f} to {high:.2f}", len(members)
         if n == 0:
             lines.append(f"| {name} | 0 | | | | not judged |")
             continue
-        confidence = sum(row["confidence"] for row in members) / n
+        # Keep the decimal sum for the error threshold. Wilson intervals use floats.
+        total = sum(Decimal(str(row["confidence"])) for row in members)
+        confidence = float(total / n)
         correct = sum(labels[row["finding"]] == "correct" for row in members)
         lower, upper = wilson(correct, n)
         nearest = max(lower - confidence, confidence - upper, 0)
@@ -121,13 +132,13 @@ def score(rows: list[dict], labels: dict[str, str], rules: dict) -> tuple[str, s
             state = ("off" if nearest > rules["tolerance"]
                      else "within" if farthest <= rules["tolerance"] else "undecided")
             states.append((state, name))
-            error += n * abs(confidence - correct / n)
+            error += abs(total - correct)
         lines.append(f"| {name} | {n} | {confidence:.3f} | {correct / n:.3f} "
                      f"| {lower:.3f} to {upper:.3f} | {state} |")
 
     undecidable = sum(label == "undecidable" for label in labels.values())
     judged = sum(len(b) for b in bins if len(b) >= rules["min_labels_per_bin"])
-    error = error / judged if judged else 0.0
+    error = error / judged if judged else Decimal(0)
     kinds = {state for state, _ in states}
     if undecidable > rules["max_undecidable"] * len(rows):
         verdict, why = "INSUFFICIENT DATA", f"{undecidable} of {len(rows)} findings are undecidable."
@@ -135,7 +146,7 @@ def score(rows: list[dict], labels: dict[str, str], rules: dict) -> tuple[str, s
         verdict, why = "INSUFFICIENT DATA", (
             f"{len(states)} bins have {rules['min_labels_per_bin']} labels; "
             f"the plan needs {rules['min_bins']}.")
-    elif "off" in kinds or error > rules["max_calibration_error"]:
+    elif "off" in kinds or error > Decimal(str(rules["max_calibration_error"])):
         verdict, why = "NOT CALIBRATED", f"Calibration error {error:.3f}."
     elif "undecided" in kinds:
         verdict, why = "INCONCLUSIVE", f"Calibration error {error:.3f}, but an interval is too wide."
@@ -162,9 +173,12 @@ def entry(population: str, body: str, findings: Path, sheet: Path, rows: list[di
 """
 
 
-def broken_entries(text: str, plan_checksum: str) -> list[str]:
+def broken_entries(text: str, plan_checksum: str, *, previous: str = "") -> list[str]:
     """What is wrong with the entries of RESULTS.md."""
     errors = []
+    if (not text.startswith(previous)
+            or (previous and text != previous and not text[len(previous):].startswith("\n## "))):
+        errors.append("previous results changed")
     samples = re.findall(r"^- Sample: `(\w+)`$", text, re.M)
     if len(set(samples)) != len(samples):
         errors.append("a sample has two verdicts")

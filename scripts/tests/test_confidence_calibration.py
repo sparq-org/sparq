@@ -10,6 +10,8 @@ import csv
 import importlib.util
 import io
 import json
+import os
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -81,6 +83,13 @@ class Verdicts(unittest.TestCase):
         off = [(c, n, round(n * (c - 0.07))) for c in (0.5, 0.75, 0.95)]
         self.assertEqual(verdict(*off), "NOT CALIBRATED")
         self.assertEqual(verdict(*[(c, n, round(n * (c - 0.04))) for c in (0.5, 0.75, 0.95)]), "PASS")
+
+    def test_exactly_the_calibration_limit_is_allowed(self):
+        # Each bin is off by exactly 0.05. One more wrong answer crosses the limit.
+        middle = (0.50, 4000, 2200)
+        high = (0.75, 4000, 3200)
+        self.assertEqual(verdict((0.25, 4000, 800), middle, high), "PASS")
+        self.assertEqual(verdict((0.25, 4000, 799), middle, high), "NOT CALIBRATED")
 
     def test_an_interval_that_is_too_wide_does_not_pass(self):
         self.assertEqual(verdict((0.5, 100, 52), *self.GOOD[1:]), "INCONCLUSIVE")
@@ -166,6 +175,27 @@ class SheetAndResults(unittest.TestCase):
             sheet.write_text(text)
             self.assertIn(reason, self.refused("score", findings, sheet, "--population", "x"))
 
+    def test_the_sheet_must_describe_the_same_evidence(self):
+        row = {"finding": "urn:f", "title": "A", "statement": "Claim", "source": "urn:s",
+               "place": "page 1", "confidence": 0.5}
+        sheet = self.filled(self.findings([row]))
+        for key in ("title", "statement", "source", "place"):
+            with self.subTest(key=key):
+                changed = self.findings([row | {key: "different"}])
+                self.assertIn("not the sample", self.refused("score", changed, sheet, "--population", "x"))
+
+    def test_the_last_entry_cannot_be_changed_or_removed(self):
+        first = self.results.read_text()
+        rows = [{"finding": "urn:f", "source": "urn:s", "confidence": 0.5}]
+        findings = self.findings(rows)
+        self.run_main("score", findings, self.filled(findings), "--population", "x", "--append")
+        last = self.results.read_text()
+        plan = analyze.sha256(analyze.PLAN.read_bytes())
+        self.assertEqual(analyze.broken_entries(last, plan, previous=first), [])
+        for edited in (last.replace("INSUFFICIENT DATA", "PASS"), first, last[:-1], last + "amended"):
+            with self.subTest(edited=edited):
+                self.assertIn("previous results changed", analyze.broken_entries(edited, plan, previous=last))
+
     def test_results_only_grow_and_a_sample_counts_once(self):
         for name in ("a", "b"):
             rows = [{"finding": f"urn:{name}:{i}", "confidence": 0.9, "source": "urn:s"} for i in range(3)]
@@ -203,8 +233,17 @@ class SheetAndResults(unittest.TestCase):
         self.assertIn("**NOT CALIBRATED.**", self.run_main("score", findings, self.filled(findings), *args))
 
     def test_the_committed_results_are_unchanged(self):
-        text = (HARNESS / "RESULTS.md").read_text(encoding="utf-8")
-        self.assertEqual(analyze.broken_entries(text, analyze.sha256(analyze.PLAN.read_bytes())), [])
+        text = analyze.RESULTS.read_bytes().decode("utf-8")
+        previous = ""
+        if os.environ.get("GITHUB_EVENT_NAME") == "pull_request":
+            # The first parent of the tested merge is main, including on a CI refresh.
+            # The first PR adding the harness has no results file on that parent.
+            root = HARNESS.parents[1]
+            path = analyze.RESULTS.relative_to(root).as_posix()
+            if subprocess.check_output(["git", "ls-tree", "HEAD^1", "--", path], cwd=root):
+                previous = subprocess.check_output(["git", "show", f"HEAD^1:{path}"], cwd=root).decode("utf-8")
+        self.assertEqual(analyze.broken_entries(text, analyze.sha256(analyze.PLAN.read_bytes()),
+                                                previous=previous), [])
 
 
 if __name__ == "__main__":

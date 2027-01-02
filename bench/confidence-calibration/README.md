@@ -28,13 +28,16 @@ Commit `findings.json` and `sheet.csv` in a directory of their own beside the ne
 `RESULTS.md`. The entry has their checksums.
 
 `analyze.py` refuses a confidence outside 0 to 1, a finding with two confidences, a sheet with a
-gap or for another sample, and a second verdict for the same sample.
+gap or different evidence, and a second verdict for the same sample. Keep the finding,
+title, statement, source and place columns unchanged when filling the sheet.
 
 ## What is tested
 
 `python3 scripts/tests/test_confidence_calibration.py` runs in CI. It checks each verdict on
 made-up labels and the refusals above. It also checks that nobody changed an old entry of
-`RESULTS.md`, or the plan after an entry was made. `fixtures/` has a small made-up example:
+`RESULTS.md`, or the plan after an entry was made. On a pull request, CI compares the file with the
+first parent of the tested merge to catch edits to the last entry or its removal.
+`fixtures/` has a small made-up example:
 
 ```sh
 python3 analyze.py score fixtures/small-findings.json fixtures/small-sheet.csv --population example
