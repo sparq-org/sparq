@@ -1,8 +1,10 @@
 """Offline selector and launch checks for changed-line mutation advice."""
+import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -61,7 +63,52 @@ class Selection(unittest.TestCase):
         rows = [mutant(6, 6)] * 3 + [mutant(7, 7)] * 2
         self.assertEqual(advice.sample(rows, {CORE: [range(6, 8)]}), rows[:3])
 
+    def test_only_the_baseline_test_executables_own_dependencies_count(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        disabled = "crates/sparq-core/src/eliasfano.rs"
+        enabled = "crates/sparq-core/src/hex.rs"
+        root = "crates/sparq-core/src/lib.rs"
+        for name, path in (("sparq_core-current", enabled), ("sparq_core-stale", disabled)):
+            dep = folder / (name + ".d")
+            dep.write_text(f"{dep}: {root} {path}\n", encoding="utf-8")
+        self.assertIsNone(advice.inputs(folder / "sparq_core-missing", root))
+        self.assertIsNone(advice.inputs(folder / "sparq_core-current", "wrong-root"))
+        artifact = {"reason": "compiler-artifact", "profile": {"test": True},
+                    "target": {"name": "sparq_core", "kind": ["lib"],
+                               "src_path": str(Path.cwd() / root)},
+                    "executable": str(folder / "sparq_core-current")}
+        output = json.dumps(artifact) + '\n{"reason":"build-finished","success":true}\ntest output'
+        lines = {enabled: [range(10, 11)], disabled: [range(101, 102)]}
+        rows = [mutant(101, 101, disabled), mutant(10, 10, enabled)]
+        with patch.object(subprocess, "check_output", return_value=output) as cargo, \
+                patch.object(advice, "note") as note:
+            evidence = advice.baseline(["sparq-core"])
+            selected = advice.sample(rows, advice.compiled(lines, evidence))
+            self.assertEqual(selected, rows[1:])
+            self.assertIn(disabled, note.call_args.args[0])
+            cargo.assert_called_once_with(["cargo", "test", "--locked", "--lib",
+                                           "--message-format=json", "-p", "sparq-core"], text=True)
+
+    def test_missing_evidence_never_reports_survivors(self):
+        with patch.object(advice, "listing", return_value=[mutant(6, 6)]), \
+                patch.object(advice, "baseline", return_value={}), \
+                patch.object(subprocess, "run") as launch, patch.object(advice, "note") as note, \
+                patch.dict(os.environ, RUNNER_TEMP="/tmp"):
+            advice.run({CORE: [range(6, 8)]}, PATCH)
+            self.assertIn("Unconfirmed", note.call_args_list[0].args[0])
+            launch.assert_not_called()
+
+    def test_failed_baseline_stops_before_mutation(self):
+        with patch.object(advice, "listing", return_value=[mutant(6, 6)]), \
+                patch.object(subprocess, "check_output", side_effect=subprocess.CalledProcessError(1, "cargo")), \
+                patch.object(subprocess, "run") as launch, patch.object(advice, "note"), \
+                patch.dict(os.environ, RUNNER_TEMP="/tmp"):
+            with self.assertRaises(subprocess.CalledProcessError):
+                advice.run({CORE: [range(6, 8)]}, PATCH)
+            launch.assert_not_called()
+
     def test_empty_and_changed_inventories_never_test(self):
+        self.enterContext(patch.object(advice, "baseline", return_value={"sparq-core": {CORE}}))
         with patch.object(advice, "listing") as listing, patch.object(subprocess, "run") as launch, \
                 patch.object(advice, "note"), patch.dict(os.environ, RUNNER_TEMP="/tmp"):
             advice.run({}, "")

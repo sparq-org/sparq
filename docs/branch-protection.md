@@ -383,12 +383,17 @@ under test. It skips deletions, moves and, when any path disappears, all new fil
 to avoid treating rewritten moves as additions. Uncertain input or more than 64
 eligible files stops the sample. Only simple Rust paths are eligible. The sample
 takes up to four replacements in source order, keeping siblings at a coordinate
-together and requiring each whole span to fit inside an added hunk. It runs the
-affected packages’ default-feature library tests with an unmutated baseline.
+together and requiring each whole span to fit inside an added hunk. Before sampling,
+it runs the affected packages’ default-feature library tests once. It reads the
+rustc dependency file next to each library test executable reported by that Cargo
+invocation. Files absent from that build are excluded. Missing or ambiguous
+evidence leaves the file unconfirmed and skips it. The mutation tool uses the
+same packages and skips its own duplicate baseline.
 
-Read the job summary for locations and replacements. A missed mutation may be
-equivalent or reveal a missing assertion. An empty, timed-out or failed sample gives
-no assurance. This job neither starts the full sweep nor updates its ceilings.
+Read the job summary for locations and replacements. File inclusion cannot prove
+a particular line was active. A missed mutation may be behind an inactive
+`cfg`, equivalent, or evidence that a test needs a stronger assertion. An empty,
+timed-out or failed sample gives no assurance. This job neither starts the full sweep nor updates its ceilings.
 Run `python3 scripts/tests/test_mutants_diff.py` locally to check selection without Cargo.
 
 The local queue also checks `docs-quality`. When a pull request changes a `Cargo.toml`, a

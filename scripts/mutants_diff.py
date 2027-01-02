@@ -84,6 +84,59 @@ def listing(cmd):
     return json.loads(subprocess.check_output([*cmd, "--list", "--json"]))
 
 
+def inputs(executable, root):
+    """Read only this test artifact's rustc dep-info, never a target-directory glob."""
+    dep = Path(executable).with_suffix(".d")
+    try:
+        with dep.open(encoding="utf-8") as stream:
+            target, _, files = stream.readline().partition(": ")
+    except (OSError, UnicodeError):
+        return None
+    if target != str(dep) or "\\" in files or root not in files.split():
+        return None
+    return set(files.split())
+
+
+def baseline(packages):
+    args = ["cargo", "test", "--locked", "--lib", "--message-format=json"]
+    for package in packages:
+        args.extend(["-p", package])
+    note("Running the unmodified library tests before sampling.")
+    # Test output follows Cargo's build-finished record. A failed test still
+    # makes check_output raise, even when the compilation itself succeeded.
+    stdout = subprocess.check_output(args, text=True)
+    evidence = {}
+    for line in stdout.splitlines():
+        msg = json.loads(line)
+        if msg["reason"] == "build-finished":
+            break
+        if msg["reason"] != "compiler-artifact" or not msg.get("executable"):
+            continue
+        target = msg["target"]
+        package = target["name"].replace("_", "-")
+        root = f"crates/{package}/src/lib.rs"
+        if (package in packages and target["kind"] == ["lib"] and msg["profile"]["test"]
+                and Path(target["src_path"]) == Path.cwd() / root):
+            if package in evidence:
+                evidence[package] = None
+            else:
+                evidence[package] = inputs(msg["executable"], root)
+    return evidence
+
+
+def compiled(lines, evidence):
+    confirmed = {}
+    for path, ranges in lines.items():
+        files = evidence.get(SOURCE.fullmatch(path).group(1))
+        if files is None:
+            note(f"Unconfirmed: `{path}` lacks baseline dependency evidence. Skipping.")
+        elif path not in files:
+            note(f"Excluded: `{path}` was not built by the default library tests.")
+        else:
+            confirmed[path] = ranges
+    return confirmed
+
+
 def run(lines, patch):
     if not lines or not patch.strip():
         note("Skipped: no eligible added source lines.")
@@ -93,8 +146,9 @@ def run(lines, patch):
     diff.write_text(patch, encoding="utf-8")
     cmd = ["cargo", "mutants", "--in-diff", str(diff), "--no-shuffle", "--in-place",
            "-C", "--locked", "-C", "--lib", "-o", str(output)]
-    for package in sorted({SOURCE.fullmatch(p).group(1) for p in lines}):
-        cmd.extend(["-p", package])
+    packages = sorted({SOURCE.fullmatch(p).group(1) for p in lines})
+    for package in packages:
+        cmd.extend(["-p", package, "--test-package", package])
     for path in lines:
         cmd.extend(["--file", path])
     rows = listing(cmd)
@@ -102,12 +156,19 @@ def run(lines, patch):
     if not chosen:
         note(f"Skipped: no complete changed-line group fits the cap ({len(rows)} candidates).")
         return
+    confirmed = compiled(lines, baseline(packages))
+    chosen = sample(rows, confirmed)
+    if not chosen:
+        note("No confirmed changed-line mutations to test.")
+        return
     coords = sorted({location(r) for r in chosen})
     patterns = [f"{re.escape(p)}:{line}:{col}: " for p, line, col in coords]
     cmd.extend(["--re", "^(" + "|".join(patterns) + ")"])
     if sorted(listing(cmd), key=location) != chosen:
         raise ValueError("filtered inventory differs from planned sample")
-    note(f"Testing {len(chosen)} of {len(rows)} overlapping mutations, including a clean baseline. "
+    # The same package set passed above. Reuse its build and do not run it twice.
+    cmd.extend(["--cap-lints", "false", "--baseline", "skip", "--timeout", "90"])
+    note(f"Testing {len(chosen)} of {len(rows)} overlapping mutations after a passing baseline. "
          "An interrupted run is incomplete.")
     for row in chosen:
         path, line, col = location(row)
@@ -123,8 +184,9 @@ def run(lines, patch):
             note(f"- {key}: `{entry}`")
     if sum(totals.values()) != len(chosen):
         raise ValueError("incomplete outcome inventory")
-    note(f"Sample results: {totals}. For missed mutations, check equivalence or add an assertion "
-         "that distinguishes the replacement. Timeouts and unviable changes are inconclusive.")
+    note(f"Sample results: {totals}. A missed mutation may be equivalent, behind an inactive "
+         "cfg in a compiled file, or worth a stronger assertion. Timeouts and unviable changes "
+         "are inconclusive.")
 
 
 def main():
