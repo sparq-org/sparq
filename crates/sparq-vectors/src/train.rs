@@ -684,6 +684,19 @@ impl Params {
         self.squares[i] += gradient * gradient;
         self.values[i] -= lr * gradient / (self.squares[i].sqrt() + 1e-10);
     }
+
+    /// Update the entity coordinates touched by a triple. A self-loop has
+    /// one parameter, so add its two derivatives before applying L2 and
+    /// accumulating the squared gradient for AdaGrad.
+    #[inline]
+    fn descend_pair(&mut self, h: usize, t: usize, dh: f32, dt: f32, lr: f32, l2: f32) {
+        if h == t {
+            self.descend(h, dh + dt + l2 * self.values[h], lr);
+        } else {
+            self.descend(h, dh + l2 * self.values[h], lr);
+            self.descend(t, dt + l2 * self.values[t], lr);
+        }
+    }
 }
 
 /// One AdaGrad step on a single labelled triple (rows `h,r,t`, `label ∈ {0,1}`), dispatched on the
@@ -746,14 +759,11 @@ fn step_distmult(
         let et = entities.values[tb + i];
         let wr = relations.values[rb + i];
 
-        let gh = g * wr * et + l2 * eh;
-        let gt = g * eh * wr + l2 * et;
+        let gh = g * wr * et;
+        let gt = g * eh * wr;
         let gr = g * eh * et + l2 * wr;
 
-        // All gradients come from the reads above, so if h_row == t_row the shared parameter takes
-        // the step of the head and then that of the tail.
-        entities.descend(hb + i, gh, lr);
-        entities.descend(tb + i, gt, lr);
+        entities.descend_pair(hb + i, tb + i, gh, gt, lr, l2);
         relations.descend(rb + i, gr, lr);
     }
 
@@ -793,9 +803,8 @@ fn step_complex(
     }
     let (g, loss) = bce_grad(s, label);
 
-    // Component-wise gradients. We read ALL six components into locals first (h and t may be the
-    // same row — a self-loop — so a pre-read keeps the simultaneous update consistent; the separate
-    // subtractions then compose exactly as in the DistMult case).
+    // Read the six components before writing any of the four derivatives
+    // for the entity coordinates. The head and tail may share a row.
     for i in 0..half {
         let h_re = entities.values[hb + i];
         let h_im = entities.values[hb + half + i];
@@ -805,23 +814,19 @@ fn step_complex(
         let t_im = entities.values[tb + half + i];
 
         // ∂s/∂h_re = r_re·t_re + r_im·t_im ; ∂s/∂h_im = r_re·t_im − r_im·t_re
-        let d_h_re = g * (r_re * t_re + r_im * t_im) + l2 * h_re;
-        let d_h_im = g * (r_re * t_im - r_im * t_re) + l2 * h_im;
+        let d_h_re = g * (r_re * t_re + r_im * t_im);
+        let d_h_im = g * (r_re * t_im - r_im * t_re);
         // ∂s/∂r_re = h_re·t_re + h_im·t_im ; ∂s/∂r_im = h_re·t_im − h_im·t_re
         let d_r_re = g * (h_re * t_re + h_im * t_im) + l2 * r_re;
         let d_r_im = g * (h_re * t_im - h_im * t_re) + l2 * r_im;
         // ∂s/∂t_re = h_re·r_re − h_im·r_im ; ∂s/∂t_im = h_re·r_im + h_im·r_re
-        let d_t_re = g * (h_re * r_re - h_im * r_im) + l2 * t_re;
-        let d_t_im = g * (h_re * r_im + h_im * r_re) + l2 * t_im;
+        let d_t_re = g * (h_re * r_re - h_im * r_im);
+        let d_t_im = g * (h_re * r_im + h_im * r_re);
 
-        entities.descend(hb + i, d_h_re, lr);
-        entities.descend(hb + half + i, d_h_im, lr);
+        entities.descend_pair(hb + i, tb + i, d_h_re, d_t_re, lr, l2);
+        entities.descend_pair(hb + half + i, tb + half + i, d_h_im, d_t_im, lr, l2);
         relations.descend(rb + i, d_r_re, lr);
         relations.descend(rb + half + i, d_r_im, lr);
-        // If h_row == t_row the shared parameter takes the step of the head and then that of the
-        // tail (the locals were read before both).
-        entities.descend(tb + i, d_t_re, lr);
-        entities.descend(tb + half + i, d_t_im, lr);
     }
 
     (loss, s)
@@ -843,6 +848,61 @@ mod tests {
     use super::*;
     use crate::structure::close_for_vectorise;
     use sparq_reason::Profile;
+
+    fn params(values: &[f32]) -> Params {
+        Params {
+            values: values.to_vec(),
+            squares: vec![0.0; values.len()],
+        }
+    }
+
+    #[test]
+    fn distmult_self_loop_takes_one_step_with_one_penalty() {
+        let mut entities = params(&[1.0]);
+        let mut relations = params(&[1.0]);
+        let lr = 0.1;
+        let l2 = 0.125;
+        let (_, score) = step(
+            ModelKind::DistMult,
+            &mut entities,
+            &mut relations,
+            1,
+            0,
+            0,
+            0,
+            1.0,
+            lr,
+            l2,
+        );
+        // s = r * e^2, so the single entity derivative includes both occurrences.
+        let g = sigmoid(score) - 1.0;
+        assert!((entities.values[0] - (1.0 + lr)).abs() < 1e-6);
+        assert!((entities.squares[0] - (2.0 * g + l2).powi(2)).abs() < 1e-6);
+        assert!((relations.squares[0] - (g + l2).powi(2)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn complex_self_loop_cancels_before_accumulating() {
+        let mut entities = params(&[1.0, 2.0]);
+        let mut relations = params(&[0.0, 1.0]);
+        // With a purely imaginary relation, the head and tail contributions
+        // cancel in both coordinates of the same entity.
+        step(
+            ModelKind::ComplEx,
+            &mut entities,
+            &mut relations,
+            2,
+            0,
+            0,
+            0,
+            1.0,
+            0.1,
+            0.0,
+        );
+        assert_eq!(entities.squares, [0.0, 0.0]);
+        assert_eq!(entities.values, [1.0, 2.0]);
+        assert_eq!(relations.squares, [6.25, 0.0]);
+    }
 
     const TTL: &str = r#"
 @prefix rdf:  <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .

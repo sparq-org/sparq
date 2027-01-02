@@ -973,7 +973,8 @@ negatives to produce embeddings, plus the standard **filtered link-prediction** 
 them. It is the *instrument* — it makes **no accuracy claim**. A model whose scores are not numbers
 ranks last; `TrainReport::epoch_loss` shows such a run. Two scoring models behind the
 `ModelKind` axis: **DistMult** (Yang 2015, symmetric) and **ComplEx** (Trouillon 2016, asymmetric).
-No new dependency (hand-rolled AdaGrad, no ML crate).
+No new dependency (hand-rolled AdaGrad, no ML crate). When the same entity occurs at both ends
+of a triple, the trainer combines the two gradients and applies the L2 penalty once per parameter.
 
 ```rust,ignore
 # // cargo build -p sparq-vectors --features kge
