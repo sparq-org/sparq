@@ -384,7 +384,9 @@ a plain lookup under any limit. A single-chunk result keeps its
 A scan or a large final hash, merge or index probe join can send solutions during
 evaluation. Row filters, projection, DISTINCT, REDUCED, OFFSET and LIMIT can operate
 on blocks, including across UNION branches. The worker uses the ordinary plan's
-probe order. Use `ORDER BY` for a particular ordering. Sorting, grouping, OPTIONAL
+probe order. Use `ORDER BY` for a particular ordering. It needs no sort if the rows that
+the last join reads are in that order already, such as a number that a range FILTER reads
+from the index. Other sorting, grouping, OPTIONAL
 and plans that may retry under a row or byte cap finish evaluation before delivery.
 
 The server can still return `400`, `413` or `503` for a failure detected before the first
@@ -684,6 +686,9 @@ curl -G http://127.0.0.1:3030/sparql \
 > each input, the hash index and the cumulative pairs considered by each join, including
 > exact fallback comparisons and pairs rejected by filters. If they exceed a cap, eligible
 > queries retry once with the original plan. ANALYZE honors the cap under a deadline alone. A count marked `stopped at cap` has no q-error.
+
+The default feature `sep-0002` lets queries calculate with dates, times and durations
+([rules](../sparql-query/SKILL.md)).
 
 **2. EXPLAIN a query plan (no execution) or analyze (execute + per-operator trace).**
 `text/plain` response. Use `explain` / `explain=plan` (or `Accept: text/x-sparq-explain`)
@@ -2212,6 +2217,7 @@ identities and resource IRIs by design (see the privacy-boundary note above).
   endpoint for in-process SERVICE federation without re-opening the whole host. (This TIGHTENS
   earlier behaviour: a `host:port` entry used to have its port stripped and widen to every
   port; it now means EXACTLY that port. A port-LESS entry is unchanged — still every port.)
+  An entry that is not a host or `host:port`, such as a URL, stops the start with an error.
   Unlike the engine's standalone default (which lets
   public IPs through and only blocks private ones), the server is **strict**: even a public
   host must be on the allowlist. The allowlist applies uniformly to queries, ASK,

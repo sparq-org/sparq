@@ -1,8 +1,6 @@
-// written while Fable 5 unavailable — re-review when Fable returns.
-//! nargo + bb subprocess driver (v1: subprocess proving is acceptable per the
-//! plan). One [`CircuitProver`] points at the `zk/compose/` workspace and a
-//! scratch dir; it compiles a member, generates a witness from a Prover.toml,
-//! produces a bb proof + vk, and verifies.
+//! The nargo and bb subprocess driver. One [`CircuitProver`] points at a Nargo
+//! workspace, `zk/compose/` by default. It compiles a package, makes a witness
+//! from a Prover.toml, proves, recomputes the key and verifies.
 //!
 //! File conventions (nargo 1.0.0-beta.21, bb 5.0.0-nightly.20260324):
 //! - `nargo execute <name> --package P` writes `target/<name>.gz` (witness)
@@ -12,9 +10,6 @@
 //! - `bb write_vk -b acir.json -o OUTDIR` writes `OUTDIR/vk`.
 //! - `bb verify -p proof -i public_inputs -k vk` exits 0 on success.
 
-use crate::manifest::CircuitId;
-#[cfg(feature = "dual-leaf")]
-use sparq_zk::commit::{CommitmentMethod, MethodUse};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -37,14 +32,6 @@ pub enum DriverError {
         stderr: String,
     },
     Io(std::io::Error),
-    /// A circuit id names an uncompiled V2 shape.
-    CircuitId(crate::manifest::CircuitIdError),
-    /// The checked value-lane prove entry [`CircuitProver::prove_value_lane`]
-    /// refused its inputs before any subprocess ran — e.g. a FRESH proof under a
-    /// method that is not selectable for new issuance, a lane constant on the
-    /// wrong member, or malformed/out-of-range field hex.
-    #[cfg(feature = "dual-leaf")]
-    Dispatch(crate::dispatch::DispatchError),
 }
 
 impl std::fmt::Display for DriverError {
@@ -56,19 +43,12 @@ impl std::fmt::Display for DriverError {
             DriverError::Tool { tool, stderr } => {
                 write!(f, "`{tool}` failed:\n{stderr}")
             }
-            DriverError::CircuitId(e) => write!(f, "{e}"),
             DriverError::Io(e) => write!(f, "io error: {e}"),
-            #[cfg(feature = "dual-leaf")]
-            DriverError::Dispatch(e) => write!(f, "dispatch refused the proof: {}", e),
         }
     }
 }
 
 impl std::error::Error for DriverError {}
-
-impl From<crate::manifest::CircuitIdError> for DriverError {
-    fn from(e: crate::manifest::CircuitIdError) -> Self { Self::CircuitId(e) }
-}
 
 impl From<std::io::Error> for DriverError {
     fn from(e: std::io::Error) -> Self {
@@ -301,18 +281,13 @@ impl CircuitProver {
         self.compose_dir.join("target")
     }
 
-    /// Compiles a member and returns an immutable, content-addressed ACIR snapshot.
+    /// Compiles a package and returns an immutable, content-addressed ACIR snapshot.
     ///
     /// Snapshots live in the ignored target cache and may be reused until that
     /// cache is removed. Unlike nargo's mutable `target/P.json`, the returned
     /// file is never rewritten by this driver. Compile/execute cache operations
     /// are serialized across cooperating processes using this local workspace.
     /// Do not run external nargo writes or remove the cache during driver jobs.
-    pub fn compile(&self, id: &CircuitId) -> Result<PathBuf, DriverError> {
-        self.compile_package(&id.package()?)
-    }
-
-    // Crate-private package dispatch also serves the isolated result contract.
     pub(crate) fn compile_package(&self, pkg: &str) -> Result<PathBuf, DriverError> {
         self.with_compiled_bytes(pkg, |bytes, _lock| self.snapshot_acir(pkg, bytes))
     }
@@ -383,62 +358,8 @@ impl CircuitProver {
         })
     }
 
-    /// Write `Prover.toml` and run `nargo execute`, returning the witness
-    /// path. This is the FAST path (no proving) the ignored tests use to
-    /// exercise the relation cheaply.
-    ///
-    /// Concurrency: the per-package `Prover.toml` and the workspace
-    /// `target/<pkg>_w.gz` witness are SHARED state. Two prove/witness calls
-    /// against the SAME member (e.g. two `filter_int_d1` tests) running
-    /// concurrently would overwrite each other's `Prover.toml` between write
-    /// and `nargo execute`, and clobber each other's witness — proving (or
-    /// failing) the WRONG statement. Callers that may run concurrently against
-    /// the same member MUST pass a unique `tag` via [`Self::gen_witness_tagged`]
-    /// (and [`Self::prove_in`]) so the prover-input toml and witness get unique,
-    /// non-colliding names. This default wrapper uses the empty tag (the shared
-    /// `Prover.toml` / `<pkg>_w.gz`) and is only safe single-threaded.
-    pub fn gen_witness(&self, id: &CircuitId, prover_toml: &str) -> Result<PathBuf, DriverError> {
-        self.gen_witness_tagged(id, prover_toml, "")
-    }
-
-    /// As [`Self::gen_witness`], but isolates the prover-input toml and the
-    /// emitted witness under a unique `tag` so concurrent calls against the same
-    /// member don't race on shared file paths. With a non-empty `tag` the input
-    /// is written to `<pkg>/Prover_<label>.toml` (selected via `nargo
-    /// execute --prover-name`) and the witness to `target/<pkg>_w_<label>.gz`,
-    /// where the internal label encodes each dot as `%2E` for Nargo compatibility.
-    /// Tags allow ASCII alphanumerics, underscores, hyphens and dots; `.`/`..`
-    /// and path separators reject before I/O. Empty retains the legacy shared name.
-    // tag-isolated witness path so the toolchain tests are safe under
-    // default (parallel) `cargo test` — no shared Prover.toml/witness race
-    // (roborev codex job 2180).
-    pub fn gen_witness_tagged(
-        &self,
-        id: &CircuitId,
-        prover_toml: &str,
-        tag: &str,
-    ) -> Result<PathBuf, DriverError> {
-        self.gen_package_witness(&id.package()?, prover_toml, tag)
-    }
-
-    // Callers supply a fixed, internally selected member name.
-    pub(crate) fn gen_package_witness(
-        &self,
-        pkg: &str,
-        prover_toml: &str,
-        tag: &str,
-    ) -> Result<PathBuf, DriverError> {
-        validate_witness_tag(tag)?;
-        let tag = witness_file_label(tag);
-        // Empty tag => legacy shared names; non-empty => per-call-unique names.
-        let (prover_name, witness_name) = if tag.is_empty() {
-            ("Prover".to_string(), format!("{pkg}_w"))
-        } else {
-            (format!("Prover_{tag}"), format!("{pkg}_w_{tag}"))
-        };
-        self.gen_named_witness(pkg, prover_toml, &prover_name, &witness_name)
-    }
-
+    // Write the input file and run `nargo execute`. The caller chooses names that
+    // no other job in the same workspace uses.
     fn gen_named_witness(
         &self,
         pkg: &str,
@@ -555,92 +476,6 @@ impl CircuitProver {
         self.prove_witness(&acir, &witness.path, &scratch.0)
     }
 
-    /// Full prove: compile -> witness -> bb prove + write_vk. `out_dir` is a
-    /// scratch directory the artifacts are written into.
-    ///
-    /// An UNGATED building block, like [`Self::prove_in`] and the
-    /// `gen_witness*` entries: it proves whatever `prover_toml` it is handed on
-    /// the member `id` names, with no method, lane or canonicality check. A
-    /// value-lane proof that should be checked goes through
-    /// `Self::prove_value_lane` instead (`dual-leaf` feature).
-    ///
-    /// NOTE: this uses the SHARED (untagged) witness path and so is only safe
-    /// single-threaded against a given member; concurrent callers must use
-    /// [`Self::prove_in`] with a unique tag.
-    pub fn prove(
-        &self,
-        id: &CircuitId,
-        prover_toml: &str,
-        out_dir: &Path,
-    ) -> Result<ProofArtifacts, DriverError> {
-        self.prove_in(id, prover_toml, out_dir, "")
-    }
-
-    /// As [`Self::prove`], but threads a unique `tag` through the witness step
-    /// so concurrent proves against the same member don't race on the shared
-    /// `Prover.toml` / `target/<pkg>_w.gz` (the bb artifacts already land in the
-    /// caller's isolated `out_dir`). Use a per-test-unique `tag`.
-    /// The same filename-label rules as [`Self::gen_witness_tagged`] apply.
-    // tag-isolated prove path (roborev codex job 2180).
-    pub fn prove_in(
-        &self,
-        id: &CircuitId,
-        prover_toml: &str,
-        out_dir: &Path,
-        tag: &str,
-    ) -> Result<ProofArtifacts, DriverError> {
-        self.prove_package(&id.package()?, prover_toml, out_dir, tag)
-    }
-
-    /// The CHECKED value-lane prove entry: prove a typed
-    /// [`crate::value_lane::ValueLaneProof`] committed under `method`, for the
-    /// stated `use_`.
-    ///
-    /// It takes no circuit id and no TOML. The member is derived from the lane
-    /// ([`crate::value_lane::ValueLane::member`], the table the verifier's id
-    /// derivation also reads), and the `Prover.toml` is rendered here by
-    /// [`crate::value_lane::ValueLaneProof::checked_prover_toml`] from the
-    /// validated fields, after the `(method, member, use_)` dispatch, the
-    /// strict field parsing over every written field, the lane↔member
-    /// allow-list and the method/constant version agreement. A refusal is
-    /// [`DriverError::Dispatch`] and precedes any `nargo`/`bb` subprocess and any
-    /// scratch directory.
-    ///
-    /// Re-proving an ALREADY-ISSUED `DualLeafV1` graph passes
-    /// `CommitmentMethod::DualLeafV1` with
-    /// [`MethodUse::LegacyAlreadyIssued`]; a new proof passes
-    /// `CommitmentMethod::DualLeafV2` with [`MethodUse::NewIssuance`].
-    #[cfg(feature = "dual-leaf")]
-    pub fn prove_value_lane(
-        &self,
-        method: CommitmentMethod,
-        use_: MethodUse,
-        challenge: &crate::manifest::FieldHex,
-        proof: &crate::value_lane::ValueLaneProof,
-        out_dir: &Path,
-        tag: &str,
-    ) -> Result<ProofArtifacts, DriverError> {
-        let toml = proof
-            .checked_prover_toml(method, use_, challenge)
-            .map_err(DriverError::Dispatch)?;
-        self.prove_in(&proof.circuit_id(), &toml, out_dir, tag)
-    }
-
-    // Shares the explicit noir-recursive (ZK) backend with legacy members.
-    pub(crate) fn prove_package(
-        &self,
-        pkg: &str,
-        prover_toml: &str,
-        out_dir: &Path,
-        tag: &str,
-    ) -> Result<ProofArtifacts, DriverError> {
-        validate_witness_tag(tag)?;
-        let scratch = ScratchDir::new(out_dir, "acir")?;
-        let acir = self.compile_into(pkg, &scratch.0)?;
-        let witness = self.gen_package_witness(pkg, prover_toml, tag)?;
-        self.prove_witness(&acir, &witness, out_dir)
-    }
-
     fn prove_witness(
         &self,
         acir: &Path,
@@ -717,17 +552,6 @@ impl CircuitProver {
         Ok(())
     }
 
-    /// Recompute the CANONICAL verification key for a circuit-family member,
-    /// verifier-side, from the compiled member named by `id` — never trusting a
-    /// prover-supplied vk (audit #2). Compiles the member (idempotent) then runs
-    /// `bb write_vk`. Measured deterministic and fast (~40-60ms once the ACIR is
-    /// cached, ~350ms cold); a freshly-recompiled ACIR yields a byte-identical
-    /// vk to `bb prove --write_vk`, so this is the authentic member vk.
-    // new verifier-side canonical-vk path (audit #2).
-    pub fn canonical_vk(&self, id: &CircuitId, work_dir: &Path) -> Result<Vec<u8>, DriverError> {
-        self.canonical_package_vk(&id.package()?, work_dir)
-    }
-
     // Rebuilds a member key locally; never consumes an untrusted bundled VK.
     pub(crate) fn canonical_package_vk(
         &self,
@@ -757,7 +581,7 @@ impl CircuitProver {
 
     /// Verify a proof against an EXPLICIT verification key and public-input
     /// bytes — the verifier supplies the canonical member vk (from
-    /// [`Self::canonical_vk`]) and the reconstructed-and-byte-checked public
+    /// [`ProgramProver::canonical_vk`]) and the reconstructed-and-byte-checked public
     /// inputs, NEVER the prover's `art.vk` / `art.public_inputs`. Returns
     /// Ok(true) on a valid proof, Ok(false) if bb rejects, Err on spawn/io.
     // verify against caller-pinned vk + public inputs (audit #1/#2).
@@ -806,17 +630,6 @@ impl CircuitProver {
             None,
         );
         Ok(accepted)
-    }
-
-    /// Verify artifacts via `bb verify` using the bundled vk + public inputs.
-    ///
-    /// NOTE: this trusts `art.vk` and `art.public_inputs` and so is NOT a sound
-    /// third-party gate on its own — `verify_manifest` does NOT call this; it
-    /// recomputes the canonical vk and reconstructs the public inputs (see
-    /// [`Self::canonical_vk`] / [`Self::verify_with`] and the verifier). Kept
-    /// for the prover-side round-trip / bb-tamper tests only.
-    pub fn verify(&self, art: &ProofArtifacts, work_dir: &Path) -> Result<bool, DriverError> {
-        self.verify_with(&art.proof, &art.public_inputs, &art.vk, work_dir)
     }
 }
 
@@ -1016,7 +829,8 @@ mod driver_glue_tests {
             let artifacts = result.unwrap();
             assert_eq!(artifacts.vk, b"stock");
             assert_eq!(artifacts.proof, mode.as_bytes());
-            assert!(driver.verify(&artifacts, &root).unwrap());
+            assert!(driver
+                .verify_with(&artifacts.proof, &artifacts.public_inputs, &artifacts.vk, &root).unwrap());
             return;
         }
         let script = r#"#!/bin/sh
@@ -1324,21 +1138,20 @@ esac
         ) else {
             return;
         };
-        let id = CircuitId::FilterInt { d: 1 };
+        let package = "holder_set_once_d4";
         let prover = CircuitProver::from_crate_root();
-        let expected = std::fs::read(prover.compile(&id).unwrap()).unwrap();
+        let expected = std::fs::read(prover.compile_package(package).unwrap()).unwrap();
         let barrier = std::sync::Barrier::new(4);
         std::thread::scope(|scope| {
             let jobs: Vec<_> = (0..4)
                 .map(|_| {
                     let expected = &expected;
                     let barrier = &barrier;
-                    let id = &id;
                     scope.spawn(move || {
                         let independent = CircuitProver::from_crate_root();
                         barrier.wait();
                         for _ in 0..3 {
-                            let snapshot = independent.compile(id).unwrap();
+                            let snapshot = independent.compile_package(package).unwrap();
                             let bytes = std::fs::read(&snapshot).unwrap();
                             assert_eq!(&bytes, expected);
                             assert!(serde_json::from_slice::<serde_json::Value>(&bytes).is_ok());
@@ -1366,7 +1179,7 @@ esac
 
     /// Spawning a non-existent tool is classified as `DriverError::Spawn` (a typed
     /// error carrying the io source), NOT a panic / unwrap. This is the contract the
-    /// public `compile`/`prove`/`canonical_vk` wrappers rely on.
+    /// methods of `ProgramProver` rely on.
     #[test]
     fn run_missing_tool_is_spawn_error_not_panic() {
         // zk-toolchain-gate: allow ABSENT_TOOL drives the Spawn arm deliberately: the assertion
@@ -1465,71 +1278,16 @@ esac
         }
     }
 
-    // --- tag-based witness-path isolation --------------------------------
-
-    /// The tag-isolation glue (roborev codex job 2180): a non-empty `tag` MUST route
-    /// the prover-input toml AND the emitted witness to per-call-unique paths so two
-    /// concurrent witness generations against the SAME member cannot clobber each
-    /// other's `Prover.toml` / `target/<pkg>_w.gz`. We verify this WITHOUT a real
-    /// toolchain: `gen_witness_tagged` writes the toml BEFORE spawning nargo, so even
-    /// though `nargo execute` then fails (no compiled member in this scratch dir), the
-    /// two tags leave two DISTINCT, COEXISTING toml files — the collision-avoidance
-    /// property. The failure is the typed `Tool` error (no witness produced), never a
-    /// panic, and its message names the per-tag witness file.
+    /// A work directory that can't be made is an `Io` error, before bb starts.
     #[test]
-    fn tagged_witness_paths_do_not_collide() {
-        let tmp = std::env::temp_dir().join(format!("sq-bif6-driver-{}", std::process::id()));
-        let id = CircuitId::FilterInt { d: 1 };
-        let pkg = id.package().unwrap();
-        // The package dir must exist for the toml write to land.
-        std::fs::create_dir_all(tmp.join(&pkg)).expect("scratch package dir");
-        std::fs::create_dir_all(tmp.join("target")).expect("scratch target dir");
-        let prover = CircuitProver::new(&tmp);
-
-        // Two distinct tags -> two distinct prover-input toml files in the package
-        // dir. If `nargo` is absent this is a Spawn error AFTER the toml write; if
-        // present it is a Tool error (no member compiled) — either way the toml is
-        // written first, which is the isolation behaviour we assert.
-        let r_a = prover.gen_witness_tagged(&id, "challenge = \"0x1\"\n", "taga");
-        let r_b = prover.gen_witness_tagged(&id, "challenge = \"0x2\"\n", "tagb");
-        assert!(
-            // zk-toolchain-gate: allow documented either-way assertion: with or without nargo
-            //   this call errs, and the real assertion below is that the per-tag
-            //   Prover_<tag>.toml files were written first
-            r_a.is_err() && r_b.is_err(),
-            "no real witness without the toolchain"
-        );
-
-        let toml_a = tmp.join(&pkg).join("Prover_taga.toml");
-        let toml_b = tmp.join(&pkg).join("Prover_tagb.toml");
-        assert!(toml_a.exists(), "tag `taga` wrote its own Prover_taga.toml");
-        assert!(toml_b.exists(), "tag `tagb` wrote its own Prover_tagb.toml");
-        assert_ne!(toml_a, toml_b, "the two tags use distinct toml paths");
-        // The two inputs coexist with their original, non-clobbered contents — the
-        // collision the tag isolation prevents.
-        assert_eq!(
-            std::fs::read_to_string(&toml_a).unwrap(),
-            "challenge = \"0x1\"\n"
-        );
-        assert_eq!(
-            std::fs::read_to_string(&toml_b).unwrap(),
-            "challenge = \"0x2\"\n"
-        );
-
-        // The empty tag uses the LEGACY shared `Prover.toml` name (distinct from any
-        // tagged name), so a tagged call never overwrites the untagged one.
-        let _ = prover.gen_witness_tagged(&id, "challenge = \"0x3\"\n", "");
-        let toml_shared = tmp.join(&pkg).join("Prover.toml");
-        assert!(
-            toml_shared.exists(),
-            "empty tag uses the shared Prover.toml name"
-        );
-        assert_ne!(
-            toml_shared, toml_a,
-            "shared name differs from a tagged name"
-        );
-
-        let _ = std::fs::remove_dir_all(&tmp);
+    fn an_uncreatable_work_directory_is_an_io_error() {
+        let scratch = ScratchDir::new(&std::env::temp_dir(), "no_work_dir").unwrap();
+        let file = scratch.0.join("file");
+        std::fs::write(&file, "not a directory").unwrap();
+        let error = CircuitProver::new(&scratch.0)
+            .verify_with(b"proof", b"inputs", b"key", &file.join("work"))
+            .unwrap_err();
+        assert!(matches!(error, DriverError::Io(_)));
     }
 
     // Reject caller-controlled path fragments before input publication,
@@ -1537,9 +1295,8 @@ esac
     #[test]
     fn unsafe_witness_tags_reject_before_any_artifact_write() {
         let scratch = ScratchDir::new(&std::env::temp_dir(), "bad_tag").unwrap();
-        let id = CircuitId::FilterInt { d: 1 };
-        let pkg = id.package().unwrap();
-        std::fs::create_dir_all(scratch.0.join(&pkg).join("Prover_escape")).unwrap();
+        let pkg = "member";
+        std::fs::create_dir_all(scratch.0.join(pkg).join("Prover_escape")).unwrap();
         let sentinel = scratch.0.join("sentinel.toml");
         std::fs::write(&sentinel, "unchanged").unwrap();
         let out = scratch.0.join("proof_output");
@@ -1563,22 +1320,17 @@ esac
                     "tag {tag:?}: {error}"
                 );
             };
-            assert_invalid(prover.gen_witness_tagged(&id, "secret", tag).unwrap_err());
-            assert_invalid(prover.prove_in(&id, "secret", &out, tag).unwrap_err());
-            #[cfg(feature = "successful-results")]
-            {
-                assert_invalid(
-                    prover
-                        .private_package_witness(&pkg, "secret", tag)
-                        .err()
-                        .unwrap(),
-                );
-                assert_invalid(
-                    prover
-                        .prove_private_package(&pkg, "secret", &out, tag)
-                        .unwrap_err(),
-                );
-            }
+            assert_invalid(
+                prover
+                    .private_package_witness(pkg, "secret", tag)
+                    .err()
+                    .unwrap(),
+            );
+            assert_invalid(
+                prover
+                    .prove_private_package(pkg, "secret", &out, tag)
+                    .unwrap_err(),
+            );
             assert!(!out.exists());
             assert!(!prover.target_dir().exists());
             assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "unchanged");
@@ -1592,16 +1344,15 @@ esac
 
     #[cfg(unix)]
     #[test]
-    fn tagged_input_symlink_cannot_overwrite_its_target() {
+    fn input_symlink_cannot_overwrite_its_target() {
         let scratch = ScratchDir::new(&std::env::temp_dir(), "symlink_tag").unwrap();
-        let id = CircuitId::FilterInt { d: 1 };
-        let pkg = scratch.0.join(id.package().unwrap());
+        let pkg = scratch.0.join("member");
         std::fs::create_dir_all(&pkg).unwrap();
         let sentinel = scratch.0.join("sentinel.toml");
         std::fs::write(&sentinel, "unchanged").unwrap();
         std::os::unix::fs::symlink(&sentinel, pkg.join("Prover_safe.toml")).unwrap();
         let error = CircuitProver::new(&scratch.0)
-            .gen_witness_tagged(&id, "secret", "safe")
+            .gen_named_witness("member", "secret", "Prover_safe", "witness")
             .unwrap_err();
         assert!(matches!(error, DriverError::Io(ref e) if e.raw_os_error() == Some(libc::ELOOP)));
         assert_eq!(std::fs::read_to_string(sentinel).unwrap(), "unchanged");

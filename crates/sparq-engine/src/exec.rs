@@ -88,6 +88,10 @@ fn filter_reordering_allowed() -> bool {
 
 #[path = "numeric_capacity.rs"]
 mod numeric_capacity;
+#[cfg(feature = "sep-0002")]
+mod date_arithmetic;
+#[cfg(feature = "sep-0002")]
+mod date_functions;
 
 // ---- Cooperative query budget (T15 server hardening) -------------------------
 //
@@ -630,7 +634,7 @@ pub use self::entry::*;
 pub(crate) mod answer_part;
 #[path = "stream_pipeline.rs"]
 pub(crate) mod stream_pipeline;
-use self::stream_pipeline::{JoinSink, Sink};
+use self::stream_pipeline::{JoinSink, Probe, Sink};
 
 mod dispatch;
 pub(crate) use self::dispatch::*;
@@ -733,6 +737,10 @@ use self::worker::WorkerState;
 
 mod aggregation;
 pub(crate) use self::aggregation::*;
+#[cfg(not(target_arch = "wasm32"))]
+mod integers;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod integers_tests;
 #[cfg(not(any(target_arch = "wasm32", feature = "vectorized")))]
 mod id_groups;
 /// Whether the differentials of this crate walk every combination of their axes.
@@ -793,6 +801,8 @@ mod computed_tests;
 
 mod compiled;
 pub(crate) use self::compiled::*;
+mod binary_data;
+use self::binary_data::Binary;
 
 /// Whether a unary call to this IRI is an XSD constructor handled by the
 /// engine before consulting the extension function registry.
@@ -885,8 +895,7 @@ mod builtin_memo_tests;
 /// behaviour; a row that the engine cannot yet satisfy correctly would be `#[ignore]`d
 /// with a comment + a filed bead rather than asserting the wrong value as "expected".
 ///
-/// The table shape (a variant-indexed list of probes, driven once) mirrors
-/// `sparq-zk-compose/tests/forge_gates.rs`'s gate-indexed map.
+/// The table is a variant-indexed list of probes, driven once.
 #[cfg(test)]
 mod builtin_error_paths;
 #[cfg(test)]

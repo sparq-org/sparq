@@ -1,101 +1,81 @@
 // Captured solution terms inside EXISTS.
-use super::{
-    is_local, Bindings, Expression, Graph, GraphPattern, Id, LocalVocab, Term, TermPattern, NO_ID,
-};
-use crate::algebra_walk::{all_pattern, Visitor};
+use super::{is_local, Bindings, Expression, Graph, GraphPattern, Id, LocalVocab, Term, NO_ID};
+use crate::algebra_walk::{all_expr, all_pattern, Visitor};
 use rustc_hash::FxHashMap;
-use spargebra::term::Variable;
+use spargebra::term::{NamedNodePattern, Variable};
 
-/// Selects the domain-sensitive branch without crossing unresolved scopes.
+/// Does the result depend on where the captured terms are put in? It does with MINUS, which
+/// compares the variables of its two sides. A nested EXISTS decides for its own group.
 pub(super) fn required(pattern: &GraphPattern, captures: &FxHashMap<Variable, std::sync::Arc<Term>>) -> bool {
+    use GraphPattern as G;
     let mut pending = vec![pattern];
     let mut minus = false;
-    let mut structural_capture = false;
-    let mut non_ground_capture = false;
+    let mut captured = false;
+    let mut defined = true;
     while let Some(p) = pending.pop() {
         match p {
-            GraphPattern::Bgp { patterns } => {
-                if patterns.iter().any(|p| {
-                    matches!(p.subject, TermPattern::Triple(_))
-                        || matches!(p.object, TermPattern::Triple(_))
-                }) {
-                    return false;
+            G::Bgp { .. } | G::Path { .. } | G::Service { .. } => p.on_in_scope_variable(|v| {
+                if let Some(term) = captures.get(v) {
+                    captured = true;
+                    defined &= is_constant(term);
                 }
+            }),
+            G::Graph { name, inner } => {
+                if let NamedNodePattern::Variable(v) = name {
+                    captured |= captures.contains_key(v);
+                }
+                pending.push(inner);
             }
-            GraphPattern::Minus { left, right } => {
+            G::Minus { left, right } => {
                 minus = true;
                 pending.extend([left.as_ref(), right.as_ref()]);
             }
-            GraphPattern::Join { left, right } | GraphPattern::Union { left, right } => {
+            G::Join { left, right } | G::Union { left, right } | G::Lateral { left, right } => {
                 pending.extend([left.as_ref(), right.as_ref()]);
             }
-            GraphPattern::Filter { expr, inner } => {
-                // EXISTS over the unit relation is itself a zero-column test.
-                // Its nested evaluation handles any inherited captures separately.
-                if matches!(expr, Expression::Exists(_))
-                    && matches!(inner.as_ref(), GraphPattern::Bgp { patterns } if patterns.is_empty())
-                {
-                    continue;
-                }
-                if !expression_admitted(expr, captures) {
-                    return false;
-                }
+            G::Filter { expr, inner } => {
+                defined &= defined_in(expr, captures);
                 pending.push(inner);
+            }
+            // A term can't stand in the place of a variable that gets its value here.
+            G::Extend { inner, variable, expression } => {
+                defined &= !captures.contains_key(variable) && defined_in(expression, captures);
+                pending.push(inner);
+            }
+            G::Values { variables, .. } => {
+                defined &= !variables.iter().any(|v| captures.contains_key(v));
             }
             // Projection and OPTIONAL are handled by the enclosing substitution rule.
             _ => return false,
         }
-        if matches!(p, GraphPattern::Bgp { .. }) {
-            p.on_in_scope_variable(|v| {
-                if let Some(term) = captures.get(v) {
-                    structural_capture = true;
-                    non_ground_capture |= !matches!(**term, Term::NamedNode(_) | Term::Literal(_));
-                }
-            });
-        }
     }
-    // Keep undefined blank substitution and unsupported algebra on the existing
-    // native practical path. The proved profile excludes those combinations.
-    minus && structural_capture && !non_ground_capture
+    minus && captured && defined
 }
 
-fn expression_admitted(expr: &Expression, captures: &FxHashMap<Variable, std::sync::Arc<Term>>) -> bool {
-    use Expression as E;
-    let mut pending = vec![expr];
-    while let Some(e) = pending.pop() {
-        match e {
-            E::Exists(_) => return false,
-            E::Bound(v) if captures.contains_key(v) => return false,
-            E::Variable(v)
-                if captures
-                    .get(v)
-                    .is_some_and(|term| !matches!(**term, Term::NamedNode(_) | Term::Literal(_))) =>
-            {
-                return false;
+/// A blank node in a pattern is a variable, so it can't stand in the place of one.
+pub(super) fn is_constant(term: &Term) -> bool {
+    match term {
+        Term::NamedNode(_) | Term::Literal(_) => true,
+        Term::BlankNode(_) => false,
+        Term::Triple(t) => !t.subject.is_blank_node() && is_constant(&t.object),
+    }
+}
+
+/// Does the expression have a meaning with the captured terms in it? `BOUND(1)` has none.
+fn defined_in(expr: &Expression, captures: &FxHashMap<Variable, std::sync::Arc<Term>>) -> bool {
+    struct Defined<'a>(&'a FxHashMap<Variable, std::sync::Arc<Term>>);
+    impl Visitor for Defined<'_> {
+        fn descend(&mut self, _: &GraphPattern) -> bool {
+            false
+        }
+        fn expression(&mut self, e: &Expression) -> bool {
+            match e {
+                Expression::Bound(v) => !self.0.contains_key(v),
+                _ => true,
             }
-            E::NamedNode(_) | E::Literal(_) | E::Variable(_) | E::Bound(_) => {}
-            E::Or(a, b)
-            | E::And(a, b)
-            | E::Equal(a, b)
-            | E::SameTerm(a, b)
-            | E::Greater(a, b)
-            | E::GreaterOrEqual(a, b)
-            | E::Less(a, b)
-            | E::LessOrEqual(a, b)
-            | E::Add(a, b)
-            | E::Subtract(a, b)
-            | E::Multiply(a, b)
-            | E::Divide(a, b) => pending.extend([a.as_ref(), b.as_ref()]),
-            E::UnaryPlus(e) | E::UnaryMinus(e) | E::Not(e) => pending.push(e),
-            E::If(a, b, c) => pending.extend([a.as_ref(), b.as_ref(), c.as_ref()]),
-            E::In(e, args) => {
-                pending.push(e);
-                pending.extend(args.iter());
-            }
-            E::Coalesce(args) | E::FunctionCall(_, args) => pending.extend(args.iter()),
         }
     }
-    true
+    all_expr(expr, &mut Defined(captures))
 }
 
 /// Projection can hide a conflict, and OPTIONAL must see compatible candidates

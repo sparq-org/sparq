@@ -24,9 +24,9 @@
 //! Argument/result conventions (each function has the same semantics as its
 //! typed [`crate::geof`] implementation):
 //!
-//! * geometry arguments must be `geo:wktLiteral` literals (anything else — wrong
-//!   datatype, an IRI, a plain string — is a SPARQL *expression* error: the row is
-//!   filtered by a `FILTER`, left unbound by a `BIND`; never a hard query error);
+//! * Geometry arguments must be `geo:wktLiteral` or `geo:gmlLiteral` literals.
+//!   Other terms cause a SPARQL expression error. A `FILTER` drops the row
+//!   and a `BIND` leaves the result unbound.
 //! * `geof:distance`'s third argument is a unit IRI ([`crate::geof::Unit`]),
 //!   result `xsd:double`;
 //! * `geof:metricArea`, `metricLength`, and `metricPerimeter` return
@@ -45,9 +45,8 @@
 //! The registry evaluates through the TYPED [`crate::geof`] API over a small
 //! per-thread cache of parsed geometries keyed by (datatype, full lexical form)
 //! — see `geom_cache` — instead of the string-level `geof::lex` mirrors, which
-//! re-parse every argument on every row. A CONSTANT geometry in a `FILTER`
-//! (Geographica's large-constant selections pass a ~100 KB polygon literal per
-//! row) is therefore parsed once per thread, not once per row. This is a pure
+//! re-parse every argument on every row. A constant geometry is reused until
+//! its cache entry is evicted. This is a pure
 //! evaluation-strategy change: a lexical form parses to the same geometry every
 //! time (no graph state is involved), so results are identical to fresh parses;
 //! the differential unit tests below pin that. Parse FAILURES are not cached —
@@ -62,7 +61,7 @@
 //! With the parse cache alone, relating a stream of rows against a large
 //! constant polygon still rebuilt the constant's edge index and self-nodes on
 //! every row (the dominant remaining per-row term on that shape); with the
-//! prepared side cached, that work happens once per thread. See
+//! prepared side cached, that work happens once per cache entry. See
 //! `de9im_matrix` (code span: a private item — a link would break the
 //! public-module rustdoc) for why the prepared path is result-identical —
 //! the differential tests below pin it across all 24 relations and
@@ -488,11 +487,8 @@ type GeomSetOp = fn(&GeoGeometry, &GeoGeometry) -> Result<GeoGeometry, GeoError>
 /// Build it once and reuse it: the registry is cheaply cloneable and `Send + Sync`,
 /// so one instance can serve every query on every thread for the process lifetime.
 ///
-/// Geometry arguments are parsed through a small bounded PER-THREAD cache keyed
-/// by the literal's exact lexical form (sq-lkrgi), so a constant geometry in a
-/// `FILTER` — even a ~100 KB polygon — is parsed once per thread rather than
-/// once per row. Results are identical to fresh parses (the parse is a pure
-/// function of the lexical form); parse failures are never cached.
+/// The bounded per-thread cache keys geometries by datatype and exact lexical form.
+/// An evicted geometry is parsed again on its next use. Parse failures are never cached.
 ///
 /// The DE-9IM relation families additionally reuse a cached PREPARED form
 /// (indexed topology graph) of any reused operand (sq-hq8t5), so relating

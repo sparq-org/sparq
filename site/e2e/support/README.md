@@ -23,8 +23,7 @@ test("…", async ({ page, hermetic }) => {
 Importing this `test` gives you, with no boilerplate:
 
 - **Determinism** (`determinism.ts`): frozen `Date` (`page.clock.setFixedTime`, timers stay live so
-  WASM prewarm is not deadlocked), seeded `Math.random` (mulberry32; WebCrypto is untouched so ZK
-  proofs are unaffected), animations/transitions zeroed. Viewport 1280×720, dark colour-scheme,
+  WASM start-up is not deadlocked), seeded `Math.random` (mulberry32; WebCrypto is untouched), animations/transitions zeroed. Viewport 1280×720, dark colour-scheme,
   reduced-motion, UTC, `en-US` are pinned in `playwright.config.ts` (context options, so they apply
   to every spec).
 - **Hermetic network** (`hermetic-net.ts`): all non-localhost requests are **blocked** and recorded
@@ -32,12 +31,6 @@ Importing this `test` gives you, with no boilerplate:
   `api.github.com/repos/*/sparq/releases/latest` — is fixture-routed from
   `test-data/fixtures/*.json`. Pick the variant with `test.use({ github: "release" | "notFound" |
   "error" | "off" })`. Widen the allowlist only with justification: `test.use({ allowHosts: [...] })`.
-  - **coi / WASM-threads seam:** a spec whose runtime needs `SharedArrayBuffer` multithreading (the
-    ZK prover's bb.js) relies on the coi-serviceworker's cross-origin isolation (COOP/COEP header
-    injection), which blanket `context.route` interception disrupts — the prover then never reaches
-    ready. Such specs opt out with `test.use({ hermeticNetwork: false })` (they keep the determinism
-    harness). Safe, because those surfaces are same-origin and zero-network by construction, so the
-    block would only ever be a no-op. `zk-prewarm.spec.ts` is the reference.
 
 ## The doctrine (the seven rules — from the design record §1)
 
@@ -46,8 +39,7 @@ Importing this `test` gives you, with no boilerplate:
    If a state is not observable, add a `data-*`/role hook to the component + a `runner-state.ts`
    map entry — do not poll.
 2. **Hermetic network.** A test that touches the real network is a bug. External APIs are
-   fixture-routed. The service worker of the prover page bypasses the routes; a spec for that page
-   can seal it with `test.use({ serviceWorkers: "block" })`.
+   fixture-routed.
 3. **Stable selectors.** `getByRole` / `data-testid` / `data-*` only — never Tailwind classes.
 4. **Pinned renderers.** Browsers are pinned by the Playwright version lock (see the visual bead).
 5. **Anti-flake bar.** Every new spec must pass `npm run test:e2e:stress` (`--repeat-each=5
@@ -64,7 +56,7 @@ Importing this `test` gives you, with no boilerplate:
 | `fixtures.ts` | the extended `test`/`expect` (hermetic + determinism auto-fixtures + `github`/`allowHosts` options) |
 | `determinism.ts` | frozen clock, seeded PRNG, animations-off; `applyDeterminism(page)` |
 | `hermetic-net.ts` | request classifier + block/route policy + `HermeticController` |
-| `app-ready.ts` | `waitForAppReady` / `gotoAppReady` / `waitForCoiReload` (SW-reload + hydration barrier, no sleep) |
+| `app-ready.ts` | `waitForAppReady` / `gotoAppReady` (hydration barrier, no sleep) |
 | `runner-state.ts` | `RunnerState` × surface → stable-locator map; `expectRunnerState` |
 | `surface-demo.ts` | for one-surface specs: a `test` that fails on console errors, `requiresBundle` (skip gate), `openDemo`, table readers |
 | `page-objects/base-page.ts` | `BasePage` (nav + ⌘K palette + runner-state); subclass per surface |

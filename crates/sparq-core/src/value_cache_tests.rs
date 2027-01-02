@@ -86,7 +86,12 @@ fn a_small_store_opens_with_the_caches_it_was_saved_with() {
     for labels in [0, 10] {
         let g = graph(20, labels);
         g.save(&dir).unwrap();
-        let opened = Graph::open(&dir).unwrap();
+        let mapped = backing::with_threshold(0, || Graph::open(&dir)).unwrap();
+        assert_eq!(check(&mapped, "mapped"), [20, 20]);
+        assert_eq!(cache_bytes(&mapped), 0, "{labels} labels");
+        drop(mapped);
+        // A small store's files are read rather than mapped.
+        let opened = backing::with_threshold(usize::MAX, || Graph::open(&dir)).unwrap();
         assert_eq!(check(&opened, "opened"), [20, 20]);
         assert_eq!((sparse(&opened), cache_bytes(&opened)), (sparse(&g), cache_bytes(&g)), "{labels} labels");
         drop(opened);

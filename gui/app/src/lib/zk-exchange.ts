@@ -174,6 +174,13 @@ function ask(api: ZkModule, issuers: string, question: string) {
     }
     failure = firstFailure;
   }
+  // With limits on the facts, some proofs get small enough. A verifier has to ask for these limits
+  // by name, which this tool doesn't do.
+  const needed = /^NeededConditions\((.*)\)$/.exec(failure);
+  if (needed) {
+    const names = (JSON.parse(needed[1]) as string[]).join(", ");
+    throw new Error(`This question can only be proved for facts within certain limits (${names}), which this tool does not offer.`);
+  }
   throw new Error(`This question needs a proof that is too big: ${failure}.`);
 }
 

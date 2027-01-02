@@ -162,26 +162,36 @@ fn object(value: impl Serialize) -> Result<JsValue, JsValue> {
 
 #[wasm_bindgen]
 impl VectorDataset {
-    /// Load Turtle, N-Triples, TriG or N-Quads. All named graphs contribute to one index.
+    /// Load Turtle, N-Triples, TriG or N-Quads. Named graphs are folded into the
+    /// default graph for both queries and indexing.
     #[wasm_bindgen(constructor)]
     pub fn new(data: &str, format: &str) -> Result<VectorDataset, JsError> {
         Self::load(data, format).map_err(|e| JsError::new(&e))
     }
 
     /// Replace the vectors with label hashes. This compares spelling, not meaning.
-    /// Returns the number of IRIs embedded.
+    /// Returns the number of IRIs embedded. The dimension must be a positive integer
+    /// up to 4,194,304. That same component limit applies across all labelled subjects,
+    /// including blank nodes, which are then excluded from the index.
     #[wasm_bindgen(js_name = embedLabels)]
     pub fn embed_labels(&mut self, dimension: f64) -> Result<usize, JsError> {
         self.embed(dimension).map_err(|e| JsError::new(&e))
     }
 
-    /// Replace the vectors from a JSON object keyed by IRI. Returns {dimension, loaded, notInData}.
+    /// Replace the vectors from a nonempty JSON object keyed by distinct IRIs.
+    /// Vectors must be nonzero, finite `f32` arrays of equal length, with at most
+    /// 4,194,304 components in total. Returns `{dimension, loaded, notInData}`.
+    /// Missing IRIs count towards the limits but are skipped. If all are missing,
+    /// the new index is empty.
     #[wasm_bindgen(js_name = loadVectors)]
     pub fn load_vectors(&mut self, json: &str) -> Result<JsValue, JsValue> {
         object(self.replace(json).map_err(|e| JsError::new(&e))?)
     }
 
-    /// Exact cosine neighbours as an array of {iri, label, score}, excluding the seed.
+    /// Exact cosine neighbours as an array of `{iri, label, score}`, excluding the seed.
+    /// Scores descend, with ties in ascending N-Triples IRI order. `label` may be `null`.
+    /// Requires a seed with a vector and an unsigned 32-bit integer `k`. Zero `k` or
+    /// an all-zero seed vector yields no neighbours.
     pub fn nearest(&self, iri: &str, k: f64) -> Result<JsValue, JsValue> {
         object(self.neighbours(iri, k).map_err(|e| JsError::new(&e))?)
     }

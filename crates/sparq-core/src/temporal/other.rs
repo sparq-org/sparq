@@ -40,11 +40,11 @@ pub struct OtherTime<'a> {
 /// A number of months and a number of seconds, both with one sign. `fraction` holds the
 /// digits after the decimal point without trailing zeros.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct Duration<'a> {
-    negative: bool,
-    months: i64,
-    seconds: i128,
-    fraction: &'a str,
+pub(super) struct Duration<'a> {
+    pub(super) negative: bool,
+    pub(super) months: i64,
+    pub(super) seconds: i128,
+    pub(super) fraction: &'a str,
 }
 
 fn family(datatype: &str) -> Option<Family> {
@@ -70,11 +70,7 @@ impl<'a> OtherTime<'a> {
     pub fn of_lit(value: &'a str, datatype: &str) -> Option<Self> {
         let family = family(datatype)?;
         let kind = match family {
-            Family::Duration => Kind::Length(Duration::parse(
-                value,
-                !datatype.ends_with("dayTimeDuration"),
-                !datatype.ends_with("yearMonthDuration"),
-            )?),
+            Family::Duration => Kind::Length(Duration::of_lit(value, datatype)?),
             Family::Time => {
                 let time = parse_time(value)?;
                 // 24:00:00 is another spelling of midnight.
@@ -145,6 +141,11 @@ impl<'a> OtherTime<'a> {
 const STARTS: [(i64, i64); 4] = [(1696, 9), (1697, 2), (1903, 3), (1903, 7)];
 
 impl<'a> Duration<'a> {
+    pub(super) fn of_lit(value: &'a str, datatype: &str) -> Option<Self> {
+        (family(datatype)? == Family::Duration).then_some(())?;
+        Self::parse(value, !datatype.ends_with("dayTimeDuration"), !datatype.ends_with("yearMonthDuration"))
+    }
+
     fn parse(value: &'a str, months: bool, seconds: bool) -> Option<Self> {
         let unsigned = value.strip_prefix('-');
         let body = unsigned.unwrap_or(value).strip_prefix('P')?;

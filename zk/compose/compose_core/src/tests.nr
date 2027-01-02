@@ -10,19 +10,23 @@
 //! pipeline ports -- the bit-compatibility requirement for commitment
 //! recomputation in-circuit.
 
-use crate::derivation::{derivation_check, RULE_LEAF, RULE_RDFS9};
-use crate::filter_float::filter_f64_check;
-use crate::filter_int::{filter_int_check, OP_EQ, OP_GE, OP_GT, OP_LE, OP_LT, OP_NE};
-use crate::filter_signed::{filter_decimal_check, filter_signed_int_check, signed_int_encoding};
-use crate::n3::{
-    BUILTIN_GREATER_THAN, BUILTIN_NONE, n3_derivation_check, rule_leaf, SLOT_CONST, SLOT_VAR,
+use crate::derivation::{
+    derivation_check, RULE_LEAF, RULE_RDFS11, RULE_RDFS2, RULE_RDFS3, RULE_RDFS5, RULE_RDFS7,
+    RULE_RDFS9, row_present_in, rule_shape_ok,
 };
-use crate::hashes::{commit_fold, h2, h3, TYPE_CODE_LITERAL};
-use crate::join::{JOIN_DOMAIN, join_eq_check, join_value_commitment};
-use crate::path::path_reach_check;
-use crate::revoke::{revoke_unset_check, revoke_unset_check_committed, SIG_DOMAIN_STATUS_IDX_COMMIT};
+use crate::filter_int::{filter_int_check, OP_EQ, OP_GE, OP_GT, OP_LE, OP_LT, OP_NE};
+use crate::filter_signed::signed_verdict;
+use crate::n3::{
+    BUILTIN_DIFFERENCE, BUILTIN_EQUAL_TO, BUILTIN_GREATER_THAN, BUILTIN_LESS_THAN, BUILTIN_MAX,
+    BUILTIN_NONE, BUILTIN_NOT_GREATER_THAN, BUILTIN_NOT_LESS_THAN, BUILTIN_PRODUCT, BUILTIN_SUM,
+    n3_derivation_check, rule_leaf, SLOT_CONST, SLOT_VAR,
+};
+use crate::hashes::{commit_fold, h2, h3, h4, TYPE_CODE_LITERAL};
+use crate::revoke::{
+    revoke_hidden_ref_check, revoke_unset_check, revoke_unset_check_committed,
+    SIG_DOMAIN_ACCEPTED_STATUS_LEAF, SIG_DOMAIN_STATUS_IDX_COMMIT, SIG_DOMAIN_STATUS_REF_COMMITMENT,
+};
 use crate::sameas::{canon_of, sameas_entails_row};
-use crate::scan::{PatternSpec, scan_check};
 
 // ---------------------------------------------------------------------------
 // Cross-vectors (sparq-zk fixture outputs, nargo 1.0.0-beta.21).
@@ -71,203 +75,6 @@ fn commit_fold_padding_slots_do_not_enter_the_commitment() {
 }
 
 // ---------------------------------------------------------------------------
-// scan_check -- accept + adversarial. Tiny (K=2, N=4, R=2) monomorphisation.
-// ---------------------------------------------------------------------------
-
-// Test universe: term encodings are arbitrary nonzero field elements; what
-// matters to the relation is equality structure, not provenance.
-global S1: Field = 101;
-global P: Field = 7;
-global O1: Field = 201;
-global S2: Field = 102;
-global O2: Field = 202;
-global P_OTHER: Field = 8;
-
-fn test_graphs() -> ([[[Field; 3]; 4]; 2], [u32; 2], [Field; 2]) {
-    // [OPUS-4.8] sq-7p9c: the fixture's per-graph witnesses are laid out in
-    // CANONICAL ascending-commitment order, the same canonicalisation a real host
-    // builder performs (scan.nr step 1b / plan S2.5): `scan_check` now requires the
-    // PUBLIC `commitments` array STRICTLY INCREASING (`commitments[0] < ...`, the
-    // distinct-graph guard added by #95 that closes the duplicate-inclusion / COUNT
-    // forgery class). `commit_fold` is hash-like, so a graph's commitment value is
-    // unrelated to its content "size" -- the single-triple graph { (S2,P,O2) }
-    // happens to commit to the SMALLER field element than the two-triple graph
-    // { (S1,P,O1), (S1,P_OTHER,O2) }, so the single-triple graph is graph 0 and the
-    // two-triple graph is graph 1. Graphs are an unordered set keyed by commitment,
-    // so reordering them (with the matching `counts` and disclosed `rows`) does NOT
-    // change the proved statement -- only the now-canonical index assignment, which
-    // every per-test attribution array below tracks. The trailing assert pins the
-    // ordering invariant so this fixture fails LOUDLY (not the circuit's strict-order
-    // assert silently) if an encoding edit ever flips the natural order again.
-    //
-    // Graph 0: { (S2, P, O2) }                    -- 1 active slot.
-    // Graph 1: { (S1, P, O1), (S1, P_OTHER, O2) } -- 2 active slots.
-    let enc: [[[Field; 3]; 4]; 2] = [
-        [[S2, P, O2], [0, 0, 0], [0, 0, 0], [0, 0, 0]],
-        [[S1, P, O1], [S1, P_OTHER, O2], [0, 0, 0], [0, 0, 0]],
-    ];
-    let counts: [u32; 2] = [1, 2];
-    let mut commitments: [Field; 2] = [0, 0];
-    for g in 0..2 {
-        let mut leaves: [Field; 4] = [0; 4];
-        for i in 0..4 {
-            leaves[i] = h3(enc[g][i][0], enc[g][i][1], enc[g][i][2]);
-        }
-        commitments[g] = commit_fold(leaves, counts[g]);
-    }
-    // [OPUS-4.8] Canonical-order invariant: the public commitments this fixture
-    // hands to `scan_check` MUST already be strictly increasing (the circuit's
-    // step-1b contract). If a future encoding change flips the natural order, this
-    // asserts HERE -- a clear fixture bug -- rather than tripping the circuit's
-    // "per-graph commitments not strictly increasing" guard inside an unrelated test.
-    assert(
-        commitments[0].lt(commitments[1]),
-        "test_graphs fixture not in canonical ascending-commitment order",
-    );
-    (enc, counts, commitments)
-}
-
-fn p_pattern() -> PatternSpec {
-    // ?s <P> ?o -- predicate constant, subject/object variables.
-    PatternSpec { is_const: [false, true, false], const_enc: [0, P, 0] }
-}
-
-// Pattern ?s P ?o matches in BOTH graph 0 and graph 1 (test_graphs): the true
-// attribution for the accept paths is therefore [true, true].
-global ATTR_BOTH: [bool; 2] = [true, true];
-
-#[test]
-fn scan_accepts_complete_match_set() {
-    let (enc, counts, commitments) = test_graphs();
-    // Pattern ?s P ?o matches (S2,P,O2) in graph 0 and (S1,P,O1) in graph 1
-    // (canonical ascending-commitment order, see test_graphs). Disclosed rows are
-    // listed in that same graph order: graph-0 row first, then graph-1.
-    let rows: [[Field; 3]; 2] = [[S2, P, O2], [S1, P, O1]];
-    scan_check::<2, 4, 2>(commitments, p_pattern(), rows, 2, ATTR_BOTH, counts, enc);
-}
-
-#[test]
-fn scan_accepts_constant_only_pattern_with_padding_rows() {
-    let (enc, counts, commitments) = test_graphs();
-    // Fully-constant pattern (an ASK-shaped membership): one matching row,
-    // second row slot padded. (S2,P,O2) lives only in graph 0 (canonical
-    // ascending-commitment order, see test_graphs), so the bound attribution is
-    // [true, false].
-    let pattern = PatternSpec { is_const: [true, true, true], const_enc: [S2, P, O2] };
-    let rows: [[Field; 3]; 2] = [[S2, P, O2], [0, 0, 0]];
-    scan_check::<2, 4, 2>(commitments, pattern, rows, 1, [true, false], counts, enc);
-}
-
-// [OPUS-4.8] audit #8: the per-graph attribution is constrained to the true
-// matched-graph set. Lying in EITHER direction is rejected.
-#[test(should_fail_with = "attribution does not match the proved source graphs")]
-fn scan_rejects_attribution_understated() {
-    // The [[0],[0]] collapse-two-graphs lie at the circuit level: the pattern
-    // matches in graph 1 too (it holds (S1,P,O1)), but the prover claims
-    // attribution[1] = false to hide the cross-graph source. The true attribution
-    // is [true, true]; [true, false] understates the genuinely-matching graph 1.
-    let (enc, counts, commitments) = test_graphs();
-    let rows: [[Field; 3]; 2] = [[S1, P, O1], [S2, P, O2]];
-    scan_check::<2, 4, 2>(
-        commitments,
-        p_pattern(),
-        rows,
-        2,
-        [true, false],
-        counts,
-        enc,
-    );
-}
-
-#[test(should_fail_with = "attribution does not match the proved source graphs")]
-fn scan_rejects_attribution_overstated() {
-    // Claiming a graph contributes when it does not is also rejected (exact
-    // matched set, not a superset). (S2,P,O2) lives only in graph 0, so the true
-    // attribution is [true, false]; [true, true] overstates the non-matching
-    // graph 1.
-    let (enc, counts, commitments) = test_graphs();
-    let pattern = PatternSpec { is_const: [true, true, true], const_enc: [S2, P, O2] };
-    let rows: [[Field; 3]; 2] = [[S2, P, O2], [0, 0, 0]];
-    scan_check::<2, 4, 2>(commitments, pattern, rows, 1, [true, true], counts, enc);
-}
-
-#[test(should_fail_with = "graph commitment mismatch")]
-fn scan_rejects_tampered_commitment() {
-    let (enc, counts, mut commitments) = test_graphs();
-    commitments[0] += 1;
-    let rows: [[Field; 3]; 2] = [[S1, P, O1], [S2, P, O2]];
-    scan_check::<2, 4, 2>(commitments, p_pattern(), rows, 2, ATTR_BOTH, counts, enc);
-}
-
-#[test(should_fail_with = "graph commitment mismatch")]
-fn scan_rejects_tampered_graph_content() {
-    let (mut enc, counts, commitments) = test_graphs();
-    // Suppress a committed triple by overwriting an active slot ("license:
-    // suspended" hiding, plan S1.1) -- the fold no longer reproduces C. Here we
-    // overwrite graph 1's first active slot (S1,P,O1); the step-1 recompute of
-    // graph 1's commitment then mismatches BEFORE any row/attribution check.
-    enc[1][0] = [S1, P_OTHER, O1];
-    let rows: [[Field; 3]; 2] = [[S2, P, O2], [0, 0, 0]];
-    scan_check::<2, 4, 2>(
-        commitments,
-        p_pattern(),
-        rows,
-        1,
-        [true, false],
-        counts,
-        enc,
-    );
-}
-
-#[test(should_fail_with = "matching triple missing from disclosed rows")]
-fn scan_rejects_suppressed_row() {
-    let (enc, counts, commitments) = test_graphs();
-    // Graph 0's match (S2,P,O2) is suppressed (only (S1,P,O1) disclosed):
-    // completeness sweep must catch the undisclosed matching slot.
-    let rows: [[Field; 3]; 2] = [[S1, P, O1], [0, 0, 0]];
-    scan_check::<2, 4, 2>(commitments, p_pattern(), rows, 1, ATTR_BOTH, counts, enc);
-}
-
-#[test(should_fail_with = "disclosed row not in any committed graph")]
-fn scan_rejects_fabricated_row() {
-    let (enc, counts, commitments) = test_graphs();
-    // A row that matches the pattern but is in NO committed graph.
-    let rows: [[Field; 3]; 2] = [[S1, P, O1], [999, P, 998]];
-    scan_check::<2, 4, 2>(commitments, p_pattern(), rows, 2, ATTR_BOTH, counts, enc);
-}
-
-#[test(should_fail_with = "disclosed row does not match the pattern")]
-fn scan_rejects_off_pattern_row() {
-    let (enc, counts, commitments) = test_graphs();
-    // A committed triple that does NOT match the pattern's constant slot.
-    let rows: [[Field; 3]; 2] = [[S1, P, O1], [S1, P_OTHER, O2]];
-    scan_check::<2, 4, 2>(commitments, p_pattern(), rows, 2, ATTR_BOTH, counts, enc);
-}
-
-#[test(should_fail_with = "matching triple missing from disclosed rows")]
-fn scan_rejects_inactive_row_padding_as_disclosure() {
-    let (enc, counts, commitments) = test_graphs();
-    // The matching triples are in the row array but row_count hides one:
-    // padding rows must NOT satisfy completeness.
-    let rows: [[Field; 3]; 2] = [[S1, P, O1], [S2, P, O2]];
-    scan_check::<2, 4, 2>(commitments, p_pattern(), rows, 1, ATTR_BOTH, counts, enc);
-}
-
-#[test(should_fail_with = "graph size exceeds circuit bucket")]
-fn scan_rejects_oversized_count() {
-    let (enc, _, commitments) = test_graphs();
-    let rows: [[Field; 3]; 2] = [[S1, P, O1], [S2, P, O2]];
-    scan_check::<2, 4, 2>(commitments, p_pattern(), rows, 2, ATTR_BOTH, [5, 1], enc);
-}
-
-#[test(should_fail_with = "row_count exceeds circuit bucket")]
-fn scan_rejects_oversized_row_count() {
-    let (enc, counts, commitments) = test_graphs();
-    let rows: [[Field; 3]; 2] = [[S1, P, O1], [S2, P, O2]];
-    scan_check::<2, 4, 2>(commitments, p_pattern(), rows, 3, ATTR_BOTH, counts, enc);
-}
-
-// ---------------------------------------------------------------------------
 // filter_int -- accept + adversarial.
 // ---------------------------------------------------------------------------
 
@@ -312,6 +119,21 @@ fn filter_int_all_ops_verdicts() {
 }
 
 #[test]
+fn filter_int_verdicts_below_the_bound() {
+    let digits: [u8; 2] = [50, 53]; // "25"
+    let enc = enc_int_literal(digits);
+    filter_int_check::<2>(enc, OP_LT, 26, true, digits);
+    filter_int_check::<2>(enc, OP_LE, 26, true, digits);
+    filter_int_check::<2>(enc, OP_LE, 25, true, digits);
+    filter_int_check::<2>(enc, OP_LT, 25, false, digits);
+    filter_int_check::<2>(enc, OP_GT, 26, false, digits);
+    filter_int_check::<2>(enc, OP_GE, 26, false, digits);
+    filter_int_check::<2>(enc, OP_EQ, 26, false, digits);
+    filter_int_check::<2>(enc, OP_NE, 26, true, digits);
+    filter_int_check::<2>(enc, OP_NE, 25, false, digits);
+}
+
+#[test]
 fn filter_int_single_digit_zero_is_canonical() {
     let digits: [u8; 1] = [48]; // "0"
     let enc = enc_int_literal(digits);
@@ -342,6 +164,34 @@ fn filter_int_rejects_non_digit_bytes() {
     filter_int_check::<2>(enc, OP_GT, 0, true, digits);
 }
 
+// The byte below "0". Without the lower limit it would fail later, in `digits[i] - 48`.
+#[test(should_fail_with = "not a decimal digit")]
+fn filter_int_rejects_the_byte_before_zero() {
+    let digits: [u8; 2] = [49, 47]; // "1/"
+    let enc = enc_int_literal(digits);
+    filter_int_check::<2>(enc, OP_GT, 0, true, digits);
+}
+
+#[test]
+fn filter_int_holds_the_largest_u64() {
+    let digits = "18446744073709551615".as_bytes();
+    filter_int_check::<20>(
+        enc_int_literal(digits),
+        OP_EQ,
+        18446744073709551615,
+        true,
+        digits,
+    );
+}
+
+// One more than the largest u64 would be zero if the sum wrapped around.
+#[test(should_fail_with = "attempt to add with overflow")]
+fn filter_int_rejects_a_number_beyond_u64() {
+    let digits = "18446744073709551616".as_bytes();
+    filter_int_check::<20>(enc_int_literal(digits), OP_EQ, 0, true, digits);
+}
+
+
 #[test(should_fail_with = "non-canonical leading zero")]
 fn filter_int_rejects_leading_zero() {
     let digits: [u8; 2] = [48, 53]; // "05"
@@ -357,268 +207,34 @@ fn filter_int_rejects_unknown_op() {
 }
 
 // ---------------------------------------------------------------------------
-// filter_f64 -- IEEE semantics via sparq_ieee754.
+// signed_verdict -- the order of numbers with a sign.
 // ---------------------------------------------------------------------------
 
-global F64_ONE_POINT_FIVE: u64 = 0x3FF8000000000000;
-global F64_TWO_POINT_FIVE: u64 = 0x4004000000000000;
-global F64_NAN: u64 = 0x7FF8000000000000;
-global F64_POS_ZERO: u64 = 0x0000000000000000;
-global F64_NEG_ZERO: u64 = 0x8000000000000000;
+/// The six verdicts for a value that is below, equal to or above its bound, in the order
+/// of the operator numbers.
+global BELOW: [bool; 6] = [true, true, false, false, false, true];
+global EQUAL: [bool; 6] = [false, true, false, true, true, false];
+global ABOVE: [bool; 6] = [false, false, true, true, false, true];
 
-#[test]
-fn filter_f64_ordered_comparisons() {
-    filter_f64_check(F64_ONE_POINT_FIVE, F64_TWO_POINT_FIVE, OP_LT, true);
-    filter_f64_check(F64_ONE_POINT_FIVE, F64_TWO_POINT_FIVE, OP_GE, false);
-    filter_f64_check(F64_TWO_POINT_FIVE, F64_ONE_POINT_FIVE, OP_GT, true);
-    filter_f64_check(F64_ONE_POINT_FIVE, F64_ONE_POINT_FIVE, OP_LE, true);
-    filter_f64_check(F64_ONE_POINT_FIVE, F64_ONE_POINT_FIVE, OP_EQ, true);
+fn signed_verdicts(neg: bool, value: u64, bound_neg: bool, bound: u64) -> [bool; 6] {
+    [0, 1, 2, 3, 4, 5].map(|op: u32| signed_verdict(neg, value, bound_neg, bound, op))
 }
 
 #[test]
-fn filter_f64_ieee_edge_cases() {
-    // NaN is unordered against everything, including itself; ne(NaN) = true.
-    filter_f64_check(F64_NAN, F64_ONE_POINT_FIVE, OP_LT, false);
-    filter_f64_check(F64_NAN, F64_ONE_POINT_FIVE, OP_GE, false);
-    filter_f64_check(F64_NAN, F64_NAN, OP_EQ, false);
-    filter_f64_check(F64_NAN, F64_NAN, OP_NE, true);
-    // -0 == +0 despite distinct bit patterns.
-    filter_f64_check(F64_NEG_ZERO, F64_POS_ZERO, OP_EQ, true);
-    filter_f64_check(F64_NEG_ZERO, F64_POS_ZERO, OP_LT, false);
-}
-
-#[test(should_fail_with = "float filter verdict mismatch")]
-fn filter_f64_rejects_lying_verdict() {
-    filter_f64_check(F64_TWO_POINT_FIVE, F64_ONE_POINT_FIVE, OP_LT, true);
-}
-
-// ---------------------------------------------------------------------------
-// [OPUS-4.8] sq-1q9h: filter_signed_int + filter_decimal -- accept + adversarial.
-// ---------------------------------------------------------------------------
-
-/// Test-side replica of the SIGNED-integer operand binding (sign + digits ->
-/// Enc). The lexical form is '[-]?<digits>'; the token folds in the xsd:integer
-/// datatype. The NON-circular anchor is the Rust e2e (the crate computes
-/// `operand_enc` via `sparq_zk::encode` and proves against this circuit).
-fn enc_signed_int_literal<let MD: u32>(neg: bool, mag_digits: [u8; MD]) -> Field {
-    let suffix: [u8; 44] = "^^<http://www.w3.org/2001/XMLSchema#integer>".as_bytes();
-    // Two-branch token layout, mirroring the circuit's `assert_literal_binding`
-    // (the negative token carries a leading '-', so its length differs by one).
-    if neg {
-        let mut t: [u8; MD + 47] = [0; MD + 47]; // 1('"') + 1('-') + MD + 1('"') + 44
-        t[0] = 34;
-        t[1] = 45;
-        for i in 0..MD {
-            t[i + 2] = mag_digits[i];
-        }
-        t[MD + 2] = 34;
-        for i in 0..44 {
-            t[MD + 3 + i] = suffix[i];
-        }
-        let digest: [u8; 32] = std::hash::blake3(t);
-        let mut hs: Field = 0;
-        for i in 1..32 {
-            hs = hs * 256 + (digest[i] as Field);
-        }
-        h2(TYPE_CODE_LITERAL, hs)
-    } else {
-        let mut t: [u8; MD + 46] = [0; MD + 46]; // 1 + MD + 1 + 44
-        t[0] = 34;
-        for i in 0..MD {
-            t[i + 1] = mag_digits[i];
-        }
-        t[MD + 1] = 34;
-        for i in 0..44 {
-            t[MD + 2 + i] = suffix[i];
-        }
-        let digest: [u8; 32] = std::hash::blake3(t);
-        let mut hs: Field = 0;
-        for i in 1..32 {
-            hs = hs * 256 + (digest[i] as Field);
-        }
-        h2(TYPE_CODE_LITERAL, hs)
-    }
-}
-
-#[test]
-fn filter_signed_int_negative_vs_positive_bound() {
-    // value = -42, bound = +1: -42 < 1 so lt true, gt false, eq false, ne true.
-    let digits: [u8; 2] = [52, 50]; // "42"
-    let enc = enc_signed_int_literal(true, digits);
-    filter_signed_int_check::<2>(enc, OP_LT, false, 1, true, true, digits);
-    filter_signed_int_check::<2>(enc, OP_GT, false, 1, false, true, digits);
-    filter_signed_int_check::<2>(enc, OP_EQ, false, 1, false, true, digits);
-    filter_signed_int_check::<2>(enc, OP_NE, false, 1, true, true, digits);
-    filter_signed_int_check::<2>(enc, OP_LE, false, 1, true, true, digits);
-    filter_signed_int_check::<2>(enc, OP_GE, false, 1, false, true, digits);
-}
-
-#[test]
-fn filter_signed_int_both_negative_order() {
-    // value = -42, bound = -100: among negatives larger magnitude is smaller,
-    // so -42 > -100. gt true, lt false, ge true.
-    let digits: [u8; 2] = [52, 50]; // "42"
-    let enc = enc_signed_int_literal(true, digits);
-    filter_signed_int_check::<2>(enc, OP_GT, true, 100, true, true, digits);
-    filter_signed_int_check::<2>(enc, OP_LT, true, 100, false, true, digits);
-    filter_signed_int_check::<2>(enc, OP_GE, true, 100, true, true, digits);
-    // boundary: -42 vs -42 eq.
-    filter_signed_int_check::<2>(enc, OP_EQ, true, 42, true, true, digits);
-    filter_signed_int_check::<2>(enc, OP_GE, true, 42, true, true, digits);
-    filter_signed_int_check::<2>(enc, OP_GT, true, 42, false, true, digits);
-}
-
-#[test]
-fn filter_signed_int_non_negative_matches_filter_int() {
-    // value = +25, bound = +18, gt true -- same semantics as filter_int's path.
-    let digits: [u8; 2] = [50, 53]; // "25"
-    let enc = enc_signed_int_literal(false, digits);
-    filter_signed_int_check::<2>(enc, OP_GT, false, 18, true, false, digits);
-    filter_signed_int_check::<2>(enc, OP_LT, false, 18, false, false, digits);
-}
-
-#[test(should_fail_with = "filter verdict mismatch")]
-fn filter_signed_int_rejects_lying_verdict() {
-    // -17 < -18 is FALSE (among negatives -17 > -18); claiming true is the lie.
-    let digits: [u8; 2] = [49, 55]; // "17"
-    let enc = enc_signed_int_literal(true, digits);
-    filter_signed_int_check::<2>(enc, OP_LT, true, 18, true, true, digits);
-}
-
-#[test(should_fail_with = "operand encoding mismatch")]
-fn filter_signed_int_rejects_sign_swap() {
-    // Anchor encoding is for -42; prover tries to pass it off as +42.
-    let digits: [u8; 2] = [52, 50]; // "42"
-    let enc_neg = enc_signed_int_literal(true, digits);
-    filter_signed_int_check::<2>(enc_neg, OP_GT, false, 0, true, false, digits);
-}
-
-#[test(should_fail_with = "negative zero is not canonical")]
-fn filter_signed_int_rejects_negative_zero() {
-    let digits: [u8; 1] = [48]; // "0"
-    let enc = enc_signed_int_literal(true, digits);
-    filter_signed_int_check::<1>(enc, OP_EQ, false, 0, true, true, digits);
-}
-
-#[test(should_fail_with = "non-canonical leading zero")]
-fn filter_signed_int_rejects_leading_zero() {
-    let digits: [u8; 2] = [48, 53]; // "05"
-    let enc = enc_signed_int_literal(true, digits);
-    filter_signed_int_check::<2>(enc, OP_LT, false, 0, true, true, digits);
-}
-
-/// Test-side replica of the DECIMAL operand binding (sign + int + '.' + frac).
-fn enc_decimal_literal<let ID: u32, let FD: u32>(
-    neg: bool,
-    int_digits: [u8; ID],
-    frac_digits: [u8; FD],
-) -> Field {
-    let suffix: [u8; 44] = "^^<http://www.w3.org/2001/XMLSchema#decimal>".as_bytes();
-    if neg {
-        // token = '"' + '-' + int + '.' + frac + '"' + suffix
-        let mut t: [u8; ID + FD + 48] = [0; ID + FD + 48]; // 1+1+ID+1+FD+1+44
-        t[0] = 34;
-        t[1] = 45;
-        for i in 0..ID {
-            t[i + 2] = int_digits[i];
-        }
-        t[ID + 2] = 46; // '.'
-        for i in 0..FD {
-            t[ID + 3 + i] = frac_digits[i];
-        }
-        t[ID + FD + 3] = 34;
-        for i in 0..44 {
-            t[ID + FD + 4 + i] = suffix[i];
-        }
-        let digest: [u8; 32] = std::hash::blake3(t);
-        let mut hs: Field = 0;
-        for i in 1..32 {
-            hs = hs * 256 + (digest[i] as Field);
-        }
-        h2(TYPE_CODE_LITERAL, hs)
-    } else {
-        // token = '"' + int + '.' + frac + '"' + suffix
-        let mut t: [u8; ID + FD + 47] = [0; ID + FD + 47]; // 1+ID+1+FD+1+44
-        t[0] = 34;
-        for i in 0..ID {
-            t[i + 1] = int_digits[i];
-        }
-        t[ID + 1] = 46; // '.'
-        for i in 0..FD {
-            t[ID + 2 + i] = frac_digits[i];
-        }
-        t[ID + FD + 2] = 34;
-        for i in 0..44 {
-            t[ID + FD + 3 + i] = suffix[i];
-        }
-        let digest: [u8; 32] = std::hash::blake3(t);
-        let mut hs: Field = 0;
-        for i in 1..32 {
-            hs = hs * 256 + (digest[i] as Field);
-        }
-        h2(TYPE_CODE_LITERAL, hs)
-    }
-}
-
-#[test]
-fn filter_decimal_positive_fraction_compare() {
-    // value = 123.45 (scaled 12345 at FD=2). bound = 123.40 (scaled 12340).
-    // 123.45 > 123.40: gt true, lt false, eq false.
-    let int_d: [u8; 3] = [49, 50, 51]; // "123"
-    let frac_d: [u8; 2] = [52, 53]; // "45"
-    let enc = enc_decimal_literal(false, int_d, frac_d);
-    filter_decimal_check::<3, 2>(enc, OP_GT, false, 12340, true, false, int_d, frac_d);
-    filter_decimal_check::<3, 2>(enc, OP_LT, false, 12340, false, false, int_d, frac_d);
-    filter_decimal_check::<3, 2>(enc, OP_EQ, false, 12345, true, false, int_d, frac_d);
-    filter_decimal_check::<3, 2>(enc, OP_GE, false, 12345, true, false, int_d, frac_d);
-}
-
-#[test]
-fn filter_decimal_negative_fraction_order() {
-    // value = -0.50 (scaled 50, neg). bound = -0.10 (scaled 10, neg).
-    // among negatives larger magnitude is smaller, so -0.50 < -0.10: lt true.
-    let int_d: [u8; 1] = [48]; // "0"
-    let frac_d: [u8; 2] = [53, 48]; // "50"
-    let enc = enc_decimal_literal(true, int_d, frac_d);
-    filter_decimal_check::<1, 2>(enc, OP_LT, true, 10, true, true, int_d, frac_d);
-    filter_decimal_check::<1, 2>(enc, OP_GT, true, 10, false, true, int_d, frac_d);
-    // -0.50 vs +0.10: negative < non-negative.
-    filter_decimal_check::<1, 2>(enc, OP_LT, false, 10, true, true, int_d, frac_d);
-}
-
-#[test]
-fn filter_decimal_trailing_zero_is_canonical() {
-    // "3.0" is a canonical xsd:decimal (trailing fraction zero allowed).
-    let int_d: [u8; 1] = [51]; // "3"
-    let frac_d: [u8; 1] = [48]; // "0"
-    let enc = enc_decimal_literal(false, int_d, frac_d);
-    // 3.0 == 3.0 (scaled 30 at FD=1).
-    filter_decimal_check::<1, 1>(enc, OP_EQ, false, 30, true, false, int_d, frac_d);
-}
-
-#[test(should_fail_with = "filter verdict mismatch")]
-fn filter_decimal_rejects_lying_verdict() {
-    // 1.50 < 1.40 is FALSE; claiming true is the per-row pruning lie.
-    let int_d: [u8; 1] = [49]; // "1"
-    let frac_d: [u8; 2] = [53, 48]; // "50"
-    let enc = enc_decimal_literal(false, int_d, frac_d);
-    filter_decimal_check::<1, 2>(enc, OP_LT, false, 140, true, false, int_d, frac_d);
-}
-
-#[test(should_fail_with = "operand encoding mismatch")]
-fn filter_decimal_rejects_swapped_fraction() {
-    // Anchor encoding is for 1.50; prover witnesses 1.59 digits.
-    let enc_150 = enc_decimal_literal(false, [49], [53, 48]); // "1.50"
-    filter_decimal_check::<1, 2>(enc_150, OP_GT, false, 0, true, false, [49], [53, 57]);
-}
-
-#[test(should_fail_with = "negative zero is not canonical")]
-fn filter_decimal_rejects_negative_zero() {
-    // "-0.00" has zero magnitude -- not canonical.
-    let int_d: [u8; 1] = [48]; // "0"
-    let frac_d: [u8; 2] = [48, 48]; // "00"
-    let enc = enc_decimal_literal(true, int_d, frac_d);
-    filter_decimal_check::<1, 2>(enc, OP_EQ, false, 0, true, true, int_d, frac_d);
+fn signed_verdict_every_verdict() {
+    assert_eq(signed_verdicts(false, 42, false, 43), BELOW);
+    assert_eq(signed_verdicts(false, 42, false, 42), EQUAL);
+    assert_eq(signed_verdicts(false, 42, false, 41), ABOVE);
+    assert_eq(signed_verdicts(true, 42, true, 41), BELOW);
+    assert_eq(signed_verdicts(true, 42, true, 42), EQUAL);
+    assert_eq(signed_verdicts(true, 42, true, 43), ABOVE);
+    // The same digits with another sign.
+    assert_eq(signed_verdicts(true, 42, false, 42), BELOW);
+    assert_eq(signed_verdicts(false, 42, true, 42), ABOVE);
+    // The largest numbers.
+    let largest = 18446744073709551615;
+    assert_eq(signed_verdicts(false, largest, false, largest - 1), ABOVE);
+    assert_eq(signed_verdicts(true, largest, true, largest - 1), BELOW);
 }
 
 // ---------------------------------------------------------------------------
@@ -739,6 +355,101 @@ fn revoke_committed_wrong_index_commitment_rejected() {
     revoke_unset_check_committed::<2>(root, wrong_commitment, 0, leaf0, blinding, [leaf1, n23]);
 }
 
+// FORGE: the issuer signed index 1, whose bit is set, and the prover says that it is not.
+#[test(should_fail_with = "merkle inclusion does not recompute the committed root")]
+fn revoke_committed_revoked_index_rejected() {
+    let n23 = h2(0, 0);
+    let root = h2(h2(0, 1), n23);
+    let commitment = h3(SIG_DOMAIN_STATUS_IDX_COMMIT, 1, 0xb1);
+    revoke_unset_check_committed::<2>(root, commitment, 1, 0, 0xb1, [0, n23]);
+}
+
+// The fully hidden revocation check. The relying party accepts one status list, `REV_LIST`
+// in version 7, whose bits are those of the tests above. It is leaf 1 of the accepted set.
+// The issuer signed a commitment to `REV_LIST` in version `signed_version`. The prover claims
+// index 0 of `status_list_root` in version `version`.
+global REV_LIST: Field = 0x1157;
+global REV_REF_BLINDING: Field = 0xb2;
+
+fn revoke_hidden_ref(
+    signed_version: Field,
+    version: Field,
+    min_version: Field,
+    status_list_root: Field,
+    siblings: [Field; 2],
+) {
+    let accepted = h4(
+        SIG_DOMAIN_ACCEPTED_STATUS_LEAF,
+        REV_LIST,
+        7,
+        h2(h2(0, 1), h2(0, 0)),
+    );
+    let accepted_set_root = h2(h2(11, accepted), 22);
+    revoke_hidden_ref_check::<2, 2>(
+        h4(
+            SIG_DOMAIN_STATUS_REF_COMMITMENT,
+            REV_LIST,
+            signed_version,
+            REV_REF_BLINDING,
+        ),
+        h3(SIG_DOMAIN_STATUS_IDX_COMMIT, 0, 0xb1),
+        accepted_set_root,
+        min_version,
+        REV_LIST,
+        version,
+        REV_REF_BLINDING,
+        status_list_root,
+        1,
+        [11, 22],
+        0,
+        0,
+        0xb1,
+        siblings,
+    );
+}
+
+#[test]
+fn revoke_hidden_ref_accepts_a_listed_version_from_the_floor_on() {
+    let root = h2(h2(0, 1), h2(0, 0));
+    revoke_hidden_ref(7, 7, 7, root, [1, h2(0, 0)]);
+    revoke_hidden_ref(7, 7, 3, root, [1, h2(0, 0)]);
+}
+
+#[test(should_fail_with = "status-list version is older than the policy floor")]
+fn revoke_hidden_ref_rejects_an_old_version() {
+    revoke_hidden_ref(7, 7, 8, h2(h2(0, 1), h2(0, 0)), [1, h2(0, 0)]);
+}
+
+#[test(should_fail_with = "call to assert_max_bit_size")]
+fn revoke_hidden_ref_rejects_a_version_of_65_bits() {
+    let version = 0x10000000000000000;
+    revoke_hidden_ref(version, version, 7, h2(h2(0, 1), h2(0, 0)), [1, h2(0, 0)]);
+}
+
+// Every version would be newer than this one.
+#[test(should_fail_with = "number out of range, or digits of another number")]
+fn revoke_hidden_ref_rejects_a_negative_floor() {
+    revoke_hidden_ref(7, 7, -1, h2(h2(0, 1), h2(0, 0)), [1, h2(0, 0)]);
+}
+
+// FORGE: another version than the one that the issuer signed.
+#[test(should_fail_with = "reference commitment does not open to the proven (list, version)")]
+fn revoke_hidden_ref_rejects_a_version_that_nobody_signed() {
+    revoke_hidden_ref(6, 7, 7, h2(h2(0, 1), h2(0, 0)), [1, h2(0, 0)]);
+}
+
+// FORGE: a status list of the prover, in which no bit is set.
+#[test(should_fail_with = "(list, version, root) is not a member of the accepted set")]
+fn revoke_hidden_ref_rejects_a_list_that_nobody_accepted() {
+    revoke_hidden_ref(7, 7, 7, h2(h2(0, 0), h2(0, 0)), [0, h2(0, 0)]);
+}
+
+// FORGE: the accepted list, and a path that is not in it.
+#[test(should_fail_with = "merkle inclusion does not recompute the committed root")]
+fn revoke_hidden_ref_rejects_a_bit_that_the_list_does_not_have() {
+    revoke_hidden_ref(7, 7, 7, h2(h2(0, 1), h2(0, 0)), [0, h2(0, 0)]);
+}
+
 // ---------------------------------------------------------------------------
 // [OPUS-4.8] sq-z9l: in-circuit Schnorr-over-Baby-JubJub + hidden-key set
 // membership. Vectors generated by `sparq_zk_compose::issuer` from a REAL
@@ -750,8 +461,8 @@ fn revoke_committed_wrong_index_commitment_rejected() {
 // ---------------------------------------------------------------------------
 
 use crate::issuer::{
-    assert_in_prime_order_subgroup, assert_on_curve, hidden_issuer_attestation, key_set_membership,
-    Point, reduction_range_bind, schnorr_verify,
+    assert_in_prime_order_subgroup, assert_lt_l, assert_on_curve, hidden_issuer_attestation,
+    key_set_membership, Point, reduction_range_bind, schnorr_verify,
 };
 
 // In-set signer (seed102, index 2 in K).
@@ -830,6 +541,22 @@ fn hidden_issuer_out_of_set_key_rejected() {
         OV_S,
         OV_E,
         OV_E_K,
+        IV_IDX,
+        [IV_SIB0, IV_SIB1],
+    );
+}
+
+// REJECT a message that nobody signed, although the key is a member of K.
+#[test(should_fail_with = "challenge reduction not bound to its preimage")]
+fn hidden_issuer_unsigned_message_rejected() {
+    hidden_issuer_attestation::<2>(
+        IV_M + 1,
+        IV_ROOT,
+        in_set_pk(),
+        in_set_r(),
+        IV_S,
+        IV_E,
+        IV_E_K,
         IV_IDX,
         [IV_SIB0, IV_SIB1],
     );
@@ -983,6 +710,67 @@ fn reduction_no_wrap_rejects_max_e_at_top_quotient() {
     reduction_range_bind(RW_L_MINUS_1, 7);
 }
 
+/// The group order: the smallest number that is no canonical scalar.
+global GROUP_ORDER: Field = RW_L_MINUS_1 + 1;
+
+#[test]
+fn reduction_accepts_the_largest_scalar() {
+    assert_lt_l(RW_L_MINUS_1);
+    assert_lt_l(0);
+}
+
+#[test(should_fail_with = "call to assert_max_bit_size")]
+fn reduction_rejects_the_group_order_as_scalar() {
+    assert_lt_l(GROUP_ORDER);
+}
+
+// Minus one is below the order as a difference, but not as a number.
+#[test(should_fail_with = "call to assert_max_bit_size")]
+fn reduction_rejects_a_negative_scalar() {
+    assert_lt_l(-1);
+}
+
+#[test(should_fail_with = "call to assert_max_bit_size")]
+fn reduction_rejects_an_eighth_quotient() {
+    reduction_range_bind(0, 8);
+}
+
+// The same challenge, not reduced: one order more in `e`, one less in the quotient.
+#[test(should_fail_with = "call to assert_max_bit_size")]
+fn hidden_issuer_unreduced_challenge_rejected() {
+    schnorr_verify(
+        Point { x: OV_PK_X, y: OV_PK_Y },
+        Point { x: OV_R_X, y: OV_R_Y },
+        OV_S,
+        OV_E + GROUP_ORDER,
+        OV_E_K - 1,
+        IV_M,
+    );
+}
+
+// A second signature from the first without the secret key: `s` plus the group order.
+#[test(should_fail_with = "call to assert_max_bit_size")]
+fn hidden_issuer_unreduced_s_rejected() {
+    schnorr_verify(in_set_pk(), in_set_r(), IV_S + GROUP_ORDER, IV_E, IV_E_K, IV_M);
+}
+
+// Minus `s` gives the same point with x negated. Both coordinates count.
+#[test(should_fail_with = "schnorr verification equation failed")]
+fn hidden_issuer_negated_s_rejected() {
+    schnorr_verify(in_set_pk(), in_set_r(), GROUP_ORDER - IV_S, IV_E, IV_E_K, IV_M);
+}
+
+#[test(should_fail_with = "point is not on Baby-JubJub")]
+fn hidden_issuer_off_curve_r_rejected() {
+    schnorr_verify(in_set_pk(), Point { x: 1, y: 1 }, IV_S, IV_E, IV_E_K, IV_M);
+}
+
+// `R` plus the point of order two is `R` with both coordinates negated.
+#[test(should_fail_with = "not in prime-order subgroup")]
+fn hidden_issuer_torsion_in_r_rejected() {
+    schnorr_verify(in_set_pk(), Point { x: -IV_R_X, y: -IV_R_Y }, IV_S, IV_E, IV_E_K, IV_M);
+}
+
 // [OPUS-4.8] sq-ayv: pin the index-commitment cross-vector so the Rust
 // `status_index_commitment` and this in-circuit `h3(DOMAIN, index, blinding)`
 // stay bit-identical (the cross-binding rests on them computing the same value).
@@ -1083,6 +871,64 @@ fn holder_pok_rejects_off_curve_key() {
     // (1, 1) is not on Baby-JubJub (1 + 1 != 1 + d).
     let off = Point { x: 1, y: 1 };
     holder_pok(holder_digest(off), HSK, off);
+}
+
+// The key with one coordinate negated is a point of the curve too. Both coordinates count.
+#[test(should_fail_with = "holder key mismatch")]
+fn holder_pok_rejects_the_negated_key() {
+    let negated = Point { x: -HPK_X, y: HPK_Y };
+    holder_pok(holder_digest(negated), HSK, negated);
+}
+
+#[test(should_fail_with = "holder key mismatch")]
+fn holder_pok_rejects_the_key_with_y_negated() {
+    let other = Point { x: HPK_X, y: -HPK_Y };
+    holder_pok(holder_digest(other), HSK, other);
+}
+
+// The point of order two lies on the axis of the neutral point. No secret gives it.
+#[test(should_fail_with = "holder key mismatch")]
+fn holder_pok_rejects_the_point_of_order_two() {
+    let torsion = Point { x: 0, y: -1 };
+    holder_pok(holder_digest(torsion), HSK, torsion);
+}
+
+/// A second secret for the same key: the secret plus the order of the group.
+global HSK_PLUS_ORDER: Field = HSK + RW_L_MINUS_1 + 1;
+
+#[test(should_fail_with = "number out of range")]
+fn holder_pok_rejects_a_secret_beyond_the_group_order() {
+    holder_pok(HDIG, HSK_PLUS_ORDER, holder_hpk());
+}
+
+fn holder_set_with(hsk: Field, hpk: Point) {
+    let root = h2(h2(0, 0), h2(holder_set_leaf(hpk), 0));
+    hidden_holder_set::<2>(root, hsk, hpk, 2, [0, h2(0, 0)]);
+}
+
+#[test]
+fn hidden_holder_set_accepts_a_set_of_one() {
+    holder_set_with(HSK, holder_hpk());
+}
+
+#[test(should_fail_with = "holder key mismatch")]
+fn hidden_holder_set_rejects_the_negated_key() {
+    holder_set_with(HSK, Point { x: -HPK_X, y: HPK_Y });
+}
+
+#[test(should_fail_with = "holder key mismatch")]
+fn hidden_holder_set_rejects_the_key_with_y_negated() {
+    holder_set_with(HSK, Point { x: HPK_X, y: -HPK_Y });
+}
+
+#[test(should_fail_with = "holder key mismatch")]
+fn hidden_holder_set_rejects_the_point_of_order_two() {
+    holder_set_with(HSK, Point { x: 0, y: -1 });
+}
+
+#[test(should_fail_with = "number out of range")]
+fn hidden_holder_set_rejects_a_secret_beyond_the_group_order() {
+    holder_set_with(HSK_PLUS_ORDER, holder_hpk());
 }
 
 // ---------------------------------------------------------------------------
@@ -1193,1058 +1039,61 @@ fn hidden_holder_set_off_curve_key_rejected() {
 }
 
 // ---------------------------------------------------------------------------
-// [OPUS-4.8] sq-bwwl / sq-8mwz: join_eq -- hidden cross-credential JOIN.
-// accept + each adversarial reject + the public-input-hiding pin. Tiny (N_A=4,
-// N_B=4) monomorphisations; the equality structure is what matters.
-// ---------------------------------------------------------------------------
-//
-// Universe: two credentials sharing the join key JK (a global IRI encoding) at
-// graph-A object slot 2 and graph-B subject slot 0 (the `?p` join column).
-//   Graph A: { (S1, P, JK) }                  -- ?p in slot 2 (object)
-//   Graph B: { (JK, P_OTHER, O2) }            -- ?p in slot 0 (subject)
-// So a true join is row_a[2] == row_b[0] == JK, slot_a = 2, slot_b = 0.
-global JK: Field = 0xabc123; // the (hidden) shared join-key encoding
-global JB: Field = 0xb11d; // the per-presentation blinder
-
-// Build a single-triple graph's commitment over an N=4 bucket (the same
-// commit_fold the join relation re-derives from witnessed contents).
-fn commit_one(triple: [Field; 3]) -> Field {
-    let leaves: [Field; 4] = [h3(triple[0], triple[1], triple[2]), 0, 0, 0];
-    commit_fold(leaves, 1)
-}
-
-// (J0) Cross-vector: the in-circuit join-value commitment matches the host
-// `sparq_zk::sig::join_value_commitment` (single source of truth). The host
-// half is pinned in `crates/sparq-zk/src/sig.rs::join_value_commitment_is_*`;
-// JOIN_DOMAIN here == SIG_DOMAIN_JOIN there ("ZKSIG_JN" = 0x5a4b5349475f4a4e).
-#[test]
-fn join_value_commitment_matches_host() {
-    assert_eq(JOIN_DOMAIN, 0x5a4b5349475f4a4e);
-    // h3(JOIN_DOMAIN, value, blinding) -- the exact preimage the host computes.
-    assert_eq(join_value_commitment(JK, JB), h3(JOIN_DOMAIN, JK, JB));
-}
-
-// (J1) ACCEPT: two credentials genuinely share JK at the bound slots; the
-// equality proves and the hiding commitment binds the join value.
-#[test]
-fn join_eq_genuine_join_accepts() {
-    let row_a = [101, 7, JK]; // (S1, P, JK)
-    let row_b = [JK, 8, 202]; // (JK, P_OTHER, O2)
-    let enc_a = [row_a, [0, 0, 0], [0, 0, 0], [0, 0, 0]];
-    let enc_b = [row_b, [0, 0, 0], [0, 0, 0], [0, 0, 0]];
-    let commit_a = commit_one(row_a);
-    let commit_b = commit_one(row_b);
-    let jc = join_value_commitment(JK, JB);
-    join_eq_check::<4, 4>(
-        commit_a,
-        commit_b,
-        jc,
-        2,
-        0,
-        enc_a,
-        1,
-        enc_b,
-        1,
-        row_a,
-        row_b,
-        JB,
-    );
-}
-
-// (J2 / A1) REJECT forged equality: the two slots hold DIFFERENT terms. A prover
-// claiming a join of unequal terms has no satisfying witness -- the in-circuit
-// equality fails. (Graph B's subject is a DIFFERENT key JK2 != JK.)
-#[test(should_fail_with = "join slots are not equal")]
-fn join_eq_unequal_slots_rejected() {
-    let jk2: Field = 0xdead; // a DIFFERENT join key
-    let row_a = [101, 7, JK];
-    let row_b = [jk2, 8, 202];
-    let enc_a = [row_a, [0, 0, 0], [0, 0, 0], [0, 0, 0]];
-    let enc_b = [row_b, [0, 0, 0], [0, 0, 0], [0, 0, 0]];
-    let commit_a = commit_one(row_a);
-    let commit_b = commit_one(row_b);
-    // Prover claims equality (and commits to JK), but row_b[0] = jk2 != JK.
-    let jc = join_value_commitment(JK, JB);
-    join_eq_check::<4, 4>(
-        commit_a,
-        commit_b,
-        jc,
-        2,
-        0,
-        enc_a,
-        1,
-        enc_b,
-        1,
-        row_a,
-        row_b,
-        JB,
-    );
-}
-
-// (J3 / A2) REJECT row-swap / forged graph: the prover supplies graph-A contents
-// that do NOT recommit to the PUBLIC commit_a (it tries to pass a fabricated
-// graph the scan proof never attested). The commitment recompute (step 1)
-// catches it before any equality is even reached.
-#[test(should_fail_with = "graph-A commitment mismatch")]
-fn join_eq_forged_graph_a_rejected() {
-    let row_a = [101, 7, JK];
-    let row_b = [JK, 8, 202];
-    let enc_a = [row_a, [0, 0, 0], [0, 0, 0], [0, 0, 0]];
-    let enc_b = [row_b, [0, 0, 0], [0, 0, 0], [0, 0, 0]];
-    let commit_b = commit_one(row_b);
-    let jc = join_value_commitment(JK, JB);
-    // commit_a is for a DIFFERENT graph (a row the prover does not actually
-    // hold) -- it cannot match the re-commit of enc_a.
-    let bogus_commit_a = commit_one([999, 999, 999]);
-    join_eq_check::<4, 4>(
-        bogus_commit_a,
-        commit_b,
-        jc,
-        2,
-        0,
-        enc_a,
-        1,
-        enc_b,
-        1,
-        row_a,
-        row_b,
-        JB,
-    );
-}
-
-// (J4 / A2) REJECT join over a row NOT present in the (correctly committed)
-// graph: enc_a/commit_a are consistent, but row_a is a triple the graph does not
-// contain (it shares JK in slot 2, so the equality WOULD pass, but the
-// present-in-graph check fails -- the join must attach to a real credential row).
-#[test(should_fail_with = "join row A not present in committed graph A")]
-fn join_eq_row_not_in_graph_rejected() {
-    let real_a = [101, 7, JK]; // the row actually in graph A
-    let row_b = [JK, 8, 202];
-    let enc_a = [real_a, [0, 0, 0], [0, 0, 0], [0, 0, 0]];
-    let enc_b = [row_b, [0, 0, 0], [0, 0, 0], [0, 0, 0]];
-    let commit_a = commit_one(real_a);
-    let commit_b = commit_one(row_b);
-    let jc = join_value_commitment(JK, JB);
-    // A fabricated row_a that shares JK in slot 2 but is NOT a row of graph A.
-    let phantom_a = [555, 555, JK];
-    join_eq_check::<4, 4>(
-        commit_a,
-        commit_b,
-        jc,
-        2,
-        0,
-        enc_a,
-        1,
-        enc_b,
-        1,
-        phantom_a,
-        row_b,
-        JB,
-    );
-}
-
-// (J5) REJECT a join commitment that does NOT bind the proven join value (the
-// prover proves equality on JK but commits to a DIFFERENT value -- equivocation
-// guard, design S4.3).
-#[test(should_fail_with = "join commitment does not bind the proven join value")]
-fn join_eq_wrong_commitment_rejected() {
-    let row_a = [101, 7, JK];
-    let row_b = [JK, 8, 202];
-    let enc_a = [row_a, [0, 0, 0], [0, 0, 0], [0, 0, 0]];
-    let enc_b = [row_b, [0, 0, 0], [0, 0, 0], [0, 0, 0]];
-    let commit_a = commit_one(row_a);
-    let commit_b = commit_one(row_b);
-    // Commitment to a DIFFERENT value than the join value JK that was proven.
-    let wrong_jc = join_value_commitment(0xfeed, JB);
-    join_eq_check::<4, 4>(
-        commit_a,
-        commit_b,
-        wrong_jc,
-        2,
-        0,
-        enc_a,
-        1,
-        enc_b,
-        1,
-        row_a,
-        row_b,
-        JB,
-    );
-}
-
-// (J6) REJECT an out-of-range join slot (must be subject/predicate/object).
-#[test(should_fail_with = "join slot out of range (must be subject/predicate/object)")]
-fn join_eq_out_of_range_slot_rejected() {
-    let row_a = [101, 7, JK];
-    let row_b = [JK, 8, 202];
-    let enc_a = [row_a, [0, 0, 0], [0, 0, 0], [0, 0, 0]];
-    let enc_b = [row_b, [0, 0, 0], [0, 0, 0], [0, 0, 0]];
-    let commit_a = commit_one(row_a);
-    let commit_b = commit_one(row_b);
-    let jc = join_value_commitment(JK, JB);
-    join_eq_check::<4, 4>(
-        commit_a,
-        commit_b,
-        jc,
-        3,
-        0,
-        enc_a,
-        1,
-        enc_b,
-        1,
-        row_a,
-        row_b,
-        JB,
-    );
-}
-
-// (J7) PUBLIC-INPUT HIDING PIN (the headline privacy property). The relation's
-// PUBLIC interface is exactly [challenge, commit_a, commit_b, join_commitment,
-// slot_a, slot_b] (see `join_eq_na16_nb16/src/main.nr`). This test pins that the
-// joined term encoding JK is ABSENT from every one of those public artefacts:
-//   - commit_a / commit_b are commitments over the WHOLE graph (JK is one of
-//     many absorbed leaves -- not recoverable without the full preimage);
-//   - join_commitment is HIDING (Poseidon2 over JK *and a secret blinder*), so
-//     it differs under a different blinder and is not a bare Enc(JK);
-//   - slot_a / slot_b are positions, not values.
-// A verifier reading the public inputs never sees JK. (The accept path J1 proves
-// the same witnesses verify; here we assert the join VALUE does not equal any
-// public field, and that the hiding commitment is blinder-dependent.)
-#[test]
-fn join_eq_value_absent_from_public_inputs() {
-    let row_a = [101, 7, JK];
-    let row_b = [JK, 8, 202];
-    let commit_a = commit_one(row_a);
-    let commit_b = commit_one(row_b);
-    let jc = join_value_commitment(JK, JB);
-    let slot_a: Field = 2;
-    let slot_b: Field = 0;
-    // The hidden join value is not literally any public input.
-    assert(JK != commit_a);
-    assert(JK != commit_b);
-    assert(JK != jc);
-    assert(JK != slot_a);
-    assert(JK != slot_b);
-    // The public join artefact is HIDING: the SAME join value under a DIFFERENT
-    // blinder yields a different commitment, so the verifier cannot dictionary
-    // -attack JK by recomputing a bare encoding (design S1.4 R4).
-    let jc_other_blinder = join_value_commitment(JK, JB + 1);
-    assert(jc != jc_other_blinder);
-    // And the commitment is NOT the bare encoding of the value (which a verifier
-    // *could* recompute from a guessed JK) -- the blinder is load-bearing.
-    assert(jc != JK);
-}
-
-// (J8) ACCEPT a join where the shared key sits at DIFFERENT slots in each
-// credential and one graph has MORE than one triple (the join row is selected
-// from among several present rows). Exercises select_slot at slot 1 and the
-// multi-row present-in-graph sweep.
-#[test]
-fn join_eq_mixed_slots_multi_row_accepts() {
-    // Graph A holds two triples; the join key JK is in slot 1 (predicate-position
-    // join, e.g. a reified statement) of the SECOND triple.
-    let a0 = [11, 22, 33];
-    let a1 = [44, JK, 66];
-    let enc_a = [a0, a1, [0, 0, 0], [0, 0, 0]];
-    // Graph B holds JK in slot 2 (object).
-    let row_b = [77, 88, JK];
-    let enc_b = [row_b, [0, 0, 0], [0, 0, 0], [0, 0, 0]];
-    let commit_a = commit_fold([h3(a0[0], a0[1], a0[2]), h3(a1[0], a1[1], a1[2]), 0, 0], 2);
-    let commit_b = commit_one(row_b);
-    let jc = join_value_commitment(JK, JB);
-    // slot_a = 1 (predicate of a1), slot_b = 2 (object of row_b); join on a1.
-    join_eq_check::<4, 4>(
-        commit_a,
-        commit_b,
-        jc,
-        1,
-        2,
-        enc_a,
-        2,
-        enc_b,
-        1,
-        a1,
-        row_b,
-        JB,
-    );
-}
-
-// ---------------------------------------------------------------------------
-// path_reach_check -- accept + adversarial (sq-3kd2g.2 / #1591, record sec 4).
-// Tiny (D=3, K=1, N=8) monomorphisation for the single-graph cases; a (D=2,
-// K=2, N=4) one for cross-graph chaining, attribution and the strict-ordering
-// guard. The padding-forgery negatives are NORMATIVE (record sec 4 req 4).
+// One use per period (sq-rsd3v.1): the holder of the set above also shows a hash of its
+// secret and an epoch. The epoch and the number are the known answers of the host
+// (`known_answers_for_the_circuit` in `crates/sparq-zk/src/nullifier.rs`), for the holder
+// seed102. Not externally audited (sq-qhy4).
 // ---------------------------------------------------------------------------
 
-// [FABLE-5] Path-test universe: node term encodings (arbitrary nonzero field
-// elements; the relation only sees equality structure). The single committed
-// graph holds a P-chain NA -> NB -> NC -> ND, a P_OTHER distractor edge
-// NB -> ND (so a P-proof cannot shortcut through it), and a P back-edge
-// NB -> NA (so a chain may legally revisit nodes -- record sec 4 req 6).
-global NA: Field = 401;
-global NB: Field = 402;
-global NC: Field = 403;
-global ND: Field = 404;
-global GARBAGE: Field = 0xdead;
+use crate::nullifier::{holder_set_once, nullifier_of};
 
-fn path_graph() -> ([[[Field; 3]; 8]; 1], [u32; 1], [Field; 1]) {
-    let enc: [[[Field; 3]; 8]; 1] = [
-        [
-            [NA, P, NB],
-            [NB, P, NC],
-            [NC, P, ND],
-            [NB, P_OTHER, ND],
-            [NB, P, NA],
-            [0, 0, 0],
-            [0, 0, 0],
-            [0, 0, 0],
-        ],
-    ];
-    let counts: [u32; 1] = [5];
-    let mut leaves: [Field; 8] = [0; 8];
-    for i in 0..8 {
-        leaves[i] = h3(enc[0][i][0], enc[0][i][1], enc[0][i][2]);
-    }
-    let commitments: [Field; 1] = [commit_fold(leaves, counts[0])];
-    (enc, counts, commitments)
-}
+global NF_EPOCH: Field = 0x1ba91f645aeff03888f247259588fc1c9df5f13d3a5c09814b5fca4b714e8d33;
+global NF: Field = 0x0e13756d86ae23e50c11cab5faeaa3a56ac043e8f10af8b2664d962edf6ea24d;
 
-global PATH_ATTR: [bool; 1] = [true];
-
-#[test]
-fn path_accepts_single_step() {
-    let (enc, counts, commitments) = path_graph();
-    // NA -P-> NB, one active step; padding nodes unconstrained garbage.
-    path_reach_check::<3, 1, 8>(
-        commitments, P, NA, NB, false, 3, PATH_ATTR, 1, [NB, GARBAGE, GARBAGE], counts, enc,
-    );
+fn once(epoch: Field, nullifier: Field, hsk: Field, hpk: Point) {
+    holder_set_once::<2>(HS_ROOT, epoch, nullifier, hsk, hpk, HS_IDX, [HS_SIB0, HS_SIB1]);
 }
 
 #[test]
-fn path_accepts_full_depth_chain() {
-    let (enc, counts, commitments) = path_graph();
-    // NA -P-> NB -P-> NC -P-> ND: all D steps active.
-    path_reach_check::<3, 1, 8>(
-        commitments, P, NA, ND, false, 3, PATH_ATTR, 3, [NB, NC, ND], counts, enc,
-    );
+fn holder_set_once_accepts_the_number_of_the_holder() {
+    assert_eq(nullifier_of(HSK, NF_EPOCH), NF);
+    once(NF_EPOCH, NF, HSK, holder_hpk());
 }
 
-#[test]
-fn path_accepts_shorter_chain_with_garbage_padding() {
-    let (enc, counts, commitments) = path_graph();
-    // l = 2 < D = 3: the inactive third row carries garbage and must be inert
-    // on the ACCEPT side too (an honest shorter chain proves fine).
-    path_reach_check::<3, 1, 8>(
-        commitments, P, NA, NC, false, 3, PATH_ATTR, 2, [NB, NC, GARBAGE], counts, enc,
-    );
+#[test(should_fail_with = "nullifier is not that of the holder in this period")]
+fn holder_set_once_rejects_an_invented_number() {
+    once(NF_EPOCH, NF + 1, HSK, holder_hpk());
 }
 
-// Record sec 4 req 6: cycles are harmless for membership -- the chain may revisit
-// nodes (NA -P-> NB -P-> NA -P-> NB uses the committed back-edge).
-#[test]
-fn path_accepts_chain_revisiting_nodes() {
-    let (enc, counts, commitments) = path_graph();
-    path_reach_check::<3, 1, 8>(
-        commitments, P, NA, NB, false, 3, PATH_ATTR, 3, [NB, NA, NB], counts, enc,
-    );
+// The number of another period, or of another holder, is of no use here.
+#[test(should_fail_with = "nullifier is not that of the holder in this period")]
+fn holder_set_once_rejects_the_number_of_another_period() {
+    once(NF_EPOCH + 1, NF, HSK, holder_hpk());
 }
 
-// Record sec 4 req 5 accept side: zero-length path (`p*`) with the endpoint term
-// occurring as a NODE (subject and object) of the committed union.
-#[test]
-fn path_accepts_zero_length_when_allowed() {
-    let (enc, counts, commitments) = path_graph();
-    path_reach_check::<3, 1, 8>(
-        commitments, P, NC, NC, true, 3, PATH_ATTR, 0, [GARBAGE, GARBAGE, GARBAGE], counts, enc,
-    );
+#[test(should_fail_with = "nullifier is not that of the holder in this period")]
+fn holder_set_once_rejects_the_number_of_another_holder() {
+    once(NF_EPOCH, nullifier_of(HSK2, NF_EPOCH), HSK, holder_hpk());
 }
 
-// The chain cannot jump: (NA, P, NC) is not a committed triple.
-#[test(should_fail_with = "chain step not in any committed graph")]
-fn path_rejects_uncommitted_step() {
-    let (enc, counts, commitments) = path_graph();
-    path_reach_check::<3, 1, 8>(
-        commitments, P, NA, NC, false, 3, PATH_ATTR, 1, [NC, GARBAGE, GARBAGE], counts, enc,
-    );
+// A second secret for the same key would give the holder a second number. The scalar
+// multiplication can't tell the two apart, so the bound of the secret has to.
+#[test(should_fail_with = "number out of range")]
+fn holder_set_once_rejects_a_second_secret_for_the_same_key() {
+    let second = nullifier_of(HSK_PLUS_ORDER, NF_EPOCH);
+    assert(second != NF);
+    once(NF_EPOCH, second, HSK_PLUS_ORDER, holder_hpk());
 }
 
-// Predicate soundness: NB -> ND exists ONLY under P_OTHER; a P-path proof
-// cannot use it (the membership probe carries pred_enc structurally).
-#[test(should_fail_with = "chain step not in any committed graph")]
-fn path_rejects_wrong_predicate_edge() {
-    let (enc, counts, commitments) = path_graph();
-    path_reach_check::<3, 1, 8>(
-        commitments, P, NB, ND, false, 3, PATH_ATTR, 1, [ND, GARBAGE, GARBAGE], counts, enc,
-    );
+#[test(should_fail_with = "holder key mismatch")]
+fn holder_set_once_rejects_the_secret_of_another_holder() {
+    once(NF_EPOCH, nullifier_of(HSK2, NF_EPOCH), HSK2, holder_hpk());
 }
 
-// Endpoint forgery: an honest single step NA -> NB cannot claim destination ND.
-#[test(should_fail_with = "chain does not reach the destination")]
-fn path_rejects_wrong_destination() {
-    let (enc, counts, commitments) = path_graph();
-    path_reach_check::<3, 1, 8>(
-        commitments, P, NA, ND, false, 3, PATH_ATTR, 1, [NB, GARBAGE, GARBAGE], counts, enc,
-    );
-}
-
-// NORMATIVE padding forge-negative (record sec 4 req 4, direction 1): a SHORTER
-// real chain cannot forge a LONGER claim -- the prover holds only NA -P-> NB
-// (l = 1) and crafts the INACTIVE second row to "reach" ND; the pass-through
-// padding never advances the endpoint, so the destination check trips.
-#[test(should_fail_with = "chain does not reach the destination")]
-fn path_rejects_padding_row_extending_the_chain() {
-    let (enc, counts, commitments) = path_graph();
-    path_reach_check::<3, 1, 8>(
-        commitments, P, NA, ND, false, 3, PATH_ATTR, 1, [NB, ND, GARBAGE], counts, enc,
-    );
-}
-
-// NORMATIVE padding forge-negative (record sec 4 req 4, direction 2): declaring
-// the crafted row ACTIVE instead (l = 2) walks it into the membership check --
-// (NB, P, ND) is not a committed triple.
-#[test(should_fail_with = "chain step not in any committed graph")]
-fn path_rejects_activating_a_fabricated_step() {
-    let (enc, counts, commitments) = path_graph();
-    path_reach_check::<3, 1, 8>(
-        commitments, P, NA, ND, false, 3, PATH_ATTR, 2, [NB, ND, GARBAGE], counts, enc,
-    );
-}
-
-// `p+` (allow_zero = false) requires at least one step.
-#[test(should_fail_with = "zero-length path not allowed for this operator")]
-fn path_rejects_zero_length_when_disallowed() {
-    let (enc, counts, commitments) = path_graph();
-    path_reach_check::<3, 1, 8>(
-        commitments, P, NC, NC, false, 3, PATH_ATTR, 0, [GARBAGE, GARBAGE, GARBAGE], counts, enc,
-    );
-}
-
-// Record sec 4 req 5: bare src == dst equality is NOT enough for a zero-length
-// path -- the term must occur in the committed union.
-#[test(should_fail_with = "zero-length endpoint not a node of any committed graph")]
-fn path_rejects_zero_length_endpoint_not_committed() {
-    let (enc, counts, commitments) = path_graph();
-    path_reach_check::<3, 1, 8>(
-        commitments, P, GARBAGE, GARBAGE, true, 3, [true], 0,
-        [GARBAGE, GARBAGE, GARBAGE], counts, enc,
-    );
-}
-
-// SPARQL's zero-length term universe is the graph's NODES (subjects/objects):
-// P occurs only in predicate position, so it is not a zero-length endpoint.
-#[test(should_fail_with = "zero-length endpoint not a node of any committed graph")]
-fn path_rejects_zero_length_predicate_only_occurrence() {
-    let (enc, counts, commitments) = path_graph();
-    path_reach_check::<3, 1, 8>(
-        commitments, P, P, P, true, 3, [true], 0, [GARBAGE, GARBAGE, GARBAGE], counts, enc,
-    );
-}
-
-// A zero-length claim between DIFFERENT endpoints fails the endpoint check
-// (the never-advanced running endpoint is still src).
-#[test(should_fail_with = "chain does not reach the destination")]
-fn path_rejects_zero_length_unequal_endpoints() {
-    let (enc, counts, commitments) = path_graph();
-    path_reach_check::<3, 1, 8>(
-        commitments, P, NA, NB, true, 3, PATH_ATTR, 0, [GARBAGE, GARBAGE, GARBAGE], counts, enc,
-    );
-}
-
-#[test(should_fail_with = "path length exceeds circuit depth bound")]
-fn path_rejects_length_over_the_bound() {
-    let (enc, counts, commitments) = path_graph();
-    path_reach_check::<3, 1, 8>(
-        commitments, P, NA, ND, false, 3, PATH_ATTR, 4, [NB, NC, ND], counts, enc,
-    );
-}
-
-// Mechanism (a) belt-and-braces: the public depth_bound input must equal the
-// member's compile-time D (the VK identity already discloses it; a manifest
-// cannot surface a different number).
-#[test(should_fail_with = "depth bound does not match the circuit member")]
-fn path_rejects_depth_bound_mismatch() {
-    let (enc, counts, commitments) = path_graph();
-    path_reach_check::<3, 1, 8>(
-        commitments, P, NA, NB, false, 4, PATH_ATTR, 1, [NB, GARBAGE, GARBAGE], counts, enc,
-    );
-}
-
-#[test(should_fail_with = "graph commitment mismatch")]
-fn path_rejects_tampered_commitment() {
-    let (enc, counts, mut commitments) = path_graph();
-    commitments[0] += 1;
-    path_reach_check::<3, 1, 8>(
-        commitments, P, NA, NB, false, 3, PATH_ATTR, 1, [NB, GARBAGE, GARBAGE], counts, enc,
-    );
-}
-
-// --- cross-graph fixture (D=2, K=2, N=4) ----------------------------------
-//
-// Graph A holds the chain edges { (NA, P, NB), (NB, P, NC) }; graph B holds
-// one unrelated P_OTHER triple. The fixture canonicalises the pair into
-// ascending-commitment order (the relation's step-1b contract, exactly like
-// `test_graphs`) and returns graph A's canonical index so the attribution
-// tests can name the truly-contributing graph regardless of hash order.
-fn path_cross_graphs() -> ([[[Field; 3]; 4]; 2], [u32; 2], [Field; 2], u32) {
-    let ga: [[Field; 3]; 4] = [[NA, P, NB], [NB, P, NC], [0, 0, 0], [0, 0, 0]];
-    let gb: [[Field; 3]; 4] = [[S2, P_OTHER, O2], [0, 0, 0], [0, 0, 0], [0, 0, 0]];
-    let mut la: [Field; 4] = [0; 4];
-    let mut lb: [Field; 4] = [0; 4];
-    for i in 0..4 {
-        la[i] = h3(ga[i][0], ga[i][1], ga[i][2]);
-        lb[i] = h3(gb[i][0], gb[i][1], gb[i][2]);
-    }
-    let ca = commit_fold(la, 2);
-    let cb = commit_fold(lb, 1);
-    if ca.lt(cb) {
-        ([ga, gb], [2, 1], [ca, cb], 0)
-    } else {
-        ([gb, ga], [1, 2], [cb, ca], 1)
-    }
-}
-
-// Accept: the whole chain lives in graph A; graph B contributes nothing --
-// and the true attribution says exactly that. The inactive-row corner is
-// covered by the D=2 bucket being full here (both steps active).
-#[test]
-fn path_accepts_with_exact_cross_graph_attribution() {
-    let (enc, counts, commitments, idx_a) = path_cross_graphs();
-    let mut attr: [bool; 2] = [false, false];
-    attr[idx_a] = true;
-    path_reach_check::<2, 2, 4>(commitments, P, NA, NC, false, 2, attr, 2, [NB, NC], counts, enc);
-}
-
-// Overstating: claiming the non-contributing graph B as a source is rejected
-// (the attested set is exact w.r.t. the witnessed chain, both directions).
-#[test(should_fail_with = "attribution does not match the witnessed chain's source graphs")]
-fn path_rejects_attribution_overstated() {
-    let (enc, counts, commitments, _idx_a) = path_cross_graphs();
-    path_reach_check::<2, 2, 4>(
-        commitments, P, NA, NC, false, 2, [true, true], 2, [NB, NC], counts, enc,
-    );
-}
-
-// Understating: hiding the contributing graph A is rejected too.
-#[test(should_fail_with = "attribution does not match the witnessed chain's source graphs")]
-fn path_rejects_attribution_understated() {
-    let (enc, counts, commitments, idx_a) = path_cross_graphs();
-    let mut attr: [bool; 2] = [false, false];
-    attr[1 - idx_a] = true;
-    path_reach_check::<2, 2, 4>(commitments, P, NA, NC, false, 2, attr, 2, [NB, NC], counts, enc);
-}
-
-// A chain may SPAN graphs: put the two edges in two separate committed graphs
-// (canonicalised ascending, like every fixture) -- both source bits are true.
-#[test]
-fn path_accepts_chain_spanning_two_graphs() {
-    let g1: [[Field; 3]; 4] = [[NA, P, NB], [0, 0, 0], [0, 0, 0], [0, 0, 0]];
-    let g2: [[Field; 3]; 4] = [[NB, P, NC], [0, 0, 0], [0, 0, 0], [0, 0, 0]];
-    let mut l1: [Field; 4] = [0; 4];
-    let mut l2: [Field; 4] = [0; 4];
-    for i in 0..4 {
-        l1[i] = h3(g1[i][0], g1[i][1], g1[i][2]);
-        l2[i] = h3(g2[i][0], g2[i][1], g2[i][2]);
-    }
-    let c1 = commit_fold(l1, 1);
-    let c2 = commit_fold(l2, 1);
-    let (enc, commitments) = if c1.lt(c2) {
-        ([g1, g2], [c1, c2])
-    } else {
-        ([g2, g1], [c2, c1])
-    };
-    path_reach_check::<2, 2, 4>(
-        commitments, P, NA, NC, false, 2, ATTR_BOTH, 2, [NB, NC], [1, 1], enc,
-    );
-}
-
-// Family guard 1b carries over: duplicate (non-increasing) commitments are
-// rejected before any chain logic.
-#[test(should_fail_with = "per-graph commitments not strictly increasing")]
-fn path_rejects_duplicate_commitments() {
-    let (enc, counts, commitments) = path_graph();
-    let enc2: [[[Field; 3]; 8]; 2] = [enc[0], enc[0]];
-    let counts2: [u32; 2] = [counts[0], counts[0]];
-    let commitments2: [Field; 2] = [commitments[0], commitments[0]];
-    path_reach_check::<3, 2, 8>(
-        commitments2, P, NA, NB, false, 3, ATTR_BOTH, 1, [NB, GARBAGE, GARBAGE], counts2, enc2,
-    );
-}
-
-// [FABLE-5] SLOT-padding forgery (the scan relation's other padding surface,
-// orthogonal to the CHAIN-padding negatives above): a fabricated row parked in
-// an INACTIVE slot (index >= counts[g]). The commitment recompute still passes
-// (commit_fold only folds the first counts[g] leaves), so the membership probe
-// is the only thing standing between this row and a forged chain step -- it
-// must not see slot indices beyond the committed count.
-#[test(should_fail_with = "chain step not in any committed graph")]
-fn path_rejects_fabricated_row_in_inactive_slot() {
-    let (mut enc, counts, commitments) = path_graph();
-    // Slot 5 is beyond counts[0] = 5: plant the missing shortcut (NA, P, ND).
-    enc[0][5] = [NA, P, ND];
-    path_reach_check::<3, 1, 8>(
-        commitments, P, NA, ND, false, 3, PATH_ATTR, 1, [ND, GARBAGE, GARBAGE], counts, enc,
-    );
-}
-
-// Same slot-padding surface for the zero-length occurrence witness (record
-// sec 4 req 5): an endpoint term occurring ONLY in an inactive slot is NOT a
-// node of the committed union.
-#[test(should_fail_with = "zero-length endpoint not a node of any committed graph")]
-fn path_rejects_zero_length_occurrence_in_inactive_slot() {
-    let (mut enc, counts, commitments) = path_graph();
-    enc[0][5] = [GARBAGE, P, GARBAGE];
-    path_reach_check::<3, 1, 8>(
-        commitments, P, GARBAGE, GARBAGE, true, 3, PATH_ATTR, 0,
-        [GARBAGE, GARBAGE, GARBAGE], counts, enc,
-    );
-}
-
-// ---------------------------------------------------------------------------
-// [FABLE-5] sq-apwxw: Mutation-pinning tests for the reviewer-identified
-// surviving mutants (escalated review comment, 2026-07-06).
-// ---------------------------------------------------------------------------
-
-// --- Item 1: padding-row attribution gate (`active &` in contrib) -----------
-//
-// Fixture (D=2, K=2, N=4): graph A holds the single chain edge (NA, P, NB);
-// graph B holds (NB, P, ND) -- the chain's endpoint NB appears as the SUBJECT of
-// graph B's committed triple. The prover witnesses: src=NA, dst=NB, path_len=1,
-// nodes=[NB, ND]. Step 0 is ACTIVE (NA-P->NB, attributed to A). Step 1 is
-// INACTIVE: nodes[1]=ND, but `cur` stays at NB (pass-through) and the inactive
-// step must NOT attribute graph B even though graph B contains (NB, P, ND) and
-// `present_g` would be true for that step.
-//
-// Without `active &` in `contrib[g] |= active & present_g`, graph B would be
-// spuriously attributed at the inactive step (provenance forgery). The accept
-// test pins that the correct circuit accepts [A only]; the reject test pins that
-// claiming [A,B] is rejected -- both mutations kill the surviving `contrib` mutant.
-fn path_graph_k2_attr_inactive() -> ([[[Field; 3]; 4]; 2], [u32; 2], [Field; 2], u32) {
-    // Graph A: the chain edge only. Graph B: (NB, P, ND) -- NB is the chain
-    // endpoint; an inactive padding row nodes[1]=ND walks into this triple's
-    // "present" check but the step is inactive and must not attribute.
-    let ga: [[Field; 3]; 4] = [[NA, P, NB], [0, 0, 0], [0, 0, 0], [0, 0, 0]];
-    let gb: [[Field; 3]; 4] = [[NB, P, ND], [0, 0, 0], [0, 0, 0], [0, 0, 0]];
-    let mut la: [Field; 4] = [0; 4];
-    let mut lb: [Field; 4] = [0; 4];
-    for i in 0..4 {
-        la[i] = h3(ga[i][0], ga[i][1], ga[i][2]);
-        lb[i] = h3(gb[i][0], gb[i][1], gb[i][2]);
-    }
-    let ca = commit_fold(la, 1);
-    let cb = commit_fold(lb, 1);
-    // Canonicalise into ascending-commitment order (step-1b contract).
-    if ca.lt(cb) {
-        ([ga, gb], [1, 1], [ca, cb], 0)
-    } else {
-        ([gb, ga], [1, 1], [cb, ca], 1)
-    }
-}
-
-// ACCEPT: chain NA-P->NB lives in graph A only; graph B's committed triple
-// (NB,P,ND) is not visited by any ACTIVE step, so the true attribution is
-// [A only]. The real circuit accepts; the mutant (missing `active &`) would
-// compute [A,B] and fail the attribution assertion here.
-#[test]
-fn path_accepts_inactive_row_does_not_attribute_graph_b() {
-    let (enc, counts, commitments, idx_a) = path_graph_k2_attr_inactive();
-    let mut attr: [bool; 2] = [false, false];
-    attr[idx_a] = true;
-    // nodes[1] = ND (inactive): cur stays NB; graph B's (NB,P,ND) is not attributed.
-    path_reach_check::<2, 2, 4>(commitments, P, NA, NB, false, 2, attr, 1, [NB, ND], counts, enc);
-}
-
-// REJECT: claiming that graph B (which contributes only via the INACTIVE step)
-// is also a source -- the correct circuit's exact attribution check catches the
-// overstatement. (The mutant would accept [A,B] and pass this through, revealing it.)
-#[test(should_fail_with = "attribution does not match the witnessed chain's source graphs")]
-fn path_rejects_inactive_row_attribution_overstatement() {
-    let (enc, counts, commitments, _idx_a) = path_graph_k2_attr_inactive();
-    // Claim both graphs contributed, but only graph A's chain edge was active.
-    path_reach_check::<2, 2, 4>(
-        commitments, P, NA, NB, false, 2, [true, true], 1, [NB, ND], counts, enc,
-    );
-}
-
-// --- Item 2: padding-advance direction -- forged dst in the LAST padding row --
-//
-// Sibling to `path_rejects_padding_row_extending_the_chain`: the forged destination
-// ND is planted in the LAST (index 2) padding row instead of index 1. The pass-
-// through guard applies to ALL inactive rows regardless of position; the endpoint
-// check must still fail. This shape is exactly the "strongest witness" the escalated
-// reviewer verified manually on the PR head -- now pinned as a permanent test.
-#[test(should_fail_with = "chain does not reach the destination")]
-fn path_rejects_padding_row_forged_dst_in_last_slot() {
-    let (enc, counts, commitments) = path_graph();
-    // l=1 (only NA-P->NB active); nodes=[NB, GARBAGE, ND]: the forged destination
-    // ND is in the last (index 2) padding row. Inactive steps cannot advance cur.
-    path_reach_check::<3, 1, 8>(
-        commitments, P, NA, ND, false, 3, PATH_ATTR, 1, [NB, GARBAGE, ND], counts, enc,
-    );
-}
-
-// ---------------------------------------------------------------------------
-// [FABLE-5] sq-g91d: in-circuit RDFS single-step entailment (entail_step_check).
-// Proves a derived triple's UNDISCLOSED antecedents are members of the committed
-// graph (the privacy upgrade for the Rdfs/Owl regimes over the host disclosed-
-// base re-check `bind_entailment`). Coverage (noir-testing convention, message-
-// matched): accepts EN0/EN1 (single graph, both rules) + EN9 (K=2 split
-// antecedents, exact cross-graph attribution); should_fail per rejection clause --
-// rule shape (EN2), membership via BOTH the uncommitted-triple (EN3) and the
-// inactive-padding-slot (EN8) paths, commitment recompute (EN4), unknown rule
-// (EN5), attribution understated (EN6) and overstated cross-graph (EN12), bucket
-// bound (EN7), and the K>=2 strict commitment ordering via duplicate (EN10) and
-// descending (EN11) pairs. The committed graph's commitment is computed IN the
-// test from the same witnessed leaves, so the vectors are self-consistent with
-// the `commit_fold`/`h3` cross-vectors asserted at the top of this module.
-// NOT-yet-sound (sq-qhy4); no soundness property is asserted as achieved.
-// ---------------------------------------------------------------------------
-
-use crate::entail::{entail_step_check, RULE_RDFS7_SUBPROPERTY, RULE_RDFS9_SUBCLASS_TYPE};
-
-// Public schema-vocabulary encodings (stand-ins; the real verifier pins these to
-// the true rdf:type / rdfs:subClassOf / rdfs:subPropertyOf IRI encodings).
-global E_TYPE: Field = 1001;
-global E_SUBCLASS: Field = 1002;
-global E_SUBPROP: Field = 1003;
-
-// rdfs9 individuals/classes: x=(10) type c1=(20) subClassOf c2=(30).
-global E_X: Field = 10;
-global E_C1: Field = 20;
-global E_C2: Field = 30;
-
-// A committed graph (N=8, count=2) holding EXACTLY the two rdfs9 antecedents
-// (x type c1) and (c1 subClassOf c2), padded with zero rows. The commitment is
-// recomputed from these leaves, so `entail_step_check`'s step-1 recompute matches.
-fn rdfs9_graph() -> ([[[Field; 3]; 8]; 1], [u32; 1], [Field; 1]) {
-    let mut enc: [[[Field; 3]; 8]; 1] = [[[0; 3]; 8]; 1];
-    enc[0][0] = [E_X, E_TYPE, E_C1]; //      (x type c1)
-    enc[0][1] = [E_C1, E_SUBCLASS, E_C2]; // (c1 subClassOf c2)
-    let counts: [u32; 1] = [2];
-    let mut leaves: [Field; 8] = [0; 8];
-    for i in 0..8 {
-        leaves[i] = h3(enc[0][i][0], enc[0][i][1], enc[0][i][2]);
-    }
-    let commitments: [Field; 1] = [commit_fold(leaves, 2)];
-    (enc, counts, commitments)
-}
-
-// (EN0) ACCEPT rdfs9: derived (x type c2) is proved from the two COMMITTED,
-// UNDISCLOSED antecedents. Only `derived` (and the public schema encodings) is
-// disclosed; the antecedents are private witnesses.
-#[test]
-fn entail_rdfs9_accepts_committed_antecedents() {
-    let (enc, counts, commitments) = rdfs9_graph();
-    entail_step_check::<1, 8>(
-        commitments,
-        RULE_RDFS9_SUBCLASS_TYPE,
-        E_TYPE, E_SUBCLASS, E_SUBPROP,
-        [E_X, E_TYPE, E_C2], // derived (x type c2)
-        [true],
-        [[E_X, E_TYPE, E_C1], [E_C1, E_SUBCLASS, E_C2]],
-        counts,
-        enc,
-    );
-}
-
-// (EN1) ACCEPT rdfs7: (p1 subPropertyOf p2),(x p1 y) |- (x p2 y), antecedents
-// committed + undisclosed. A distinct committed graph so the rule branch is
-// exercised end to end.
-#[test]
-fn entail_rdfs7_accepts_committed_antecedents() {
-    // p1=40, p2=50, subj=11, obj=12.
-    let mut enc: [[[Field; 3]; 8]; 1] = [[[0; 3]; 8]; 1];
-    enc[0][0] = [40, E_SUBPROP, 50]; // (p1 subPropertyOf p2)
-    enc[0][1] = [11, 40, 12]; //        (x p1 y)
-    let counts: [u32; 1] = [2];
-    let mut leaves: [Field; 8] = [0; 8];
-    for i in 0..8 {
-        leaves[i] = h3(enc[0][i][0], enc[0][i][1], enc[0][i][2]);
-    }
-    let commitments: [Field; 1] = [commit_fold(leaves, 2)];
-    entail_step_check::<1, 8>(
-        commitments,
-        RULE_RDFS7_SUBPROPERTY,
-        E_TYPE, E_SUBCLASS, E_SUBPROP,
-        [11, 50, 12], // derived (x p2 y)
-        [true],
-        [[40, E_SUBPROP, 50], [11, 40, 12]],
-        counts,
-        enc,
-    );
-}
-
-// (EN2) REJECT malformed rule instance: the derived object does not match the
-// rule's consequent (derived (x type 999) instead of (x type c2)), so the
-// well-formedness disjunct fails though both antecedents ARE committed (isolating
-// the shape clause from the membership clause).
-#[test(should_fail_with = "derivation step is not a valid instance of its rule")]
-fn entail_rejects_malformed_consequent() {
-    let (enc, counts, commitments) = rdfs9_graph();
-    entail_step_check::<1, 8>(
-        commitments,
-        RULE_RDFS9_SUBCLASS_TYPE,
-        E_TYPE, E_SUBCLASS, E_SUBPROP,
-        [E_X, E_TYPE, 999], // wrong consequent object
-        [true],
-        [[E_X, E_TYPE, E_C1], [E_C1, E_SUBCLASS, E_C2]],
-        counts,
-        enc,
-    );
-}
-
-// (EN3) REJECT ungrounded antecedent: an antecedent that is NOT a member of the
-// committed graph. The graph commits only (x type c1) + (c1 subClassOf c2); the
-// prover swaps a0 for (x type c9) (well-formed shape with c1:=c9, c2 stays), so
-// the shape holds but (x type c9) is not committed -- the membership clause fires.
-#[test(should_fail_with = "antecedent not a member of any committed graph")]
-fn entail_rejects_ungrounded_antecedent() {
-    // Commit (x type c9) is ABSENT: graph holds (x type c1),(c1 subClassOf c2).
-    // Present antecedents (x type C9),(C9 subClassOf c2) |- (x type c2): well-formed
-    // (shared class C9), but neither antecedent under C9 is committed.
-    let (enc, counts, commitments) = rdfs9_graph();
-    entail_step_check::<1, 8>(
-        commitments,
-        RULE_RDFS9_SUBCLASS_TYPE,
-        E_TYPE, E_SUBCLASS, E_SUBPROP,
-        [E_X, E_TYPE, E_C2],
-        [true],
-        [[E_X, E_TYPE, 900], [900, E_SUBCLASS, E_C2]], // uncommitted shared class 900
-        counts,
-        enc,
-    );
-}
-
-// (EN4) REJECT commitment mismatch: a wrong public commitment cannot be
-// recomputed from the witnessed leaves (the step-1 bind that ties the antecedent
-// membership to the SCAN commitments).
-#[test(should_fail_with = "graph commitment mismatch")]
-fn entail_rejects_commitment_mismatch() {
-    let (enc, counts, commitments) = rdfs9_graph();
-    entail_step_check::<1, 8>(
-        [commitments[0] + 1], // tampered commitment
-        RULE_RDFS9_SUBCLASS_TYPE,
-        E_TYPE, E_SUBCLASS, E_SUBPROP,
-        [E_X, E_TYPE, E_C2],
-        [true],
-        [[E_X, E_TYPE, E_C1], [E_C1, E_SUBCLASS, E_C2]],
-        counts,
-        enc,
-    );
-}
-
-// (EN5) REJECT unknown rule: a `rule` selector outside {0, 1}.
-#[test(should_fail_with = "unknown entailment rule")]
-fn entail_rejects_unknown_rule() {
-    let (enc, counts, commitments) = rdfs9_graph();
-    entail_step_check::<1, 8>(
-        commitments,
-        5, // not a registered rule
-        E_TYPE, E_SUBCLASS, E_SUBPROP,
-        [E_X, E_TYPE, E_C2],
-        [true],
-        [[E_X, E_TYPE, E_C1], [E_C1, E_SUBCLASS, E_C2]],
-        counts,
-        enc,
-    );
-}
-
-// (EN6) REJECT attribution understated: both antecedents live in graph 0, so the
-// true attribution is [true]; declaring [false] hides the contributing graph.
-#[test(should_fail_with = "attribution does not match the proved source graphs")]
-fn entail_rejects_attribution_understated() {
-    let (enc, counts, commitments) = rdfs9_graph();
-    entail_step_check::<1, 8>(
-        commitments,
-        RULE_RDFS9_SUBCLASS_TYPE,
-        E_TYPE, E_SUBCLASS, E_SUBPROP,
-        [E_X, E_TYPE, E_C2],
-        [false], // understated
-        [[E_X, E_TYPE, E_C1], [E_C1, E_SUBCLASS, E_C2]],
-        counts,
-        enc,
-    );
-}
-
-// (EN7) REJECT graph size exceeds bucket: a count above the compiled slot bound N.
-#[test(should_fail_with = "graph size exceeds circuit bucket")]
-fn entail_rejects_count_over_bucket() {
-    let (enc, _counts, commitments) = rdfs9_graph();
-    entail_step_check::<1, 8>(
-        commitments,
-        RULE_RDFS9_SUBCLASS_TYPE,
-        E_TYPE, E_SUBCLASS, E_SUBPROP,
-        [E_X, E_TYPE, E_C2],
-        [true],
-        [[E_X, E_TYPE, E_C1], [E_C1, E_SUBCLASS, E_C2]],
-        [9], // 9 > N=8
-        enc,
-    );
-}
-
-// (EN8) REJECT antecedent hidden in an INACTIVE padding slot: the graph COMMITS
-// only (x type c1) -- count = 1, and `commit_fold`'s runtime count keeps slot 1
-// outside the absorbed message (pinned by
-// `commit_fold_padding_slots_do_not_enter_the_commitment`), so the step-1
-// recompute still matches. The second rdfs9 antecedent (c1 subClassOf c2) is
-// planted byte-for-byte in padding slot 1 (index 1 >= count): the rule instance
-// is well formed and the bytes ARE in `enc`, but `slot_active = i < counts[g]`
-// must exclude the slot from the membership sweep -- otherwise a prover could
-// smuggle an UNCOMMITTED antecedent through the padding region.
-#[test(should_fail_with = "antecedent not a member of any committed graph")]
-fn entail_rejects_antecedent_in_inactive_padding_slot() {
-    let mut enc: [[[Field; 3]; 8]; 1] = [[[0; 3]; 8]; 1];
-    enc[0][0] = [E_X, E_TYPE, E_C1]; //      (x type c1)          -- committed
-    enc[0][1] = [E_C1, E_SUBCLASS, E_C2]; // (c1 subClassOf c2)   -- PADDING, not committed
-    let counts: [u32; 1] = [1];
-    let mut leaves: [Field; 8] = [0; 8];
-    for i in 0..8 {
-        leaves[i] = h3(enc[0][i][0], enc[0][i][1], enc[0][i][2]);
-    }
-    let commitments: [Field; 1] = [commit_fold(leaves, 1)];
-    entail_step_check::<1, 8>(
-        commitments,
-        RULE_RDFS9_SUBCLASS_TYPE,
-        E_TYPE, E_SUBCLASS, E_SUBPROP,
-        [E_X, E_TYPE, E_C2],
-        [true],
-        [[E_X, E_TYPE, E_C1], [E_C1, E_SUBCLASS, E_C2]],
-        counts,
-        enc,
-    );
-}
-
-// K=2 fixture: the two rdfs9 antecedents SPLIT across two committed graphs, one
-// active slot each. Commitments are recomputed from the witnessed leaves and the
-// graphs are laid out in CANONICAL ascending-commitment order (the circuit's
-// step-1b contract); the trailing assert fails LOUDLY here -- a clear fixture
-// bug -- if an encoding change ever flips the natural order (same convention as
-// `test_graphs`).
-//
-// Graph 0: { (c1 subClassOf c2) }  -- holds antecedent a1.
-// Graph 1: { (x type c1) }         -- holds antecedent a0.
-// (`commit_fold` is hash-like, so which graph commits to the smaller field
-// element is content-arbitrary; the subClassOf graph happens to be graph 0.)
-fn entail_k2_graphs() -> ([[[Field; 3]; 8]; 2], [u32; 2], [Field; 2]) {
-    let mut enc: [[[Field; 3]; 8]; 2] = [[[0; 3]; 8]; 2];
-    enc[0][0] = [E_C1, E_SUBCLASS, E_C2];
-    enc[1][0] = [E_X, E_TYPE, E_C1];
-    let counts: [u32; 2] = [1, 1];
-    let mut commitments: [Field; 2] = [0, 0];
-    for g in 0..2 {
-        let mut leaves: [Field; 8] = [0; 8];
-        for i in 0..8 {
-            leaves[i] = h3(enc[g][i][0], enc[g][i][1], enc[g][i][2]);
-        }
-        commitments[g] = commit_fold(leaves, counts[g]);
-    }
-    assert(
-        commitments[0].lt(commitments[1]),
-        "entail_k2_graphs fixture not in canonical ascending-commitment order",
-    );
-    (enc, counts, commitments)
-}
-
-// (EN9) ACCEPT K=2 split antecedents: a1 is a member of graph 0 only, a0 of
-// graph 1 only, so BOTH the cross-graph membership sweep and the per-graph
-// attribution accumulation are exercised -- the exact attribution is
-// [true, true], each graph contributing exactly one antecedent.
-#[test]
-fn entail_k2_accepts_split_antecedents_with_exact_attribution() {
-    let (enc, counts, commitments) = entail_k2_graphs();
-    entail_step_check::<2, 8>(
-        commitments,
-        RULE_RDFS9_SUBCLASS_TYPE,
-        E_TYPE, E_SUBCLASS, E_SUBPROP,
-        [E_X, E_TYPE, E_C2],
-        [true, true],
-        [[E_X, E_TYPE, E_C1], [E_C1, E_SUBCLASS, E_C2]],
-        counts,
-        enc,
-    );
-}
-
-// (EN10) REJECT duplicate commitments: the SAME committed graph presented twice
-// (the duplicate-inclusion / COUNT forgery shape the guard exists for). Both
-// slots recompute fine in step 1, but equality is non-strict, so the step-1b
-// ordering guard fires.
-#[test(should_fail_with = "per-graph commitments not strictly increasing")]
-fn entail_k2_rejects_duplicate_commitment() {
-    let (enc1, counts1, commitments1) = rdfs9_graph();
-    let enc: [[[Field; 3]; 8]; 2] = [enc1[0], enc1[0]];
-    let counts: [u32; 2] = [counts1[0], counts1[0]];
-    let commitments: [Field; 2] = [commitments1[0], commitments1[0]];
-    entail_step_check::<2, 8>(
-        commitments,
-        RULE_RDFS9_SUBCLASS_TYPE,
-        E_TYPE, E_SUBCLASS, E_SUBPROP,
-        [E_X, E_TYPE, E_C2],
-        [true, true],
-        [[E_X, E_TYPE, E_C1], [E_C1, E_SUBCLASS, E_C2]],
-        counts,
-        enc,
-    );
-}
-
-// (EN11) REJECT descending commitment order: the K=2 split fixture with both
-// graphs swapped CONSISTENTLY (enc/counts/commitments together), so each
-// commitment still recomputes in step 1 -- only the strictly-DECREASING pair
-// violates the canonical-order contract, isolating the ordering clause.
-#[test(should_fail_with = "per-graph commitments not strictly increasing")]
-fn entail_k2_rejects_descending_commitment_order() {
-    let (enc, counts, commitments) = entail_k2_graphs();
-    let enc_swapped: [[[Field; 3]; 8]; 2] = [enc[1], enc[0]];
-    let counts_swapped: [u32; 2] = [counts[1], counts[0]];
-    let commitments_swapped: [Field; 2] = [commitments[1], commitments[0]];
-    entail_step_check::<2, 8>(
-        commitments_swapped,
-        RULE_RDFS9_SUBCLASS_TYPE,
-        E_TYPE, E_SUBCLASS, E_SUBPROP,
-        [E_X, E_TYPE, E_C2],
-        [true, true],
-        [[E_X, E_TYPE, E_C1], [E_C1, E_SUBCLASS, E_C2]],
-        counts_swapped,
-        enc_swapped,
-    );
-}
-
-// (EN12) REJECT overstated cross-graph attribution: BOTH antecedents live in
-// one graph; the other committed graph holds only an unrelated triple and
-// contributes nothing to the derivation. Claiming [true, true] overstates the
-// non-contributing graph -- the exact-set discipline (scan step 4) in the
-// cross-graph direction EN6's single-graph understatement cannot reach. The
-// [true, true] claim is wrong whichever index the contributing graph canonically
-// lands at, so this does not depend on the fixture's commitment order.
-#[test(should_fail_with = "attribution does not match the proved source graphs")]
-fn entail_k2_rejects_attribution_overstating_noncontributing_graph() {
-    let mut enc: [[[Field; 3]; 8]; 2] = [[[0; 3]; 8]; 2];
-    // One graph holds BOTH rdfs9 antecedents; the other an unrelated triple
-    // (canonical ascending-commitment order puts the unrelated graph at 0).
-    enc[0][0] = [11, 40, 12]; // unrelated: contributes NO antecedent
-    enc[1][0] = [E_X, E_TYPE, E_C1];
-    enc[1][1] = [E_C1, E_SUBCLASS, E_C2];
-    let counts: [u32; 2] = [1, 2];
-    let mut commitments: [Field; 2] = [0, 0];
-    for g in 0..2 {
-        let mut leaves: [Field; 8] = [0; 8];
-        for i in 0..8 {
-            leaves[i] = h3(enc[g][i][0], enc[g][i][1], enc[g][i][2]);
-        }
-        commitments[g] = commit_fold(leaves, counts[g]);
-    }
-    assert(
-        commitments[0].lt(commitments[1]),
-        "entail EN12 fixture not in canonical ascending-commitment order",
-    );
-    entail_step_check::<2, 8>(
-        commitments,
-        RULE_RDFS9_SUBCLASS_TYPE,
-        E_TYPE, E_SUBCLASS, E_SUBPROP,
-        [E_X, E_TYPE, E_C2],
-        [true, true], // overstates the unrelated graph
-        [[E_X, E_TYPE, E_C1], [E_C1, E_SUBCLASS, E_C2]],
-        counts,
-        enc,
-    );
+#[test(should_fail_with = "holder is not a member of the committed holder set")]
+fn holder_set_once_rejects_a_holder_outside_the_set() {
+    let other = Point { x: HPK2_X, y: HPK2_Y };
+    once(NF_EPOCH, nullifier_of(HSK2, NF_EPOCH), HSK2, other);
 }
 
 // ---------------------------------------------------------------------------
@@ -2386,6 +1235,217 @@ fn derivation_rejects_root_mismatch() {
     // The proof derives (X type C2) but claims the row (X type C1).
     derivation_check::<1, 4, 4>(
         commitments, d_schema(), [D_X, D_TYPE, D_C1], counts, enc, 3, rule, prem, concl,
+    );
+}
+
+// The flat commitment of the first `count` rows, as the issuer computes it.
+fn d_commit<let N: u32>(rows: [[Field; 3]; N], count: u32) -> Field {
+    let mut leaves: [Field; N] = [0; N];
+    for i in 0..N {
+        leaves[i] = h3(rows[i][0], rows[i][1], rows[i][2]);
+    }
+    commit_fold(leaves, count)
+}
+
+global D_RULES: [u32; 6] =
+    [RULE_RDFS9, RULE_RDFS7, RULE_RDFS2, RULE_RDFS3, RULE_RDFS5, RULE_RDFS11];
+
+// A valid firing of each rule: [first premise, second premise, conclusion]. All terms
+// that the rule does not force to be equal are different.
+fn d_firing(rule: u32) -> [[Field; 3]; 3] {
+    let (x, y, a, b, c) = (101, 102, 201, 202, 203);
+    if rule == RULE_RDFS9 {
+        [[x, D_TYPE, a], [a, D_SUBCLASS, b], [x, D_TYPE, b]]
+    } else if rule == RULE_RDFS7 {
+        [[a, D_SUBPROP, b], [x, a, y], [x, b, y]]
+    } else if rule == RULE_RDFS2 {
+        [[a, D_DOMAIN, c], [x, a, y], [x, D_TYPE, c]]
+    } else if rule == RULE_RDFS3 {
+        [[a, D_RANGE, c], [x, a, y], [y, D_TYPE, c]]
+    } else if rule == RULE_RDFS5 {
+        [[a, D_SUBPROP, b], [b, D_SUBPROP, c], [a, D_SUBPROP, c]]
+    } else {
+        [[a, D_SUBCLASS, b], [b, D_SUBCLASS, c], [a, D_SUBCLASS, c]]
+    }
+}
+
+// Each rule accepts its own firing and no other rule's, and an unknown tag accepts none.
+#[test]
+fn derivation_rules_accept_only_their_own_shape() {
+    for i in 0..6 {
+        let f = d_firing(D_RULES[i]);
+        for j in 0..6 {
+            let ok = rule_shape_ok(D_RULES[j], f[0], f[1], f[2], d_schema());
+            assert_eq(ok, i == j);
+        }
+        assert(!rule_shape_ok(RULE_LEAF, f[0], f[1], f[2], d_schema()));
+        assert(!rule_shape_ok(7, f[0], f[1], f[2], d_schema()));
+    }
+}
+
+// No term of a firing can be replaced. The two exceptions are the terms that the rule
+// drops: the object of a `domain` firing and the subject of a `range` firing.
+#[test]
+fn derivation_rules_bind_every_term() {
+    for i in 0..6 {
+        for t in 0..3 {
+            for pos in 0..3 {
+                let mut f = d_firing(D_RULES[i]);
+                f[t][pos] = D_GHOST;
+                let dropped = ((D_RULES[i] == RULE_RDFS2) & (t == 1) & (pos == 2))
+                    | ((D_RULES[i] == RULE_RDFS3) & (t == 1) & (pos == 0));
+                let ok = rule_shape_ok(D_RULES[i], f[0], f[1], f[2], d_schema());
+                assert_eq(ok, dropped);
+            }
+        }
+    }
+}
+
+// A row is in the graph only if all three of its terms are the same.
+#[test]
+fn derivation_compares_all_three_terms_of_a_row() {
+    let row = [D_X, D_TYPE, D_C1];
+    for pos in 0..3 {
+        let mut other = row;
+        other[pos] = D_GHOST;
+        assert(row_present_in([other, row], 2, row));
+        assert(!row_present_in([other, row], 1, row));
+    }
+}
+
+// Two committed graphs, in each of them one premise of an rdfs9 firing.
+fn d_two_graphs() -> ([[[Field; 3]; 4]; 2], [u32; 2], [Field; 2]) {
+    let mut enc: [[[Field; 3]; 4]; 2] = [[[0; 3]; 4]; 2];
+    enc[0][0] = [D_X, D_TYPE, D_C1];
+    enc[1][0] = [D_C1, D_SUBCLASS, D_C2];
+    (enc, [1, 1], [d_commit(enc[0], 1), d_commit(enc[1], 1)])
+}
+
+#[test]
+fn derivation_accepts_premises_from_two_graphs() {
+    let (enc, counts, commitments) = d_two_graphs();
+    let f = [[D_X, D_TYPE, D_C1], [D_C1, D_SUBCLASS, D_C2], [D_X, D_TYPE, D_C2]];
+    derivation_check::<2, 4, 3>(
+        commitments, d_schema(), f[2], counts, enc, 3, [RULE_LEAF, RULE_LEAF, RULE_RDFS9],
+        [[[0; 3]; 2], [[0; 3]; 2], [f[0], f[1]]], f,
+    );
+}
+
+// Three facts and two rules, where the second rule uses the conclusion of the first:
+// (X type C1), (C1 subClassOf C2), (C2 subClassOf C3) gives (X type C3).
+fn d_chain(first_rule_premises: [[Field; 3]; 2]) {
+    let c3: Field = 203;
+    let mut enc: [[[Field; 3]; 4]; 1] = [[[0; 3]; 4]; 1];
+    enc[0][0] = [D_X, D_TYPE, D_C1];
+    enc[0][1] = [D_C1, D_SUBCLASS, D_C2];
+    enc[0][2] = [D_C2, D_SUBCLASS, c3];
+    let step = [D_C1, D_SUBCLASS, c3];
+    let row = [D_X, D_TYPE, c3];
+    let concl = [enc[0][0], enc[0][1], enc[0][2], step, row, [0; 3]];
+    let none: [[Field; 3]; 2] = [[0; 3]; 2];
+    let prem = [none, none, none, first_rule_premises, [enc[0][0], step], none];
+    let rule = [RULE_LEAF, RULE_LEAF, RULE_LEAF, RULE_RDFS11, RULE_RDFS9, RULE_LEAF];
+    derivation_check::<1, 4, 6>(
+        [d_commit(enc[0], 3)], d_schema(), row, [3], enc, 5, rule, prem, concl,
+    );
+}
+
+#[test]
+fn derivation_accepts_a_chain_of_rules() {
+    d_chain([[D_C1, D_SUBCLASS, D_C2], [D_C2, D_SUBCLASS, 203]]);
+}
+
+#[test(should_fail_with = "derivation step violates its rule shape")]
+fn derivation_rejects_a_chain_with_a_broken_step() {
+    // The two facts in the wrong order: both are in the graph, but the rule does not fit.
+    d_chain([[D_C2, D_SUBCLASS, 203], [D_C1, D_SUBCLASS, D_C2]]);
+}
+
+// A statement must not support itself. (C2 subClassOf C2) is a fact, so (GHOST type C2)
+// follows from (GHOST type C2) by a correct rdfs9 firing.
+#[test(should_fail_with = "derivation premise not grounded")]
+fn derivation_rejects_a_step_that_rests_on_its_own_conclusion() {
+    let reflexive = [D_C2, D_SUBCLASS, D_C2];
+    let claim = [D_GHOST, D_TYPE, D_C2];
+    let mut enc: [[[Field; 3]; 4]; 1] = [[[0; 3]; 4]; 1];
+    enc[0][0] = reflexive;
+    derivation_check::<1, 4, 2>(
+        [d_commit(enc[0], 1)], d_schema(), claim, [1], enc, 2, [RULE_LEAF, RULE_RDFS9],
+        [[[0; 3]; 2], [claim, reflexive]], [reflexive, claim],
+    );
+}
+
+// Two steps must not support each other either: the first one rests on a later one.
+#[test(should_fail_with = "derivation premise not grounded")]
+fn derivation_rejects_a_premise_from_a_later_step() {
+    let reflexive = [D_C2, D_SUBCLASS, D_C2];
+    let claim = [D_GHOST, D_TYPE, D_C2];
+    let mut enc: [[[Field; 3]; 4]; 1] = [[[0; 3]; 4]; 1];
+    enc[0][0] = reflexive;
+    derivation_check::<1, 4, 3>(
+        [d_commit(enc[0], 1)], d_schema(), claim, [1], enc, 3,
+        [RULE_LEAF, RULE_RDFS9, RULE_RDFS9],
+        [[[0; 3]; 2], [claim, reflexive], [claim, reflexive]], [reflexive, claim, claim],
+    );
+}
+
+#[test(should_fail_with = "derivation step violates its rule shape")]
+fn derivation_rejects_an_unknown_rule() {
+    let (enc, counts, commitments) = d_graph();
+    let f = [[D_X, D_TYPE, D_C1], [D_C1, D_SUBCLASS, D_C2], [D_X, D_TYPE, D_C2]];
+    derivation_check::<1, 4, 3>(
+        commitments, d_schema(), f[2], counts, enc, 3, [RULE_LEAF, RULE_LEAF, 7],
+        [[[0; 3]; 2], [[0; 3]; 2], [f[0], f[1]]], f,
+    );
+}
+
+// A fact in an unused slot is not part of the graph, although the prover can write one there.
+#[test(should_fail_with = "derivation leaf not present in committed graph")]
+fn derivation_rejects_a_leaf_in_an_unused_slot() {
+    let (graph, counts, commitments) = d_graph();
+    let mut enc = graph;
+    let planted = [D_X, D_TYPE, D_GHOST];
+    enc[0][2] = planted;
+    derivation_check::<1, 4, 1>(
+        commitments, d_schema(), planted, counts, enc, 1, [RULE_LEAF], [[[0; 3]; 2]], [planted],
+    );
+}
+
+#[test(should_fail_with = "graph commitment mismatch")]
+fn derivation_rejects_a_changed_graph() {
+    let (graph, counts, commitments) = d_graph();
+    let mut enc = graph;
+    let planted = [D_X, D_TYPE, D_GHOST];
+    enc[0][0] = planted;
+    derivation_check::<1, 4, 1>(
+        commitments, d_schema(), planted, counts, enc, 1, [RULE_LEAF], [[[0; 3]; 2]], [planted],
+    );
+}
+
+#[test(should_fail_with = "graph size exceeds circuit bucket")]
+fn derivation_rejects_more_facts_than_slots() {
+    let (enc, _, commitments) = d_graph();
+    let row = [D_X, D_TYPE, D_C1];
+    derivation_check::<1, 4, 1>(
+        commitments, d_schema(), row, [5], enc, 1, [RULE_LEAF], [[[0; 3]; 2]], [row],
+    );
+}
+
+#[test(should_fail_with = "node_count exceeds circuit bucket")]
+fn derivation_rejects_more_steps_than_slots() {
+    let (enc, counts, commitments) = d_graph();
+    let row = [D_X, D_TYPE, D_C1];
+    derivation_check::<1, 4, 1>(
+        commitments, d_schema(), row, counts, enc, 2, [RULE_LEAF], [[[0; 3]; 2]], [row],
+    );
+}
+
+#[test(should_fail_with = "derivation root not bound to the disclosed derived row")]
+fn derivation_rejects_an_empty_derivation() {
+    let (enc, counts, commitments) = d_graph();
+    let row = [D_X, D_TYPE, D_C1];
+    derivation_check::<1, 4, 1>(
+        commitments, d_schema(), row, counts, enc, 0, [RULE_LEAF], [[[0; 3]; 2]], [row],
     );
 }
 
@@ -2538,26 +1598,160 @@ fn sameas_rejects_row_outside_the_class() {
     );
 }
 
-// FORGE: the base triple must be an ACTIVE slot. Slot 5 is padding, so a
-// fabricated base fact smuggled into the padding region has no witness.
+// FORGE: the base triple must be an ACTIVE slot. Slot 3 is the first
+// of the padding, so a fabricated base fact smuggled into it has no witness.
 #[test(should_fail_with = "witnessed base triple is not an active committed slot")]
 fn sameas_rejects_base_triple_in_padding() {
+    let (mut enc, counts, commitments) = sa_graph();
+    let (mem, rep, parent, n) = sa_table();
+    enc[0][3] = [SA_A, SA_P, SA_GHOST];
+    sameas_entails_row::<1, 8, 4>(
+        commitments, SA_SAMEAS, [SA_C, SA_P, SA_GHOST], counts, enc, n, mem, rep, parent, 0, 3,
+    );
+}
+
+// ACCEPT: the same class with C as its representative, so that each committed equality is
+// used the other way round (owl:sameAs is symmetric).
+#[test]
+fn sameas_accepts_equalities_in_both_directions() {
     let (enc, counts, commitments) = sa_graph();
+    let mem = [SA_C, SA_B, SA_A, 0];
+    let rep = [SA_C, SA_C, SA_C, 0];
+    sameas_entails_row::<1, 8, 4>(
+        commitments, SA_SAMEAS, [SA_C, SA_P, SA_O], counts, enc, 3, mem, rep, [0, 0, 1, 3], 0, 0,
+    );
+}
+
+// Two graphs of which each has a part: { (A P O), (A sameAs B) } and { (B P2 C), (D sameAs A) }.
+// The table has two entries that were merged into A, and terms behind its end that break
+// every rule. Nobody may look at those.
+global SA_D: Field = 104;
+global SA_P2: Field = 52;
+
+fn sa_two_graphs(row: [Field; 3], src_graph: u32) {
+    let enc = [
+        [[SA_A, SA_P, SA_O], [SA_A, SA_SAMEAS, SA_B]],
+        [[SA_B, SA_P2, SA_C], [SA_D, SA_SAMEAS, SA_A]],
+    ];
+    let commitments = enc.map(|graph: [[Field; 3]; 2]| commit_fold(
+        graph.map(|t: [Field; 3]| h3(t[0], t[1], t[2])),
+        2,
+    ));
+    let mem = [SA_A, SA_B, SA_D, SA_A, SA_GHOST];
+    let rep = [SA_A, SA_A, SA_A, SA_GHOST, SA_A];
+    sameas_entails_row::<2, 2, 5>(
+        commitments, SA_SAMEAS, row, [2, 2], enc, 3, mem, rep, [0, 0, 0, 9, 9], src_graph, 0,
+    );
+}
+
+#[test]
+fn sameas_accepts_facts_and_equalities_of_two_graphs() {
+    sa_two_graphs([SA_D, SA_P, SA_O], 0);
+    sa_two_graphs([SA_B, SA_P, SA_O], 0);
+    sa_two_graphs([SA_D, SA_P2, SA_C], 1);
+}
+
+// FORGE: an equality behind the end of the table, which nothing justifies.
+#[test(should_fail_with = "disclosed row is not the committed triple up to owl:sameAs")]
+fn sameas_rejects_an_equality_behind_the_table() {
+    sa_two_graphs([SA_GHOST, SA_P, SA_O], 0);
+}
+
+#[test(should_fail_with = "disclosed row is not the committed triple up to owl:sameAs")]
+fn sameas_rejects_another_predicate() {
+    sa_two_graphs([SA_D, SA_P2, SA_O], 0);
+}
+
+#[test(should_fail_with = "disclosed row is not the committed triple up to owl:sameAs")]
+fn sameas_rejects_another_object() {
+    sa_two_graphs([SA_D, SA_P, SA_C], 0);
+}
+
+// FORGE: a class whose first entry has another representative than itself. Each entry after
+// it agrees, so all facts about A would hold for GHOST.
+#[test(should_fail_with = "canon root is not its own representative")]
+fn sameas_rejects_a_root_with_another_representative() {
+    let (enc, counts, commitments) = sa_graph();
+    let (mem, _, parent, n) = sa_table();
+    sameas_entails_row::<1, 8, 4>(
+        commitments, SA_SAMEAS, [SA_GHOST, SA_P, SA_O], counts, enc, n, mem, [SA_GHOST; 4], parent, 0, 0,
+    );
+}
+
+// FORGE: an equality written into the witnessed graph.
+#[test(should_fail_with = "graph commitment mismatch")]
+fn sameas_rejects_a_changed_graph() {
+    let (mut enc, counts, commitments) = sa_graph();
+    let (_, rep, parent, n) = sa_table();
+    enc[0][2] = [SA_B, SA_SAMEAS, SA_GHOST];
+    let mem = [SA_A, SA_B, SA_GHOST, 0];
+    sameas_entails_row::<1, 8, 4>(
+        commitments, SA_SAMEAS, [SA_GHOST, SA_P, SA_O], counts, enc, n, mem, rep, parent, 0, 0,
+    );
+}
+
+// FORGE: an equality in the first slot behind the committed facts. The commitment says
+// nothing about it.
+#[test(should_fail_with = "canon merge not justified by a committed owl:sameAs triple")]
+fn sameas_rejects_an_equality_in_padding() {
+    let (mut enc, counts, commitments) = sa_graph();
+    enc[0][3] = [SA_A, SA_SAMEAS, SA_GHOST];
+    let mem = [SA_A, SA_GHOST, 0, 0];
+    let rep = [SA_A, SA_A, 0, 0];
+    sameas_entails_row::<1, 8, 4>(
+        commitments, SA_SAMEAS, [SA_GHOST, SA_P, SA_O], counts, enc, 2, mem, rep, [0; 4], 0, 0,
+    );
+}
+
+// Two classes in one table, A ~ B and C ~ D.
+fn sa_two_classes(rep_of_d: Field, row: [Field; 3]) {
+    let enc = [[[SA_A, SA_P, SA_O], [SA_A, SA_SAMEAS, SA_B], [SA_C, SA_SAMEAS, SA_D]]];
+    let commitments = [commit_fold(enc[0].map(|t: [Field; 3]| h3(t[0], t[1], t[2])), 3)];
+    let mem = [SA_A, SA_B, SA_C, SA_D];
+    let rep = [SA_A, SA_A, SA_C, rep_of_d];
+    sameas_entails_row::<1, 3, 4>(
+        commitments, SA_SAMEAS, row, [3], enc, 4, mem, rep, [0, 0, 2, 2], 0, 0,
+    );
+}
+
+#[test]
+fn sameas_accepts_two_classes() {
+    sa_two_classes(SA_C, [SA_B, SA_P, SA_O]);
+}
+
+// FORGE: D is merged into C, but takes the representative of the other class.
+#[test(should_fail_with = "canon entry disagrees with its parent's representative")]
+fn sameas_rejects_a_representative_of_another_class() {
+    sa_two_classes(SA_A, [SA_D, SA_P, SA_O]);
+}
+
+#[test(should_fail_with = "graph size exceeds circuit bucket")]
+fn sameas_rejects_too_many_facts() {
+    let (enc, _, commitments) = sa_graph();
     let (mem, rep, parent, n) = sa_table();
     sameas_entails_row::<1, 8, 4>(
-        commitments, SA_SAMEAS, [SA_C, SA_P, SA_O], counts, enc, n, mem, rep, parent, 0, 5,
+        commitments, SA_SAMEAS, [SA_C, SA_P, SA_O], [9], enc, n, mem, rep, parent, 0, 0,
+    );
+}
+
+#[test(should_fail_with = "entry_count exceeds circuit bucket")]
+fn sameas_rejects_too_many_entries() {
+    let (enc, counts, commitments) = sa_graph();
+    let (mem, rep, parent, _) = sa_table();
+    sameas_entails_row::<1, 8, 4>(
+        commitments, SA_SAMEAS, [SA_C, SA_P, SA_O], counts, enc, 5, mem, rep, parent, 0, 0,
     );
 }
 
 // ---------------------------------------------------------------------------
 // n3_derivation_check -- witnessed-rule-shape N3 derivation over a
 // DATASET-SUPPLIED rule graph, plus the math: builtin gadget whitelist
-// (sq-rsd3v.3, #2946). Tiny (K=1, N=4, R=2, P=2, C=1, M=4, V=3, MD=2)
-// monomorphisation. IRI encodings are arbitrary distinct nonzero constants (the
-// relation only cares about equality structure), exactly as the
-// derivation_check / sameas tests above; LITERAL operand encodings are DERIVED
-// through `signed_int_encoding` because the builtin gadgets bind them to their
-// canonical xsd:integer token.
+// (sq-rsd3v.3, #2946). Tiny (K=1, N=4, R=2, P=2, C=1, M=4, V=3)
+// monomorphisation, with O=0 where no number is calculated with. IRI encodings
+// are arbitrary distinct nonzero constants (the relation only cares about equality
+// structure), exactly as the derivation_check / sameas tests above; LITERAL operand
+// encodings are DERIVED through `n3_int`, because the builtin gadgets bind them to
+// their canonical xsd:integer token.
 // ---------------------------------------------------------------------------
 
 global N3_WORKS_AT: Field = 71;
@@ -2571,13 +1765,6 @@ global N3_Y: Field = 112; // a low-paid person (the comparison's negative case)
 global N3_ACME: Field = 113;
 global N3_NL: Field = 114;
 global N3_GHOST: Field = 777; // fabricated: in neither the graph nor the rules
-
-// Canonical MD=2 padding digits for an operand slot the gadget does not read.
-// "10" rather than "00" because a multi-digit magnitude may not lead with '0'
-// (the canonicality asserts inside `signed_int_encoding` run unmasked).
-fn n3_pad() -> [u8; 2] {
-    [49, 48]
-}
 
 // The committed base graph:
 //   { (X worksAt ACME), (ACME locatedIn NL), (X salary "50"), (Y salary "10") }
@@ -2663,25 +1850,18 @@ fn n3_rules_root(
     commit_fold(leaves, 2)
 }
 
-// Operand witnesses for nodes whose premise atoms are all JOIN atoms: the
-// gadget is disabled, so only the (unmasked) canonicality checks run.
-fn n3_pad_ops() -> ([[[bool; 3]; 2]; 4], [[[[u8; 2]; 3]; 2]; 4]) {
-    ([[[false; 3]; 2]; 4], [[[n3_pad(); 3]; 2]; 4])
-}
-
 // ACCEPT: the honest DAG for the pure-join rule 0 -- two anchored leaves feeding
 // one firing whose conclusion is the disclosed derived row (X basedIn NL). The
 // base facts AND the rule text are HIDDEN (all private); only the commitments,
 // the rule-set root and `root` are public.
 #[test]
 fn n3_accepts_a_committed_join_rule() {
-    let (l50, _, _) = signed_int_encoding(false, [53, 48]); // "50"
-    let (l10, _, _) = signed_int_encoding(false, [49, 48]); // "10"
-    let (l20, _, _) = signed_int_encoding(false, [50, 48]); // "20"
+    let l50 = n3_int(false, 50); // "50"
+    let l10 = n3_int(false, 10); // "10"
+    let l20 = n3_int(false, 20); // "20"
     let (enc, counts, commitments) = n3_graph(l50, l10);
     let (pl, cl, pb, pk, pko, pv, ck, cko, cv) = n3_rules(l20);
     let rules_root = n3_rules_root(pl, cl, pb, pk, pko, pv, ck, cko, cv);
-    let (op_neg, op_digits) = n3_pad_ops();
 
     let node_is_leaf: [bool; 4] = [true, true, false, false];
     let node_rule: [u32; 4] = [0, 0, 0, 0];
@@ -2694,7 +1874,7 @@ fn n3_accepts_a_committed_join_rule() {
         [N3_X, N3_BASED_IN, N3_NL], // rule 0 firing (the derived row)
         [0, 0, 0], // inactive padding
     ];
-    n3_derivation_check::<1, 4, 2, 2, 1, 4, 3, 2>(
+    n3_derivation_check::<1, 4, 2, 2, 1, 4, 3, 0>(
         commitments,
         rules_root,
         [N3_X, N3_BASED_IN, N3_NL],
@@ -2716,8 +1896,8 @@ fn n3_accepts_a_committed_join_rule() {
         node_concl,
         node_subst,
         node_out,
-        op_neg,
-        op_digits,
+        [],
+        [],
     );
 }
 
@@ -2727,18 +1907,12 @@ fn n3_accepts_a_committed_join_rule() {
 // `signed_verdict` reused verbatim.
 #[test]
 fn n3_accepts_a_whitelisted_math_comparison() {
-    let (l50, _, _) = signed_int_encoding(false, [53, 48]);
-    let (l10, _, _) = signed_int_encoding(false, [49, 48]);
-    let (l20, _, _) = signed_int_encoding(false, [50, 48]);
+    let l50 = n3_int(false, 50);
+    let l10 = n3_int(false, 10);
+    let l20 = n3_int(false, 20);
     let (enc, counts, commitments) = n3_graph(l50, l10);
     let (pl, cl, pb, pk, pko, pv, ck, cko, cv) = n3_rules(l20);
     let rules_root = n3_rules_root(pl, cl, pb, pk, pko, pv, ck, cko, cv);
-    let (op_neg, op_digits_pad) = n3_pad_ops();
-    let mut op_digits = op_digits_pad;
-    // Node 1, premise atom 1 (the comparison): operand slot 0 is ?s = "50",
-    // slot 2 the committed bound "20". Slot 1 is unread for a comparison.
-    op_digits[1][1][0] = [53, 48];
-    op_digits[1][1][2] = [50, 48];
 
     let node_is_leaf: [bool; 4] = [true, false, false, false];
     let node_rule: [u32; 4] = [0, 1, 0, 0];
@@ -2772,8 +1946,8 @@ fn n3_accepts_a_whitelisted_math_comparison() {
         node_concl,
         node_subst,
         node_out,
-        op_neg,
-        op_digits,
+        [false; 2],
+        [50, 20],
     );
 }
 
@@ -2785,14 +1959,13 @@ fn n3_accepts_a_whitelisted_math_comparison() {
 // is what "the proof says WHOSE rules" buys (design sec 4.1 move 1).
 #[test(should_fail_with = "rule-set commitment mismatch")]
 fn n3_rejects_an_uncommitted_rule_shape() {
-    let (l50, _, _) = signed_int_encoding(false, [53, 48]);
-    let (l10, _, _) = signed_int_encoding(false, [49, 48]);
-    let (l20, _, _) = signed_int_encoding(false, [50, 48]);
+    let l50 = n3_int(false, 50);
+    let l10 = n3_int(false, 10);
+    let l20 = n3_int(false, 20);
     let (enc, counts, commitments) = n3_graph(l50, l10);
     let (pl, cl, pb, pk, pko, pv, ck, cko, cv) = n3_rules(l20);
     // The root the rule AUTHOR published, over the honest shapes.
     let rules_root = n3_rules_root(pl, cl, pb, pk, pko, pv, ck, cko, cv);
-    let (op_neg, op_digits) = n3_pad_ops();
 
     // The prover rewrites rule 0's conclusion to `{ ?x basedIn GHOST }` so a
     // single honest firing "derives" a row about a place nobody asserted.
@@ -2812,7 +1985,7 @@ fn n3_rejects_an_uncommitted_rule_shape() {
         [N3_X, N3_BASED_IN, N3_GHOST],
         [0, 0, 0],
     ];
-    n3_derivation_check::<1, 4, 2, 2, 1, 4, 3, 2>(
+    n3_derivation_check::<1, 4, 2, 2, 1, 4, 3, 0>(
         commitments,
         rules_root,
         [N3_X, N3_BASED_IN, N3_GHOST],
@@ -2834,8 +2007,8 @@ fn n3_rejects_an_uncommitted_rule_shape() {
         node_concl,
         node_subst,
         node_out,
-        op_neg,
-        op_digits,
+        [],
+        [],
     );
 }
 
@@ -2848,9 +2021,9 @@ fn n3_rejects_an_uncommitted_rule_shape() {
 // safety condition doing real soundness work, not style.
 #[test(should_fail_with = "rule is unsafe: a conclusion variable is not bound in the premise")]
 fn n3_rejects_unsafe_rule_with_unbound_conclusion_variable() {
-    let (l50, _, _) = signed_int_encoding(false, [53, 48]);
-    let (l10, _, _) = signed_int_encoding(false, [49, 48]);
-    let (l20, _, _) = signed_int_encoding(false, [50, 48]);
+    let l50 = n3_int(false, 50);
+    let l10 = n3_int(false, 10);
+    let l20 = n3_int(false, 20);
     let (enc, counts, commitments) = n3_graph(l50, l10);
     let (pl_honest, cl, pb, pk, pko, pv, ck, cko, cv) = n3_rules(l20);
     let mut pl = pl_honest;
@@ -2858,7 +2031,6 @@ fn n3_rejects_unsafe_rule_with_unbound_conclusion_variable() {
     // but the conclusion `{ ?x basedIn ?r }` still mentions it.
     pl[0] = 1;
     let rules_root = n3_rules_root(pl, cl, pb, pk, pko, pv, ck, cko, cv);
-    let (op_neg, op_digits) = n3_pad_ops();
 
     let node_is_leaf: [bool; 4] = [true, false, false, false];
     let node_rule: [u32; 4] = [0, 0, 0, 0];
@@ -2872,7 +2044,7 @@ fn n3_rejects_unsafe_rule_with_unbound_conclusion_variable() {
         [0, 0, 0],
         [0, 0, 0],
     ];
-    n3_derivation_check::<1, 4, 2, 2, 1, 4, 3, 2>(
+    n3_derivation_check::<1, 4, 2, 2, 1, 4, 3, 0>(
         commitments,
         rules_root,
         [N3_X, N3_BASED_IN, N3_GHOST],
@@ -2894,8 +2066,8 @@ fn n3_rejects_unsafe_rule_with_unbound_conclusion_variable() {
         node_concl,
         node_subst,
         node_out,
-        op_neg,
-        op_digits,
+        [],
+        [],
     );
 }
 
@@ -2904,13 +2076,12 @@ fn n3_rejects_unsafe_rule_with_unbound_conclusion_variable() {
 // asserted, so neither premise is an earlier conclusion nor an anchored leaf.
 #[test(should_fail_with = "n3 premise not grounded")]
 fn n3_rejects_ungrounded_premise() {
-    let (l50, _, _) = signed_int_encoding(false, [53, 48]);
-    let (l10, _, _) = signed_int_encoding(false, [49, 48]);
-    let (l20, _, _) = signed_int_encoding(false, [50, 48]);
+    let l50 = n3_int(false, 50);
+    let l10 = n3_int(false, 10);
+    let l20 = n3_int(false, 20);
     let (enc, counts, commitments) = n3_graph(l50, l10);
     let (pl, cl, pb, pk, pko, pv, ck, cko, cv) = n3_rules(l20);
     let rules_root = n3_rules_root(pl, cl, pb, pk, pko, pv, ck, cko, cv);
-    let (op_neg, op_digits) = n3_pad_ops();
 
     let node_is_leaf: [bool; 4] = [true, false, false, false];
     let node_rule: [u32; 4] = [0, 0, 0, 0];
@@ -2923,7 +2094,7 @@ fn n3_rejects_ungrounded_premise() {
         [0, 0, 0],
         [0, 0, 0],
     ];
-    n3_derivation_check::<1, 4, 2, 2, 1, 4, 3, 2>(
+    n3_derivation_check::<1, 4, 2, 2, 1, 4, 3, 0>(
         commitments,
         rules_root,
         [N3_X, N3_BASED_IN, N3_NL],
@@ -2945,8 +2116,8 @@ fn n3_rejects_ungrounded_premise() {
         node_concl,
         node_subst,
         node_out,
-        op_neg,
-        op_digits,
+        [],
+        [],
     );
 }
 
@@ -2956,13 +2127,12 @@ fn n3_rejects_ungrounded_premise() {
 // C(G) is the only thing standing behind them.
 #[test(should_fail_with = "n3 derivation leaf not present in committed graph")]
 fn n3_rejects_leaf_absent_from_graph() {
-    let (l50, _, _) = signed_int_encoding(false, [53, 48]);
-    let (l10, _, _) = signed_int_encoding(false, [49, 48]);
-    let (l20, _, _) = signed_int_encoding(false, [50, 48]);
+    let l50 = n3_int(false, 50);
+    let l10 = n3_int(false, 10);
+    let l20 = n3_int(false, 20);
     let (enc, counts, commitments) = n3_graph(l50, l10);
     let (pl, cl, pb, pk, pko, pv, ck, cko, cv) = n3_rules(l20);
     let rules_root = n3_rules_root(pl, cl, pb, pk, pko, pv, ck, cko, cv);
-    let (op_neg, op_digits) = n3_pad_ops();
 
     let node_is_leaf: [bool; 4] = [true, true, false, false];
     let node_rule: [u32; 4] = [0, 0, 0, 0];
@@ -2975,7 +2145,7 @@ fn n3_rejects_leaf_absent_from_graph() {
         [N3_X, N3_BASED_IN, N3_GHOST],
         [0, 0, 0],
     ];
-    n3_derivation_check::<1, 4, 2, 2, 1, 4, 3, 2>(
+    n3_derivation_check::<1, 4, 2, 2, 1, 4, 3, 0>(
         commitments,
         rules_root,
         [N3_X, N3_BASED_IN, N3_GHOST],
@@ -2997,8 +2167,8 @@ fn n3_rejects_leaf_absent_from_graph() {
         node_concl,
         node_subst,
         node_out,
-        op_neg,
-        op_digits,
+        [],
+        [],
     );
 }
 
@@ -3007,16 +2177,12 @@ fn n3_rejects_leaf_absent_from_graph() {
 // cannot fire for Y even though every operand binding is honest.
 #[test(should_fail_with = "math: comparison builtin does not hold")]
 fn n3_rejects_a_false_math_comparison() {
-    let (l50, _, _) = signed_int_encoding(false, [53, 48]);
-    let (l10, _, _) = signed_int_encoding(false, [49, 48]);
-    let (l20, _, _) = signed_int_encoding(false, [50, 48]);
+    let l50 = n3_int(false, 50);
+    let l10 = n3_int(false, 10);
+    let l20 = n3_int(false, 20);
     let (enc, counts, commitments) = n3_graph(l50, l10);
     let (pl, cl, pb, pk, pko, pv, ck, cko, cv) = n3_rules(l20);
     let rules_root = n3_rules_root(pl, cl, pb, pk, pko, pv, ck, cko, cv);
-    let (op_neg, op_digits_pad) = n3_pad_ops();
-    let mut op_digits = op_digits_pad;
-    op_digits[1][1][0] = [49, 48]; // "10" -- Y's real, committed salary
-    op_digits[1][1][2] = [50, 48]; // "20" -- the rule's committed bound
 
     let node_is_leaf: [bool; 4] = [true, false, false, false];
     let node_rule: [u32; 4] = [0, 1, 0, 0];
@@ -3050,27 +2216,23 @@ fn n3_rejects_a_false_math_comparison() {
         node_concl,
         node_subst,
         node_out,
-        op_neg,
-        op_digits,
+        [false; 2],
+        [10, 20],
     );
 }
 
 // FORGE: lying about a builtin OPERAND's value. Y's salary really is "10", but
-// the prover witnesses the digits "50" to make the comparison come out true.
-// The operand's term ENCODING is what the graph committed, so the canonical
-// token rebuild catches the substitution.
-#[test(should_fail_with = "builtin operand encoding mismatch")]
+// the prover witnesses the number 50 to make the comparison come out true.
+// The operand's term ENCODING is what the graph committed, and 50 has another
+// one, so the operand is none of the numbers.
+#[test(should_fail_with = "builtin operand is not one of the witnessed numbers")]
 fn n3_rejects_a_relabelled_builtin_operand() {
-    let (l50, _, _) = signed_int_encoding(false, [53, 48]);
-    let (l10, _, _) = signed_int_encoding(false, [49, 48]);
-    let (l20, _, _) = signed_int_encoding(false, [50, 48]);
+    let l50 = n3_int(false, 50);
+    let l10 = n3_int(false, 10);
+    let l20 = n3_int(false, 20);
     let (enc, counts, commitments) = n3_graph(l50, l10);
     let (pl, cl, pb, pk, pko, pv, ck, cko, cv) = n3_rules(l20);
     let rules_root = n3_rules_root(pl, cl, pb, pk, pko, pv, ck, cko, cv);
-    let (op_neg, op_digits_pad) = n3_pad_ops();
-    let mut op_digits = op_digits_pad;
-    op_digits[1][1][0] = [53, 48]; // claims "50" while ?s is bound to "10"
-    op_digits[1][1][2] = [50, 48];
 
     let node_is_leaf: [bool; 4] = [true, false, false, false];
     let node_rule: [u32; 4] = [0, 1, 0, 0];
@@ -3104,8 +2266,8 @@ fn n3_rejects_a_relabelled_builtin_operand() {
         node_concl,
         node_subst,
         node_out,
-        op_neg,
-        op_digits,
+        [false; 2],
+        [50, 20],
     );
 }
 
@@ -3114,13 +2276,12 @@ fn n3_rejects_a_relabelled_builtin_operand() {
 // rule.
 #[test(should_fail_with = "node cites a rule outside the committed rule set")]
 fn n3_rejects_a_rule_index_outside_the_committed_set() {
-    let (l50, _, _) = signed_int_encoding(false, [53, 48]);
-    let (l10, _, _) = signed_int_encoding(false, [49, 48]);
-    let (l20, _, _) = signed_int_encoding(false, [50, 48]);
+    let l50 = n3_int(false, 50);
+    let l10 = n3_int(false, 10);
+    let l20 = n3_int(false, 20);
     let (enc, counts, commitments) = n3_graph(l50, l10);
     let (pl, cl, pb, pk, pko, pv, ck, cko, cv) = n3_rules(l20);
     let rules_root = n3_rules_root(pl, cl, pb, pk, pko, pv, ck, cko, cv);
-    let (op_neg, op_digits) = n3_pad_ops();
 
     let node_is_leaf: [bool; 4] = [true, false, false, false];
     let node_rule: [u32; 4] = [0, 5, 0, 0];
@@ -3133,7 +2294,7 @@ fn n3_rejects_a_rule_index_outside_the_committed_set() {
         [0, 0, 0],
         [0, 0, 0],
     ];
-    n3_derivation_check::<1, 4, 2, 2, 1, 4, 3, 2>(
+    n3_derivation_check::<1, 4, 2, 2, 1, 4, 3, 0>(
         commitments,
         rules_root,
         [N3_X, N3_BASED_IN, N3_NL],
@@ -3155,8 +2316,8 @@ fn n3_rejects_a_rule_index_outside_the_committed_set() {
         node_concl,
         node_subst,
         node_out,
-        op_neg,
-        op_digits,
+        [],
+        [],
     );
 }
 
@@ -3165,13 +2326,12 @@ fn n3_rejects_a_rule_index_outside_the_committed_set() {
 // a proof of a DIFFERENT row.
 #[test(should_fail_with = "n3 derivation root not bound to the disclosed derived row")]
 fn n3_rejects_root_mismatch() {
-    let (l50, _, _) = signed_int_encoding(false, [53, 48]);
-    let (l10, _, _) = signed_int_encoding(false, [49, 48]);
-    let (l20, _, _) = signed_int_encoding(false, [50, 48]);
+    let l50 = n3_int(false, 50);
+    let l10 = n3_int(false, 10);
+    let l20 = n3_int(false, 20);
     let (enc, counts, commitments) = n3_graph(l50, l10);
     let (pl, cl, pb, pk, pko, pv, ck, cko, cv) = n3_rules(l20);
     let rules_root = n3_rules_root(pl, cl, pb, pk, pko, pv, ck, cko, cv);
-    let (op_neg, op_digits) = n3_pad_ops();
 
     let node_is_leaf: [bool; 4] = [true, true, false, false];
     let node_rule: [u32; 4] = [0, 0, 0, 0];
@@ -3185,7 +2345,7 @@ fn n3_rejects_root_mismatch() {
         [0, 0, 0],
     ];
     // The proof derives (X basedIn NL) but claims (X basedIn ACME).
-    n3_derivation_check::<1, 4, 2, 2, 1, 4, 3, 2>(
+    n3_derivation_check::<1, 4, 2, 2, 1, 4, 3, 0>(
         commitments,
         rules_root,
         [N3_X, N3_BASED_IN, N3_ACME],
@@ -3207,7 +2367,542 @@ fn n3_rejects_root_mismatch() {
         node_concl,
         node_subst,
         node_out,
-        op_neg,
-        op_digits,
+        [],
+        [],
     );
+}
+
+// One calculation of a rule with all three premise atoms, over two hidden numbers of
+// any length:
+//   { ?x price ?a . ?x amount ?b . <op> } => { ?x total ?c }
+// where <op> is `(?a ?b) math:sum ?c` and so on, or, for a comparison, `?a math:lessThan
+// ?b`, whose conclusion is { ?x holds yes }. `out` is the number that the prover claims.
+global N3_PRICE: Field = 81;
+global N3_AMOUNT: Field = 82;
+global N3_TOTAL: Field = 83;
+
+fn n3_int(neg: bool, mag: u64) -> Field {
+    h2(
+        TYPE_CODE_LITERAL,
+        crate::blake3_literal::integer_literal_hs(mag, neg),
+    )
+}
+
+fn n3_calculate(op: u32, a: (bool, u64), b: (bool, u64), out: (bool, u64)) {
+    let ta = n3_int(a.0, a.1);
+    let tb = n3_int(b.0, b.1);
+    let tc = n3_int(out.0, out.1);
+    n3_calculate_terms(op, [ta, tb, tc], [a.0, b.0, out.0], [a.1, b.1, out.1]);
+}
+
+fn n3_calculate_terms(op: u32, terms: [Field; 3], neg: [bool; 3], mag: [u64; 3]) {
+    let compares = (op != BUILTIN_SUM) & (op != BUILTIN_DIFFERENCE) & (op != BUILTIN_PRODUCT);
+    let enc = [[[N3_X, N3_PRICE, terms[0]], [N3_X, N3_AMOUNT, terms[1]]]];
+    let commitments =
+        [commit_fold(enc[0].map(|row: [Field; 3]| h3(row[0], row[1], row[2])), 2)];
+    // Variables: 0 = ?x, 1 = ?a, 2 = ?b, 3 = ?c.
+    let var = [SLOT_VAR; 3];
+    let fact = [SLOT_VAR, SLOT_CONST, SLOT_VAR];
+    let prem_builtin = [[BUILTIN_NONE, BUILTIN_NONE, op]];
+    let prem_kind = [[fact, fact, if compares { fact } else { var }]];
+    let prem_konst = [[[0, N3_PRICE, 0], [0, N3_AMOUNT, 0], [0, 0, 0]]];
+    let prem_var = [[[0, 0, 1], [0, 0, 2], if compares { [1, 0, 2] } else { [1, 2, 3] }]];
+    let concl_kind = [[if compares { [SLOT_VAR, SLOT_CONST, SLOT_CONST] } else { fact }]];
+    let concl_konst = [[[0, N3_TOTAL, if compares { N3_YES } else { 0 }]]];
+    let concl_var = [[[0, 0, if compares { 0 } else { 3 }]]];
+    let rules_root = commit_fold(
+        [
+            rule_leaf(
+                3,
+                1,
+                prem_builtin[0],
+                prem_kind[0],
+                prem_konst[0],
+                prem_var[0],
+                concl_kind[0],
+                concl_konst[0],
+                concl_var[0],
+            ),
+        ],
+        1,
+    );
+    let row = [N3_X, N3_TOTAL, if compares { N3_YES } else { terms[2] }];
+    n3_derivation_check::<1, 2, 1, 3, 1, 3, 4, 3>(
+        commitments,
+        rules_root,
+        row,
+        [2],
+        enc,
+        1,
+        [3],
+        [1],
+        prem_builtin,
+        prem_kind,
+        prem_konst,
+        prem_var,
+        concl_kind,
+        concl_konst,
+        concl_var,
+        3,
+        [true, true, false],
+        [0; 3],
+        [0; 3],
+        [[0; 4], [0; 4], [N3_X, terms[0], terms[1], terms[2]]],
+        [enc[0][0], enc[0][1], row],
+        neg,
+        mag,
+    );
+}
+
+global N3_MAX: u64 = 0xffffffffffffffff;
+
+#[test]
+unconstrained fn n3_calculates_with_numbers_of_any_length() {
+    let cases = [
+        (BUILTIN_SUM, (false, 7), (false, 1234567), (false, 1234574)),
+        (BUILTIN_SUM, (false, 7), (true, 10), (true, 3)),
+        (BUILTIN_SUM, (false, 0), (false, N3_MAX), (false, N3_MAX)),
+        (BUILTIN_DIFFERENCE, (false, 7), (false, 1000), (true, 993)),
+        (BUILTIN_DIFFERENCE, (true, 7), (true, 1000), (false, 993)),
+        (BUILTIN_PRODUCT, (true, 12), (false, 12345), (true, 148140)),
+        (BUILTIN_PRODUCT, (true, 12), (true, 12345), (false, 148140)),
+        (BUILTIN_PRODUCT, (true, 12), (false, 0), (false, 0)),
+    ];
+    for case in cases {
+        n3_calculate(case.0, case.1, case.2, case.3);
+    }
+}
+
+// Every comparison, on both sides of the bound and on it, across lengths and signs.
+#[test]
+unconstrained fn n3_compares_numbers_of_any_length() {
+    let none = (false, 0);
+    let cases = [
+        (BUILTIN_GREATER_THAN, (false, 1000), (false, 7), none),
+        (BUILTIN_GREATER_THAN, (true, 7), (true, 1000), none),
+        (BUILTIN_LESS_THAN, (false, 7), (false, 1000), none),
+        (BUILTIN_LESS_THAN, (true, 1000), (false, 7), none),
+        (BUILTIN_NOT_GREATER_THAN, (false, 7), (false, 7), none),
+        (BUILTIN_NOT_GREATER_THAN, (false, 7), (false, 8), none),
+        (BUILTIN_NOT_LESS_THAN, (false, 7), (false, 7), none),
+        (BUILTIN_NOT_LESS_THAN, (false, 8), (false, 7), none),
+        (BUILTIN_EQUAL_TO, (true, 7), (true, 7), none),
+    ];
+    for case in cases {
+        n3_calculate(case.0, case.1, case.2, case.3);
+    }
+}
+
+#[test(should_fail_with = "math: comparison builtin does not hold")]
+fn n3_greater_than_excludes_the_bound() {
+    n3_calculate(BUILTIN_GREATER_THAN, (false, 7), (false, 7), (false, 0));
+}
+
+#[test(should_fail_with = "math: comparison builtin does not hold")]
+fn n3_less_than_excludes_the_bound() {
+    n3_calculate(BUILTIN_LESS_THAN, (false, 7), (false, 7), (false, 0));
+}
+
+#[test(should_fail_with = "math: comparison builtin does not hold")]
+fn n3_not_greater_than_excludes_greater() {
+    n3_calculate(BUILTIN_NOT_GREATER_THAN, (false, 8), (false, 7), (false, 0));
+}
+
+#[test(should_fail_with = "math: comparison builtin does not hold")]
+fn n3_not_less_than_excludes_less() {
+    n3_calculate(BUILTIN_NOT_LESS_THAN, (false, 7), (false, 8), (false, 0));
+}
+
+#[test(should_fail_with = "math: comparison builtin does not hold")]
+fn n3_equal_to_compares_the_sign() {
+    n3_calculate(BUILTIN_EQUAL_TO, (true, 7), (false, 7), (false, 0));
+}
+
+#[test(should_fail_with = "math:sum builtin does not hold")]
+fn n3_rejects_a_wrong_sum() {
+    n3_calculate(BUILTIN_SUM, (false, 7), (false, 8), (false, 16));
+}
+
+#[test(should_fail_with = "math:difference builtin does not hold")]
+fn n3_rejects_a_difference_the_other_way_round() {
+    n3_calculate(BUILTIN_DIFFERENCE, (false, 7), (false, 8), (false, 1));
+}
+
+#[test(should_fail_with = "math:product builtin does not hold")]
+fn n3_rejects_a_product_with_the_wrong_sign() {
+    n3_calculate(BUILTIN_PRODUCT, (true, 7), (false, 8), (false, 56));
+}
+
+// A sum that needs 65 bits has no proof: the nearest claim is the truncated one.
+#[test(should_fail_with = "math:sum builtin does not hold")]
+fn n3_rejects_a_sum_that_wraps_around() {
+    n3_calculate(BUILTIN_SUM, (false, N3_MAX), (false, 1), (false, 0));
+}
+
+// "-0" would give the number zero a second term.
+#[test(should_fail_with = "negative zero is not canonical")]
+fn n3_rejects_negative_zero() {
+    n3_calculate(BUILTIN_SUM, (false, 7), (true, 7), (true, 0));
+}
+
+// Each operand must be one of the numbers. Terms that are no canonical integer, such as an
+// IRI, a string or "007", can't be calculated with.
+#[test(should_fail_with = "builtin operand is not one of the witnessed numbers")]
+fn n3_rejects_a_first_operand_that_is_no_number() {
+    n3_calculate_terms(BUILTIN_SUM, [N3_ACME, n3_int(false, 8), n3_int(false, 8)], [false; 3], [0, 8, 8]);
+}
+
+#[test(should_fail_with = "builtin operand is not one of the witnessed numbers")]
+fn n3_rejects_a_second_operand_that_is_no_number() {
+    n3_calculate_terms(BUILTIN_SUM, [n3_int(false, 8), N3_ACME, n3_int(false, 8)], [false; 3], [8, 0, 8]);
+}
+
+#[test(should_fail_with = "builtin operand is not one of the witnessed numbers")]
+fn n3_rejects_a_result_that_is_no_number() {
+    n3_calculate_terms(BUILTIN_SUM, [n3_int(false, 8), n3_int(false, 0), N3_ACME], [false; 3], [8, 0, 8]);
+}
+
+// A derivation that holds, to change in one place. Rules, over the graph of `n3_graph`:
+//   0: { ?x worksAt ?c . ?c locatedIn ?l } => { ?x basedIn ?l . ?l employs ?x }
+//   1: { ?x salary ?s . ?s math:greaterThan 20 } => { ?x highEarner yes }
+// The unused second conclusion of rule 1 is no valid atom. Nobody may look at it.
+// The nodes: two facts, then rule 0 with its first conclusion (X basedIn NL).
+global N3_EMPLOYS: Field = 77;
+
+struct N3Case {
+    commitments: [Field; 1],
+    counts: [u32; 1],
+    enc: [[[Field; 3]; 4]; 1],
+    rule_count: u32,
+    prem_len: [u32; 2],
+    concl_len: [u32; 2],
+    prem_builtin: [[u32; 2]; 2],
+    prem_kind: [[[u32; 3]; 2]; 2],
+    prem_konst: [[[Field; 3]; 2]; 2],
+    prem_var: [[[u32; 3]; 2]; 2],
+    concl_kind: [[[u32; 3]; 2]; 2],
+    concl_konst: [[[Field; 3]; 2]; 2],
+    concl_var: [[[u32; 3]; 2]; 2],
+    node_count: u32,
+    node_is_leaf: [bool; 4],
+    node_rule: [u32; 4],
+    node_concl: [u32; 4],
+    node_subst: [[Field; 3]; 4],
+    node_out: [[Field; 3]; 4],
+}
+
+impl N3Case {
+    fn new() -> Self {
+        let (enc, counts, commitments) = n3_graph(n3_int(false, 50), n3_int(false, 10));
+        let fact = [SLOT_VAR, SLOT_CONST, SLOT_VAR];
+        N3Case {
+            commitments,
+            counts,
+            enc,
+            rule_count: 2,
+            prem_len: [2, 2],
+            concl_len: [2, 1],
+            prem_builtin: [[BUILTIN_NONE, BUILTIN_NONE], [BUILTIN_NONE, BUILTIN_GREATER_THAN]],
+            prem_kind: [[fact, fact], [fact, [SLOT_VAR, SLOT_CONST, SLOT_CONST]]],
+            prem_konst: [
+                [[0, N3_WORKS_AT, 0], [0, N3_LOCATED_IN, 0]],
+                [[0, N3_SALARY, 0], [0, 0, n3_int(false, 20)]],
+            ],
+            prem_var: [[[0, 0, 1], [1, 0, 2]], [[0, 0, 1], [1, 0, 0]]],
+            concl_kind: [[fact, fact], [[SLOT_VAR, SLOT_CONST, SLOT_CONST], [9; 3]]],
+            concl_konst: [
+                [[0, N3_BASED_IN, 0], [0, N3_EMPLOYS, 0]],
+                [[0, N3_HIGH_EARNER, N3_YES], [0; 3]],
+            ],
+            concl_var: [[[0, 0, 2], [2, 0, 0]], [[0; 3], [9; 3]]],
+            node_count: 3,
+            node_is_leaf: [true, true, false, false],
+            node_rule: [0; 4],
+            node_concl: [0; 4],
+            node_subst: [[0; 3], [0; 3], [N3_X, N3_ACME, N3_NL], [0; 3]],
+            node_out: [enc[0][0], enc[0][1], [N3_X, N3_BASED_IN, N3_NL], [0; 3]],
+        }
+    }
+
+    // The nodes fire rule 1 instead: the salary of X, then (X highEarner yes).
+    fn high_earner() -> Self {
+        let mut case = N3Case::new();
+        case.node_count = 2;
+        case.node_is_leaf = [true, false, false, false];
+        case.node_rule = [0, 1, 0, 0];
+        case.node_subst[1] = [N3_X, n3_int(false, 50), 0];
+        case.node_out = [case.enc[0][2], [N3_X, N3_HIGH_EARNER, N3_YES], [0; 3], [0; 3]];
+        case
+    }
+
+    // The root is the conclusion of the last node, and the rules are committed as they are.
+    fn check(self) {
+        let leaves = [0, 1].map(|r| {
+            rule_leaf(
+                self.prem_len[r],
+                self.concl_len[r],
+                self.prem_builtin[r],
+                self.prem_kind[r],
+                self.prem_konst[r],
+                self.prem_var[r],
+                self.concl_kind[r],
+                self.concl_konst[r],
+                self.concl_var[r],
+            )
+        });
+        // More than fit are refused, whatever the root.
+        let last = if self.node_count <= 4 { self.node_count - 1 } else { 3 };
+        let rules = if self.rule_count <= 2 { self.rule_count } else { 2 };
+        n3_derivation_check::<1, 4, 2, 2, 2, 4, 3, 2>(
+            self.commitments,
+            commit_fold(leaves, rules),
+            self.node_out[last],
+            self.counts,
+            self.enc,
+            self.rule_count,
+            self.prem_len,
+            self.concl_len,
+            self.prem_builtin,
+            self.prem_kind,
+            self.prem_konst,
+            self.prem_var,
+            self.concl_kind,
+            self.concl_konst,
+            self.concl_var,
+            self.node_count,
+            self.node_is_leaf,
+            self.node_rule,
+            self.node_concl,
+            self.node_subst,
+            self.node_out,
+            [false; 2],
+            [50, 20],
+        );
+    }
+}
+
+#[test]
+fn n3_accepts_either_conclusion_of_a_rule() {
+    N3Case::new().check();
+    let mut case = N3Case::new();
+    case.node_concl[2] = 1;
+    case.node_out[2] = [N3_NL, N3_EMPLOYS, N3_X];
+    case.check();
+}
+
+#[test]
+fn n3_accepts_a_rule_with_unused_atoms() {
+    N3Case::high_earner().check();
+    // A rule with one premise. The comparison behind it is not part of the rule.
+    let mut case = N3Case::high_earner();
+    case.prem_len[1] = 1;
+    case.prem_konst[1][1][2] = N3_GHOST;
+    case.check();
+}
+
+// The middle slot of a comparison is no operand.
+#[test]
+fn n3_ignores_the_middle_slot_of_a_comparison() {
+    let mut case = N3Case::high_earner();
+    case.prem_kind[1][1][1] = SLOT_VAR;
+    case.prem_var[1][1][1] = 2;
+    case.check();
+}
+
+// FORGE: a rule in a slot behind the committed ones. The root says nothing about it.
+#[test(should_fail_with = "node cites a rule outside the committed rule set")]
+fn n3_rejects_a_rule_behind_the_committed_ones() {
+    let mut case = N3Case::high_earner();
+    case.rule_count = 1;
+    case.check();
+}
+
+// FORGE: a node that is its own premise, by { ?x basedIn ?y } => { ?x basedIn ?y }.
+#[test(should_fail_with = "n3 premise not grounded")]
+fn n3_rejects_a_node_that_rests_on_itself() {
+    let mut case = N3Case::new();
+    case.prem_len[0] = 1;
+    case.concl_len[0] = 1;
+    case.prem_konst[0][0][1] = N3_BASED_IN;
+    case.concl_var[0][0] = [0, 0, 1];
+    case.node_subst[2] = [N3_X, N3_GHOST, N3_GHOST];
+    case.node_out[2] = [N3_X, N3_BASED_IN, N3_GHOST];
+    case.check();
+}
+
+// FORGE: two nodes that rest on each other, by { ?x basedIn ?y } => { ?y employs ?x } and
+// the rule the other way round.
+#[test(should_fail_with = "n3 premise not grounded")]
+fn n3_rejects_two_nodes_that_rest_on_each_other() {
+    let mut case = N3Case::new();
+    let fact = [SLOT_VAR, SLOT_CONST, SLOT_VAR];
+    case.prem_len = [1, 1];
+    case.concl_len = [1, 1];
+    case.prem_konst[0][0][1] = N3_BASED_IN;
+    case.concl_konst[0][0][1] = N3_EMPLOYS;
+    case.concl_var[0][0] = [1, 0, 0];
+    case.prem_konst[1][0][1] = N3_EMPLOYS;
+    case.concl_kind[1][0] = fact;
+    case.concl_konst[1][0] = [0, N3_BASED_IN, 0];
+    case.concl_var[1][0] = [1, 0, 0];
+    case.node_count = 2;
+    case.node_is_leaf = [false; 4];
+    case.node_rule = [0, 1, 0, 0];
+    case.node_subst[0] = [N3_X, N3_GHOST, 0];
+    case.node_subst[1] = [N3_GHOST, N3_X, 0];
+    case.node_out[0] = [N3_GHOST, N3_EMPLOYS, N3_X];
+    case.node_out[1] = [N3_X, N3_BASED_IN, N3_GHOST];
+    case.check();
+}
+
+// FORGE: a conclusion that the rule doesn't have. It is in the committed rule, behind the
+// number of conclusions.
+#[test(should_fail_with = "node selects a conclusion atom outside the rule")]
+fn n3_rejects_a_conclusion_behind_those_of_the_rule() {
+    let mut case = N3Case::new();
+    case.concl_len[0] = 1;
+    case.node_concl[2] = 1;
+    case.node_out[2] = [N3_NL, N3_EMPLOYS, N3_X];
+    case.check();
+}
+
+// FORGE: every premise holds, but the node claims another triple.
+#[test(should_fail_with = "node conclusion is not the rule's conclusion under the substitution")]
+fn n3_rejects_another_conclusion() {
+    let mut case = N3Case::new();
+    case.node_out[2] = [N3_X, N3_BASED_IN, N3_GHOST];
+    case.check();
+}
+
+// FORGE: a fact that is in no committed graph, written into the witnessed one.
+#[test(should_fail_with = "graph commitment mismatch")]
+fn n3_rejects_a_changed_graph() {
+    let mut case = N3Case::new();
+    case.enc[0][3] = [N3_GHOST; 3];
+    case.check();
+}
+
+#[test(should_fail_with = "graph size exceeds circuit bucket")]
+fn n3_rejects_too_many_facts() {
+    let mut case = N3Case::new();
+    case.counts[0] = 5;
+    case.check();
+}
+
+#[test(should_fail_with = "node_count exceeds circuit bucket")]
+fn n3_rejects_too_many_nodes() {
+    let mut case = N3Case::new();
+    case.node_count = 5;
+    case.check();
+}
+
+#[test(should_fail_with = "rule_count exceeds circuit bucket")]
+fn n3_rejects_too_many_rules() {
+    let mut case = N3Case::new();
+    case.rule_count = 3;
+    case.check();
+}
+
+#[test(should_fail_with = "empty rule set proves nothing")]
+fn n3_rejects_an_empty_rule_set() {
+    let mut case = N3Case::new();
+    case.rule_count = 0;
+    case.check();
+}
+
+// The shape of every committed rule, also of rule 1 here, which no node cites.
+#[test(should_fail_with = "rule has an empty premise")]
+fn n3_rejects_a_rule_without_premises() {
+    let mut case = N3Case::new();
+    case.prem_len[1] = 0;
+    case.concl_kind[1][0] = [SLOT_CONST; 3];
+    case.check();
+}
+
+#[test(should_fail_with = "rule has an empty conclusion")]
+fn n3_rejects_a_rule_without_conclusions() {
+    let mut case = N3Case::new();
+    case.concl_len[1] = 0;
+    case.check();
+}
+
+#[test(should_fail_with = "rule premise exceeds circuit bucket")]
+fn n3_rejects_a_rule_with_too_many_premises() {
+    let mut case = N3Case::new();
+    case.prem_len[1] = 3;
+    case.check();
+}
+
+#[test(should_fail_with = "rule conclusion exceeds circuit bucket")]
+fn n3_rejects_a_rule_with_too_many_conclusions() {
+    let mut case = N3Case::new();
+    case.concl_len[0] = 3;
+    case.check();
+}
+
+#[test(should_fail_with = "rule uses a builtin outside the whitelist")]
+fn n3_rejects_an_unknown_builtin() {
+    let mut case = N3Case::new();
+    case.prem_builtin[1][1] = BUILTIN_MAX + 1;
+    case.check();
+}
+
+#[test(should_fail_with = "unknown pattern slot kind")]
+fn n3_rejects_an_unknown_kind_in_a_premise() {
+    let mut case = N3Case::new();
+    case.prem_kind[1][0][1] = 2;
+    case.check();
+}
+
+#[test(should_fail_with = "unknown pattern slot kind")]
+fn n3_rejects_an_unknown_kind_in_a_conclusion() {
+    let mut case = N3Case::new();
+    case.concl_kind[1][0][1] = 2;
+    case.check();
+}
+
+#[test(should_fail_with = "variable index exceeds circuit bucket")]
+fn n3_rejects_an_unknown_variable_in_a_premise() {
+    let mut case = N3Case::new();
+    case.prem_var[1][0][0] = 3;
+    case.concl_kind[1][0] = [SLOT_CONST; 3];
+    case.check();
+}
+
+#[test(should_fail_with = "variable index exceeds circuit bucket")]
+fn n3_rejects_an_unknown_variable_in_a_conclusion() {
+    let mut case = N3Case::new();
+    case.concl_var[1][0][0] = 3;
+    case.check();
+}
+
+// The substitution is the prover's choice. So a calculation may only read variables that an
+// earlier premise binds. Variable 2 is bound by none here, variables 0 and 1 are.
+fn n3_with_unbound_input(builtin: u32, slot: u32) {
+    let mut case = N3Case::new();
+    case.prem_builtin[1][1] = builtin;
+    case.prem_kind[1][1] = [SLOT_VAR; 3];
+    case.prem_var[1][1] = [1; 3];
+    case.prem_var[1][1][slot] = 2;
+    case.check();
+}
+
+#[test(should_fail_with = "builtin input variable is not bound by an earlier premise atom")]
+fn n3_rejects_an_unbound_left_side_of_a_comparison() {
+    n3_with_unbound_input(BUILTIN_EQUAL_TO, 0);
+}
+
+#[test(should_fail_with = "builtin input variable is not bound by an earlier premise atom")]
+fn n3_rejects_an_unbound_right_side_of_a_comparison() {
+    n3_with_unbound_input(BUILTIN_EQUAL_TO, 2);
+}
+
+#[test(should_fail_with = "builtin input variable is not bound by an earlier premise atom")]
+fn n3_rejects_an_unbound_first_number_of_a_calculation() {
+    n3_with_unbound_input(BUILTIN_SUM, 0);
+}
+
+#[test(should_fail_with = "builtin input variable is not bound by an earlier premise atom")]
+fn n3_rejects_an_unbound_second_number_of_a_calculation() {
+    n3_with_unbound_input(BUILTIN_PRODUCT, 1);
 }
