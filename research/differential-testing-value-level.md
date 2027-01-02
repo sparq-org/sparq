@@ -43,11 +43,12 @@ would fall back to an unordered check, so the generator tests reject such shapes
 
 ### 2.2 LIMIT and OFFSET
 
-A window can cut through a tie. When the order omits any projected variable, engines
-may legitimately choose different bindings. Check the header and cardinality and
-count `skipped(row-choice)`. The generator also emits windows whose keys cover all
-projected variables. Those get the full ordered comparison. The generator avoids
-an arbitrary subquery window feeding a join, where even the final count can vary.
+A window can cut through a tie. When the order omits any projected variable, engines may
+legitimately choose different bindings. Check the header and cardinality and count
+`skipped(row-choice)`. Without any order, each row also has to come from sparq's own
+answer to the query without the window. The generator also emits windows whose keys
+cover all projected variables. Those get the full ordered comparison. The generator
+avoids an arbitrary subquery window feeding a join, where even the final count can vary.
 
 ### 2.3 Independence of the comparator
 
@@ -137,6 +138,22 @@ over a default graph and three named graphs. Most statements are in several of t
 query that reads the wrong graph and a merge that repeats a statement both change the answer.
 Queries also name a fourth graph, which doesn't exist, and graph names are nodes of the data.
 
+The engine has other methods for larger inputs, such as sort keys in columns, joins through
+hash tables, blocks of rows and several threads. One seed in 128 of the pattern, window,
+path and aggregate categories therefore gets a
+[graph of 300 to 31,000 subjects](../crates/sparq-bench/src/fuzz/large.rs) and a query that
+fits it. The generator estimates the rows of each query and keeps its answer small enough
+for Jena's worker. It leaves out patterns that pair all rows of two groups.
+
+A third of the sequences of `update-fuzz` take the `WHERE` of their updates from the generator
+of [nested patterns](../crates/sparq-bench/src/fuzz/updates.rs), over data in several graphs.
+Their `DELETE` and `INSERT` templates use the variables of the pattern, also ones that a
+solution leaves unbound or binds to a literal where only a node may stand. SPARQL 1.1 Update
+removes the statements of all solutions before it adds any. Oxigraph 0.5 goes through the
+solutions one by one. For an update with both templates, Oxigraph therefore only finds the
+solutions, and the [harness](../crates/sparq-bench/src/update_fuzz/reference.rs) applies the
+templates to them. A test compares it with Oxigraph on updates with one template.
+
 SAMPLE and GROUP_CONCAT only see groups whose members are all equal, or a singleton
 group, or project the length, which is independent of member order.
 DESCRIBE is service-defined. A future difference in description policy would
@@ -148,13 +165,18 @@ need review, even if two implementations made the same choice.
 
 [`Oracle`](../crates/sparq-bench/src/fuzz/oracle.rs) accepts the original data and
 query. Oxigraph uses a fresh in-memory store and runs without its query optimizer,
-which gives wrong answers for some nested patterns. With `--jena`, the
+which gives wrong answers for some nested patterns. Only the larger graphs need the
+optimizer, because without it every join compares all pairs of rows. With `--jena`, the
 [adapter](../crates/sparq-bench/src/fuzz/jena.rs) starts one JVM per invocation
 and probes it with `ASK {}`. The [Java source](../crates/sparq-bench/oracles/JenaOracle.java)
 uses ARQ in strict SPARQL 1.1 mode and a new plain in-memory dataset per case.
 Both references read the data as TriG, of which Turtle is a part.
 The Java runtime and Jena distribution are required only for this option.
 An unusable `JENA_HOME`, missing `java` or failed startup probe stops the command.
+
+Every query is also answered in the way of `sparq-server`: with a deadline, for which the
+engine takes other paths, and as a stream of JSON. A difference between the two answers of
+sparq fails the run. The harness builds the engine with the features that the server has.
 
 Each UTF-8 line on stdin contains a JSON object with `id`, `data` and `query`.
 Each reply echoes the id and carries exactly one of `solutions` (SPARQL Results
@@ -228,7 +250,7 @@ no contribution to `value_compared`.
 Run a single case with Java 21 on `PATH` and `JENA_HOME` set to the unpacked distribution.
 
 ```sh
-cargo run -p sparq-bench --profile release-fast -- fuzz 650 1 typed --jena
+cargo run -p sparq-bench --features value-join --profile release-fast -- fuzz 650 1 typed --jena
 ```
 
 Use the original category as well as the seed. `all` draws a category per seed.

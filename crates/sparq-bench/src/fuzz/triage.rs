@@ -24,11 +24,16 @@ pub(super) struct Pairs {
     oracles: Vec<Comparison>,
 }
 
+/// Compares two answers to a query, each from an engine or an entry point of sparq.
+pub(super) fn compare(a: &Answer, b: &Answer, query: &str) -> Comparison {
+    let order = order_by_vars(query).unwrap_or_default();
+    let window = query.contains("LIMIT") || query.contains("OFFSET");
+    a.compare(b, &order, window)
+}
+
 impl Pairs {
     pub(super) fn compare(sparq: &Answer, references: &[(&str, &Answer)], query: &str) -> Self {
-        let order = order_by_vars(query).unwrap_or_default();
-        let window = query.contains("LIMIT") || query.contains("OFFSET");
-        let compare = |a: &Answer, b: &Answer| a.compare(b, &order, window);
+        let compare = |a: &Answer, b: &Answer| compare(a, b, query);
         let mut native = Vec::new();
         let mut oracles = Vec::new();
         for (i, &(_, answer)) in references.iter().enumerate() {

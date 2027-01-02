@@ -11,8 +11,8 @@ in-process Oxigraph. Add `--jena` for a second reference. Put Java 21 on
 Missing Java or an unusable distribution fails startup.
 
 ```sh
-cargo run -p sparq-bench --profile release-fast -- fuzz 0 1000 typed
-cargo run -p sparq-bench --profile release-fast -- fuzz 650 1 typed --jena
+cargo run -p sparq-bench --features value-join --profile release-fast -- fuzz 0 1000 typed
+cargo run -p sparq-bench --features value-join --profile release-fast -- fuzz 650 1 typed --jena
 ```
 
 [`sparq-difftest`](../sparq-difftest/README.md) compares each pair by value.
@@ -22,7 +22,7 @@ Wrong sparq answers, unreviewed splits and oracle failures exit nonzero.
 See the [design record](../../research/differential-testing-value-level.md) for nightly coverage and replay.
 
 [`fuzz-replay`](../../bench/zk-bindings/engine-replay.md) retains raw storage observations.
-`update-fuzz` checks UPDATE sequences through both sparq update paths against Oxigraph.
+`update-fuzz` compares both update paths with Oxigraph. A third of sequences use nested `WHERE` patterns.
 See [AGENTS.md](../../AGENTS.md) for contributor guidance.
 
 ## License
