@@ -82,7 +82,7 @@ jobs:
           echo "PYTHONPATH=$RUNNER_TEMP/python" >> "$GITHUB_ENV"
       - name: Install typos
         if: steps.scope.outputs.docs != 'false'
-        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: typos@1.47.2
       # Fetched directly: install-action has no prebuilt entry for lychee and takes a slow way.
@@ -474,7 +474,7 @@ jobs:
           rustup show active-toolchain
       - name: Install cargo-deny + cargo-vet
         if: ${{ !cancelled() && github.event_name != 'workflow_dispatch' && steps.scope.outputs.dependencies != 'false' }}
-        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-deny,cargo-vet@0.10.2
       - name: Fetch the Rust dependencies
