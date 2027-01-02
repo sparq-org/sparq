@@ -317,13 +317,10 @@ pub fn qualify_records(
     };
 
     // Abstention: below the floor, OR (when configured) no asserted confidence at all.
-    let below_floor = match (config.min_confidence, min_conf) {
-        (Some(floor), Some(c)) => c < floor,
-        (Some(_), None) => config.abstain_when_unprovenanced,
-        (None, _) => false,
+    let abstain = match min_conf {
+        Some(c) => config.min_confidence.is_some_and(|floor| c < floor),
+        None => config.abstain_when_unprovenanced,
     };
-    let abstain = below_floor
-        || (config.abstain_when_unprovenanced && min_conf.is_none() && !records.is_empty());
 
     AnswerQualification {
         assurance: weakest,

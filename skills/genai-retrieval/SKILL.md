@@ -235,8 +235,10 @@ EntityLinker::build(graph, expand_k, max_links).with_values()   // one object-so
 //    Graph::id_of, so it binds exactly even when the entity carries NO label.
 // Rendered as its own "# Values from the question found in THIS dataset" prompt block, so
 // the IRI block stays byte-identical when nothing value-linked (fixtures keep replaying).
-// Values.is_empty() unless with_values() was called. A literal that is merely the label of
-// an already-linked entity is dropped (the IRI is strictly better than a label join).
+// Without with_values(), the value list stays empty.
+// Equal label scores for the same label favor the smaller IRI.
+// Enclose IRIs in angle brackets to preserve trailing punctuation.
+// A linked label also appears as a value if a non-label predicate uses it.
 // BOUNDED, on purpose: literals longer than 96 chars are not indexed and the index holds
 // at most 100_000 distinct literals in object-id order — beyond that, coverage is that
 // prefix, not the whole store.
@@ -335,6 +337,8 @@ eval::run_comparison(graph: &Graph, cases: &[EvalCase], base_config: &NlqConfig,
                      make_llm: impl FnMut(bool) -> Box<dyn Llm>) -> Comparison
 
 // Linking ∈ { EndToEnd, Oracle } — reported SEPARATELY, per the design doc.
+// Each gold and oracle execution gets a fresh budget.
+// total_repairs counts completed repair rounds even when a case fails.
 // Report { linking, grounded: bool, cases: Vec<CaseResult>, macro_f1, exact_match,
 //          validity, total_repairs }  // macro_f1 = QALD headline metric
 // CaseResult { question, outcome: Result<CaseScore, String> }  // Err = loop failure (F1=0 vs non-empty gold)
@@ -412,6 +416,7 @@ println!("{}", cited.footnotes());               // block, incl. any "no source 
 // The cross-cutting primitive is also callable directly:
 //   sparq_nlq::provenance::join(&graph, &answer.result) -> Vec<ProvenanceRecord>
 //   sparq_nlq::provenance::provenance_for(&graph, &subject) -> ProvenanceRecord
+// Sources come from prov:wasDerivedFrom and pkg:discoveredFrom.
 ```
 
 **3c. Qualify / hedge / abstain on an answer (`--features citations`, default off).** The
@@ -682,8 +687,8 @@ in `bench/compose/RESULTS.md` and `bench/compose/k4/` (work-box, NON-CANONICAL).
 - **`live` feature (sparq-nlq).** OFF by default — without it there is no
   `live::AnthropicLlm`. This feature is independent of `nlq-endpoint`. `AnthropicLlm` reads
   `ANTHROPIC_API_KEY`, POSTs `https://api.anthropic.com/v1/messages` (blocking, 120 s
-  timeout), default model `claude-sonnet-4-6` (configurable via `with_model`). CI
-  only compile-checks this path; no test calls the network.
+  timeout). Set the model with `with_model`.
+  Offline tests use a loopback stub.
 - **`nlq-endpoint` feature (sparq-nlq, PRODUCT flavor, sq-2m6zm.6).** OFF by default. With
   it, `endpoint::EndpointLlm` is a **provider-agnostic** OpenAI-compatible chat-completions
   client: the base URL, model id, and (optional) key are **entirely user-supplied** (args
@@ -704,8 +709,9 @@ in `bench/compose/RESULTS.md` and `bench/compose/k4/` (work-box, NON-CANONICAL).
   It works on any PROV-O-annotated graph; the PKG is the lowest-friction case.
 - **`citations` feature ALSO gates answer-qualification** (`qualify` module,
   `Nlq::ask_qualified`, `NlqConfig::qualify`). Reuses the SAME provenance join — no second
-  machinery. Weakest-link by design: `min` confidence + weakest assurance, so an extra
-  low/un-provenanced binding can only lower the qualification. The verbal band **reflects
+  machinery. Set `abstain_when_unprovenanced` to abstain when no binding
+  supplies confidence, including answers with no IRIs. The minimum confidence and
+  weakest assurance determine the qualification. The verbal band **reflects
   asserted assurance — it is NOT a calibrated confidence**; a "calibrated confidence" claim
   needs a `PASS` in `bench/confidence-calibration/RESULTS.md`, for the findings and the
   confidence bins of that entry. There is none yet. Qualification is
@@ -724,7 +730,9 @@ in `bench/compose/RESULTS.md` and `bench/compose/k4/` (work-box, NON-CANONICAL).
   deadline is simply not set there).
 - **Prompt constrains the model** to SELECT/ASK, schema-summary vocabulary only, no
   property paths, no federation, one ```sparql block. `extract_sparql` tolerates a
-  ```sparql fence, a bare ``` fence, or bare query text starting `PREFIX`/`SELECT`/`ASK`.
+  `sparql` or unlabelled fence, or bare query text starting `PREFIX`/`SELECT`/`ASK`.
+  Open with at least three backticks and close with at least as many on their own line.
+  Use four backticks around a query containing a line of three literal backticks.
 - **ASK answers** use the engine's unit-row encoding: zero `vars`, one empty row iff
   true (`answer.result.vars.is_empty()`, `result.len() == 1` when true).
 - **`eval` (exec-accuracy) is offline by construction and grades the answer set, not

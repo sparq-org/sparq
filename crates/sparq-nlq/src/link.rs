@@ -43,6 +43,7 @@
 //! appended to the schema summary. Everything is read-only over the public `sparq-core`
 //! API; the index is built once per [`crate::Nlq`] and reused across `ask` calls.
 
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
 use aho_corasick::AhoCorasick;
@@ -529,6 +530,13 @@ impl<'g> EntityLinker<'g> {
                 continue;
             };
             for e in bucket {
+                if e.label_only
+                    && entities
+                        .iter()
+                        .any(|entity| entity.label.to_lowercase() == *m)
+                {
+                    continue;
+                }
                 out.push(LinkedValue {
                     mention: m.clone(),
                     literal: e.literal.clone(),
@@ -545,8 +553,6 @@ impl<'g> EntityLinker<'g> {
         });
         let mut seen: BTreeMap<String, ()> = BTreeMap::new();
         out.retain(|v| seen.insert(v.literal.to_string(), ()).is_none());
-        let linked_labels: Vec<String> = entities.iter().map(|e| e.label.to_lowercase()).collect();
-        out.retain(|v| !linked_labels.contains(&v.literal.value().to_lowercase()));
         out.truncate(self.max_links);
         out
     }
@@ -695,13 +701,15 @@ fn local_name(iri: &str) -> &str {
 fn iri_candidates(question: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for tok in question.split_whitespace() {
-        let trimmed = tok
-            .trim_start_matches(['<', '(', '[', '"', '\''])
-            .trim_end_matches(['>', ')', ']', '"', '\'', ',', ';', '.', '?', '!']);
-        let is_iri = ["http://", "https://", "urn:", "did:"]
-            .iter()
-            .any(|scheme| trimmed.starts_with(scheme) && trimmed.len() > scheme.len());
-        if is_iri {
+        let token = tok.trim_start_matches(['(', '[', '"', '\'']);
+        let trimmed = match token.strip_prefix('<').and_then(|s| s.split_once('>')) {
+            Some((iri, _)) => iri,
+            None => token.trim_end_matches([')', ']', '"', '\'', ',', ';', '.', '?', '!']),
+        };
+        if let Some((_, rest)) = trimmed.split_once(':') {
+            if rest.is_empty() || rest == "//" {
+                continue;
+            }
             out.push(trimmed.to_string());
         }
     }
@@ -717,6 +725,7 @@ struct ValueEntry {
     literal: Literal,
     predicates: Vec<NamedNode>,
     uses: u64,
+    label_only: bool,
 }
 
 /// Builds the exact literal-value index (`sq-na0q`): one object-sorted scan, which puts
@@ -726,12 +735,19 @@ struct ValueEntry {
 /// coverage a documented prefix rather than a silent truncation.
 fn build_value_index(graph: &Graph) -> BTreeMap<String, Vec<ValueEntry>> {
     let mut idx: BTreeMap<String, Vec<ValueEntry>> = BTreeMap::new();
+    // Check every predicate, including those beyond the display cap.
+    let label_ids: Vec<_> = LABEL_PREDICATES
+        .iter()
+        .filter_map(|(iri, _)| graph.id_of(&NamedNode::new(*iri).ok()?.into()))
+        .collect();
+    let mut label_only = true;
     let mut indexed = 0usize;
     let mut run: Option<(Id, Vec<NamedNode>, u64)> = None;
     for [_, p, o] in graph.iter_ids_sorted(2) {
         match run.as_mut() {
             Some((cur, preds, uses)) if *cur == o => {
                 *uses += 1;
+                label_only &= label_ids.contains(&p);
                 if preds.len() < MAX_VALUE_PREDICATES {
                     if let Term::NamedNode(pred) = graph.dict().term(p) {
                         if !preds.contains(&pred) {
@@ -742,7 +758,7 @@ fn build_value_index(graph: &Graph) -> BTreeMap<String, Vec<ValueEntry>> {
             }
             _ => {
                 if let Some((cur, preds, uses)) = run.take() {
-                    if push_value(&mut idx, graph, cur, preds, uses) {
+                    if push_value(&mut idx, graph, cur, preds, uses, label_only) {
                         indexed += 1;
                     }
                 }
@@ -753,12 +769,13 @@ fn build_value_index(graph: &Graph) -> BTreeMap<String, Vec<ValueEntry>> {
                 if let Term::NamedNode(pred) = graph.dict().term(p) {
                     preds.push(pred);
                 }
+                label_only = label_ids.contains(&p);
                 run = Some((o, preds, 1));
             }
         }
     }
     if let Some((cur, preds, uses)) = run.take() {
-        push_value(&mut idx, graph, cur, preds, uses);
+        push_value(&mut idx, graph, cur, preds, uses, label_only);
     }
     finish_value_index(idx)
 }
@@ -772,6 +789,7 @@ fn push_value(
     object: Id,
     predicates: Vec<NamedNode>,
     uses: u64,
+    label_only: bool,
 ) -> bool {
     let Term::Literal(literal) = graph.dict().term(object) else {
         return false;
@@ -788,6 +806,7 @@ fn push_value(
         literal,
         predicates,
         uses,
+        label_only,
     });
     true
 }
@@ -854,7 +873,7 @@ fn insert_label(
         return;
     };
     let mut other = candidate;
-    if (best.2, best.0.as_str()) < (other.2, other.0.as_str()) {
+    if (best.2, Reverse(best.0.as_str())) < (other.2, Reverse(other.0.as_str())) {
         std::mem::swap(best, &mut other);
     }
     if best.0 != other.0 {

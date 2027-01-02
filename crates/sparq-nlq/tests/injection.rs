@@ -347,3 +347,9 @@ fn a_mutating_completion_can_only_ever_be_a_parse_error() {
         before
     );
 }
+
+#[test]
+fn block_with_only_a_tab_still_needs_flattening() {
+    use sparq_nlq::guard::sanitize_block;
+    assert_eq!(sanitize_block("red\tblue"), "red blue");
+}

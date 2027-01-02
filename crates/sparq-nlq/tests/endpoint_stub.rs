@@ -267,6 +267,15 @@ fn config_from_env_requires_url_and_model() {
     assert_eq!(cfg.model, "llama3.1");
     assert!(cfg.api_key.is_none(), "key optional");
 
+    std::env::set_var(ENV_API_KEY, "");
+    assert!(EndpointConfig::from_env().unwrap().api_key.is_none());
+    std::env::set_var(ENV_API_KEY, "local-key");
+    assert_eq!(
+        EndpointConfig::from_env().unwrap().api_key.as_deref(),
+        Some("local-key")
+    );
+    std::env::remove_var(ENV_API_KEY);
+
     // Clean up so we do not leak env into other tests in this binary.
     std::env::remove_var(ENV_BASE_URL);
     std::env::remove_var(ENV_MODEL);
@@ -325,4 +334,12 @@ fn serve_stub_status(
     });
     ready_rx.recv().expect("stub thread started");
     (format!("http://{addr}/v1"), captured)
+}
+
+#[test]
+fn non_json_error_keeps_http_status() {
+    let (base, _) = serve_stub_status("offline".into(), "503 Service Unavailable", 1);
+    let llm = EndpointLlm::new(EndpointConfig::new(base, "m")).unwrap();
+    let err = llm.complete("ping").unwrap_err();
+    assert!(err.contains("503"), "{err}");
 }

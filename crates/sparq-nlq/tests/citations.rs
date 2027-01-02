@@ -139,3 +139,49 @@ fn zero_fabricated_citations_over_a_bare_graph() {
     assert!(!cited.no_source_recorded.is_empty());
     assert_eq!(cited.resolution_rate(&graph), 1.0);
 }
+
+#[test]
+fn discovered_sources_are_cited() {
+    let graph = Graph::load_str(
+        "<urn:f> <https://sparq.dev/ns/pkg#discoveredFrom> <urn:doc> .",
+        "turtle",
+    )
+    .unwrap();
+    let nlq = Nlq::new(
+        &graph,
+        Box::new(FixedSparql("SELECT ?f WHERE { ?f ?p ?o }".into())),
+    );
+    let cited = nlq.ask("Which finding?").unwrap().citations(&graph);
+    assert_eq!(cited.footnotes(), "[1] <urn:doc>");
+}
+
+#[test]
+fn multiline_anchors_stay_on_one_footnote_line() {
+    let graph = Graph::load_str(
+        r#"<urn:f> <http://www.w3.org/ns/prov#wasDerivedFrom> <urn:doc> ;
+                   <http://purl.org/dc/terms/source> "Chapter\nTwo" ."#,
+        "turtle",
+    )
+    .unwrap();
+    let nlq = Nlq::new(
+        &graph,
+        Box::new(FixedSparql("SELECT DISTINCT ?f WHERE { ?f ?p ?o }".into())),
+    );
+    let cited = nlq.ask("Which finding?").unwrap().citations(&graph);
+    assert_eq!(cited.footnotes(), "[1] <urn:doc> — Chapter Two");
+}
+
+#[test]
+fn citation_resolution_can_be_rechecked_against_a_partial_graph() {
+    let graph = Graph::load_str(
+        r#"@prefix prov: <http://www.w3.org/ns/prov#> .
+           <urn:f> prov:wasDerivedFrom <urn:one>, <urn:two> ."#,
+        "turtle",
+    )
+    .unwrap();
+    let sparql = "SELECT DISTINCT ?f WHERE { ?f ?p ?o }";
+    let nlq = Nlq::new(&graph, Box::new(FixedSparql(sparql.into())));
+    let cited = nlq.ask("Findings?").unwrap().citations(&graph);
+    let partial = Graph::load_str("<urn:one> <urn:title> \"Book\" .", "turtle").unwrap();
+    assert_eq!(cited.resolution_rate(&partial), 0.5);
+}

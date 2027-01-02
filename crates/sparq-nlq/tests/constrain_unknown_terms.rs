@@ -112,3 +112,40 @@ fn dictionary_repair_message_is_byte_stable() {
     assert!(first.contains("class <http://dbpedia.org/ontology/Movi>"));
     assert!(first.contains("did you mean <http://dbpedia.org/ontology/director>"));
 }
+
+#[test]
+fn modifier_expressions_check_nested_vocabulary() {
+    let queries = [
+        "SELECT ?s WHERE { ?s ?p ?o } ORDER BY DESC(EXISTS { ?s <urn:typo> ?v })",
+        "SELECT (COUNT(IF(EXISTS { ?s <urn:typo> ?v }, 1, 0)) AS ?n) WHERE { ?s ?p ?o }",
+    ];
+    let terms = queries.map(|query| unknown_terms(&graph(), &parse(query)));
+    assert_eq!(terms.each_ref().map(Vec::len), [1, 1]);
+    for found in terms {
+        assert_eq!(found[0].iri, "urn:typo");
+    }
+}
+
+#[test]
+fn short_local_names_limit_suggestions_to_one_edit() {
+    let graph = Graph::load_str("<http://ex/cd> <http://ex/ba> 1 .", "turtle").unwrap();
+    let terms = unknown_terms(&graph, &parse("ASK { ?s <http://ex/a> ?o }"));
+    assert_eq!(terms[0].suggestions, ["http://ex/ba"]);
+}
+
+#[test]
+fn in_and_function_arguments_check_nested_patterns() {
+    let query = parse(
+        "SELECT ?s WHERE {
+            ?s ?p ?o
+            FILTER (EXISTS { ?s <urn:left> ?x } IN (false, EXISTS { ?s <urn:right> ?x }))
+            BIND(STR(EXISTS { ?s <urn:arg> ?x }) AS ?found)
+        }",
+    );
+    let mut terms: Vec<_> = unknown_terms(&graph(), &query)
+        .into_iter()
+        .map(|t| t.iri)
+        .collect();
+    terms.sort();
+    assert_eq!(terms, ["urn:arg", "urn:left", "urn:right"]);
+}

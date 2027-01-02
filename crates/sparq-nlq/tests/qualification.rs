@@ -250,3 +250,21 @@ fn ask_qualified_without_a_knob_uses_the_default_config() {
     assert_eq!(qa.qualification.band, ConfidenceBand::High);
     assert!(!qa.qualification.abstain); // default has no floor
 }
+
+#[test]
+fn strict_abstention_applies_to_literal_only_answers() {
+    let graph = pkg_graph();
+    let cfg = NlqConfig {
+        qualify: Some(QualifyConfig {
+            abstain_when_unprovenanced: true,
+            ..QualifyConfig::default()
+        }),
+        ..NlqConfig::default()
+    };
+    let query = "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }";
+    let nlq = Nlq::with_config(&graph, Box::new(FixedSparql(query.into())), cfg);
+    let qa = nlq.ask_qualified("How many triples?").unwrap();
+    assert_eq!(qa.answer.result.len(), 1);
+    assert_eq!(qa.qualification.supporting, 0);
+    assert!(qa.qualification.abstain);
+}
