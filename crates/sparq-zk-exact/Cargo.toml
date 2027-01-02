@@ -10,6 +10,8 @@ description = "Experimental exact bounded SPARQL answers using Groth16"
 [features]
 default = ["fast-prover"]
 fast-prover = []
+# Unaudited assignment reuse for exact-whir registry date scans only.
+fast-age-scan = ["fast-prover"]
 
 [dependencies]
 rayon.workspace = true

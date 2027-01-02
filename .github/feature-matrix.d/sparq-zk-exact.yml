@@ -1,0 +1,6 @@
+# Leg-name changes also update scripts/tests/feature-matrix-legnames.golden.txt.
+# Compare the opt-in registry age scan with ordinary assignment.
+- name: "sparq-zk-exact (fast-age-scan)"
+  crate: "sparq-zk-exact"
+  features: "fast-age-scan"
+  test: true
