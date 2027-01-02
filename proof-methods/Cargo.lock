@@ -3121,6 +3121,7 @@ dependencies = [
  "ark-serialize",
  "base64 0.22.1",
  "chrono",
+ "ed25519-dalek",
  "oxrdf 0.3.3",
  "rand 0.8.8",
  "rayon",

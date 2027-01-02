@@ -4,6 +4,7 @@
 mod admission;
 mod artifacts;
 mod conditions;
+pub mod coverage;
 pub mod joint;
 mod plan;
 pub mod pq;

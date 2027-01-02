@@ -12,6 +12,7 @@ default = ["fast-prover"]
 fast-prover = []
 
 [dependencies]
+ed25519-dalek = "2"
 rayon.workspace = true
 sparq-core = { path = "../sparq-core" }
 sparq-engine = { path = "../sparq-engine", features = ["regex", "digest"] }

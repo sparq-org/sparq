@@ -246,3 +246,37 @@ when a filter could narrow the domain. The released answer must fit the
 requested result count, byte limits and blank-label budget. Results are
 never truncated to fit.
 The draft carrier still needs independent review.
+
+## Signed query coverage
+
+Experimental and externally unaudited. Use `coverage::PolicyV1` when a
+COUNT or NOT EXISTS answer needs an issuer's assurance that the agreed
+collection covers the question. Ordinary exact verification establishes
+the answer over selected inputs only.
+
+1. Agree on a `ScopeV1` with the authority. Pin its Ed25519 verification
+   key and scope independently of the presenter. Each opaque 32-byte ID
+   must identify one agreed registry, subject, claim set or collection
+   procedure. Define their meaning and historical interval out of band.
+2. Put the agreement commitment in the template before creating the
+   `service::StoredRequest`. Keep the opening with the holder. The authority
+   must check that this commitment represents the complete collection
+   needed for the entire query in scope, including exclusions and duplicates.
+   A commitment alone gives the authority no evidence of that fact.
+3. Have that authority sign `policy.signing_bytes(&stored, from, until)?`
+   with Ed25519. Send the signature and its validity interval separately as
+   `AssertionV1`. Both intervals use Unix seconds with exclusive ends. The
+   validity interval must cover the whole request window.
+4. Present normally with `Inputs::agreement`. Call
+   `policy.verify(&stored, &assertion, &verifier, &presentation, domain, &store)?`
+   with the same durable acceptance store as ordinary requests. Retain the
+   returned scope and issuer with the answer. Never fall back to ordinary
+   verification when coverage is required.
+
+V1 signs the existing canonical request digest and commitment. A new
+challenge or changed query requires fresh issuance. This costs an online
+issuer interaction and may reveal the query and commitment to that issuer.
+It avoids inferring that a signature for one filter covers a different
+filter or a nested pattern. No proof, key or service encoding changes.
+The assertion conveys the issuer's statement within scope. It cannot
+establish real-world completeness or cover an unrelated dataset.
