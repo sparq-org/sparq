@@ -150,6 +150,10 @@ jobs:
             complete || { echo "::error::ci_fast_scope.py does not write every output ci-fast.yml reads"; exit 1; }
           fi
           cat "$plan" >> "$GITHUB_OUTPUT"
+      - name: Check affected generated files
+        env:
+          REFRESHED_MERGE: ${{ steps.refresh.outputs.merge }}
+        run: python3 scripts/generated.py check --ci
       # The register sets the per-crate ceilings. Use the planner's full diff to
       # select this step. The lint job in ci-main.yml repeats it after the merge.
       - name: Match unsafe sites to register rows and report counts
@@ -167,7 +171,7 @@ jobs:
         env:
           TMPDIR: /dev/shm
         run: |
-          python3 -m unittest scripts.tests.test_ci_fast_scope scripts.tests.test_path_ownership scripts.tests.test_ci_exact_evaluator_paths scripts.tests.test_ci_new_failure
+          python3 -m unittest scripts.tests.test_ci_fast_scope scripts.tests.test_path_ownership scripts.tests.test_ci_exact_evaluator_paths scripts.tests.test_ci_new_failure scripts.tests.test_generated
           python3 scripts/check-nextest-slow-list.py --self-test
           python3 scripts/check-nextest-slow-list.py
       # The selection in this job is only as sound as the ownership map. `!cancelled()`

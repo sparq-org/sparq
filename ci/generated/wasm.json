@@ -1,0 +1,9 @@
+{
+  "commands": [
+    "python3 scripts/wasm_bundle.py build web",
+    "node packages/sparq-client/scripts/sync-wasm-types.mjs",
+    "node packages/sparq-client/scripts/check-wasm-types.mjs"
+  ],
+  "inputs": "942a097e7df20523a0f3a23dbdfc4c2baa7fb18abf40b74fbdea617402efe760",
+  "outputs": "f5957424f64002e92fc305df552a34375b0dafcb7b874b1b732633a6ca0ae39c"
+}

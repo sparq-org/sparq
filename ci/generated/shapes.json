@@ -1,0 +1,7 @@
+{
+  "commands": [
+    "python3 site/scripts/gen-vcq-shape-tables.py"
+  ],
+  "inputs": "3e6c742f1d8c617d4ed76253abad3c171628b7cabdb7c5829c4d516447713194",
+  "outputs": "fd95c17ec0310d11d5ae31616884481970ee287c5faa1869a8795c7397eef077"
+}

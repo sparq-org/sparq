@@ -1,0 +1,10 @@
+{
+  "commands": [
+    "npm ci --ignore-scripts --prefix js/zk-query",
+    "node js/zk-query/scripts/build.mjs",
+    "node js/zk-query/scripts/build-circuits.mjs --write-pins",
+    "node scripts/catalogue_inputs.mjs"
+  ],
+  "inputs": "62a88d0031db9f78d020e8f04732b6e05d27ee9d1157f1c59c8c618c2ee92803",
+  "outputs": "655e69144ccd018935c413ce4401aed77495399363c2ac6c37d9e0c49186d4a1"
+}

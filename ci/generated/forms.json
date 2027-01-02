@@ -1,0 +1,7 @@
+{
+  "commands": [
+    "env UPDATE_GOLDENS=1 cargo test --locked -j2 -p sparq-forms --test golden"
+  ],
+  "inputs": "47897a7ff7c60c2082860a8274d16842b9aae5695c9fe080a220ca99988d63bf",
+  "outputs": "c8ecff989fa53f38f4ade6c48f83b9d68d7e65e04656b6902da2ebe869087034"
+}

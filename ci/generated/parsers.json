@@ -1,0 +1,7 @@
+{
+  "commands": [
+    "bash scripts/regen-shuttle-parsers.sh"
+  ],
+  "inputs": "a2f5f3d5a581bc201c9fae048d3c268458babb7a54e052b344a74ad422cdcd28",
+  "outputs": "7b4ba038f3aec9a2d0520ca1689714d79025711389478ea19297f0cb6dd4819f"
+}

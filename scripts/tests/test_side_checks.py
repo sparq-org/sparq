@@ -402,6 +402,14 @@ class TheRealList(unittest.TestCase):
                     self.assertIsNotNone(needs, "it always runs, and the tool is not always there")
                     self.assertLessEqual(needs, outputs(steps[at]))
 
+    def test_generator_suite_tracks_local_manifests(self):
+        suite = "python3 scripts/tests/test_generated.py"
+        for path in ("scripts/generated.py", "scripts/tests/test_generated.py",
+                     "crates/sparq-wasm/Cargo.toml", "vendor/spargebra/Cargo.toml",
+                     "zk/noir-query/core/Nargo.toml"):
+            self.assertIn(suite, chosen(path), path)
+        self.assertNotIn(suite, chosen("docs/guide.md"))
+
     def test_what_each_kind_of_change_runs(self):
         links = [c.line for c in LIST if c.line.startswith("lychee ")]
         zk = "python3 scripts/tests/test_zk_toolchain_gate.py"

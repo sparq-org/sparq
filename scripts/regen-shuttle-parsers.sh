@@ -21,6 +21,12 @@ SHUTTLE=$(mktemp -d)
 trap 'rm -rf "$SHUTTLE"' EXIT
 git clone --quiet "${1:-https://github.com/jeswr/rdf-shuttle.git}" "$SHUTTLE"
 
+# Normal regeneration uses the revision recorded with the shipped parsers.
+if [[ -z "${1:-}" ]]; then
+    revision=$(sed -n 's/^pub const RDF_SHUTTLE_COMMIT: .* = "\([0-9a-f]*\)";/\1/p' crates/sparq-shaclc/src/provenance.rs)
+    [[ $revision =~ ^[0-9a-f]{40}$ ]]
+    git -C "$SHUTTLE" checkout --quiet --detach "$revision"
+fi
 COMMIT=$(git -C "$SHUTTLE" rev-parse HEAD)
 CRATE=crates/sparq-shaclc
 GRAMMAR="$CRATE/grammar/shaclc12ext.shuttle"
@@ -54,6 +60,10 @@ pub const REGEN_COMMANDS: &[&str] = &[
 ];
 EOF
 
+# N3 reports at the current token. Only SHACL uses previous-token diagnostics.
+git -C "$SHUTTLE" apply --reverse --include=packages/gen-rs/src/clausec.js \
+    --include=packages/gen-rs/src/generate.js --include=packages/gen-rs/src/lexer-gen.js \
+    "$PWD/$CRATE/grammar/gen-rs.patch"
 N3=crates/sparq-reason
 node "$GEN" "$N3/grammar/n3.shuttle" -o "$N3/src/n3/generated/raw.rs"
 N3_HASH=$(sha256sum "$N3/grammar/n3.shuttle" | cut -d' ' -f1)
