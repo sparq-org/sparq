@@ -1,0 +1,14 @@
+[[benchmark]]
+id          = "confidence-calibration"
+crates      = ["sparq-kb"]
+name        = "Calibration of pkg:confidence"
+category    = "conformance"
+measures    = "whether the confidence of a finding equals the share of such findings that are correct: a table per confidence bin, the calibration error and a verdict by a plan that was fixed before any label existed"
+invoke      = "python3 bench/confidence-calibration/analyze.py score <findings.json> <sheet.csv> --population <name>"
+source      = "bench/confidence-calibration/{README.md,PREREG.md,RESULTS.md,analyze.py,findings.rq}; scripts/tests/test_confidence_calibration.py"
+dataset     = "findings of the project knowledge graph (crates/sparq-kb/ingest/*.ttl) with a label from an auditor; none are labelled yet"
+quiet_box_sensitive = false  # labels, not time
+pinning     = "PREREG.md: bins, minimum number of labels, pass mark and seed; its checksum is in each entry"
+records_to  = "bench/confidence-calibration/RESULTS.md (only grows)"
+featured    = false  # a verdict on our own data, no metric
+status      = "harness-ready"
