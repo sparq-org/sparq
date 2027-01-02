@@ -199,9 +199,11 @@ If the rows rule out the index, the engine reuses the evaluated groups.
 Mandatory conjuncts can eliminate rows before the spatial join. The exact
 spatial FILTER checks surviving candidates, including pairs with unindexed bindings.
 Those conjuncts can call functions from `geof_registry()`, for example to keep
-one side within a fixed region. Replacing an additional function with
-`FunctionRegistry::register` prevents this reordering. The provider checks the
-actual implementation through `SpatialProvider::can_skip_geof`.
+one side within a fixed region. For calls outside the two-variable spatial
+predicates used to join groups, the provider checks the implementation through
+`SpatialProvider::can_skip_geof`. Replacing one of those extra functions with
+`FunctionRegistry::register` prevents this reordering. The join predicates
+themselves must agree with the index.
 An eligible `BIND` in the same group runs after the join. Discarded pairs
 produce no terms and consume no computed-string allowance. The default size
 limits apply to every term the chosen plan computes.
