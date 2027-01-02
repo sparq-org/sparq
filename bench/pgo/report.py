@@ -30,15 +30,18 @@ def read_suite(path: Path):
         return None
     for line in path.read_text().splitlines():
         parts = line.rstrip("\n").split("\t")
-        if len(parts) != 3:
-            continue
+        if len(parts) != 3 or not parts[0] or parts[0] in rows:
+            sys.exit(f"[report] FATAL: malformed or duplicate query row in {path}: {line!r}")
         name, nrows, min_us = parts
         if nrows == "ERROR":
             sys.exit(f"[report] FATAL: query {name} errored in {path}: {min_us}")
         try:
-            rows[name] = (int(nrows), float(min_us))
+            count, us = int(nrows), float(min_us)
         except ValueError:
-            continue
+            sys.exit(f"[report] FATAL: malformed query result in {path}: {line!r}")
+        if count < 0 or not math.isfinite(us) or us <= 0:
+            sys.exit(f"[report] FATAL: invalid count or time in {path}: {line!r}")
+        rows[name] = (count, us)
     if not rows:
         sys.exit(f"[report] FATAL: no parseable rows in {path}")
     return rows
@@ -46,15 +49,30 @@ def read_suite(path: Path):
 
 def read_variant(root: Path, label: str):
     d = root / label
+    if (d / "incomplete").exists():
+        sys.exit(f"[report] FATAL: incomplete measurement in {d}")
     v = {"suites": {}, "ingest_s": None, "serve": None}
+    settings = d / "settings.txt"
+    v["settings"] = settings.read_text() if settings.is_file() else None
     for s in SUITES:
         v["suites"][s] = read_suite(d / f"{s}.tsv")
     ing = d / "ingest.txt"
     if ing.is_file():
         v["ingest_s"] = float(ing.read_text().strip())
+        if not math.isfinite(v["ingest_s"]) or v["ingest_s"] <= 0:
+            sys.exit(f"[report] FATAL: invalid ingest time in {ing}")
     srv = d / "serve.json"
     if srv.is_file():
-        v["serve"] = json.loads(srv.read_text())
+        batch = json.loads(srv.read_text())
+        for key in ("queries", "passes", "requests", "total_bytes"):
+            if type(batch.get(key)) is not int or batch[key] <= 0:
+                sys.exit(f"[report] FATAL: invalid {key} in {srv}")
+        if batch["queries"] * batch["passes"] != batch["requests"]:
+            sys.exit(f"[report] FATAL: incomplete batch in {srv}")
+        for key in ("rps", "wall_s", "p50_ms", "p99_ms"):
+            if not math.isfinite(batch[key]) or batch[key] <= 0:
+                sys.exit(f"[report] FATAL: invalid {key} in {srv}")
+        v["serve"] = batch
     return v
 
 
@@ -66,6 +84,8 @@ def structure_mismatches(base_label, base, variant_labels, data):
     # cli-only flow; the serve byte differential applies whenever both are present.)
     problems = []
     for lab in variant_labels:
+        if data[lab]["settings"] != base["settings"]:
+            problems.append(f"{lab}: measurement settings differ from {base_label}")
         for suite in SUITES:
             b, vs = base["suites"][suite], data[lab]["suites"][suite]
             if b is None and vs is None:
@@ -93,14 +113,18 @@ def speedup_pct(base, new):
 
 def geomean_speedup(pairs):
     # geomean over per-query (base/new) ratios, expressed as a %.
-    logs = [math.log(b / n) for b, n in pairs if b > 0 and n > 0]
-    return (math.exp(sum(logs) / len(logs)) - 1.0) * 100.0 if logs else 0.0
+    if not pairs:
+        sys.exit("[report] FATAL: no queries to compare")
+    logs = [math.log(b / n) for b, n in pairs]
+    return math.expm1(math.fsum(logs) / len(logs)) * 100.0
 
 
 def main():
-    if len(sys.argv) < 3:
+    if len(sys.argv) < 4:
         sys.exit("usage: report.py <results-dir> <baseline-label> <variant-label>...")
     root = Path(sys.argv[1])
+    # Clear the previous BOLT decision before reading any measurements.
+    (root / "summary.json").unlink(missing_ok=True)
     base_label, variant_labels = sys.argv[2], sys.argv[3:]
     labels = [base_label] + variant_labels
     data = {lab: read_variant(root, lab) for lab in labels}
@@ -109,9 +133,7 @@ def main():
     structural = structure_mismatches(base_label, base, variant_labels, data)
     if structural:
         # Fail BEFORE computing any delta: a shape mismatch means every geomean
-        # would be gate-worthy-looking but biased. Also drop any stale summary.json
-        # so bolt.sh cannot gate on a previous run's numbers.
-        (root / "summary.json").unlink(missing_ok=True)
+        # would be gate-worthy-looking but biased.
         report = "\n".join(
             [
                 "# PGO evaluation — A/B report (sq-98w7z.4)",
@@ -210,6 +232,8 @@ def main():
             vs = data[lab]["serve"]
             if vs is None:
                 continue
+            if (vs["queries"], vs["passes"]) != (bs["queries"], bs["passes"]):
+                mismatches.append(f"{lab}/serve: different query or pass count")
             if vs["total_bytes"] != bs["total_bytes"]:
                 mismatches.append(
                     f"{lab}/serve: total response bytes {vs['total_bytes']} != baseline {bs['total_bytes']}"
@@ -229,10 +253,10 @@ def main():
             if b:
                 pairs += [(b[q][1], vs[q][1]) for q in b]
         gm = geomean_speedup(pairs)
-        summary["variants"].setdefault(lab, {})["query_geomean_pct"] = round(gm, 2)
+        summary["variants"].setdefault(lab, {})["query_geomean_pct"] = gm
         lines.append(f"- **{lab}: overall query geomean {gm:+.2f}%** vs {base_label}")
     pgo_gm = summary["variants"].get("pgo", {}).get("query_geomean_pct")
-    if pgo_gm is not None:
+    if pgo_gm is not None and not mismatches:
         if pgo_gm >= BOLT_GATE_PCT:
             lines.append(f"- PGO geomean >= {BOLT_GATE_PCT}% — the BOLT stage is unlocked: `bench/pgo/bolt.sh`")
         else:
@@ -252,9 +276,6 @@ def main():
     print(report)
 
     if mismatches:
-        # No summary.json on failure (and drop any stale one): bolt.sh gates on its
-        # geomean, and a failed differential must never leave a gate-usable number.
-        (root / "summary.json").unlink(missing_ok=True)
         print("[report] FATAL: correctness differential failed — an optimized build changed results:", file=sys.stderr)
         for m in mismatches:
             print(f"  {m}", file=sys.stderr)

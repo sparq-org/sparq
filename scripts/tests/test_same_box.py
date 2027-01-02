@@ -48,7 +48,8 @@ class Endpoint(BaseHTTPRequestHandler):
             k = int(query.split("nearest_k")[1].split()[0])
             result = {"results": {"bindings": [{"e": {"value": f"urn:{i}"}} for i in range(k)]}}
         else:
-            result = {"results": {"bindings": [{"n": {"value": "7"}}]}}
+            count = {"type": "literal", "datatype": "http://www.w3.org/2001/XMLSchema#integer", "value": "7"}
+            result = {"results": {"bindings": [{"n": count}]}}
         payload = json.dumps(result).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(payload)))

@@ -97,6 +97,10 @@ def load_graph(dataset_dir, name=None):
     vertices.sort()
 
     out_adj = {v: [] for v in vertices}
+    if len(out_adj) != len(vertices):
+        die("duplicate vertex in %s" % vfile)
+    if "number-of-vertices" in props and len(vertices) != int(props["number-of-vertices"]):
+        die("vertex count differs from the dataset properties")
     in_adj = {v: [] for v in vertices}
 
     def add(s, o):
@@ -107,16 +111,22 @@ def load_graph(dataset_dir, name=None):
         out_adj[s].append(o)
         in_adj[o].append(s)
 
+    edges = 0
     with open(efile) as fh:
         for line in fh:
             parts = line.split()
+            if not parts:
+                continue
             if len(parts) < 2:
-                continue  # blank line; a third weight column is ignored (SSSP is a gap)
+                die("incomplete edge in %s" % efile)
+            edges += 1
             s, o = int(parts[0]), int(parts[1])
             add(s, o)
             if not directed:
                 add(o, s)
 
+    if "number-of-edges" in props and edges != int(props["number-of-edges"]):
+        die("edge count differs from the dataset properties")
     return props, vertices, out_adj, in_adj
 
 
@@ -234,7 +244,7 @@ def read_output(path, float_values):
             parts = line.split()
             if not parts:
                 continue
-            if len(parts) < 2:
+            if len(parts) != 2:
                 die("%s:%d: expected '<vertex> <value>', got %r" % (path, lineno, line.strip()))
             v = int(parts[0])
             if v in values:
@@ -259,6 +269,8 @@ def validate_float(reference, actual, epsilon):
     arithmetic happening to exceed the bound, and a non-finite REFERENCE is a broken oracle,
     which is a failure and not a pass.
     """
+    if not math.isfinite(epsilon) or epsilon < 0:
+        return ["epsilon must be finite and nonnegative"]
     failures = []
     for v in sorted(reference):
         r = reference[v]
@@ -318,6 +330,8 @@ def cmd_validate(args):
     missing = sorted(set(reference) - set(actual))
     extra = sorted(set(actual) - set(reference))
     failures = []
+    if not reference:
+        failures.append("empty reference")
     if missing:
         failures.append("%d vertices missing from the output (e.g. %s)" % (len(missing), missing[:5]))
     if extra:

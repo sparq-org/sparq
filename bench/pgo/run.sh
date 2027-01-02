@@ -220,9 +220,11 @@ phase_merge() {
 # ---- measure (identical code path for every variant — fairness by construction) ----------
 measure_variant() { # <label> <bindir>
   local label="$1" B="$2" out="$RESULTS/$1"
+  mkdir -p "$out"
+  rm -f "$RESULTS/summary.json" "$out/serve.json"
+  : > "$out/incomplete"
   resolve_corpora
   [ -x "$B/sparq-cli" ] || die "no sparq-cli under $B"
-  mkdir -p "$out"
   log "[$label] query suites (engine-internal min of $ITERS)..."
   "$B/sparq-cli" bench "$WATDIV_NT" ntriples "$ROOT/bench/watdiv/queries" "$ITERS" count       2>/dev/null > "$out/watdiv.tsv"
   "$B/sparq-cli" bench "$SP2B_TTL"  turtle   "$ROOT/bench/sp2b/queries"   "$ITERS" count       2>/dev/null > "$out/sp2b.tsv"
@@ -244,6 +246,8 @@ measure_variant() { # <label> <bindir>
       --mode measure --repeat "$SERVE_REPEAT" --batches "$SERVE_BATCHES" --out "$out/serve.json"
     stop_server
   fi
+  echo "$WATDIV_SF $SP2B_TRIPLES $BSBM_PC $PGO_INGEST_SF $ITERS $INGEST_ITERS $SERVE_BATCHES" > "$out/settings.txt"
+  rm -f "$out/incomplete"
   log "[$label] done -> $out"
 }
 

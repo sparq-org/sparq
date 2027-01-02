@@ -25,6 +25,8 @@ PREFIXES = {
 def q(cli: str, data: str, sparql: str) -> list[str]:
     p = subprocess.run([cli, "query", data, "turtle", sparql, "--format", "tsv"],
                        capture_output=True, text=True)
+    if p.returncode or not p.stdout.startswith("?s\n") or not p.stdout.endswith("\n"):
+        raise RuntimeError(f"schema card query failed: {p.stderr}")
     lines = p.stdout.splitlines()
     return [ln.strip().strip('"') for ln in lines[1:] if ln.strip()]
 

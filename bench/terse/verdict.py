@@ -116,7 +116,8 @@ def lever_verdict(name: str, arm: str, tok_eff, tok_eff_nocard, grades, tasks_by
     med_delta_nocard = st.median(paired_nocard)
     survives_cache = med_delta_nocard > 0  # the win is NOT solely the ×0.1 card component
 
-    token_win = (pct >= PCT_BAR) and (p < ALPHA) and (ci[0] > 0) and survives_cache
+    token_win = (len(paired) >= 30 and pct >= PCT_BAR and p < ALPHA
+                 and ci[0] > 0 and survives_cache)
 
     # quality (PREREG §5.3): means over the arm's graded reference queries
     def qmean(a, key):
@@ -198,15 +199,33 @@ def main(argv: list[str]) -> int:
 
     tok = load(args.tokens)
     grades = load(args.grades)
-    tasks = {t["id"]: t for t in load(args.tasks)}
+    task_rows = load(args.tasks)
+    tasks = {t["id"]: t for t in task_rows}
     fidelity = tok[0].get("fidelity", "input-authoring-proxy") if tok else "input-authoring-proxy"
 
     # arm -> task -> eff (and a no-card view; for real transcripts the two are identical)
     eff = defaultdict(dict)
     eff_nc = defaultdict(dict)
     for r in tok:
-        eff[r["arm"]][r["task"]] = r["eff_input_tokens"]
-        eff_nc[r["arm"]][r["task"]] = r.get("eff_input_tokens_no_card", r["eff_input_tokens"])
+        arm, tid = r["arm"], r["task"]
+        value = r["eff_input_tokens"]
+        no_card = r.get("eff_input_tokens_no_card", value)
+        if (arm not in ("A", "B", "C") or tid in eff[arm]
+                or r.get("fidelity", "input-authoring-proxy") != fidelity
+                or not all(math.isfinite(v) and v > 0 for v in (value, no_card))):
+            print(f"invalid or duplicate token row for {arm}/{tid}", file=sys.stderr)
+            return 2
+        eff[arm][tid] = value
+        eff_nc[arm][tid] = no_card
+
+    if len(tasks) != len(task_rows) or "A" not in eff or len(eff) < 2:
+        print("need unique tasks, baseline and at least one comparison arm", file=sys.stderr)
+        return 2
+    for arm in eff:
+        graded = [g["task"] for g in grades if g["arm"] == arm]
+        if set(eff[arm]) != set(tasks) or set(graded) != set(tasks) or len(graded) != len(tasks):
+            print(f"expected one token row and grade per task for {arm}", file=sys.stderr)
+            return 2
 
     vk = lever_verdict("keyword", "B", eff, eff_nc, grades, tasks)
     vv = lever_verdict("V", "C", eff, eff_nc, grades, tasks)

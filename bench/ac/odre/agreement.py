@@ -231,7 +231,12 @@ def input_errors(corpus, decisions, ledger, capabilities):
             % (odre_meta.get("version"), pinned, pinned)
         )
 
+    if not corpus.get("eval_instant") or decisions.get("pinned_instant") != corpus["eval_instant"]:
+        errors.append("ODRE and sparq must use the same pinned instant.")
+
     corpus_ids = [c["id"] for c in corpus["cases"]]
+    if len(set(corpus_ids)) != len(corpus_ids):
+        errors.append("the corpus contains duplicate case ids.")
     decided_ids = [c["id"] for c in decisions["cases"]]
     duplicates = sorted({i for i in decided_ids if decided_ids.count(i) > 1})
     if duplicates:
@@ -256,6 +261,12 @@ def input_errors(corpus, decisions, ledger, capabilities):
         )
 
     expected_encodings = set(decisions["encodings"])
+    if len(expected_encodings) != len(decisions["encodings"]):
+        errors.append("the decision file repeats an encoding.")
+    if expected_encodings != {"standard", "odre-native", "projected"}:
+        errors.append("expected the three adapter encodings.")
+    if decisions.get("headline_encoding") != "projected":
+        errors.append("the headline encoding must be projected.")
     incomplete = []
     for case in decisions["cases"]:
         got = set(case.get("encodings") or {})
@@ -705,13 +716,13 @@ def summarize(report, stream=sys.stderr):
 
 
 def _st_lane_inputs(ledger):
-    """A minimal but COMPLETE (corpus, decisions) pair: two cases, two encodings, agreeing.
+    """A minimal but COMPLETE (corpus, decisions) pair: two cases, three encodings, agreeing.
 
     The baseline the input-gate scenarios below mutate. Deliberately a PASSING pair, so
     each mutation isolates exactly one defect.
     """
     ids = ["st-0001", "st-0002"]
-    encodings = ["standard", "projected"]
+    encodings = ["standard", "odre-native", "projected"]
     corpus = {
         "producer": "self-test",
         "sparq_decision_path": "self-test",
@@ -736,6 +747,7 @@ def _st_lane_inputs(ledger):
             "reason": None,
         },
         "encodings": encodings,
+        "pinned_instant": corpus["eval_instant"],
         "headline_encoding": "projected",
         "cases": [
             {
@@ -1003,7 +1015,25 @@ def self_test():
             "error": None,
         }
 
+    def unexplained(_corpus, decisions):
+        decisions["cases"][0]["encodings"]["projected"]["decision"] = "deny"
+
+    if _st_run_lane(ledger, unexplained) != (EXIT_UNCLASSIFIED, True):
+        failures.append("an unexplained divergence must publish the ledger and fail")
+
+    def drop_column(_corpus, decisions):
+        decisions["encodings"].remove("standard")
+        for case in decisions["cases"]:
+            del case["encodings"]["standard"]
+
     for name, mutate, expected in (
+        ("omitted encoding column", drop_column, EXIT_USAGE),
+        ("changed headline", lambda c, d: d.update(headline_encoding="standard"), EXIT_USAGE),
+        ("different clock", lambda c, d: d.update(pinned_instant="another instant"), EXIT_USAGE),
+        ("missing clock", lambda c, d: d.pop("pinned_instant"), EXIT_USAGE),
+        ("repeated encoding", lambda c, d: d["encodings"].append("standard"), EXIT_USAGE),
+        ("duplicate corpus id", lambda c, d: c["cases"].append(c["cases"][0]), EXIT_USAGE),
+        ("unknown headline", lambda c, d: d.update(headline_encoding="other"), EXIT_USAGE),
         ("intact inputs", lambda c, d: None, EXIT_OK),
         ("a corpus case with no ODRE result", drop_case, EXIT_USAGE),
         ("a missing encoding result", drop_encoding, EXIT_USAGE),

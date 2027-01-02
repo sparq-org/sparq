@@ -46,11 +46,21 @@ forbids hard-coded perf). This script measures engines live, on the same box, in
 same run — the only fair way to assert a RELATIVE bar.
 """
 import json as _json
+import math
+import re
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_http = urllib.request.build_opener(_NoRedirect)
 
 
 def parse_args(argv):
@@ -95,6 +105,10 @@ def parse_args(argv):
     # historical local QLever endpoint unless --qlever overrides it.
     if opts["qlever"] is None and opts["qlever_token"] is not None:
         opts["qlever"] = "http://127.0.0.1:7019"
+    if iters < 1 or not any(opts[k] for k in ("sparq", "qlever", "fuseki", "oxigraph")):
+        sys.exit("need at least one update and one active engine")
+    if not math.isfinite(opts["tolerance"]) or opts["tolerance"] <= 0:
+        sys.exit("--tolerance must be finite and positive")
     return iters, opts
 
 
@@ -162,7 +176,7 @@ def sparq_update(url, sparql):
         headers={"content-type": "application/sparql-update"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=60) as r:
+    with _http.open(req, timeout=60) as r:
         r.read()
         if r.status not in (200, 204):
             raise RuntimeError(f"sparq update HTTP {r.status}")
@@ -177,7 +191,7 @@ def qlever_update(base, token, sparql):
         data=urllib.parse.urlencode(data).encode(),
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=60) as r:
+    with _http.open(req, timeout=60) as r:
         r.read()
         if r.status not in (200, 204):
             raise RuntimeError(f"qlever update HTTP {r.status}")
@@ -192,7 +206,7 @@ def fuseki_update(base, sparql):
         headers={"content-type": "application/sparql-update"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=60) as r:
+    with _http.open(req, timeout=60) as r:
         r.read()
         if r.status not in (200, 204):
             raise RuntimeError(f"fuseki update HTTP {r.status}")
@@ -207,7 +221,7 @@ def oxigraph_update(base, sparql):
         headers={"content-type": "application/sparql-update"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=60) as r:
+    with _http.open(req, timeout=60) as r:
         r.read()
         if r.status not in (200, 204):
             raise RuntimeError(f"oxigraph update HTTP {r.status}")
@@ -241,10 +255,19 @@ _COUNT_Q = "SELECT (COUNT(*) AS ?n) WHERE { GRAPH ?g { ?s ?p ?o } }"
 
 
 def _parse_sparql_count_json(data):
-    """Extract first ?n binding value from SPARQL results JSON bytes."""
+    """Read the single nonnegative COUNT result."""
     obj = _json.loads(data)
     bindings = obj.get("results", {}).get("bindings", [])
-    return bindings[0]["n"]["value"] if bindings else "0"
+    if len(bindings) != 1:
+        raise ValueError("expected one COUNT binding")
+    term = bindings[0]["n"]
+    if (term.get("type") not in ("literal", "typed-literal") or "xml:lang" in term
+            or term.get("datatype") not in (None, "http://www.w3.org/2001/XMLSchema#integer")):
+        raise ValueError("expected a COUNT literal")
+    value = term["value"]
+    if not isinstance(value, str) or not re.fullmatch(r"\+?[0-9]+", value):
+        raise ValueError("invalid COUNT value")
+    return str(int(value))
 
 
 def state_count(query_url):
@@ -262,7 +285,7 @@ def state_count(query_url):
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=30) as r:
+        with _http.open(req, timeout=30) as r:
             return _parse_sparql_count_json(r.read())
     except Exception as exc:  # noqa: BLE001
         return f"ERROR:{exc}"
@@ -280,7 +303,7 @@ def state_count_qlever(base, token=None):
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=30) as r:
+        with _http.open(req, timeout=30) as r:
             return _parse_sparql_count_json(r.read())
     except Exception as exc:  # noqa: BLE001
         return f"ERROR:{exc}"
@@ -343,14 +366,14 @@ def main():
         counts["oxigraph"] = state_count(opts["oxigraph"].rstrip("/") + "/query")
 
     non_error_counts = {e: v for e, v in counts.items() if not v.startswith("ERROR")}
-    state_agree = len(set(non_error_counts.values())) <= 1
+    state_agree = len(set(non_error_counts.values())) == 1 if len(non_error_counts) >= 2 else None
 
     print("\n# post-workload named-graph quad COUNT (store-state oracle):")
     for e, v in counts.items():
         print(f"#   {e}: {v}")
-    if non_error_counts:
+    if state_agree is not None:
         print(f"#   all_agree: {state_agree}")
-    if not state_agree:
+    if state_agree is False:
         print(
             "# WARNING: store-state MISMATCH across engines —"
             " latency rows are flagged but NOT suppressed"

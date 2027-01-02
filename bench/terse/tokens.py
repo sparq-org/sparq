@@ -50,6 +50,7 @@ def mine_transcripts(transcript_dir: str) -> list[dict]:
     for path in sorted(glob.glob(os.path.join(transcript_dir, "agent-*.jsonl"))):
         task = arm = None
         eff = 0.0
+        incomplete = False
         fresh = cr = cw = ot = 0
         with open(path, encoding="utf-8") as fh:
             for line in fh:
@@ -63,19 +64,25 @@ def mine_transcripts(transcript_dir: str) -> list[dict]:
                 try:
                     obj = json.loads(line)
                 except (json.JSONDecodeError, ValueError):
+                    incomplete = True
                     continue
                 if obj.get("type") != "assistant":
                     continue
                 u = (obj.get("message") or {}).get("usage") or {}
-                fi = int(u.get("input_tokens") or 0)
-                rd = int(u.get("cache_read_input_tokens") or 0)
-                wr = int(u.get("cache_creation_input_tokens") or 0)
+                fi = u.get("input_tokens")
+                rd = u.get("cache_read_input_tokens", 0)
+                wr = u.get("cache_creation_input_tokens", 0)
+                if any(type(n) is not int or n < 0 for n in (fi, rd, wr)):
+                    incomplete = True
+                    continue
                 ot += int(u.get("output_tokens") or 0)
                 fresh += fi
                 cr += rd
                 cw += wr
                 eff += EFF_FRESH * fi + EFF_CACHE_READ * rd + EFF_CACHE_WRITE * wr
         if task:
+            if incomplete or eff <= 0:
+                raise ValueError(f"incomplete token usage in {path}")
             rows.append({"task": task, "arm": arm, "eff_input_tokens": round(eff, 1),
                          "output_tokens": ot, "fresh": fresh, "cache_read": cr, "cache_write": cw,
                          "fidelity": "full-session-transcript"})

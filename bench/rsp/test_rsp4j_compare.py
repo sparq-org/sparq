@@ -318,7 +318,72 @@ def test_registry_matches_gather():
     check("registry.engine", {r["engine"] for r in envelope["rows"]}, {entry["dashboard_engine_id"]})
 
 
+def test_invalid_reports():
+    check("gate.no_comparable_window", rc.count_match([3], {0: 3}, {"w0": "skip"}, True)[3], False)
+    check("gate.extra", rc.count_match([3], {0: 3, 1: 2}, {}, True)[3], False)
+    swapped = [(0, "<http://ex/obs>", "s", rc.STATE_P, "NY"),
+               (1, "<http://ex/meta>", "s", rc.VALUE_P, "1")]
+    for scenario in ("srbench_join", "srbench_groupby_state"):
+        check("wrong stream " + scenario, rc.ref_counts(swapped, scenario), [0])
+    with tempfile.TemporaryDirectory() as td:
+        comp = Path(td) / "results"
+        args = ["count-match", "--scenario", "srbench_join", "--replay", REPLAY_SRBENCH,
+                "--competitor", str(comp)]
+        good = "w0\t3\nw1\t2\nw2\t2\nw3\t0\n"
+        for extra in ("w0\t9\n", "w-1\t1\n", "timing\tx\tNaN\tus\n", "timing\tx\t-1\tus\n",
+                      "meta\ttime_scale\t10\n", "meta\treplay_events\t1\n",
+                      "meta\tscenario\tsliding_sum\n"):
+            comp.write_text(extra + good)
+            check("invalid " + extra.strip(), run_cli(args).returncode, 2)
+        comp.write_text(good)
+        check("invalid time scale", run_cli(args + ["--time-scale", "0"]).returncode, 2)
+        args[4] = REPLAY_SINGLE
+        check("wrong replay", run_cli(args).returncode, 3)
+
+
+def test_shell_counts():
+    with tempfile.TemporaryDirectory(prefix="rsp tests ") as td:
+        here = Path(td) / "bench/rsp"
+        here.mkdir(parents=True)
+        script = here / "run.sh"
+        script.write_text(Path(HERE, "run.sh").read_text())
+        expected = ["rsp_%s_w%d_rows\t1" % (name, k)
+                    for name in ("tumbling_avg_pdict", "sliding_sum_pdict",
+                                 "tumbling_groupby_join_pdict", "srbench_join", "srbench_groupby_state")
+                    for k in (0, 1)]
+        (here / "expected.tsv").write_text("\n".join(expected) + "\n")
+        oracle, replay = here / "oracle", here / "replay data"
+        for case in ("ok", "duplicate oracle", "duplicate replay", "wrong unit"):
+            lines = list(expected)
+            if case == "duplicate oracle":
+                lines[1] = lines[0]
+            unit = "ms" if case == "wrong unit" else "rows"
+            oracle.write_text("#!/bin/sh\n" + "".join("echo '%s\t%s'\n" % (line, unit) for line in lines))
+            last = 0 if case == "duplicate replay" else 1
+            replay.write_text("#!/bin/sh\necho 'w0\t1'\necho 'w%d\t1'\n" % last)
+            oracle.chmod(0o700)
+            replay.chmod(0o700)
+            proc = subprocess.run(["bash", script], capture_output=True,
+                                  env=dict(os.environ, RSP_BIN=str(oracle), RSP_REPLAY_BIN=str(replay)))
+            check("shell " + case, proc.returncode, 0 if case == "ok" else 1)
+
+
+def test_gather_exit():
+    # Exercise just the scenario loop with fixed exit codes.
+    loop = Path(HERE, "gather-csparql2.sh").read_text().split("status=0\nfor spec", 1)[1]
+    with tempfile.TemporaryDirectory() as td:
+        for code in (0, 3, 2):
+            script = 'set -eu\npython3() { return %d; }\nstatus=0\nfor spec' % code + loop
+            proc = subprocess.run(["bash", "-c", script], capture_output=True, env=dict(
+                os.environ, JAVA="true", WORK=td, OUTDIR=td, HERE=td, CP="", CSPARQL2_VERSION="",
+                RSP4J_COMMIT="", CAVEAT="", STAMP=""))
+            check("gather exit %d" % code, proc.returncode, 2 if code == 2 else 0)
+
+
 def main():
+    test_invalid_reports()
+    test_shell_counts()
+    test_gather_exit()
     test_registry_matches_gather()
     test_parse_replay()
     test_ref_counts_match_oracle()

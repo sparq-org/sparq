@@ -133,7 +133,10 @@ for spec in \
     --replay "$replay" \
     --engine rsp4j-csparql2 \
     --protocol-caveat "$CAVEAT" \
-    --out "$OUTDIR/csparql2-count-match-$sc-$STAMP.json" "${CANON_ARGS[@]}" || status=$?
+    --out "$OUTDIR/csparql2-count-match-$sc-$STAMP.json" "${CANON_ARGS[@]}" || {
+      status=$?
+      [ "$status" -eq 3 ] || exit "$status"
+    }
 done
 
 echo "[csparql2-gather] envelopes: $OUTDIR/csparql2-count-match-*-$STAMP.json" >&2

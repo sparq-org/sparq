@@ -232,6 +232,10 @@ resolve_reference() {
           record oracle "$algo" XCHECK-FAILED "committed reference disagrees with the spec oracle"
           return 3
         fi
+      else
+        log "ORACLE CROSS-CHECK FAILED for $upper — could not derive the reference"
+        record oracle "$algo" XCHECK-FAILED "spec oracle failed"
+        return 3
       fi
     fi
     printf '%s' "$ref"
@@ -304,7 +308,11 @@ for algo in $ALGOS; do
   fi
   if [ "$rr" -ne 0 ] || [ -z "${REF:-}" ]; then
     log "$upper: no reference output available and the oracle cannot derive one — SKIPPED"
-    record sparq "$algo" NO-REFERENCE "cannot validate, so nothing is timed"
+    if [ "$status" = "conformant" ]; then
+      record sparq "$algo" FAILED "no reference for a conformant algorithm"
+    else
+      record sparq "$algo" NO-REFERENCE "cannot validate, so nothing is timed"
+    fi
     echo ""
     continue
   fi
