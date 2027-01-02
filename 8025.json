@@ -7,9 +7,8 @@
  "joined": "2027-01-02T16:57:48.439028+00:00",
  "hold_from": "2027-01-02T16:57:48.439028+00:00",
  "reruns": 0,
- "built_with": "",
+ "built_with": "444fb293d2c631947bec33c7f23da8987087f9c2",
  "fixes_main": "",
- "note": "NOT MERGED #8025: main changed .github/workflows/docs-quality.yml ci/path-ownership.toml crates/sparq-kb/ since the green run. Test with current main and pass BUILT_WITH=<that main sha>, or update and review the head. The three retries are used up. Update and review the head.",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
