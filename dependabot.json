@@ -3,7 +3,7 @@
   "7797": {
    "cargo": true,
    "failed": {
-    "at": "2027-01-02T09:15:25.640787+00:00",
+    "at": "2027-01-02T10:27:16.081605+00:00",
     "note": "ci-fast ended as failure"
    },
    "message": "This updates quick-xml.\n",
@@ -15,7 +15,7 @@
   "7798": {
    "cargo": true,
    "failed": {
-    "at": "2027-01-02T09:15:25.640787+00:00",
+    "at": "2027-01-02T10:27:16.081605+00:00",
     "note": "ci-fast ended as failure"
    },
    "message": "This updates itertools.\n",
@@ -47,14 +47,6 @@
    "reason": "held for .github/actions/zk-exact-setup/ (a job of the release train uses this action); held for bench.yml#bench (a job that publishes, signs or can change something uses this pin)",
    "rules": "b7ba30b841b8dfccbfe33a718e33c7e1c180f5bb5342e6cd3f3c606e6af2f772",
    "sha": "1c5796eb0d95acef41c62cef698017cd1ad75a5b"
-  },
-  "8505": {
-   "cargo": false,
-   "message": "This updates readable-stream and types/readable-stream.\n",
-   "note": "",
-   "reason": "",
-   "rules": "b7ba30b841b8dfccbfe33a718e33c7e1c180f5bb5342e6cd3f3c606e6af2f772",
-   "sha": "06a510e6f85f01f5294765046b0e5736967bda38"
   }
  },
  "left": {}
