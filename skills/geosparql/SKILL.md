@@ -198,8 +198,22 @@ visit more nodes than there are distinct indexed targets.
 If the rows rule out the index, the engine reuses the evaluated groups.
 Mandatory conjuncts can eliminate rows before the spatial join. The exact
 spatial FILTER checks surviving candidates, including pairs with unindexed bindings.
-An absent function registration, a different dictionary or a filter whose
-evaluation order matters keeps the ordinary plan.
+Those conjuncts can call functions from `geof_registry()`, for example to keep
+one side within a fixed region. For calls outside the two-variable spatial
+predicates used to join groups, the provider checks the implementation through
+`SpatialProvider::can_skip_geof`. Replacing one of those extra functions with
+`FunctionRegistry::register` prevents this reordering. The join predicates
+themselves must agree with the index.
+An eligible `BIND` in the same group runs after the join. Discarded pairs
+produce no terms and consume no computed-string allowance. The default size
+limits apply to every term the chosen plan computes.
+An absent function registration, a different dictionary, or a filter or `BIND`
+whose evaluation order matters keeps the ordinary plan. For example, the
+engine must still report a size error for a computed `REGEX` pattern or a
+string expanded by `REPLACE`, even if the boxes do not intersect. A literal
+`REGEX` pattern can still use the join. With an explicit `max_bytes`, a
+`BIND` or an additional `geof:` call keeps the ordinary plan so its return
+value and the space retained by bindings count against the budget.
 
 With `geosparql_rewrite`, write the topology relation as a triple pattern. The
 rewrite combines asserted matches with matches from the corresponding `geof:`

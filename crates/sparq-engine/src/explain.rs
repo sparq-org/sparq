@@ -313,7 +313,13 @@ fn render_pattern(graphs: PlanGraphs<'_>, p: &GraphPattern, out: &mut String, d:
     match p {
         GraphPattern::Bgp { .. } => unreachable!("Bgp is conjunctive"),
         GraphPattern::Filter { expr, inner } => {
-            line(format!("Filter {expr}"));
+            #[cfg(feature = "spatial-join")]
+            if let Some(graph) = graphs.active {
+                if render_below_binds(graph, expr, inner, out, d)? {
+                    return Ok(());
+                }
+            }
+            let _ = writeln!(out, "{}Filter {expr}", indent(d));
             render_pattern(graphs, inner, out, d + 1, first)
         }
         GraphPattern::Join { left, right } => {
@@ -428,6 +434,64 @@ fn render_pattern(graphs: PlanGraphs<'_>, p: &GraphPattern, out: &mut String, d:
     }
 }
 
+#[cfg(feature = "spatial-join")]
+fn render_spatial_join(
+    graph: &Graph,
+    patterns: &[TriplePattern],
+    filters: &[Expression],
+    out: &mut String,
+    d: usize,
+) -> Result<bool, String> {
+    let Some(index) = exec::spatial::active() else {
+        return Ok(false);
+    };
+    let Some(plan) = exec::spatial_join::plan(graph, index.as_ref(), patterns, filters) else {
+        return Ok(false);
+    };
+    let _ = writeln!(out, "{}BGP [{}]", indent(d), plan.label());
+    for group in plan.groups {
+        render_flat(graph, &group.patterns, &group.filters, out, d + 1, false)?;
+    }
+    for f in plan.residual {
+        let _ = writeln!(out, "{}post-join Filter {f}", indent(d + 1));
+    }
+    Ok(true)
+}
+
+/// The join runs below the group's BINDs, with the filters that don't read them.
+#[cfg(feature = "spatial-join")]
+fn render_below_binds(
+    graph: &Graph,
+    expr: &Expression,
+    inner: &GraphPattern,
+    out: &mut String,
+    d: usize,
+) -> Result<bool, String> {
+    let Some(index) = exec::spatial::active() else {
+        return Ok(false);
+    };
+    let Some(below) = exec::spatial_join::below_binds(expr, inner, index.as_ref()) else {
+        return Ok(false);
+    };
+    let depth = d + usize::from(!below.rest.is_empty()) + below.binds.len();
+    let mut join = String::new();
+    if !render_spatial_join(graph, &below.patterns, &below.filters, &mut join, depth)? {
+        return Ok(false);
+    }
+    let mut d = d;
+    if !below.rest.is_empty() {
+        let rest: Vec<_> = below.rest.iter().map(ToString::to_string).collect();
+        let _ = writeln!(out, "{}Filter {}", indent(d), rest.join(" && "));
+        d += 1;
+    }
+    for (variable, expression) in below.binds {
+        let _ = writeln!(out, "{}Extend / BIND({variable} := {expression})", indent(d));
+        d += 1;
+    }
+    out.push_str(&join);
+    Ok(true)
+}
+
 /// Renders a conjunctive subtree as the planned BGP: filter-pushdown split, the
 /// binary-vs-WCOJ dispatch, and (for binary plans) the replayed GOO join order
 /// with estimates and per-step strategy.
@@ -437,17 +501,8 @@ fn render_conjunctive(graph: &Graph, p: &GraphPattern, out: &mut String, d: usiz
     exec::flatten_conjunction(p, &mut patterns, &mut filters);
 
     #[cfg(feature = "spatial-join")]
-    if let Some(index) = exec::spatial::active() {
-        if let Some(plan) = exec::spatial_join::plan(graph, index.as_ref(), &patterns, &filters) {
-            let _ = writeln!(out, "{}BGP [{}]", indent(d), plan.label());
-            for group in plan.groups {
-                render_flat(graph, &group.patterns, &group.filters, out, d + 1, false)?;
-            }
-            for f in plan.residual {
-                let _ = writeln!(out, "{}post-join Filter {f}", indent(d + 1));
-            }
-            return Ok(());
-        }
+    if render_spatial_join(graph, &patterns, &filters, out, d)? {
+        return Ok(());
     }
     #[cfg(feature = "value-join")]
     if let Some(plan) = exec::component_join_plan(&patterns, &filters) {

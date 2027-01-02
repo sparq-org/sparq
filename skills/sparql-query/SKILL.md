@@ -1681,6 +1681,10 @@ SPARQL Update `USING` identity behavior.
   input. The join charges candidates at their joined width before the exact
   spatial FILTER. This can exceed a budget that admitted a cyclic multiway plan.
   EXPLAIN shows a conditional plan. ANALYZE labels the join when the index supplied candidates.
+  A provider can implement `SpatialProvider::can_skip_geof` to allow additional
+  deterministic calls on the surviving pairs. Check the registered `ExtFn` itself,
+  because a caller can replace the implementation at a familiar IRI. Providers
+  that use the default method keep the ordinary plan for those calls.
   A usable value join takes priority when both edges are present.
 - **Equality-FILTER → value join** is the `value-join` cargo feature (bead
   `sq-7d3dj.30.7`; the SP2Bench q05a/q12a star-intersection shape). It is off in the

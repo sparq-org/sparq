@@ -805,6 +805,14 @@ pub trait SpatialProvider: Send + Sync {
         None
     }
 
+    /// May the spatial join skip this additional GeoSPARQL function on rejected
+    /// pairs? Return true only for a known, deterministic implementation with
+    /// no observable side effects. Check the actual registration, since callers
+    /// can replace the function at any IRI. The default preserves evaluation.
+    fn can_skip_geof(&self, _iri: &str, _function: &ExtFn) -> bool {
+        false
+    }
+
     /// For each ID in `query.probes[batch]`, in order, return a superset of its
     /// matching indexed targets. Return each candidate at most once and only
     /// if it is in `query.targets`. The engine expands IDs to rows, pairs

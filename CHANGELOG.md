@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Indexed GeoSPARQL joins** also run when the filters call other registered `geof:`
+  functions, for example to keep one side within a fixed region, and when the group has a
+  `BIND`, for example for the intersection of the pair. Both used to switch the spatial
+  index off, and the query built the whole cross product (#3066).
+
 - **sparq-engine:** a streamed SELECT with `ORDER BY` skips the sort if the last join already
   gives the solutions in that order. The first solutions leave earlier, and `LIMIT` ends the
   join early (#2811).
