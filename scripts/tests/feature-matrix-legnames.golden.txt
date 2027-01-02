@@ -165,6 +165,7 @@ opt-in sparq-reason-dl (dispatch_ql — graduated DL-Lite_R QL consistency branc
 opt-in sparq-reason-dl (dl_transitive — ALCHS transitive-role tableau)
 opt-in sparq-reason-el (abox — ABox realisation + whole-ontology consistency)
 opt-in sparq-reason-el (abox+cdomain — DataPropertyAssertion point-range rescue)
+opt-in sparq-reason-el (abox+rbox — bottom object property assertions)
 opt-in sparq-reason-el (cdomain — CR7–CR9 concrete domains)
 opt-in sparq-reason-el (hasse — transitive reduction / direct-subsumer Hasse)
 opt-in sparq-reason-el (incremental — E5 classification under TBox edits)

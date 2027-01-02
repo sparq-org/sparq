@@ -196,7 +196,7 @@ impl DirectHierarchy {
 
 /// Classifies the EL+⊥ TBox in `triples` and MATERIALIZES only the DIRECT-subsumer Hasse diagram
 /// in place. It appends missing `rdfs:subClassOf` edges between representatives, then
-/// `owl:equivalentClass` edges from the smallest ID in each group to each other member.
+/// `owl:equivalentClass` edges for every unordered pair in each group, smaller ID first.
 /// Both groups of new triples are sorted by subject and object ID. To recover the full
 /// hierarchy, follow equivalence edges in both directions as well as subclass edges.
 ///
@@ -226,11 +226,20 @@ pub fn classify_hasse_graph(dict: &mut Dict, triples: &mut Vec<[Id; 3]>) -> (usi
     }
 
     // Equivalence edges: emit each unordered pair once as (min, equivalentClass, max).
-    let mut equiv_reps: Vec<Id> = direct.equivalents.keys().copied().collect();
-    equiv_reps.sort_unstable();
-    for rep in equiv_reps {
-        for &m in &direct.equivalents[&rep] {
-            let (a, b) = if rep < m { (rep, m) } else { (m, rep) };
+    // Groups can interleave by ID. Sort subjects only, borrowing their sorted object slices.
+    let mut rows = Vec::new();
+    for (&rep, others) in &direct.equivalents {
+        for (i, a) in std::iter::once(rep)
+            .chain(others.iter().copied())
+            .take(others.len())
+            .enumerate()
+        {
+            rows.push((a, &others[i..]));
+        }
+    }
+    rows.sort_unstable_by_key(|&(a, _)| a);
+    for (a, objects) in rows {
+        for &b in objects {
             let t = [a, equivalent_class, b];
             if present.insert(t) {
                 triples.push(t);

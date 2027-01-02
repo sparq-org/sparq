@@ -268,3 +268,18 @@ fn has_value_link_closes_under_role_hierarchy() {
     );
     assert_closure(&ttl, &["A", "B"], &[("A", "B")]);
 }
+
+#[test]
+fn a_nominal_root_makes_its_successor_nonempty() {
+    let ttl = format!(
+        "{PRE}
+         :X rdfs:subClassOf [ owl:oneOf (:a) ] .
+         :Y rdfs:subClassOf [ owl:oneOf (:a) ], :D .
+         [ owl:oneOf (:b) ] rdfs:subClassOf [ owl:onProperty :r ; owl:someValuesFrom :Y ] ."
+    );
+    assert_closure(
+        &ttl,
+        &["X", "Y", "D"],
+        &[("X", "Y"), ("X", "D"), ("Y", "D")],
+    );
+}

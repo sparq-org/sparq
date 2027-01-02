@@ -183,7 +183,8 @@ const NON_EL_MARKERS: &[&str] = &[
 
 /// The dict ids of the vocabulary terms the extractor matches on. A term absent from the
 /// store gets `NO_ID` from `lookup` (matching nothing), exactly like the RL path.
-struct Vocab {
+struct Vocab<'a> {
+    dict: &'a Dict,
     ty: Id,
     sub_class_of: Id,
     equivalent_class: Id,
@@ -249,11 +250,12 @@ struct Vocab {
     top_object_property: Id,
 }
 
-impl Vocab {
-    fn intern(dict: &Dict) -> Vocab {
+impl Vocab<'_> {
+    fn intern(dict: &Dict) -> Vocab<'_> {
         use oxrdf::{NamedNode, Term as OTerm};
         let look = |iri: String| dict.lookup(&OTerm::NamedNode(NamedNode::new_unchecked(iri)));
         Vocab {
+            dict,
             ty: look(format!("{}type", RDF)),
             sub_class_of: look(format!("{}subClassOf", RDFS)),
             equivalent_class: look(format!("{}equivalentClass", OWL)),
@@ -316,6 +318,7 @@ struct Idx {
     rest: FxHashMap<Id, Id>,       // rdf:rest edges
     ambiguous_cell: FxHashSet<Id>, // cells with two different rdf:first or rdf:rest objects
     is_restriction: FxHashSet<Id>, // nodes typed owl:Restriction
+    invalid_expr: FxHashSet<Id>,   // conflicting or malformed expression fields
     non_el_node: FxHashSet<Id>,    // nodes carrying a non-EL marker predicate
     // [FABLE-5] sq-pbz04.2.1 — safe nominals (CR6):
     one_of_head: FxHashMap<Id, Id>, // class node -> owl:oneOf list head (resolved after the pass)
@@ -323,7 +326,7 @@ struct Idx {
     has_value: FxHashMap<Id, Id>,   // restriction node -> owl:hasValue INDIVIDUAL (never a literal)
     // [OPUS-4.8] sq-pbz04.2.6 — self-restrictions (ObjectHasSelf, CR-Self): restriction nodes
     // carrying a VALID `owl:hasSelf "true"^^xsd:boolean`. A `false`/non-boolean/non-`true` object
-    // never lands here — it is routed to `non_el_node` (a counted skip) during the pass. `decode`
+    // goes into `invalid_expr` and causes a counted skip. `decode`
     // turns a node in this set WITH `owl:onProperty` and no other filler into `∃r.Self`.
     self_true: FxHashSet<Id>,
     // [FABLE-5] sq-pbz04.2.2 — concrete domains (CR7–CR9), collected only under `cdomain`.
@@ -363,6 +366,23 @@ struct Idx {
     members: FxHashMap<Id, Option<Id>>, // node -> owl:members list head (None = more than one)
     disjoint_unions: usize, // how many owl:disjointUnionOf axioms there are, none of them applied
     props: PropertyAxioms,
+}
+
+impl Idx {
+    fn restriction(&self, n: Id) -> bool {
+        self.is_restriction.contains(&n)
+            || self.on_prop.contains_key(&n)
+            || self.svf.contains_key(&n)
+            || self.has_value.contains_key(&n)
+            || self.self_true.contains(&n)
+    }
+}
+
+/// Repeated triples are harmless. Distinct values make a single-valued field ambiguous.
+fn record(map: &mut FxHashMap<Id, Id>, invalid: &mut FxHashSet<Id>, node: Id, value: Id) {
+    if map.insert(node, value).is_some_and(|old| old != value) {
+        invalid.insert(node);
+    }
 }
 
 /// Extracts and normalizes the EL+⊥ TBox from `triples`, returning the [`Extracted`] bundle
@@ -412,36 +432,19 @@ pub fn extract(dict: &Dict, triples: &[[Id; 3]], opts: ExtractOpts) -> Extracted
     // [OPUS-4.8] sq-pbz04.2.5 (`abox`): internalize ABox assertions as safe-nominal axioms over
     // the SAME normalizer + name table, so nominal + role ids stay consistent with the TBox
     // concepts. `Classifier::classify` / `classify_graph` pass `abox = false`, so they never see
-    // these axioms (byte-identical, whatever the feature). `bottom_op_axiom` is the
-    // `owl:bottomObjectProperty` empty-role fact `∃⊥.⊤ ⊑ ⊥`, appended after `finish` only when
-    // that property actually occurred as a role (so `New-Feature-BottomObjectProperty-001`-shaped
-    // `{a} ⊑ ∃⊥.⊤` collapses to `{a} ⊑ ⊥`).
+    // these axioms (byte-identical, whatever the feature).
     #[cfg(feature = "abox")]
-    let (bottom_op_axiom, abox_extras) = if opts.abox {
+    let abox_extras = if opts.abox {
         report.skipped_assertions = decode_abox(dict, triples, &idx, &v, &mut norm);
-        let bottom = norm
-            .names
-            .role_of(v.bottom_object_property)
-            .map(|r| Normal::ExistsSub(r, TOP, BOTTOM));
         // [OPUS-4.8] sq-pbz04.2.8: E4 — extract `owl:hasKey` / negative property assertions /
         // asserted `owl:differentFrom`, minting every referenced concept/role/nominal into the SAME
         // name table BEFORE saturation so the readoff's S-set / R-link lookups are well-sized.
-        let extras =
-            decode_abox_e4(dict, triples, &idx, &v, norm.names, &mut report.skipped_assertions);
-        (bottom, extras)
+        decode_abox_e4(dict, triples, &idx, &v, norm.names, &mut report.skipped_assertions)
     } else {
-        (None, AboxExtras::default())
+        AboxExtras::default()
     };
 
     let axioms = norm.finish();
-    #[cfg(feature = "abox")]
-    let axioms = {
-        let mut axioms = axioms;
-        if let Some(ax) = bottom_op_axiom {
-            axioms.push(ax);
-        }
-        axioms
-    };
     // [FABLE-5] sq-pbz04.2.2: append the concrete-domain axioms — `d ⊑ ⊥` for an EMPTY
     // value space (CR7; the clash then reaches classes with an `∃p.d` obligation via CR5)
     // and `d1 ⊑ d2` for every PROVEN value-space containment (CR8/CR9, threaded through
@@ -464,6 +467,18 @@ pub fn extract(dict: &Dict, triples: &[[Id; 3]], opts: ExtractOpts) -> Extracted
         let (role_axioms, regular) = normalize_rbox(&idx, &v, &mut names);
         report.rbox_non_regular = !regular;
         role_axioms
+    };
+
+    // A role inclusion can be the only mention of the empty role.
+    #[cfg(feature = "abox")]
+    let axioms = {
+        let mut axioms = axioms;
+        if opts.abox {
+            if let Some(r) = names.role_of(v.bottom_object_property) {
+                axioms.push(Normal::ExistsSub(r, TOP, BOTTOM));
+            }
+        }
+        axioms
     };
 
     report.named_classes = names.concept_count();
@@ -498,39 +513,38 @@ fn build_idx(dict: &Dict, triples: &[[Id; 3]], v: &Vocab) -> Idx {
         } else if p == v.disjoint_with {
             idx.disjoint.push((s, o));
         } else if p == v.on_property {
-            idx.on_prop.insert(s, o);
+            if !is_individual(dict, o) {
+                idx.invalid_expr.insert(s);
+            }
+            record(&mut idx.on_prop, &mut idx.invalid_expr, s, o);
         } else if p == v.some_values_from {
-            idx.svf.insert(s, o);
+            record(&mut idx.svf, &mut idx.invalid_expr, s, o);
         } else if p == v.intersection_of {
-            idx.inter_head.insert(s, o);
+            record(&mut idx.inter_head, &mut idx.invalid_expr, s, o);
         } else if p == v.rdf_first {
-            if idx.first.insert(s, o).is_some_and(|old| old != o) {
-                idx.ambiguous_cell.insert(s);
-            }
+            record(&mut idx.first, &mut idx.ambiguous_cell, s, o);
         } else if p == v.rdf_rest {
-            if idx.rest.insert(s, o).is_some_and(|old| old != o) {
-                idx.ambiguous_cell.insert(s);
-            }
+            record(&mut idx.rest, &mut idx.ambiguous_cell, s, o);
         } else if p == v.ty && o == v.restriction {
             idx.is_restriction.insert(s);
         } else if p == v.one_of {
             // [FABLE-5] sq-pbz04.2.1: an enumeration node. The list is resolved to a singleton
             // nominal (or a skip) after this pass, once every rdf:first/rdf:rest edge is known.
-            idx.one_of_head.insert(s, o);
+            record(&mut idx.one_of_head, &mut idx.invalid_expr, s, o);
         } else if p == v.has_value {
             // [FABLE-5] sq-pbz04.2.1: an object-valued hasValue is the nominal restriction
             // ∃r.{a} (CR6). A LITERAL value is DataHasValue — a concrete-domain restriction
             // (deferred CR7–CR9 surface, sibling bead sq-pbz04.2.2/.3) — so the node stays
             // non-EL and the enclosing axiom is counted as a skip, exactly as before.
             if is_individual(dict, o) {
-                idx.has_value.insert(s, o);
+                record(&mut idx.has_value, &mut idx.invalid_expr, s, o);
             } else {
                 idx.non_el_node.insert(s);
                 // [FABLE-5] sq-pbz04.2.2: under `cdomain` a SUPPORTED exact-numeric
                 // literal value (DataHasValue = ∃p.{v}, a point range) is rescued by
                 // `resolve_cdomain`/`decode`; anything else keeps the skip above.
                 #[cfg(feature = "cdomain")]
-                idx.cd_has_value_lit.insert(s, o);
+                record(&mut idx.cd_has_value_lit, &mut idx.invalid_expr, s, o);
             }
         } else if p == v.has_self {
             // [OPUS-4.8] sq-pbz04.2.6: ObjectHasSelf. ONLY `"true"^^xsd:boolean` denotes the
@@ -541,7 +555,7 @@ fn build_idx(dict: &Dict, triples: &[[Id; 3]], v: &Vocab) -> Idx {
             if is_boolean_true(dict, o) {
                 idx.self_true.insert(s);
             } else {
-                idx.non_el_node.insert(s);
+                idx.invalid_expr.insert(s);
             }
         } else if v.non_el.contains(&p) {
             idx.non_el_node.insert(s);
@@ -550,9 +564,9 @@ fn build_idx(dict: &Dict, triples: &[[Id; 3]], v: &Vocab) -> Idx {
             // (unsupported ones keep the exact pre-cdomain skip path above).
             #[cfg(feature = "cdomain")]
             if p == v.on_datatype {
-                idx.cd_on_datatype.insert(s, o);
+                record(&mut idx.cd_on_datatype, &mut idx.invalid_expr, s, o);
             } else if p == v.with_restrictions {
-                idx.cd_with_restrictions.insert(s, o);
+                record(&mut idx.cd_with_restrictions, &mut idx.invalid_expr, s, o);
             } else {
                 // [FABLE-5] soundness (PR #1434 adversarial-verify fix): ANY other non-EL
                 // marker (unionOf / complementOf / allValuesFrom / cardinality / hasSelf /
@@ -1186,6 +1200,16 @@ fn decode(
         return hit.clone();
     }
 
+    let restriction = idx.restriction(node);
+    let intersection = idx.inter_head.contains_key(&node);
+    let enumeration = idx.one_of_head.contains_key(&node);
+    if idx.invalid_expr.contains(&node)
+        || (restriction && (intersection || enumeration))
+        || (intersection && enumeration)
+    {
+        return None;
+    }
+
     // [FABLE-5] sq-pbz04.2.2 (CR7–CR9): a node RESOLVED as a SUPPORTED concrete-domain
     // range (faceted onDatatype/withRestrictions or singleton-literal oneOf = DataOneOf)
     // decodes to its range concept, and a resolved literal-hasValue restriction
@@ -1224,9 +1248,7 @@ fn decode(
     // concrete-domain marker already routed the node to `non_el_node` (handled above), so a mixed
     // hasSelf/range node never reaches here.
     if idx.self_true.contains(&node) {
-        let clean = !idx.svf.contains_key(&node)
-            && !idx.has_value.contains_key(&node)
-            && !idx.inter_head.contains_key(&node);
+        let clean = !idx.svf.contains_key(&node) && !idx.has_value.contains_key(&node);
         let result = match idx.on_prop.get(&node) {
             Some(&p) if clean => {
                 let role = names.role(p);
@@ -1249,11 +1271,7 @@ fn decode(
 
     // A restriction node: must carry onProperty + exactly one of someValuesFrom (∃r.C) or an
     // object-valued hasValue (∃r.{a}, CR6) for the recognised fragment.
-    if idx.is_restriction.contains(&node)
-        || idx.svf.contains_key(&node)
-        || idx.on_prop.contains_key(&node)
-        || idx.has_value.contains_key(&node)
-    {
+    if restriction {
         let result = match (
             idx.on_prop.get(&node),
             idx.svf.get(&node),
@@ -1305,6 +1323,9 @@ fn decode(
         return result;
     }
 
+    if !is_individual(v.dict, node) {
+        return None;
+    }
     // Otherwise it is a plain named class.
     let c = names.class(node);
     let result = Some(Expr::Atom(c));
@@ -1515,12 +1536,12 @@ fn decode_abox(dict: &Dict, triples: &[[Id; 3]], idx: &Idx, v: &Vocab, norm: &mu
 /// would either mint an unused concept or leave a rescuable assertion counted as a skip.
 #[cfg(feature = "abox")]
 fn is_class_expression_node(idx: &Idx, n: Id) -> bool {
-    idx.is_restriction.contains(&n)
+    idx.restriction(n)
         || idx.inter_head.contains_key(&n)
         || idx.one_of_head.contains_key(&n)
         || idx.first.contains_key(&n)
         || idx.non_el_node.contains(&n)
-        || idx.self_true.contains(&n)
+        || idx.invalid_expr.contains(&n)
 }
 
 /// [SONNET-4.6] sq-vkq9u (`abox` + `cdomain`): the LITERALS of the graph's `DataPropertyAssertion`s
@@ -1596,6 +1617,7 @@ fn decode_abox_e4(
     // One pass: collect key heads (class -> hasKey list head), NPA reification parts (keyed by the
     // NPA node), and asserted differentFrom pairs.
     let mut key_heads: Vec<(Id, Id)> = Vec::new();
+    let mut invalid = FxHashSet::default();
     let mut npa_source: FxHashMap<Id, Id> = FxHashMap::default();
     let mut npa_prop: FxHashMap<Id, Id> = FxHashMap::default();
     let mut npa_target_ind: FxHashMap<Id, Id> = FxHashMap::default();
@@ -1615,13 +1637,13 @@ fn decode_abox_e4(
                 npa_nodes.push(s);
             }
             if p == v.source_individual {
-                npa_source.insert(s, o);
+                record(&mut npa_source, &mut invalid, s, o);
             } else if p == v.assertion_property {
-                npa_prop.insert(s, o);
+                record(&mut npa_prop, &mut invalid, s, o);
             } else if p == v.target_individual {
-                npa_target_ind.insert(s, o);
+                record(&mut npa_target_ind, &mut invalid, s, o);
             } else {
-                npa_target_val.insert(s, o);
+                record(&mut npa_target_val, &mut invalid, s, o);
             }
         } else if p == v.different_from && is_individual(dict, s) && is_individual(dict, o) {
             extras.different_from.push((s, o));
@@ -1667,6 +1689,12 @@ fn decode_abox_e4(
 
     // Negative property assertions.
     for node in npa_nodes {
+        if invalid.contains(&node)
+            || (npa_target_ind.contains_key(&node) && npa_target_val.contains_key(&node))
+        {
+            *skipped += 1;
+            continue;
+        }
         let (Some(&src), Some(&prop)) = (npa_source.get(&node), npa_prop.get(&node)) else {
             *skipped += 1; // an NPA node missing its source or property
             continue;

@@ -198,7 +198,10 @@ pub fn realize(dict: &Dict, triples: &[[Id; 3]]) -> Realization {
         // A proof of both `a = b` and `a ≠ b` is a whole-ontology inconsistency — surface the
         // verdict, NOT the contradictory rows.
         let same_set: FxHashSet<(Id, Id)> = same_as.iter().copied().collect();
-        if different_from.iter().any(|p| same_set.contains(p)) {
+        if different_from
+            .iter()
+            .any(|p| p.0 == p.1 || same_set.contains(p))
+        {
             inconsistent = true;
             (Vec::new(), Vec::new(), Vec::new(), Vec::new())
         } else {
@@ -216,9 +219,9 @@ pub fn realize(dict: &Dict, triples: &[[Id; 3]]) -> Realization {
 }
 
 /// [OPUS-4.8] sq-pbz04.2.8: whether any negative property assertion clashes with an asserted/derived
-/// positive. An object NPA `¬(a p b)` clashes iff `{b}` is a nominal successor of `{a}` via `p` (the
-/// R-link, which the CR3 internalization of the positive `a p b` — asserted OR derived — populates),
-/// OR the positive triple `[a p b]` is directly asserted. A data NPA `¬(a p "v")` clashes iff the
+/// positive. A negative object assertion clashes when the positive triple is asserted or a
+/// successor along the property belongs to the target singleton.
+/// A data NPA `¬(a p "v")` clashes iff the
 /// positive triple `[a p "v"]` is asserted or, under `cdomain`, an entailed successor is subsumed
 /// by the canonical exact-numeric point of `v`. Other literals retain term-identity matching.
 /// SOUND: an entailed positive contradicts the entailed negative, so no model exists.
@@ -244,7 +247,7 @@ fn npa_clashes(
                     .r_succ
                     .get(&role)
                     .and_then(|by_x| by_x.get(&source_c))
-                    .is_some_and(|succ| succ.contains(&target_c))
+                    .is_some_and(|succ| succ.iter().any(|&c| sat.s[c as usize].contains(&target_c)))
         }
         AboxNpa::Data {
             source_dict,
@@ -301,8 +304,8 @@ enum KeyValue {
 
 /// [OPUS-4.8] sq-pbz04.2.8: the `owl:hasKey`-induced `owl:sameAs` merges. For each key, two DISTINCT
 /// named (IRI) individuals BOTH derivably in the key class that share a value on EVERY key property
-/// are merged. Object-key values are the key role's NAMED nominal successors in the saturation
-/// (`{b}` ∈ `R(p)[{a}]`, asserted or derived); data-key values are the asserted literal objects
+/// are merged. Object keys use the named nominals that subsume a key-role successor.
+/// Data-key values are the asserted literal objects
 /// (`[a p "v"]`) and, under `cdomain`, the point ranges some key-role successor lies in.
 /// SOUNDNESS: a shared value on every key property is exactly the OWL 2 key antecedent, so `a = b` in every model; a PARTIAL match cannot fire because the per-property value sets must
 /// ALL be non-empty AND pairwise-intersect. Emits both `(a, b)` and `(b, a)` (equality is symmetric).
@@ -363,11 +366,10 @@ fn key_same_as(
                 // Object values: named nominal successors via the key role.
                 if let Some(succ) = sat.r_succ.get(&role).and_then(|by_x| by_x.get(&m_c)) {
                     for &vc in succ {
-                        if let Some(&vd) = nom_to_dict.get(&vc) {
+                        for &vd in sat.s[vc as usize].iter().filter_map(|c| nom_to_dict.get(c)) {
                             if is_named_iri(dict, vd) {
                                 vs.insert(KeyValue::Term(vd));
                             }
-                            continue;
                         }
                         // Entailed data values. A successor in a WIDER range fixes no value.
                         #[cfg(feature = "cdomain")]

@@ -582,3 +582,64 @@ fn non_regular_saturation_still_terminates_and_stays_sound() {
         "CR11 stays sound: A ⊑ FoundUncle via the composed chain"
     );
 }
+
+#[test]
+fn all_chains_for_one_property_contribute() {
+    let ttl = format!(
+        "{PRE}
+         :t owl:propertyChainAxiom (:p :q), (:r :s), _:broken .
+         :A rdfs:subClassOf [ owl:onProperty :p ; owl:someValuesFrom :B ] .
+         :B rdfs:subClassOf [ owl:onProperty :q ; owl:someValuesFrom :C ] .
+         :X rdfs:subClassOf [ owl:onProperty :r ; owl:someValuesFrom :Y ] .
+         :Y rdfs:subClassOf [ owl:onProperty :s ; owl:someValuesFrom :C ] .
+         [ owl:onProperty :t ; owl:someValuesFrom :C ] rdfs:subClassOf :D ."
+    );
+    let (dict, mut triples) = Graph::parse_to_triples(&ttl, "turtle").unwrap();
+    for _ in 0..2 {
+        let h = Classifier::classify(&dict, &triples);
+        for sub in ["A", "X"] {
+            assert!(h.is_subclass_of(iri(&dict, sub), iri(&dict, "D")), "{sub}");
+        }
+        assert_eq!(h.report().skipped_axioms, 1);
+        triples.reverse();
+    }
+}
+
+#[test]
+fn a_chain_prefix_is_distinct_from_its_first_property() {
+    let ttl = format!(
+        "{PRE}
+         :A rdfs:subClassOf [ owl:onProperty :p ; owl:someValuesFrom :B ] .
+         :B rdfs:subClassOf [ owl:onProperty :r ; owl:someValuesFrom :C ] .
+         :t owl:propertyChainAxiom (:p :q :r) .
+         [ owl:onProperty :t ; owl:someValuesFrom :C ] rdfs:subClassOf :D ."
+    );
+    assert_closure(&ttl, &["A", "B", "C", "D"], &[]);
+}
+
+#[test]
+fn singleton_chain_counts_as_an_inclusion_in_a_cycle() {
+    let ttl = format!(
+        "{PRE}
+        :p owl:propertyChainAxiom (:q) .
+        :q owl:propertyChainAxiom (:r :p) ."
+    );
+    let (dict, triples) = Graph::parse_to_triples(&ttl, "turtle").unwrap();
+    assert!(
+        Classifier::classify(&dict, &triples)
+            .report()
+            .rbox_non_regular
+    );
+}
+
+#[test]
+fn an_ordinary_property_declaration_does_not_imply_transitivity() {
+    let ttl = format!(
+        "{PRE}
+        :p a owl:ObjectProperty .
+        :A rdfs:subClassOf [ owl:onProperty :p ; owl:someValuesFrom :B ] .
+        :B rdfs:subClassOf [ owl:onProperty :p ; owl:someValuesFrom :C ] .
+        [ owl:onProperty :p ; owl:someValuesFrom :C ] rdfs:subClassOf :D ."
+    );
+    assert_closure(&ttl, &["A", "B", "C", "D"], &[("B", "D")]);
+}

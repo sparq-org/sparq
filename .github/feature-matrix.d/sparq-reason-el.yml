@@ -92,6 +92,12 @@
   features: "abox,cdomain"
   test: true
 
+# faults_abox.rs checks an asserted role that implies owl:bottomObjectProperty.
+- name: "sparq-reason-el (abox+rbox — bottom object property assertions)"
+  crate: "sparq-reason-el"
+  features: "abox,rbox"
+  test: true
+
 # sq-wy3i6 (Phase E4): sparq-reason-el's `par` feature — deterministic parallel
 # (bulk-synchronous scoped-worker) CR saturation: `Classifier::classify_par` /
 # `classify_graph_par`. Same gap as the legs above: tests/par_differential.rs is
