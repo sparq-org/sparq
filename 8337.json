@@ -1,0 +1,14 @@
+{
+ "pr": 8337,
+ "sha": "51648a1d705f7e0bbf18994f7ae72ee6ae4fd2e0",
+ "title": "docs: correct the documentation of public functions in the engine and server",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGXpCq5KKW83HUzEep3BL37S",
+ "joined": "2027-01-02T17:18:55.956315+00:00",
+ "hold_from": "2027-01-02T17:18:55.956315+00:00",
+ "reruns": 0,
+ "built_with": "be5b65770cf9f7b24bc5f5d9a20785e51c134c5b",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
