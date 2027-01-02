@@ -45,7 +45,7 @@
 //!   (LEXICAL comparison, exactly like the text engine).
 //!
 //! Everything else is a **loud [`compile`] error**, never a silent divergence: backward
-//! (`<=`) rules, conclusion existentials (blank nodes), `log:supports`,
+//! (`<=`) rules, boolean implications, conclusion existentials (blank nodes), `log:supports`,
 //! list builtins/generators, `math:`/`time:` builtins, the remaining `string:` builtins,
 //! formula- or list-valued facts, and rules whose builtin inputs no premise can bind.
 //! Triple terms containing variables are rejected in `log:notIncludes` bodies,
@@ -159,7 +159,7 @@ pub struct BoundRuleSet<'a> {
 /// # Errors
 ///
 /// Returns `Err` on a parse failure or on any unsupported construct (backward rules,
-/// unsupported builtins, conclusion existentials, unresolvable builtin inputs,
+/// boolean implications, unsupported builtins, conclusion existentials, unresolvable builtin inputs,
 /// formula-/list-valued facts, unbound conclusion variables, or an `@forAll` in a rule
 /// premise or scoped body pattern that no engine matches soundly). Ground ids cannot
 /// prove a premise's own `@forAll`. A single quantified implication with a ground
@@ -195,6 +195,7 @@ pub fn compile_with_cycles(
     if !parsed.backward_rules.is_empty() {
         return Err("compiled-rules: backward (`<=`) rules are not in the compiled subset (goal-directed resolution stays with the text engine)".into());
     }
+    reject_boolean_implications(&parsed.facts)?;
     let mut c = Compiler::default();
     for f in &parsed.facts {
         c.lower_fact(f)?;
@@ -255,6 +256,15 @@ fn store_scope_subject(subject: &Term, rule: &super::model::Rule) -> bool {
     }
 }
 
+// The parser stores implications with a boolean side among the facts.
+// Only the text engine evaluates them as rules, including inference fuses.
+fn reject_boolean_implications(facts: &[[Term; 3]]) -> Result<(), String> {
+    if facts.iter().any(|f| super::parser::boolean_rule(f).is_some()) {
+        return Err("compiled-rules: use the text engine for a boolean implication".into());
+    }
+    Ok(())
+}
+
 /// Parse an N3 **fact** document (no rules) and intern its ground triples into `dict` —
 /// the text-side loader for tests/harnesses. Production callers of the compiled path
 /// should feed `[Id; 3]` facts straight from their own store instead; this helper exists
@@ -277,6 +287,7 @@ fn store_scope_subject(subject: &Term, rule: &super::model::Rule) -> bool {
 /// ```
 pub fn intern_facts(dict: &mut Dict, src: &str) -> Result<Vec<[Id; 3]>, String> {
     let parsed = super::bounded::parse_n3(src, "", &super::bounded::Truncation::top_level())?;
+    reject_boolean_implications(&parsed.facts)?;
     if !parsed.rules.is_empty() || !parsed.backward_rules.is_empty() {
         return Err("intern_facts: the document contains rules — compile() them instead".into());
     }

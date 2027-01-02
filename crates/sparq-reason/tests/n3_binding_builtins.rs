@@ -351,3 +351,17 @@ fn a_big_removed_item_does_not_count() {
         .expect("the result fits");
     assert_eq!(closure.derived.iter().map(|t| show(&t[2])).collect::<Vec<_>>(), [format!("({y})")]);
 }
+
+/// Even when no member could match, the removal argument must have a value.
+#[test]
+fn removal_waits_for_the_item_on_empty_lists() {
+    check(
+        "?x",
+        &[
+            ("(() ?y) list:remove ?x", &[]),
+            ("(() (1 ?y)) list:remove ?x", &[]),
+            ("(() ?y) list:remove ?x. ?y log:equalTo 2", &["()"]),
+            ("(() 2) list:remove ?x", &["()"]),
+        ],
+    );
+}

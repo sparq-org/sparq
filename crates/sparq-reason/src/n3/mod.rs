@@ -1970,8 +1970,8 @@ pub struct ProofStep {
 ///
 /// A rule `{ … } => false` says what must not hold. When its premise holds in the closure,
 /// the run fails with an error that starts with `n3: inference fuse` and shows the premise
-/// with its values. That goes for every entry point of this module. Such a rule inside a
-/// quoted formula is not read, and neither is one that another rule derives.
+/// with its values. The compiled subset rejects boolean implications at compile time.
+/// The text engine ignores rules inside quoted formulae and rules derived by other rules.
 pub fn reason_n3(dict: &mut Dict, src: &str) -> Result<Vec<[Id; 3]>, String> {
     reason_n3_in(dict, src, NegationCycles::Reject, &Truncation::top_level())
 }
@@ -11495,6 +11495,14 @@ fn eval_functional_inner(
     {
         return None;
     }
+    // Removal needs a known item even if the list has no members to compare.
+    // Quoted universals are rigid values.
+    if matches!(f, Func::Remove)
+        && matches!(args.as_slice(), [_, item] if mentions_var(item, &|v| !quoted_universal(v)))
+    {
+        bw.left_undecided();
+        return None;
+    }
     // The result is sized from the arguments BEFORE it is built, so a term that grows
     // every round is refused (a cut, and an error that fails the closure) instead of
     // exhausting memory (GH #6771).
@@ -11648,7 +11656,7 @@ fn eval_functional_inner(
             // ( list item ) list:remove ?out — the list without that item, wherever it is.
             [list, item] => {
                 let kept = list_without(list, item, facts, (run, pending))?;
-                // A variable without a value could be the item, or the item a variable.
+                // An unresolved member could still equal the item.
                 if kept.iter().any(|member| could_be_equal(member, item, run)) {
                     bw.left_undecided();
                     return None;

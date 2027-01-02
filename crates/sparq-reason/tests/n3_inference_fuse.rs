@@ -296,3 +296,23 @@ fn random_documents_agree_with_an_ordinary_rule() {
     }
     assert!(fired > 50 && quiet > 50, "{fired} fired, {quiet} did not");
 }
+
+/// The compiled subset must not turn a boolean rule into an ordinary fact.
+#[cfg(feature = "compiled-rules")]
+#[test]
+fn compiled_rules_refuse_boolean_implications() {
+    use sparq_reason::n3::compiled::{compile, intern_facts};
+
+    for doc in ["true => false.", "false <= true.", "{ :a :p :b } => false.", "false => true."] {
+        let src = format!("{PREFIXES}{doc}");
+        let Err(message) = compile(&src) else {
+            panic!("compiled a boolean implication as a fact: {doc}");
+        };
+        assert!(message.contains("boolean implication"), "{doc}: {message}");
+        let error = intern_facts(&mut Dict::new(), &src).unwrap_err();
+        assert!(error.contains("boolean implication"), "{doc}: {error}");
+    }
+    let fact = format!("{PREFIXES}:a :p false.");
+    assert!(compile(&fact).is_ok());
+    assert_eq!(intern_facts(&mut Dict::new(), &fact).unwrap().len(), 1);
+}

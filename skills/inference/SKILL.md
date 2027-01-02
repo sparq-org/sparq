@@ -371,7 +371,9 @@ store. A formula scope, `{}`, or a subject that can bind elsewhere causes a comp
 error. Positive containment exports bindings. Negative containment keeps them local
 and uses the same stratification as `reason_n3`. Supported builtins include `log:uri`,
 `log:(not)equalTo` and `string:` concatenation, encodeForUri, scrape and notGreaterThan.
-The compiler rejects invalid regular expressions. See
+The compiler rejects invalid regular expressions and implications with a boolean
+side, including `true => false`. The fact loader `intern_facts` rejects these rules too.
+Use the text engine for inference fuses. See
 `crates/sparq-reason/tests/compiled_equivalence.rs` for the closure comparison.
 
 **Compiled-rules limits (GH #6855).** `eval` runs under the text engine's `ClosureLimits` (`eval_with_limits` takes them; `eval` uses the default) and returns the text engine's `Err("n3: forward closure limit exceeded …")`, never a truncated closure. Each term a builtin builds is sized before it is built, with the text engine's helpers: the `( … )` argument list `string:concatenation` / `string:scrape` would substitute, then the result (concatenation, including its numeric pieces, `string:encodeForUri`, `string:scrape`, `log:uri` both ways). Conclusions copy ids the premise bound and build no new term. Both engines are bounded by the same limits and refuse with the same error, but their fixpoint schedules differ (the text engine's closing naive check round and transitivity fast path, and its quoted-triple substitution checkpoints, which have no compiled counterpart), so under equal `ClosureLimits` they can accept or refuse differently near a boundary. `compiled_equivalence.rs` checks that they agree at the limits it sweeps (`max_term_bytes`, `max_rounds`, `max_facts`) on its fixtures, and `n3_join_work_limits.rs` at every `max_join_rows` it sweeps.
@@ -1403,7 +1405,7 @@ the profile.
   operand is such a universal. The same holds for a rule variable that nothing bound,
   except in `log:equalTo` with a value on the other side (next item).
 - **`{ … } => false` is an inference fuse, as in EYE.** When its premise holds in the
-  closure, every entry point fails with an error that starts with `n3: inference fuse` and
+  closure, the text engine fails with an error that starts with `n3: inference fuse` and
   shows the premise with its values. Otherwise the rule changes nothing. The empty premise
   always holds. `{ … } => true` and `false => { … }` are accepted and do nothing. None of
   these is a fact: the closure leaves them out, `?s ?p ?o` doesn't match them, and
@@ -1417,9 +1419,9 @@ the profile.
   gives a row for each way to cut the list, once every variable in that list has a value.
   All parts of the cuts of one list together have to fit in `ClosureLimits::max_term_bytes`.
   `( ( :a :b ) ?i ) list:memberAt ?v` counts from 0. `( ?list ?item ) list:remove ?rest`
-  needs the item's value. The list that `list:append` and `list:remove` give may also be one
-  that the facts describe with `rdf:first` and `rdf:rest`. These atoms run after the others that can bind the same variables, so that they are
-  filters there. Compiled rules only compare with `log:equalTo`, and `MaterializedN3Graph`
+  needs the item's value even for an empty list. Both `list:append` and `list:remove` can read
+  lists that the facts describe with `rdf:first` and `rdf:rest`. These atoms run after the others
+  that can bind the same variables, so that they act as filters there. Compiled rules only compare with `log:equalTo`, and `MaterializedN3Graph`
   uses its fallback for a rule in which it binds.
 - **Quoted universals are rigid.** In a value or inline `log:includes`,
   `log:notIncludes` or `log:supports` pattern, the formula's own universal matches
