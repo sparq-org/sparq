@@ -121,7 +121,8 @@ for i in "${!UNIVS_ARR[@]}"; do
   UNIV="${UNIVS_ARR[$i]}"
   ITERS="${ITERS_ARR[$i]:-1}"
   log "=== scale LUBM($UNIV), iters=$ITERS ==="
-  mapfile -t ARTS < <("$ROOT/bench/shacl/gen.sh" "$UNIV" 0)
+  "$ROOT/bench/shacl/gen.sh" "$UNIV" 0 > "$TMP/artifacts"
+  mapfile -t ARTS < "$TMP/artifacts"
   DATA="${ARTS[0]}"
   NTRIPLES="$(wc -l < "$DATA")"
   log "data=$DATA (~$NTRIPLES triples)"
@@ -222,15 +223,16 @@ note_canonical = (
 cross = {}
 for w in workloads:
     row = {}
-    counts = set()
+    counts = []
     for e in engines_meta:
         r = data[e].get(w)
         v = r["violations"] if r else "n/a"
         row[e] = v
         row[f"{e}_conforms"] = (r or {}).get("conforms", "n/a")
-        if v not in ("n/a", "ERROR"):
-            counts.add(v)
-    row["all_agree"] = len(counts) == 1
+        flag = row[f"{e}_conforms"].lower()
+        if v.isdecimal() and flag in ("true", "false", "1", "0"):
+            counts.append((int(v), flag in ("true", "1")))
+    row["all_agree"] = len(counts) >= 2 and len(set(counts)) == 1
     cross[w] = row
 
 env = {
@@ -259,7 +261,7 @@ envelope = {
         )
         for e in engines_meta
     },
-    "statuses": {e: ("ok" if data[e] else "failed") for e in engines_meta},
+    "statuses": {e: ("ok" if any(r["violations"].isdecimal() for r in data[e].values()) else "failed") for e in engines_meta},
     "count_crosscheck": cross,
     "count_crosscheck_note": (
         "per-workload #violations engine-vs-engine (+ conforms). sparq reports "

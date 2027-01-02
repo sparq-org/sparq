@@ -121,9 +121,10 @@ sb_client "$ENDPOINT" "$VIRTUOSO_NAME"
 sb_timed "$VIRTUOSO_LOAD_TIMEOUT" "${ISQL[@]}" \
   exec="SPARQL SELECT COUNT(*) WHERE { GRAPH <${VIRTUOSO_GRAPH}> { ?s ?p ?o } };" \
   >"$TMP/count" 2>/dev/null || die "bulk load count failed"
-NTRIP=$(grep -oE '[0-9]+' "$TMP/count" | tail -1 || true)
+# isql appends a row count and elapsed time after the scalar.
+NTRIP=$(awk 'NF == 1 && $1 ~ /^[0-9]+$/ {print $1}' "$TMP/count")
 log "loaded triples in <$VIRTUOSO_GRAPH>: ${NTRIP:-unknown}"
-case "${NTRIP:-0}" in ''|0) die "bulk load produced 0 triples in <$VIRTUOSO_GRAPH> — refusing an empty comparison" ;; esac
+[[ $NTRIP =~ ^[1-9][0-9]*$ ]] || die "expected a positive triple count in <$VIRTUOSO_GRAPH>"
 
 # A server row cap can truncate large results. Cross-check the reported counts
 # against sparq before using any timings.

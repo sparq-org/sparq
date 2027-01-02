@@ -144,6 +144,10 @@ document is pinned to a recall floor or to the engine's own recall output.
 Provenance: `gather_ann_pareto.py sift`, hnswlib M=16, ef_construction=200, build time 192 s
 on this box (NON-CANONICAL), index persisted to `/tmp/ann/index_sift.bin`.
 
+The `p99 µs` columns here and in §3.6 are not a 99th percentile of single queries: both
+scripts recorded the average of each repetition and reported the slowest one. They have since
+been changed to time each query. The other columns are not affected.
+
 | ef | recall@10 | deficit | µs/q | p99 µs | QPS |
 |---|---|---|---|---|---|
 | 16 | 0.8018 | 198 | 38 | 44 | 26 192 |

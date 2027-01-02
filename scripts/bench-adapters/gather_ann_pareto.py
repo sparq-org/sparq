@@ -4,6 +4,7 @@
 # Engines: hnswlib (primary HNSW peer), FAISS (IndexFlatL2 exact oracle + IVFFlat + IVFSq8)
 # This work-box run is NON-CANONICAL (aarch64 EC2, noisy) — flagged in the output.
 import json
+import math
 import os
 import resource
 import struct
@@ -26,19 +27,20 @@ def query_latencies(index_query_fn, queries, k, n_reps=3):
     """Run multiple repetitions, return per-query latencies (us) across all reps."""
     all_us = []
     for _ in range(n_reps):
-        t0 = time.perf_counter()
-        index_query_fn(queries, k)
-        elapsed_us = (time.perf_counter() - t0) * 1e6
-        all_us.append(elapsed_us / max(1, len(queries)))
+        for i in range(len(queries)):
+            query = queries[i:i + 1]
+            t0 = time.perf_counter()
+            index_query_fn(query, k)
+            all_us.append((time.perf_counter() - t0) * 1e6)
     return all_us
 
 
 def p99(latencies_us):
-    """p99 of a list of per-query latencies."""
-    import statistics
+    """Nearest-rank percentile of individual query latencies."""
     s = sorted(latencies_us)
-    idx = int(0.99 * len(s))
-    return s[min(idx, len(s) - 1)]
+    if not s or any(not math.isfinite(x) or x < 0 for x in s):
+        raise ValueError("expected finite query latencies")
+    return s[math.ceil(0.99 * len(s)) - 1]
 
 
 def run_hnswlib_sweep_full(data, queries, k, space, ef_values, ground_truth, m=16, ef_construction=200, n_reps=3):
@@ -76,15 +78,17 @@ def run_hnswlib_sweep_full(data, queries, k, space, ef_values, ground_truth, m=1
         recall, _n = vla.recall_at_k(approx, ground_truth, k)
         mean_us = sum(latencies) / len(latencies)
         qps = vla.qps_from_query_us(mean_us)
+        # Keep batch throughput separate from single-query latency.
+        tail = p99(query_latencies(idx.knn_query, queries, k, 1))
         points.append({
             'ef': ef,
             'recall': recall,
             'deficit_milli': vla.recall_deficit_milli(recall),
             'mean_query_us': mean_us,
-            'p99_query_us': p99(latencies),
+            'p99_query_us': tail,
             'qps': qps,
         })
-        print(f"  hnswlib ef={ef}: recall@{k}={recall:.4f} deficit={vla.recall_deficit_milli(recall)} mean_us={mean_us:.1f} qps={qps:.1f} p99_us={p99(latencies):.1f}", flush=True)
+        print(f"  hnswlib ef={ef}: recall@{k}={recall:.4f} deficit={vla.recall_deficit_milli(recall)} mean_us={mean_us:.1f} qps={qps:.1f} p99_us={tail:.1f}", flush=True)
 
     return {
         'engine': 'hnswlib',
@@ -124,7 +128,7 @@ def run_faiss_exact(data, queries, k, n_reps=3):
         'build_s': build_s,
         'build_rss_delta_mb': rss_after - rss_before,
         'mean_query_us': mean_us,
-        'p99_query_us': p99(latencies),
+        'p99_query_us': p99(query_latencies(idx.search, queries, k, 1)),
         'qps': vla.qps_from_query_us(mean_us),
         'exact_gt': exact_gt,
     }
@@ -163,7 +167,7 @@ def run_faiss_ivfflat_sweep(data, queries, k, nlist, nprobe_values, ground_truth
             'recall': recall,
             'deficit_milli': vla.recall_deficit_milli(recall),
             'mean_query_us': mean_us,
-            'p99_query_us': p99(latencies),
+            'p99_query_us': p99(query_latencies(idx.search, queries, k, 1)),
             'qps': qps,
         })
         print(f"  faiss-ivfflat nprobe={nprobe}: recall@{k}={recall:.4f} deficit={vla.recall_deficit_milli(recall)} mean_us={mean_us:.1f} qps={qps:.1f}", flush=True)
@@ -210,7 +214,7 @@ def run_faiss_ivfsq8_sweep(data, queries, k, nlist, nprobe_values, ground_truth,
             'recall': recall,
             'deficit_milli': vla.recall_deficit_milli(recall),
             'mean_query_us': mean_us,
-            'p99_query_us': p99(latencies),
+            'p99_query_us': p99(query_latencies(idx.search, queries, k, 1)),
             'qps': qps,
         })
         print(f"  faiss-ivfsq8 nprobe={nprobe}: recall@{k}={recall:.4f} deficit={vla.recall_deficit_milli(recall)} mean_us={mean_us:.1f} qps={qps:.1f}", flush=True)
@@ -312,7 +316,7 @@ if __name__ == '__main__':
         results['engines']['faiss-flat-ip'] = {
             'build_s': 0.0,  # add is instant for flat
             'mean_query_us': mean_us_flat,
-            'p99_query_us': p99(latencies_flat),
+            'p99_query_us': p99(query_latencies(idx_flat.search, queries_norm, k, 1)),
             'qps': vla.qps_from_query_us(mean_us_flat),
             'role': 'exact oracle (normalized inner product)',
         }
@@ -337,7 +341,8 @@ if __name__ == '__main__':
             recall, _ = vla.recall_at_k(approx, ground_truth, k)
             mean_us = sum(lats)/len(lats)
             ivfflat_pts.append({'nprobe': nprobe, 'recall': recall, 'deficit_milli': vla.recall_deficit_milli(recall),
-                                  'mean_query_us': mean_us, 'p99_query_us': p99(lats), 'qps': vla.qps_from_query_us(mean_us)})
+                                  'mean_query_us': mean_us,
+                                  'p99_query_us': p99(query_latencies(idx_ivf.search, queries_norm, k, 1)), 'qps': vla.qps_from_query_us(mean_us)})
             print(f"  faiss-ivfflat-ip nprobe={nprobe}: recall@{k}={recall:.4f} qps={vla.qps_from_query_us(mean_us):.1f}", flush=True)
         results['engines']['faiss-ivfflat-ip'] = {'engine': 'faiss-ivfflat-ip', 'config': {'nlist': 1024}, 'points': ivfflat_pts,
             'matched_recall_qps': pareto_at_targets(ivfflat_pts, RECALL_TARGETS)}

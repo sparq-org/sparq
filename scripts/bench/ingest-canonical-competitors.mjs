@@ -42,6 +42,7 @@
 // `connection` note (keep-alive vs fresh-connect semantics) is carried onto the entry.
 // Engine measurement MODE is preferred from the envelope's engines map when present.
 import { readFileSync, writeFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -139,24 +140,43 @@ function rowCountMatch(cc) {
   return null;
 }
 
-function parseTsv(tsv) {
-  // 3-col "<query>\t<rows|ERROR>\t<best_us|engine>" per line → { query: { rows, us|null } }.
-  // 6-col HTTP-profile lines additionally yield { ttfb_us, fresh_us, fresh_ttfb_us }.
-  const out = {};
-  for (const line of (tsv || "").trim().split("\n")) {
+function measurement(value) {
+  if (typeof value === "string" && /^\d+(?:\.\d+)?(?:e[+-]?\d+)?$/i.test(value)) {
+    value = Number(value);
+  }
+  return Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function parseTsv(tsv, profile) {
+  const out = Object.create(null);
+  for (const line of tsv.split(/\r?\n/)) {
     if (!line) continue;
-    const parts = line.split("\t");
-    const [query, rowsField, usField] = parts;
-    const num = (f) => (f != null && /^-?\d/.test(f) ? Number(f) : null);
-    const cell = { rows: num(rowsField), us: num(usField) };
-    if (parts.length >= 6) {
-      cell.ttfb_us = num(parts[3]);
-      cell.fresh_us = num(parts[4]);
-      cell.fresh_ttfb_us = num(parts[5]);
+    const [query, count, ...fields] = line.split("\t");
+    if (!query || Object.hasOwn(out, query)) throw new Error(`Invalid or duplicate query: ${query}`);
+    if (count === "ERROR" || count === "NOT-RUN-LOCALLY") {
+      out[query] = null;
+      continue;
     }
-    out[query] = cell;
+    // Materialization rows can append the timing basis.
+    if (fields.length === 2 && fields[1].startsWith("timed=")) {
+      if (fields.pop().startsWith("timed=whole-process-wall")) {
+        out[query] = null;
+        continue;
+      }
+    }
+    const times = fields.map(measurement);
+    if (!/^\d+$/.test(count) || !Number.isSafeInteger(Number(count)) ||
+        !(times.length === 4 || (!profile && times.length === 1)) || times.includes(null)) {
+      throw new Error(`Invalid measurement: ${line}`);
+    }
+    const [us, ttfb_us, fresh_us, fresh_ttfb_us] = times;
+    out[query] = { rows: Number(count), us, ttfb_us, fresh_us, fresh_ttfb_us };
   }
   return out;
+}
+
+function statusOf(g, id) {
+  return g.statuses?.[id] || g.engines?.[id]?.status || "ok";
 }
 
 // sq-hmd7l.28 — an envelope's per-engine TSV key is `<id>_tsv`, but some harnesses
@@ -185,10 +205,32 @@ function buildEntry(gathers) {
   const engineIds = engineIdsOf(primary);
 
   // Parse every gather's per-engine TSV once.
+  let profile;
   const parsed = gathers.map((g) => {
     const p = {};
-    for (const id of engineIds) p[id] = parseTsv(tsvFor(g, id));
-    return { g, p };
+    for (const id of engineIds) {
+      if (statusOf(g, id) !== "ok") continue;
+      p[id] = parseTsv(tsvFor(g, id), /ttfb/.test(g.tsv_format));
+      const key = id.replace(/-/g, "_");
+      for (const [q, check] of Object.entries(g.count_crosscheck)) {
+        const oracle = id === "sparq" ? check?.sparq_oracle_workload || q : q;
+        const cell = p[id][oracle];
+        const reported = check?.[id] ?? check?.[key];
+        if (/^\d+$/.test(reported) && (cell === undefined || (cell && cell.rows !== Number(reported)))) {
+          throw new Error(`COUNT MISMATCH ${suite} ${id} ${q}: TSV disagrees with crosscheck`);
+        }
+        if (!cell || oracle !== q) continue;
+        if (check?.comparative_timing_ok === false ||
+            String(g.timings?.[q]?.[key + "_us"]).startsWith("WITHHELD")) {
+          p[id][q] = null;
+          continue;
+        }
+        const extended = cell.ttfb_us != null;
+        profile ??= extended;
+        if (profile !== extended) throw new Error(`Mixed timing formats for ${suite}`);
+      }
+    }
+    return p;
   });
 
   // Query order = the crosscheck key order of the primary gather (deterministic).
@@ -204,9 +246,15 @@ function buildEntry(gathers) {
       // best-of: MIN non-null across gathers, independently per measured field.
       let best = null;
       const ext = { ttfb_us: null, fresh_us: null, fresh_ttfb_us: null };
-      for (const { p } of parsed) {
+      let count = null;
+      for (const p of parsed) {
         const cell = p[id] && p[id][q];
         if (cell && typeof cell.us === "number") {
+          if (count != null && count !== cell.rows) {
+            throw new Error(`COUNT MISMATCH ${suite} ${id} ${q}: ${count} vs ${cell.rows}`);
+          }
+          count = cell.rows;
+          if (statusOf(primary, id) !== "ok") continue;
           best = best == null ? cell.us : Math.min(best, cell.us);
           if (rowsCount == null && typeof cell.rows === "number") rowsCount = cell.rows;
         }
@@ -236,7 +284,8 @@ function buildEntry(gathers) {
       unit: "µs",
       rows: ccCount,
       values,
-      count_match: rowCountMatch(cc),
+      count_match: gathers.some((g) => rowCountMatch(g.count_crosscheck[q] || {}) === false)
+        ? false : rowCountMatch(cc),
     };
     if (cc.sparq_oracle_workload && cc.sparq_oracle_workload !== q) {
       row.sparq_oracle_workload = cc.sparq_oracle_workload;
@@ -262,7 +311,7 @@ function buildEntry(gathers) {
     const src = primary.engines[id] || {};
     const meta = ENGINE_META[id] || { label: id, mode: src.mode || "" };
     const digest = shortDigest(src);
-    const status = (primary.statuses && primary.statuses[id]) || "ok";
+    const status = statusOf(primary, id);
     const version = src.version || "n/a";
     const e = {
       id,
@@ -366,7 +415,7 @@ function metaEngines(primary, ids) {
       label: meta.label,
       version: src.version || "n/a",
       mode: meta.mode || src.mode || "",
-      status: src.status === "absent" || src.status === "failed" ? "failed" : "ok",
+      status: statusOf(primary, id) === "ok" ? "ok" : "failed",
     };
   });
 }
@@ -376,7 +425,7 @@ function metaEngines(primary, ids) {
 function normalizeHdt(primary, gathers) {
   const sm = primary.sparq_metrics || {};
   const decodeCell = sm.decode_s || sm.load_decode_s || sm.snikmeta_decode_s;
-  const sparqDecodeS = decodeCell && typeof decodeCell.value !== "undefined" ? Number(decodeCell.value) : null;
+  const sparqDecodeS = measurement(decodeCell?.value);
   const cc = primary.count_agreement || {};
   const ids = engineIdsOf(primary).length ? engineIdsOf(primary) : ["sparq", "hdt-cpp"];
   // decode seconds → µs for a uniform unit with the other axes. hdt-cpp:
@@ -384,7 +433,7 @@ function normalizeHdt(primary, gathers) {
   // (container spawn excluded) under hdt_cpp_metrics; absent (an older envelope, or the
   // in-container timing fell back) → null (renders n/a, never a fabricated number).
   const cppCell = (primary.hdt_cpp_metrics || {}).decode_us;
-  const cppUs = cppCell && typeof cppCell.value !== "undefined" ? Number(cppCell.value) : null;
+  const cppUs = measurement(cppCell?.value);
   const values = {
     sparq: sparqDecodeS != null && Number.isFinite(sparqDecodeS) ? Math.round(sparqDecodeS * 1e6) : null,
     "hdt-cpp": cppUs != null && Number.isFinite(cppUs) ? Math.round(cppUs) : null,
@@ -415,7 +464,7 @@ function normalizeUpdate(primary, gathers) {
     for (const id of ids) {
       const cell = lat[id];
       const v = cell && typeof cell === "object" ? cell[pick] : undefined;
-      values[id] = typeof v === "number" ? Math.round(v * 1000) : null; // ms → µs
+      values[id] = measurement(v) != null ? Math.round(v * 1000) : null; // ms → µs
     }
     return {
       query,
@@ -449,8 +498,13 @@ for (const dir of resultsDirs) {
   for (const f of readdirSync(dir).filter((x) => x.endsWith(".json"))) {
     const env = JSON.parse(readFileSync(join(dir, f), "utf8"));
     env.__file = f;
-    fileCount += 1;
     const key = env.suite;
+    // Focus reruns and replay reports share the results directory with full matrices.
+    if (!BESPOKE_ADAPTERS[key] && !Object.keys(env.count_crosscheck || {}).length) {
+      console.warn(`Skipping ${f}: no per-query count crosscheck`);
+      continue;
+    }
+    fileCount += 1;
     (bySuite.get(key) || bySuite.set(key, []).get(key)).push(env);
   }
 }
@@ -459,30 +513,40 @@ if (!fileCount) {
   process.exit(1);
 }
 
-// Assert counts identical across gathers of a suite (fail loud, never silently pick one).
-// Bespoke-shape suites (hdt/update) carry no per-query `<engine>_tsv`, so this TSV-level
-// assertion does not apply; their adapters do their own cross-check. Skip them here.
-for (const [suite, gathers] of bySuite) {
-  gathers.sort((a, b) => (a.__file < b.__file ? -1 : 1));
-  if (BESPOKE_ADAPTERS[suite]) continue;
-  const ref = gathers[0];
-  for (const g of gathers.slice(1)) {
-    for (const id of engineIdsOf(ref)) {
-      const a = parseTsv(tsvFor(ref, id));
-      const b = parseTsv(tsvFor(g, id));
-      for (const q of Object.keys(a)) {
-        // sq-7d3dj.34: an ERROR row (rows=null, e.g. a per-query timeout that
-        // fired in only one of the gathers) is a MISSING count, not a DISAGREEING count —
-        // only two conflicting numeric counts refuse the ingest.
-        if (b[q] && a[q].rows != null && b[q].rows != null && a[q].rows !== b[q].rows) {
-          console.error(
-            `[ingest-canonical] COUNT MISMATCH ${suite} ${id} ${q}: ${a[q].rows} vs ${b[q].rows} — refusing to ingest.`,
-          );
-          process.exit(1);
+// A minimum is meaningful only for repeated measurements of the same workload.
+function settings(g) {
+  const { scale, iters, git_commit, canonical, engines, connection, tsv_format } = g;
+  const { host, os, host_class, cpu_model, nproc, machine, quiet_box } = g.env || {};
+  return { scale, iters, git_commit, canonical, engines, connection, tsv_format,
+    host, os, host_class, cpu_model, nproc, machine, quiet_box,
+    queries: Object.keys(g.count_crosscheck || {}).sort() };
+}
+
+function combineBespoke(adapter, gathers) {
+  const primary = gathers.at(-1);
+  const entry = adapter(primary, gathers);
+  if (!entry) return null;
+  for (const row of entry.rows) {
+    for (const id of Object.keys(row.values)) {
+      if (statusOf(primary, id) !== "ok") row.values[id] = null;
+    }
+  }
+  for (const g of gathers.slice(0, -1)) {
+    const counts = (doc) => doc.count_agreement || doc.count_crosscheck;
+    if (!isDeepStrictEqual(counts(g), counts(primary))) throw new Error(`COUNT MISMATCH ${g.suite}`);
+    const other = adapter(g, [g]);
+    for (const row of entry.rows) {
+      const prior = other?.rows.find((r) => r.query === row.query);
+      if (!prior) throw new Error(`Missing metric ${row.query}`);
+      for (const id of Object.keys(row.values)) {
+        const v = prior.values[id];
+        if (v != null && statusOf(g, id) === "ok" && statusOf(primary, id) === "ok") {
+          row.values[id] = Math.min(row.values[id] ?? v, v);
         }
       }
     }
   }
+  return entry;
 }
 
 // sq-hmd7l.28 — dispatch each suite to its bespoke adapter or the generic query-row
@@ -492,10 +556,17 @@ const sameBox = [];
 for (const s of bySuite.keys()) {
   const gathers = bySuite.get(s);
   const adapter = BESPOKE_ADAPTERS[s];
-  const entry = adapter ? adapter(gathers[gathers.length - 1], gathers) : buildEntry(gathers);
+  gathers.sort((a, b) => a.__file.localeCompare(b.__file));
+  const reference = settings(gathers[0]);
+  for (const g of gathers.slice(1)) {
+    if (!isDeepStrictEqual(reference, settings(g))) throw new Error(`Incompatible gathers for ${s}`);
+  }
+  const entry = adapter ? combineBespoke(adapter, gathers) : buildEntry(gathers);
   if (entry) sameBox.push(entry);
   else console.warn(`[ingest-canonical] suite '${s}': adapter produced no comparable rows (unfinalised gather shape) — skipped, not fabricated.`);
 }
+
+if (!sameBox.length) throw new Error("No comparable suites");
 
 // ---- one file per suite; the loader puts them in display order -----------------------
 for (const f of readdirSync(competitorsDir).filter((x) => x.endsWith(SAME_BOX))) {

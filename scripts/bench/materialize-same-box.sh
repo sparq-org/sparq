@@ -164,7 +164,8 @@ for i in "${!UNIVS_ARR[@]}"; do
 
   # gen.sh emits two lines: data.nt then ontology.nt. Combine (ABox + TBox) — the SAME
   # input every engine closes.
-  mapfile -t ARTS < <("$ROOT/bench/lubm/gen.sh" "$UNIV" 0)
+  "$ROOT/bench/lubm/gen.sh" "$UNIV" 0 > "$TMP/artifacts"
+  mapfile -t ARTS < "$TMP/artifacts"
   DATA="${ARTS[0]}"
   ONTO="${ARTS[1]}"
   COMBINED="$TMP/combined-u$UNIV.nt"
@@ -196,7 +197,11 @@ for i in "${!UNIVS_ARR[@]}"; do
         line="$(grep -oE 'reasoned \[[A-Za-z]+\]: [0-9]+ -> [0-9]+ triples \(\+[0-9]+ entailed\) in [0-9.]+s' "$rerr" | head -1)"
         c="$(echo "$line" | grep -oE '\-> [0-9]+' | grep -oE '[0-9]+')"
         b="$(echo "$line" | grep -oE '[0-9.]+s$' | tr -d 's')"
-        [ -n "$c" ] && closure="$c"
+        if [ -n "$closure" ] && [ "$closure" != "$c" ]; then
+          log "sparq $prof closure changed across iterations"
+          exit 1
+        fi
+        closure="$c"
         b_us="$(awk -v s="$b" 'BEGIN{printf "%.1f", s*1e6}')"
         if [ -z "$best_us" ] || awk -v a="$b_us" -v m="$best_us" 'BEGIN{exit !(a<m)}'; then best_us="$b_us"; fi
       done
@@ -331,7 +336,7 @@ SAME_RULESET_ENGINES = ("sparq", "vlog", "nemo")
 cross = {}
 for p in profiles:
     row = {}
-    same_ruleset_counts = set()
+    same_ruleset_counts = []
     for e in engines:
         r = data[e].get(p)
         c = r["closure"] if r else "n/a"
@@ -339,9 +344,9 @@ for p in profiles:
         # sparq + the validated-encoding Datalog engines run the compared rule set; a
         # numeric closure from any of them is folded into the agreement check. A
         # NOT-RUN-LOCALLY / ERROR value is skipped (never counted as a disagreement).
-        if e in SAME_RULESET_ENGINES and c not in ("n/a", "ERROR", "NOT-RUN-LOCALLY"):
-            same_ruleset_counts.add(c)
-    row["same_ruleset_agree"] = len(same_ruleset_counts) == 1
+        if e in SAME_RULESET_ENGINES and c.isdecimal():
+            same_ruleset_counts.append(int(c))
+    row["same_ruleset_agree"] = len(same_ruleset_counts) >= 2 and len(set(same_ruleset_counts)) == 1
     row["profile_caveat"] = (
         "sparq + VLog + Nemo (where present with the validated encoding) run the SAME "
         "compared rule set and their closure sizes are expected to AGREE (folded into "

@@ -27,7 +27,7 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --smoke) SMOKE=1; shift ;;
     --json) JSON="${2:?--json needs a path}"; shift 2 ;;
-    --) shift; EXTRA=("$@"); break ;;
+    --) shift; EXTRA+=("$@"); break ;;
     -h|--help)
       sed -n '2,18p' "$0"; exit 0 ;;
     *) EXTRA+=("$1"); shift ;;
@@ -40,14 +40,12 @@ echo "# building $HARNESS_DIR (release) ..." >&2
 ARGS=()
 [ "$SMOKE" -eq 1 ] && ARGS+=(--smoke)
 [ -n "$JSON" ] && ARGS+=(--json "$JSON")
-ARGS+=("${EXTRA[@]:-}")
-# Drop an empty trailing element the ${EXTRA[@]:-} default may introduce under `set -u`.
-CLEAN=(); for a in "${ARGS[@]}"; do [ -n "$a" ] && CLEAN+=("$a"); done
+ARGS+=("${EXTRA[@]}")
 
 # Run via `cargo run` from the harness dir so cargo — not a hard-coded path — resolves the
 # binary. This tracks CARGO_TARGET_DIR / an explicit --target (common in CI/dev shells),
 # where the artifact is NOT under `$HARNESS_DIR/target/release/`. --quiet keeps STDOUT the
 # harness's own output only (cargo status goes to STDERR); after the build above it is a fast
 # freshness check, no rebuild.
-echo "# running: cargo run --release --bin serve_throughput -- ${CLEAN[*]}" >&2
-( cd "$HARNESS_DIR" && cargo run --release --quiet --bin serve_throughput -- "${CLEAN[@]}" )
+echo "# running: cargo run --release --bin serve_throughput -- ${ARGS[*]}" >&2
+( cd "$HARNESS_DIR" && cargo run --release --quiet --bin serve_throughput -- "${ARGS[@]}" )

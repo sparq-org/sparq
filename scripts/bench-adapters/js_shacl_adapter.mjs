@@ -187,8 +187,12 @@ async function main() {
   try {
     for (let i = 0; i < Math.max(1, args.iters); i++) {
       const t0 = performance.now();
-      last = await runner(imp, factory, dataDs, shapesDs);
+      const current = await runner(imp, factory, dataDs, shapesDs);
       const dt = (performance.now() - t0) * 1000;
+      if (last && (current.conforms !== last.conforms || current.violations !== last.violations)) {
+        throw new Error('report changed across iterations');
+      }
+      last = current;
       if (dt < bestUs) bestUs = dt;
     }
   } catch (e) {
@@ -196,9 +200,9 @@ async function main() {
     process.exit(1);
   }
 
-  if (args.reportOut && last.reportDataset) {
-    try { writeFileSync(args.reportOut, serialiseNT(last.reportDataset)); }
-    catch (e) { process.stderr.write(`js_shacl_adapter: report-out write failed: ${e}\n`); }
+  if (args.reportOut) {
+    if (!last.reportDataset) throw new Error('missing report dataset');
+    writeFileSync(args.reportOut, serialiseNT(last.reportDataset));
   }
 
   const res = {

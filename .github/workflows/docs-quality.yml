@@ -325,6 +325,12 @@ jobs:
           python3 scripts/tests/test_wasm_deps_guard_loud.py
           python3 scripts/tests/test_xpath_parser_pin.py
           python3 scripts/bench-adapters/test_adapters.py
+          python3 scripts/tests/test_gather_competitors.py
+          python3 scripts/tests/test_gather_ec2_sparql.py
+          python3 scripts/tests/test_ingest_canonical_competitors.py
+          python3 scripts/tests/test_jsonld_adapter.py
+          python3 scripts/tests/test_multi_axis_box.py
+          python3 scripts/tests/test_serve_throughput_bench.py
           python3 scripts/agent-telemetry/tests/test_metrics_row.py
 
           # Suites outside scripts/tests that pin the text of workflows whose own runs start only

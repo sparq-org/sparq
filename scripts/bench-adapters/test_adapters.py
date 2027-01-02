@@ -10,9 +10,15 @@
 # rdflib is absent that one test SKIPS (the http + vector tests are stdlib-only and
 # always run). Run with the venv that has rdflib for full coverage:
 #   /tmp/sq-eifd-venv/bin/python scripts/bench-adapters/test_adapters.py
+import contextlib
+import io
 import os
+from pathlib import Path
+import subprocess
 import struct
 import sys
+import tempfile
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -38,6 +44,51 @@ def check(name, got, want):
 
 def approx(name, got, want, tol=1e-6):
     check(name, abs(got - want) < tol, True)
+
+
+def rejects(name, fn, *args):
+    try:
+        fn(*args)
+    except ValueError:
+        check(name, True, True)
+    else:
+        check(name, False, True)
+
+
+def test_http_runs():
+    for bad in ({}, "abc", [None, None], [{"x": {}}]):
+        rejects("http.invalid-bindings", http.parse_sparql_json, {"results": {"bindings": bad}})
+    check("http.unbound-duplicates",
+          http.parse_sparql_json({"results": {"bindings": [{}, {}]}})["count"], 2)
+    check("http.empty", http.parse_sparql_json({"results": {"bindings": []}})["count"], 0)
+    url = "https://example.org/query"
+    with patch.object(http.urllib.request, "urlopen") as post:
+        post.return_value.__enter__.return_value.status = 206
+        rejects("http.partial", http.do_query, url, "ASK {}")
+
+    def answer(n):
+        return {"results": {"bindings": [{"n": {"value": str(n)}}]}}
+
+    query = "SELECT (COUNT(*) AS ?n) WHERE {}"
+    with patch.object(http, "do_query", side_effect=[answer(1), answer(2)]):
+        rejects("http.scalar-drift", http.run_http_sparql, url, query, "test", 2)
+    for text, first, second in ((query, "01", "1"), ("SELECT ?n WHERE {}", "b1", "b2")):
+        with patch.object(http, "do_query", side_effect=[answer(first), answer(second)]):
+            try:
+                result = http.run_http_sparql(url, text, iters=2)
+            except ValueError:
+                result = {}
+            check("http.stable-count." + first, result.get("count"), 1)
+    with patch.object(http.http.client, "HTTPSConnection") as tls, \
+         patch.object(http, "_profile_once") as request:
+        request.side_effect = [(2, 9, answer(1)), (3, 5, answer(1)),
+                               (4, 6, answer(1)), (1, 7, answer(1))]
+        result = http.profile_http_sparql(url, query, iters=2)
+        check("http.tls", tls.call_count, 3)
+        check("http.profile.min", result["keepalive"], {"best_us": 5, "ttfb_us": 2, "reconnects": 0})
+        check("http.fresh.min", result["fresh"], {"best_us": 6, "ttfb_us": 1})
+        request.side_effect = [(1, 2, answer(1)), (1, 2, answer(2))]
+        rejects("http.profile.scalar-drift", http.profile_http_sparql, url, query)
 
 
 # --- http-sparql SPARQL-JSON parser -----------------------------------------
@@ -169,6 +220,10 @@ def test_pareto():
     # ties collapse to one point.
     check("vec.pareto.ties", vec.pareto_frontier([(0.9, 100.0), (0.9, 100.0)]), [(0.9, 100.0)])
 
+    check("vec.front.equal-qps", vec.pareto_frontier([(0.2, 2), (0.5, 2), (0.5, 1)]), [(0.5, 2)])
+    rejects("vec.short-oracle", vec.recall_at_k, {"a": ["1"]}, {"a": ["1"]}, 2)
+    rejects("vec.duplicate-query", vec.parse_neighbour_tsv, "a\t1\na\t2")
+    rejects("vec.nan-qps", vec.pareto_frontier, [(0.7, float("nan"))])
     # matched_recall_qps: best QPS at recall >= target (the only honest cross-engine #).
     # At recall>=0.9: both frontier points qualify -> max qps = 500.
     check("vec.matched.0_9", vec.matched_recall_qps(pts, 0.9), 500.0)
@@ -184,6 +239,9 @@ def test_beir():
         qrels = beir.parse_qrels(f.read())
     with open(os.path.join(FIX, "beir_run.txt")) as f:
         run = beir.parse_run(f.read())
+    check("beir.tie-and-repeat", beir.parse_run(
+        "q Q0 x 3 1 tag\nq Q0 y 2 2 tag\nq Q0 x 1 2 tag"), {"q": ["x", "y"]})
+    rejects("beir.nan-score", beir.parse_run, "q Q0 x 1 NaN tag")
     # parse: 3 queries; q1 keeps the rel-0 dZ as an explicit non-relevant judgement.
     check("beir.parse.nqueries", len(qrels), 3)
     check("beir.parse.q1_judged", sorted(qrels["q1"]), ["dA", "dB", "dZ"])
@@ -340,6 +398,62 @@ def test_reason_parsers():
     check("nemo.parse.empty", nemo.parse_reasoning_us(""), None)
 
 
+def test_exports():
+    import nemo_adapter
+    import vlog_adapter
+
+    for module, engine, flag, output, log in (
+        (nemo_adapter, "nemo", "--export-dir", "closed.csv", "Reasoning: 3ms"),
+        (vlog_adapter, "vlog", "--storemat_path", "T", "Runtime materialization = 3 milliseconds"),
+    ):
+        for fault in ("ok", "exit", "missing", "drift", "empty"):
+            def export(argv, **kwargs):
+                directory = Path(argv[argv.index(flag) + 1])
+                directory.mkdir()
+                if call.call_count == 1 or fault != "missing":
+                    n = 1 if call.call_count == 1 else {"drift": 2, "empty": 0}.get(fault, 1)
+                    record = 'a,b,"c\nd"\n' if engine == "nemo" else "a,b,c\n"
+                    (directory / output).write_text(record * n)
+                return subprocess.CompletedProcess(argv, int(fault == "exit"), log, "")
+
+            buf = io.StringIO()
+            with patch.object(subprocess, "run", side_effect=export) as call, \
+                 patch.dict(os.environ, {engine.upper(): sys.executable}), \
+                 patch.object(sys, "argv", [engine, __file__, "owl", "2", __file__]), \
+                 contextlib.redirect_stdout(buf):
+                module.main()
+            fields = buf.getvalue().strip().split("\t")
+            check(engine + "." + fault, fields[:2], [engine, "1" if fault == "ok" else "ERROR"])
+            if fault != "ok":
+                check(engine + "." + fault + ".no-time", fields[2].replace(".", "").isdigit(), False)
+            if fault == "ok":
+                check(engine + ".micros", fields[2], "3000.0")
+
+
+def test_reports():
+    import report_cli_adapter as cli
+    import shacl_report_count as src
+    from types import SimpleNamespace
+
+    graph = SimpleNamespace(subjects=lambda *a: iter(()), triples=lambda *a: iter(()))
+    rdf = SimpleNamespace(URIRef=str, RDF=SimpleNamespace(type="type"))
+    with patch.dict(sys.modules, rdflib=rdf):
+        rejects("shacl.no-report", src.count_graph, graph)
+
+    recipe = {"cmd": ["validate"], "report_to": "stdout"}
+    ok = {"conforms": False, "violations": 1}
+    for code, reports, failed in ((1, [ok, ok], False), (2, [ok, ok], True),
+                                  (0, [dict(ok, violations=2), ok], True)):
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], code, "report", "")), \
+             patch.object(src, "count_report", side_effect=reports):
+            try:
+                cli.run_report_cli(recipe, "data", "shapes", iters=2)
+            except RuntimeError:
+                check("report.failed", True, failed)
+            else:
+                check("report.ok", False, failed)
+
+
 def test_python_bindings():
     # sq-hmd7l.18: the cross-engine row-count agreement gate + the
     # binding-overhead column (python whole-call minus sparq-cli engine-internal).
@@ -368,8 +482,105 @@ def test_python_bindings():
     check("pyb.cli_error.flagged", ok, False)
 
 
+def test_ann_latency():
+    from types import SimpleNamespace
+    with patch.dict(sys.modules, numpy=SimpleNamespace()):
+        import gather_ann_pareto as ann
+
+    check("ann.rank", ann.p99(range(1, 101)), 99)
+    check("ann.single", ann.p99([3]), 3)
+    rejects("ann.empty", ann.p99, [])
+    rejects("ann.nan", ann.p99, [float("nan")])
+    queries = [1, 9]
+    now = 0
+
+    def search(rows, k):
+        nonlocal now
+        now += sum(rows)
+        return None, [[0] for row in rows]
+
+    index = SimpleNamespace(add=lambda data: None, search=search)
+    with patch.object(ann.time, "perf_counter", lambda: now):
+        check("ann.individual", ann.query_latencies(search, queries, 1, 1), [1e6, 9e6])
+        with patch.dict(sys.modules, faiss=SimpleNamespace(IndexFlatL2=lambda dim: index)):
+            got = ann.run_faiss_exact(SimpleNamespace(shape=(1, 1)), queries, 1, 1)
+        check("ann.batch-mean", got["mean_query_us"], 5e6)
+        check("ann.tail", got["p99_query_us"], 9e6)
+
+
+def test_canon_output():
+    with tempfile.TemporaryDirectory() as tmp:
+        module = Path(tmp, "node_modules/rdf-canonize")
+        module.mkdir(parents=True)
+        (module / "package.json").write_text('{"version":"fixture"}')
+        (module / "index.js").write_text("exports.NQuads={parse:x=>x}; exports.canonize=x=>x;")
+        data = Path(tmp, "input file.nq")
+        data.write_text("<urn:a> <urn:b> <urn:c> .\n" * 6000)
+        proc = subprocess.run(["node", Path(__file__).with_name("canon_adapter.mjs"),
+                               "--engine", "rdf-canonize", "--input", data],
+                              env=dict(os.environ, CANON_NODE_MODULES=tmp), capture_output=True, check=True)
+        check("canon.complete", proc.stdout == data.read_bytes(), True)
+
+
+def test_js_reports():
+    with tempfile.TemporaryDirectory() as tmp:
+        modules = Path(tmp, "node_modules")
+        for name in ("@rdfjs/data-model", "@rdfjs/dataset", "@rdfjs/term-map", "@rdfjs/namespace", "clownface"):
+            (modules / name).mkdir(parents=True)
+            (modules / name / "Factory.js").touch()
+        (modules / "@rdfjs/environment.js").write_text("module.exports=class {dataset(){return new Set()}}")
+        (modules / "@rdfjs/parser-n3.js").write_text("module.exports=class {import(){return []}}")
+        (modules / "rdf-validate-shacl.js").write_text("""
+let n = 0;
+module.exports = class {
+  validate() {
+    return {conforms: true, results: process.env.DRIFT && n++ ? [1] : [], dataset: []};
+  }
+};
+""")
+        data = Path(tmp, "data.ttl")
+        data.touch()
+        for mode in ("ok", "drift", "write-error"):
+            proc = subprocess.run(["node", Path(HERE, "js_shacl_adapter.mjs"), "--data", data,
+                                   "--shapes", data, "--modules-dir", tmp, "--iters", "2",
+                                   "--report-out", tmp if mode == "write-error" else Path(tmp, "out.nt")],
+                                  capture_output=True, env=dict(os.environ, DRIFT="1" if mode == "drift" else ""))
+            check("js-report." + mode, proc.returncode == 0, mode == "ok")
+
+
+def test_cross_check():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "rdflib.py").touch()
+        script = root / "cross_check_shacl.sh"
+        script.write_text(Path(HERE, script.name).read_text())
+        (root / "shacl_report_count.py").write_text("""print('{"violations":1,"conforms":false}')""")
+        (root / "report_cli_adapter.py").write_text("""
+import os, sys
+print("pyshacl\\t1\\t5")
+print('{"conforms":false}', file=sys.stderr)
+sys.exit(int(os.environ["PY_RC"]))
+""")
+        validate = root / "validate"
+        validate.write_text('#!/bin/sh\nexit "$VALIDATE_RC"\n')
+        validate.chmod(0o755)
+        for rc, py, valid in ((1, 0, True), (2, 0, False), (1, 1, False)):
+            proc = subprocess.run(["bash", script], capture_output=True,
+                                  env=dict(os.environ, SPARQ_VALIDATE=validate, PYSHACL=validate,
+                                           JS_MODULES_DIR=tmp, RDFLIB_PYTHON=sys.executable, PYTHONPATH=tmp,
+                                           VALIDATE_RC=str(rc), PY_RC=str(py)))
+            check("shacl.exit.%s.%s" % (rc, py), proc.returncode == 0, valid)
+
+
 def main():
+    test_js_reports()
+    test_cross_check()
+    test_canon_output()
+    test_ann_latency()
     test_http()
+    test_http_runs()
+    test_exports()
+    test_reports()
     test_vector()
     test_pareto()
     test_beir()

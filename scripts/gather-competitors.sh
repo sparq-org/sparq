@@ -234,10 +234,19 @@ write_result() {
   mkdir_results
   local out
   out="$RESULTS_DIR/${engine}-${suite}-$(stamp).json"
-  printf '{"engine":"%s","suite":"%s","version":"%s","env":%s,"result":%s}\n' \
-    "$engine" "$suite" "$version" "$(env_json)" "$payload" > "$out"
+  if have jq; then
+    printf '%s' "$payload" | jq -ce --arg engine "$engine" --arg suite "$suite" \
+      --arg version "$version" --argjson env "$(env_json)" \
+      '{engine:$engine,suite:$suite,version:$version,env:$env,result:.}' > "$out"
+  else
+    printf '%s' "$payload" | python3 -c '
+import json, sys
+engine, suite, version, env = sys.argv[1:]
+print(json.dumps(dict(engine=engine, suite=suite, version=version,
+                      env=json.loads(env), result=json.load(sys.stdin))))' \
+    "$engine" "$suite" "$version" "$(env_json)" > "$out"
+  fi
   log "wrote $out"
-  if have jq; then jq . "$out" >/dev/null || warn "$out did not validate as JSON"; fi
 }
 
 # =============================================================================
@@ -266,6 +275,19 @@ done
 if [ "$DO_RUN" -eq 1 ]; then
   hdr "MODE: --run (live)  selected=${ONLY:-<none — refusing, see below>}"
   [ -n "$ONLY" ] || die "--run requires --only <id[,id...]> (refusing to run every heavy gather by default)"
+  IFS=, read -ra selected <<< "$ONLY"
+  for id in "${selected[@]}"; do
+    case "$id" in
+      oxigraph|eye|qlever) continue ;;
+    esac
+    have jq || die "jq needed to select adapter for $id"
+    jq -e --arg id "$id" '.competitors[] | select(.id == $id) |
+      .kind == "http-sparql" or .kind == "vector-lib" or
+      (.kind == "js-lib" and .adapter.js_engine != null) or
+      (.kind == "report-cli" and (.adapter.cmd | index("{shapes}") != null)) or
+      (.kind == "python-lib" and .id == "lucene-anserini")' "$REGISTRY" >/dev/null \
+      || die "no supported gather recipe for $id"
+  done
   check_df
 else
   hdr "MODE: dry-run (default — safe). Pass --run --only <id> to execute."
@@ -348,7 +370,7 @@ if want qlever; then
     warn "qlever gather assumes a QLever server is already running for suite '$SUITE'"
     warn "  (run the PREP commands above first). compare.py will error out if not."
     OUT="$(python3 "$CMP" "$ITERS" "$PASS" 2>&1)" \
-      || { warn "compare.py failed (server not up? see PREP above):\n$OUT"; OUT="FAILED: $OUT"; }
+      || die "compare.py failed (server not up? see PREP above):\n$OUT"
     PAYLOAD="$(printf '%s' "$OUT" | python3 -c 'import json,sys; print(json.dumps({"raw": sys.stdin.read()}))' 2>/dev/null \
       || printf '{"raw":"see stderr"}')"
     write_result qlever "qlever-${SUITE}-${PASS}" "$Q_DIGEST" "$PAYLOAD"
@@ -413,7 +435,7 @@ shacl_shape_files() { # <shapes-path> -> one path per line (the file itself, or 
     # result envelopes — exactly the "0 violations / missing-shapes" apples-to-oranges
     # class of bug this expansion exists to prevent. Better to die loudly than to
     # emit no comparison at all.
-    local files; files="$(find "$p" -maxdepth 1 -type f -name '*.ttl' | LC_ALL=C sort)"
+    local files; files="$(find "$p" -maxdepth 1 -type f -name '*.ttl' | LC_ALL=C sort)" || die "cannot list shapes in $p"
     [ -n "$files" ] || die "SHACL_SHAPES dir '$p' contains no *.ttl shape files — refusing to run a no-op comparison"
     printf '%s\n' "$files"
   else
@@ -443,7 +465,8 @@ run_report_cli_engine() { # <id>
     { [ -n "${SHACL_DATA:-}" ] && [ -n "${SHACL_SHAPES:-}" ]; } || die "report-cli --run needs SHACL_DATA + SHACL_SHAPES"
     [ -d "$SHACL_SHAPES" ] && log "  SHACL_SHAPES is a directory — expanding per shape file (one workload each, matching sparq-shacl)"
     local rcver=""
-    local shape workload
+    local shape workload shapes
+    shapes="$(shacl_shape_files "$SHACL_SHAPES")"
     while IFS= read -r shape; do
       [ -n "$shape" ] || continue
       workload="$(shacl_workload_of "$shape")"
@@ -465,7 +488,7 @@ run_report_cli_engine() { # <id>
       [ -n "$rcver" ] || rcver="$(printf '%s' "$PAYLOAD" | jq -r '.version // empty' 2>/dev/null)"
       [ -n "$rcver" ] || rcver="$(jq -r --arg id "$id" 'first(.competitors[]|select(.id==$id)).pinned_version//"unknown"' "$REGISTRY")"
       write_result "$id" "shacl-validate-bench${workload:+-$workload}" "$rcver" "$PAYLOAD"
-    done < <(shacl_shape_files "$SHACL_SHAPES")
+    done <<< "$shapes"
     check_df
   fi
 }
@@ -481,7 +504,8 @@ run_js_lib_engine() { # <id>
     { [ -n "${SHACL_DATA:-}" ] && [ -n "${SHACL_SHAPES:-}" ]; } || die "js-lib --run needs SHACL_DATA + SHACL_SHAPES"
     local mdir; mdir="${JS_MODULES_DIR:-$PWD}"
     [ -d "$SHACL_SHAPES" ] && log "  SHACL_SHAPES is a directory — expanding per shape file (one workload each, matching sparq-shacl)"
-    local shape workload
+    local shape workload shapes
+    shapes="$(shacl_shape_files "$SHACL_SHAPES")"
     while IFS= read -r shape; do
       [ -n "$shape" ] || continue
       workload="$(shacl_workload_of "$shape")"
@@ -499,7 +523,7 @@ run_js_lib_engine() { # <id>
       rm -f "$errf"
       [ -n "$PAYLOAD" ] || die "js-lib adapter produced no parseable --json sidecar for $id (shape $shape)"
       write_result "$id" "shacl-validate-bench${workload:+-$workload}" "$jsengine" "$PAYLOAD"
-    done < <(shacl_shape_files "$SHACL_SHAPES")
+    done <<< "$shapes"
     check_df
   fi
 }
@@ -582,17 +606,21 @@ run_vector_lib_engine() { # <id>
   fi
 }
 
-# beir_deficits_json <tsv> — fold the adapter's `<engine>\t<metric>\t<deficit_milli>`
+# beir_deficits_json <tsv> <engine> — fold the adapter's `<engine>\t<metric>\t<deficit_milli>`
 # lines (recall_at_100, ndcg_at_10) into ONE `{engine, deficits_milli:{metric:val}}`
 # JSON object, so each engine's results envelope is a single comparable record (the
 # same deficit shape the vector-lib path emits).
 beir_deficits_json() {
   printf '%s' "$1" | python3 -c 'import json,sys
-m={}; e=None
+m={}; e=sys.argv[1]
 for ln in sys.stdin.read().splitlines():
     if not ln.strip(): continue
-    e,k,v=ln.split("\t"); m[k]=int(v)
-print(json.dumps({"engine":e,"deficits_milli":m}))'
+    engine,k,v=ln.split("\t")
+    if engine != e or k in m: sys.exit("unexpected BEIR row")
+    m[k]=int(v)
+if set(m) != {"recall_at_%d" % int(sys.argv[2]), "ndcg_at_10"}:
+    sys.exit("incomplete BEIR result")
+print(json.dumps({"engine":e,"deficits_milli":m}))' "$2" "${BEIR_K:-100}"
 }
 
 # sq-1fz0: PYTHON-LIB kind — the BEIR IR-quality axis of the FTS suite
@@ -619,7 +647,7 @@ run_python_lib_engine() { # <id>
     # 1. the kernel BM25 ORACLE: Anserini retrieve + score on the cut + qrels.
     OUT="$(python3 "$ADAPTERS_DIR/beir_ir_adapter.py" --anserini --dataset "$cut" --k "${BEIR_K:-100}" --engine "$id" --json 2>/dev/null)" \
       || die "python-lib (BEIR) adapter failed for $id (cut '$cut'; pyserini index downloadable?)"
-    PAYLOAD="$(beir_deficits_json "$OUT")"
+    PAYLOAD="$(beir_deficits_json "$OUT" "$id")"
     write_result "$id" "beir-ir-${cut}" "$(jq -r --arg id "$id" 'first(.competitors[]|select(.id==$id)).pinned_version//"unknown"' "$REGISTRY")" "$PAYLOAD"
     # 2. OPTIONAL: score sparq-text on the SAME cut+qrels via the shared scorer, so the
     #    comparison is apples-to-apples (same scorer, same judgements; design §3.4).
@@ -633,7 +661,8 @@ run_python_lib_engine() { # <id>
       local SOUT
       SOUT="$(python3 "$ADAPTERS_DIR/beir_ir_adapter.py" --score --run "$prep/run.txt" --qrels "$prep/qrels.txt" --k "${BEIR_K:-100}" --engine sparq-text 2>/dev/null)" \
         || { rm -rf "$prep"; die "could not score the sparq-text run for cut '$cut'"; }
-      write_result "sparq-text" "beir-ir-${cut}" "$(git rev-parse --short HEAD 2>/dev/null || echo unknown)" "$(beir_deficits_json "$SOUT")"
+      PAYLOAD="$(beir_deficits_json "$SOUT" sparq-text)" || { rm -rf "$prep"; die "invalid sparq-text result"; }
+      write_result "sparq-text" "beir-ir-${cut}" "$(git rev-parse --short HEAD 2>/dev/null || echo unknown)" "$PAYLOAD"
       rm -rf "$prep"
     fi
     check_df

@@ -40,7 +40,7 @@ ran=0
 
 # --- sparq-shacl (its OWN --turtle report -> shared parser) ------------------
 if [ -x "$SPARQ_VALIDATE" ] && rdflib_ok; then
-  "$SPARQ_VALIDATE" "$DATA" "$SHAPES" --turtle > "$tmp/sparq.ttl" || true
+  "$SPARQ_VALIDATE" "$DATA" "$SHAPES" --turtle > "$tmp/sparq.ttl" || [ "$?" -eq 1 ]
   out="$("$RDFLIB_PYTHON" "$COUNTER" --format turtle "$tmp/sparq.ttl")"
   VIOL[sparq]="$(printf '%s' "$out" | "$RDFLIB_PYTHON" -c 'import json,sys;print(json.load(sys.stdin)["violations"])')"
   CONF[sparq]="$(printf '%s' "$out" | "$RDFLIB_PYTHON" -c 'import json,sys;print(json.load(sys.stdin)["conforms"])')"
@@ -53,12 +53,12 @@ fi
 if have "$PYSHACL" && rdflib_ok; then
   recipe="{\"cmd\":[\"$PYSHACL\",\"-s\",\"{shapes}\",\"-f\",\"turtle\",\"-o\",\"{report}\",\"{data}\"],\"report_format\":\"turtle\",\"report_to\":\"file\",\"version_cmd\":[\"$PYSHACL\",\"--version\"]}"
   "$RDFLIB_PYTHON" "$HERE/report_cli_adapter.py" --recipe "$recipe" \
-    --data "$DATA" --shapes "$SHAPES" --engine pyshacl --json > "$tmp/py.tsv" 2>"$tmp/py.json" || true
+    --data "$DATA" --shapes "$SHAPES" --engine pyshacl --json > "$tmp/py.tsv" 2>"$tmp/py.json" || { cat "$tmp/py.json" >&2; exit 1; }
   if [ -s "$tmp/py.tsv" ]; then
     VIOL[pyshacl]="$(cut -f2 "$tmp/py.tsv")"
     CONF[pyshacl]="$("$RDFLIB_PYTHON" -c 'import json,sys;print(json.load(open(sys.argv[1]))["conforms"])' "$tmp/py.json")"
     ran=$((ran+1)); log "pyshacl     : violations=${VIOL[pyshacl]} conforms=${CONF[pyshacl]}"
-  else log "pyshacl     : SKIP (ran but produced no row — see stderr)"; fi
+  else log "pyshacl     : no result row"; exit 1; fi
 else
   log "pyshacl     : SKIP (pip install pyshacl + need rdflib)"
 fi
@@ -67,12 +67,12 @@ fi
 if have node && [ -d "$JS_MODULES_DIR/node_modules/rdf-validate-shacl" ]; then
   node "$HERE/js_shacl_adapter.mjs" --data "$DATA" --shapes "$SHAPES" \
     --engine rdf-validate-shacl --modules-dir "$JS_MODULES_DIR" --json \
-    > "$tmp/js.tsv" 2>"$tmp/js.json" || true
+    > "$tmp/js.tsv" 2>"$tmp/js.json" || { cat "$tmp/js.json" >&2; exit 1; }
   if [ -s "$tmp/js.tsv" ]; then
     VIOL[rvs]="$(cut -f2 "$tmp/js.tsv")"
     CONF[rvs]="$(node -e 'const fs=require("fs");process.stdout.write(String(JSON.parse(fs.readFileSync(process.argv[1],"utf8")).conforms))' "$tmp/js.json")"
     ran=$((ran+1)); log "rdf-validate-shacl: violations=${VIOL[rvs]} conforms=${CONF[rvs]}"
-  else log "rdf-validate-shacl: SKIP (ran but produced no row — see stderr)"; fi
+  else log "rdf-validate-shacl: no result row"; exit 1; fi
 else
   log "rdf-validate-shacl: SKIP (npm i rdf-validate-shacl + set JS_MODULES_DIR)"
 fi
