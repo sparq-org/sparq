@@ -1267,7 +1267,6 @@ pub(crate) fn active() -> bool {
 }
 
 /// Rows that can still fit in an intermediate at its output width.
-#[cfg(feature = "dp-planner")]
 pub(super) fn admitted_rows(width_in_ids: usize) -> usize {
     let a = ACTIVE.with(Cell::get);
     if a.max_bytes == usize::MAX {
