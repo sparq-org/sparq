@@ -146,10 +146,8 @@ sq-s1uy / sq-73om / sq-tiq4 — flagged for Fable re-review when available."#
 // sparq seam that phase reuses, so the layout is self-documenting. All are gated behind
 // `fedclient`.
 
-/// §4.1 — **source-type abstraction**: the `SourceType` enum (Endpoint | BrTpf | Tpf |
-/// Local) and the `FederatedSource` trait (`discover()` + `execute(&SubQuery) ->
-/// SolutionStream`), the sparq analogue of Comunica's `IQuerySource`. Phase 2 wires the
-/// Endpoint adapter over the engine's existing SRJ transport; Phase 6 adds brTPF/TPF.
+/// Source adapters and the [`FederatedSource`] trait. Endpoints return raw SPARQL
+/// Results JSON. Fragment adapters return bindings through their `solutions` methods.
 #[cfg(feature = "fedclient")]
 pub mod source;
 // sq-g2xs: the SSRF-guarded ureq resolver and client used by every native federation
@@ -180,6 +178,11 @@ pub use source::HttpTransport;
 // parse (control/data split, `hydra:totalItems`/`void:triples` count, `hydra:next` pagination).
 #[cfg(all(feature = "fedclient", not(target_arch = "wasm32")))]
 pub use source::HttpFragmentTransport;
+
+#[cfg(all(feature = "fedclient", not(target_arch = "wasm32")))]
+pub mod signed;
+#[cfg(all(feature = "fedclient", not(target_arch = "wasm32")))]
+pub use signed::{SignedHttp, Storage, UNION_DEFAULT_GRAPH};
 
 /// brTPF binding-block **transport encodings** (bead `sq-6ihg`, follow-up to the server's
 /// `sq-dxhb`): a COMPACT, self-describing BINARY mapping wire ([`wire::encode_bindings`] /
@@ -214,11 +217,8 @@ pub use discovery::{
     PatternProbeConfig, PatternProbeOutcome, PatternProbeSession, PatternProbeStats,
 };
 
-/// §4.2 — **planner bridge**: lower the parsed query's BGP into `sparq-fedplan`'s light
-/// `Bgp`/`TriplePattern`/`Term`/`Var`, build one `SourceDescriptor` per discovered source,
-/// call [`select_sources`](sparq_fedplan::select_sources) +
-/// [`plan_bgp`](sparq_fedplan::plan_bgp), and resolve plan pattern/source *indices* to
-/// patterns / endpoint adapters (Phase 3). The client does NOT write a new planner.
+/// Resolve plan indices to patterns and adapters and lower individual patterns to
+/// endpoint queries or fragment requests. [`select`] handles SELECT query parsing.
 #[cfg(feature = "fedclient")]
 pub mod planner;
 
@@ -246,11 +246,8 @@ pub use pushdown::{
     render_values_block, ExclusiveGroup, Filter, OrderKey, PushedGroup, DEFAULT_BIND_BLOCK,
 };
 
-/// §4.4 — **physical federation operators**: interpret a `JoinTree` into operators —
-/// `Bind` → VALUES/brTPF bind-join, `Hash`/`Streaming` → the reused
-/// [`StreamJoin`](sparq_fedplan::StreamJoin), `Local` → `sparq-engine` local eval — over
-/// the async `SolutionStream` boundary (the Phase-5 [`stream`] item, not yet defined),
-/// with concurrent fan-out (Phase 3/5).
+/// Materialised and streaming joins over single-source leaves or unions of sources.
+/// For bind joins between request groups, see [`select::Select::stream`].
 #[cfg(feature = "fedclient")]
 pub mod operators;
 // sq-j27p: re-export the Phase-3 materialised single-source interpreter surface.
@@ -267,22 +264,20 @@ pub use operators::{stream_single_source, ScatterPool, StreamOptions, StreamingJ
 #[cfg(feature = "fedclient")]
 pub use operators::{materialize_multi_source, stream_multi_source};
 
-/// §4.4 — the **`SolutionStream`** abstraction the client owns at its boundary (the
-/// engine stays materialised, §7). Backpressured + bounded (Rust ownership + explicit
-/// buffer bounds + the reused StreamJoin spill — no GC heap). Adapters yield it;
-/// operators consume and produce it (Phase 5).
+/// A blocking solution iterator with bounded channels between producers and consumers.
 #[cfg(feature = "fedclient")]
 pub mod stream;
 // sq-vtba: re-export the Phase-5 `SolutionStream` boundary surface at the crate root.
 #[cfg(feature = "fedclient")]
 pub use stream::{Solution, SolutionSink, SolutionStream, StreamItem};
 
-/// §4.5 — **adaptive re-planning** (Phase 7, bead sq-ij5x, the FINAL phase of epic sq-dnko):
-/// the opt-in ANAPSID feedback loop. As streaming execution proceeds, each completed operator
-/// reports its OBSERVED leaf cardinality; when that diverges materially from the static
-/// estimate, the client re-invokes `sparq-fedplan`'s planner (its `AdaptiveExecutor`, which
-/// owns the divergence trigger + hysteresis + soundness proof) on the UNJOINED REMAINDER to
-/// pick a cheaper suffix order — bounded to at most ONCE per operator boundary (no thrashing).
+/// Send the requests of one [`select::Select`], with bind joins between its request groups.
+#[cfg(feature = "fedclient")]
+pub mod execute;
+
+/// Adaptive execution fetches and counts the leaves before joining them. At join
+/// boundaries `AdaptiveExecutor` can pick a cheaper order for the remaining joins.
+/// The client asks it at most once per boundary.
 /// Re-planning changes the plan, never the answer (result-multiset-preserving). Behind the
 /// extra default-OFF `fedclient-adaptive` feature (which pulls `sparq-fedplan/adaptive-replan`).
 /// Two entry points: single-source (the `MultiSource`-guarded loop) and multi-source

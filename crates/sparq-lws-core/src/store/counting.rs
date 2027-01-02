@@ -357,6 +357,7 @@ impl<S: SparqClient> CountingSparqClient<S> {
     }
 }
 
+#[deny(clippy::missing_trait_methods)]
 #[async_trait]
 impl<S: SparqClient> SparqClient for CountingSparqClient<S> {
     /// Snapshot of every record IRI and the blob key it names, including retained bodies.
@@ -701,6 +702,28 @@ impl<S: SparqClient> SparqClient for CountingSparqClient<S> {
         result
     }
 
+    async fn delete_with_rules(
+        &self,
+        iri: &str,
+        parent: Option<&str>,
+        rules: &str,
+    ) -> Result<(DeleteOutcome, Vec<String>), SparqError> {
+        #[cfg(test)]
+        self.counters.record_method("index.delete_with_rules");
+        let _g = self.counters.op_guard();
+        self.counters.count_update();
+        let outcome = self.inner.delete_with_rules(iri, parent, rules).await?;
+        self.counters.count_queries(2);
+        if outcome.0 == DeleteOutcome::Deleted {
+            // The receipt read (after the marker's), then the cleanup.
+            self.counters.count_update();
+        } else {
+            // The epoch and existence reads, after an absent marker.
+            self.counters.count_queries(1);
+        }
+        Ok(outcome)
+    }
+
     async fn delete_meta_if_empty(
         &self,
         iri: &str,
@@ -929,6 +952,7 @@ impl<B: BlobStore> KeyAdmin for CountingBlobStore<B> {
     }
 }
 
+#[deny(clippy::missing_trait_methods)]
 #[async_trait]
 impl<B: BlobStore> BlobStore for CountingBlobStore<B> {
     #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
@@ -1155,6 +1179,7 @@ mod tests {
                     trashed_at: SystemTime::UNIX_EPOCH,
                     deleted_by: None,
                     deleter_could_read: true,
+                    rules: None,
                 }
             ),
             "index.move_to_trash",
@@ -1179,6 +1204,21 @@ mod tests {
             0,
             1
         );
+        let other = "https://p/c/other";
+        let stored = sparq.inner.get_meta(child).await.unwrap();
+        sparq.inner.put_meta(other, stored).await.unwrap();
+        for (outcome, queries, updates) in [
+            (DeleteOutcome::Deleted, 2, 2),
+            (DeleteOutcome::NotFound, 3, 1),
+        ] {
+            let result = check!(
+                sparq.delete_with_rules(other, Some(parent), "https://p/c/other.acl"),
+                "index.delete_with_rules",
+                queries,
+                updates
+            );
+            assert_eq!(result.0, outcome);
+        }
         assert_eq!(
             check!(
                 sparq.delete_resource_retiring(child, Some(parent)),

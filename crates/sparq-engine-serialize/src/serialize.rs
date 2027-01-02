@@ -9,7 +9,7 @@
 //! This whole module lives behind the **`serialize-rdf`** cargo feature: a consumer
 //! that only needs N-Triples (the always-on `triples_to_ntriples`) pays nothing —
 //! no extra code compiles and no new dependency enters the default build. The writers
-//! reuse the existing `oxrdf` term/IRI/literal infrastructure (no new crates).
+//! use `oxrdf` terms. The feature also enables `sparq-jsonld` and `rustc-hash`.
 //!
 //! ## What's here
 //!
@@ -24,11 +24,13 @@
 //! * [`write_nquads`] — N-Triples with the 4th graph column.
 //! * [`graph_to_turtle`] / [`graph_to_trig`] / [`graph_to_nquads`] — pull the triples
 //!   straight out of a [`Graph`] (and its named graphs, for the dataset formats).
+//!   Dataset writers that take a `Graph` panic if a stored named graph cannot
+//!   be opened. Call [`Graph::open_all_named`] first to handle that error.
 //! * [`graph_to_jsonld`] / [`write_jsonld`] — JSON-LD 1.1 in the **expanded**,
 //!   **flattened**, or basic prefix **compacted** document form (see [`JsonLdForm`]).
-//!   A native writer (no json-ld crate, zero new deps) built on the same oxrdf terms,
-//!   implementing the Deserialize-to-RDF inverse: it emits exactly the node objects the
-//!   JSON-LD-to-RDF algorithm would consume back into this triple set.
+//!   These writers group nodes directly. For processor options, a context or
+//!   a frame, use [`write_jsonld_document`]. Triple terms become opaque `@id`
+//!   strings and cannot round-trip as triple terms.
 //! * [`graph_to_jsonld_pretty`] / [`write_jsonld_pretty`] (+ the `*_with` wrappers,
 //!   sq-ixc3.3) — the same JSON-LD documents in an indented, multi-line shape. A
 //!   whitespace-only presentation pass ([`JsonLdPrettyOptions`]) layered over the
@@ -50,6 +52,7 @@
 use oxrdf::{BlankNode, NamedOrBlankNode, Term, Triple};
 use sparq_core::Graph;
 use sparq_jsonld::json::write_string as json_str;
+use sparq_jsonld::sort::sort_by;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 
@@ -68,7 +71,8 @@ pub type Prefixes = BTreeMap<String, String>;
 /// convenience wrappers use these). Covers the namespaces that dominate real data
 /// so the common case compacts without the caller declaring anything.
 pub fn default_prefixes() -> Prefixes {
-    [
+    let mut prefixes = Prefixes::new();
+    for (prefix, namespace) in [
         ("rdf", "http://www.w3.org/1999/02/22-rdf-syntax-ns#"),
         ("rdfs", "http://www.w3.org/2000/01/rdf-schema#"),
         ("xsd", "http://www.w3.org/2001/XMLSchema#"),
@@ -78,10 +82,10 @@ pub fn default_prefixes() -> Prefixes {
         ("dc", "http://purl.org/dc/terms/"),
         ("skos", "http://www.w3.org/2004/02/skos/core#"),
         ("sh", "http://www.w3.org/ns/shacl#"),
-    ]
-    .into_iter()
-    .map(|(k, v)| (k.to_string(), v.to_string()))
-    .collect()
+    ] {
+        prefixes.insert(prefix.to_string(), namespace.to_string());
+    }
+    prefixes
 }
 
 /// (sq-l5kr) Builds a [`Prefixes`] map from a caller-supplied list of
@@ -99,17 +103,18 @@ pub fn default_prefixes() -> Prefixes {
 /// On a duplicate prefix label the **last** pair wins (`BTreeMap` insertion order), so a
 /// caller can layer overrides after a base set. The empty-string label is the default
 /// (`@prefix : <…>`) namespace, exactly as elsewhere in this module. Namespace IRIs are
-/// taken verbatim — no validation — so a malformed IRI simply never matches any term and
-/// abbreviates nothing (the writer falls back to the full `<IRI>`, never corrupt output).
+/// taken verbatim. Supply valid labels and namespace IRIs because the writers
+/// can emit them without validation.
 pub fn prefixes_from_pairs<P, N>(pairs: impl IntoIterator<Item = (P, N)>) -> Prefixes
 where
     P: Into<String>,
     N: Into<String>,
 {
-    pairs
-        .into_iter()
-        .map(|(p, n)| (p.into(), n.into()))
-        .collect()
+    let mut prefixes = Prefixes::new();
+    for (prefix, namespace) in pairs {
+        prefixes.insert(prefix.into(), namespace.into());
+    }
+    prefixes
 }
 
 // ---------------------------------------------------------------------------
@@ -200,6 +205,15 @@ fn is_simple_pn_local(s: &str) -> bool {
 // Term rendering (Turtle / TriG flavour — prefix-aware).
 // ---------------------------------------------------------------------------
 
+// A nonempty PN_PREFIX follows the blank label grammar with a stricter first
+// character and no colons. The empty label names the default namespace.
+fn turtle_prefix(label: &str) -> bool {
+    label.is_empty()
+        || (!label.starts_with(|c: char| c == '_' || c.is_ascii_digit())
+            && !label.contains(':')
+            && oxrdf::BlankNodeRef::new(label).is_ok())
+}
+
 /// Renders an IRI as a prefixed name if a registered prefix is a proper, splittable
 /// match (longest namespace wins for determinism); otherwise as a full escaped IRIREF.
 /// `rdf:type` in predicate position is handled by the caller (`a`), not here.
@@ -214,7 +228,7 @@ fn write_iri(iri: &str, prefixes: &Prefixes, out: &mut String) {
     let mut best: Option<(&str, &str, usize)> = None;
     for (pfx, ns) in prefixes {
         if let Some(local) = iri.strip_prefix(ns.as_str()) {
-            if is_simple_pn_local(local) {
+            if is_simple_pn_local(local) && turtle_prefix(pfx) {
                 match best {
                     Some((_, _, best_ns_len)) if best_ns_len >= ns.len() => {}
                     _ => best = Some((pfx.as_str(), local, ns.len())),
@@ -243,9 +257,10 @@ struct PrefixTable<'a> {
 
 impl<'a> PrefixTable<'a> {
     fn new(prefixes: &'a Prefixes) -> Self {
+        let prefixes: Vec<_> = prefixes.iter().filter(|(p, _)| turtle_prefix(p)).collect();
         let mut entries: Vec<(&str, &str)> =
             prefixes.iter().map(|(p, n)| (p.as_str(), n.as_str())).collect();
-        entries.sort_by_key(|e| std::cmp::Reverse(e.1.len()));
+        sort_by(&mut entries, |a, b| b.1.len().cmp(&a.1.len()));
         PrefixTable { entries }
     }
 
@@ -302,7 +317,7 @@ impl<'a> PrefixTable<'a> {
             .filter(|(_, u)| **u)
             .map(|(e, _)| *e)
             .collect();
-        labels.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        sort_by(&mut labels, |a, b| a.0.cmp(b.0));
         labels
     }
 
@@ -438,9 +453,9 @@ fn write_subject(subj: &NamedOrBlankNode, prefixes: &Prefixes, out: &mut String)
 // Turtle.
 // ---------------------------------------------------------------------------
 
-/// Serializes a set of triples as Turtle: a `@prefix` header for every prefix actually
-/// used, then grouped predicate-object lists per subject (`s p1 o1, o2 ; p2 o3 .`), with
-/// `a` standing in for `rdf:type`. Only the prefixes that are used appear in the header.
+/// Serializes triples as Turtle with grouped predicate-object lists per subject
+/// (`s p1 o1, o2 ; p2 o3 .`). The prefix scan includes `rdf:type` rendered as `a`
+/// and implicit literal datatypes, so some declarations can go unused.
 ///
 /// Row order is a faithful, deterministic function *of the input slice*: subjects in
 /// first-seen order, predicates grouped, objects in input order. It is **not** canonicalised
@@ -715,9 +730,8 @@ pub fn write_turtle_streaming<W: std::io::Write>(
 /// its triples. `None` name = the default graph.
 pub type NamedGraph<'a> = (Option<&'a Term>, &'a [Triple]);
 
-/// Serializes a dataset as TriG: the `@prefix` header, then the default graph's statements
-/// (unwrapped), then each named graph as `GRAPH <g> { … }`. The shared header covers every
-/// prefix used across all graphs.
+/// Writes a shared prefix header followed by nonempty graphs in input order.
+/// Default graph statements are unwrapped. Named graphs use `GRAPH <g> { … }`.
 pub fn write_trig(graphs: &[NamedGraph<'_>], prefixes: &Prefixes) -> String {
     let mut out = String::new();
     // Header over every graph's triples and every emitted graph name.
@@ -765,9 +779,9 @@ fn write_graph_name(g: &Term, prefixes: &Prefixes, out: &mut String) {
 
 /// (sq-townn, survey §A7) Streams `graphs` as TriG into `w` WITHOUT building the
 /// whole rendered output `String`: the shared used-prefix `@prefix` header (one pass over
-/// the union of every graph's triples), then the default graph's statements (unwrapped),
-/// then each named graph as `GRAPH <g> { … }` — each graph's body streamed one subject block
-/// at a time, exactly as [`write_turtle_streaming`] does.
+/// the union of every graph’s triples), then nonempty graphs in input order.
+/// Default graph statements are unwrapped. Named graphs use `GRAPH <g> { … }`.
+/// Each body streams one subject block at a time as in [`write_turtle_streaming`].
 ///
 /// The bytes written are IDENTICAL to [`write_trig`] over the same `graphs` under the same
 /// subject-contiguity precondition (graph-sourced triples always satisfy it — see
@@ -1096,7 +1110,7 @@ fn turtle_row_order(rows: Vec<[sparq_core::dict::Id; 3]>) -> Vec<[sparq_core::di
         return rows;
     }
     let mut idx: Vec<usize> = (0..rows.len()).collect();
-    idx.sort_by_key(|&i| keys[i]); // stable: objects keep input order
+    sort_by(&mut idx, |&a, &b| keys[a].cmp(&keys[b])); // stable: objects keep input order
     idx.into_iter().map(|i| rows[i]).collect()
 }
 
@@ -1142,11 +1156,8 @@ fn graph_to_turtle_ids(graph: &Graph, prefixes: &Prefixes) -> String {
 /// with a caller-supplied prefix map, WITHOUT building the whole rendered output `String` —
 /// the front door for HTTP chunked CONSTRUCT/DESCRIBE responses over a large graph.
 ///
-/// The bytes written equal [`graph_to_turtle_with`] over the same graph and prefixes: both
-/// feed `graph_triples` (the SPO-ordered, hence subject-contiguous, store walk), so the
-/// streaming writer's per-subject buffering produces byte-identical output. Only the triple
-/// slice (which `graph_to_turtle_with` already materialises) plus one subject block live in
-/// memory at once — the rendered output `String` is never built.
+/// This materialises the default graph’s triples in store order and buffers one
+/// subject block at a time. [`graph_to_turtle_with`] instead renders dictionary IDs.
 #[cfg(feature = "streaming-serialization")]
 pub fn graph_to_turtle_streaming<W: std::io::Write>(
     graph: &Graph,
@@ -1454,8 +1465,7 @@ fn write_term_full(term: &Term, out: &mut String) {
 
 /// Serializes a set of triples as PRETTY Turtle: a prefix-alphabetical, used-only
 /// `@prefix` header, then blank-line-separated subject blocks with stable (sorted)
-/// ordering and a configurable indent. See the module-level [pretty section](self)
-/// notes for how this differs from [`write_turtle`].
+/// ordering and a configurable indent. Repeated triples are emitted once.
 ///
 /// The output is round-trip-correct: re-parsing it yields the same triple set as the
 /// input (the same property [`write_turtle`] holds, reusing the same term/escaping
@@ -1556,7 +1566,8 @@ pub fn graph_to_turtle_pretty_with(
 /// Serializes a dataset as PRETTY TriG: a single shared, prefix-alphabetical `@prefix`
 /// header over every graph, then the default graph's blocks at top level, then each named
 /// graph wrapped in a `GRAPH <g> { … }` block. Graph order: default graph first, then
-/// named graphs by their N-Triples spelling. Mirrors the site's `prettyTrig`.
+/// nonempty named graphs by their N-Triples spelling. Duplicate triples within a block
+/// are emitted once.
 pub fn write_trig_pretty(
     graphs: &[NamedGraph<'_>],
     prefixes: &Prefixes,
@@ -1565,7 +1576,7 @@ pub fn write_trig_pretty(
     // Partition: default graph (name `None`) first, then named graphs sorted by their
     // N-Triples spelling.
     let mut named: Vec<&NamedGraph<'_>> = graphs.iter().filter(|(n, _)| n.is_some()).collect();
-    named.sort_by_key(|a| nt_key(a.0.expect("named-graph filter guarantees Some")));
+    named.sort_by_cached_key(|a| nt_key(a.0.expect("named-graph filter guarantees Some")));
 
     let mut sections: Vec<String> = Vec::new();
     if opts.abbreviate {
@@ -1883,26 +1894,17 @@ fn limit_list_nesting<'a>(
 
 /// Which JSON-LD 1.1 document form [`write_jsonld`] / [`graph_to_jsonld`] emits.
 ///
-/// All three are *round-trippable* (re-parsing reconstructs the same RDF). They differ
-/// only in shape and in whether IRIs are abbreviated:
-///
-/// * [`Expanded`](JsonLdForm::Expanded) — the fully-explicit form: a flat array of node
-///   objects, every IRI a full string, every value an `@value`/`@id` object. No
-///   `@context`. This is the algorithmic core and the safest interop target.
-/// * [`Flattened`](JsonLdForm::Flattened) — like expanded but guarantees every node
-///   appears exactly once at the top level (subjects merged) and wraps named graphs in
-///   `@graph`. For a triple store the expanded output is already node-merged, so this
-///   adds the dataset `@graph` framing and a stable node ordering.
-/// * [`Compacted`](JsonLdForm::Compacted) — a basic prefix `@context` (from the supplied
-///   prefix map) abbreviating IRIs to `prefix:local` / terms, `@type` shorthand for
-///   `rdf:type`, and `@language`/`@type`-free plain strings where safe.
+/// All three forms group subjects within each graph in first-seen order and use
+/// `@type` for IRI objects of `rdf:type`. Recognised lists use `@list`. Literals
+/// remain value objects even in the prefix-compacted form. Triple terms are written
+/// as opaque `@id` strings and cannot round-trip as triple terms.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum JsonLdForm {
-    /// Fully-expanded: flat node-object array, no `@context`, every IRI explicit.
+    /// Full IRIs without a context. A top-level `@graph` is used only with named graphs.
     Expanded,
-    /// Flattened: node-merged with named graphs wrapped in `@graph` and stable ordering.
+    /// Full IRIs under a top-level `@graph`, even for the default graph alone.
     Flattened,
-    /// Compacted: a prefix-based `@context` abbreviating IRIs (best-effort, lossless).
+    /// Prefix abbreviations with a top-level `@context` and `@graph`.
     Compacted,
 }
 
@@ -1993,7 +1995,7 @@ fn compact_iri(iri: &str, prefixes: &Prefixes) -> Option<String> {
         if let Some(local) = iri.strip_prefix(ns.as_str()) {
             if is_simple_pn_local(local) && !local.is_empty() {
                 match best {
-                    Some((_, bns)) if bns.len() >= ns.len() => {}
+                    Some((_, best_local)) if best_local.len() <= local.len() => {}
                     _ => best = Some((pfx.as_str(), local)),
                 }
             }
@@ -2233,19 +2235,21 @@ fn write_context(graphs: &[NamedGraph<'_>], prefixes: &Prefixes, out: &mut Strin
 
 /// Serializes an RDF dataset (default + named graphs) as a JSON-LD 1.1 document in `form`.
 ///
-/// * **Default graph only** (no named graphs) → a bare node-object array (expanded /
-///   flattened), or a `{"@context": …, "@graph": [ … ]}` object (compacted).
+/// Only the first unnamed entry supplies default graph triples.
+///
+/// * **Default graph only** → a bare array in expanded form, an object with `@graph`
+///   in flattened form, or an object with `@context` and `@graph` in compacted form.
 /// * **With named graphs** → a top-level object whose `@graph` holds the default graph's nodes
 ///   plus one `{"@id": <g>, "@graph": [ … ]}` entry per named graph (the standard JSON-LD
-///   dataset shape), wrapped under `@context` for the compacted form.
+///   dataset shape), with a sibling `@context` for the compacted form.
 ///
 /// `prefixes` is consulted only for [`JsonLdForm::Compacted`]; the expanded/flattened forms
 /// always emit full IRIs. The compacted form leaves out a prefix label that JSON-LD cannot
 /// use (empty, `_`, starting with `@`, or containing `:` or `/`), and one that is also the
-/// scheme of an IRI in the dataset (`urn` beside `urn:a:b`).
+/// scheme of an IRI without `//` after the colon (`urn` beside `urn:a:b`).
 ///
-/// Node and predicate order is a faithful function of the input slice (subjects and
-/// predicates in first-seen order) with no canonicalising sort, so — as with
+/// Subjects and ordinary predicates follow first-seen order. `@type` precedes
+/// ordinary predicates. As with
 /// [`write_turtle`] — the [`graph_to_jsonld`] family inherits the store's
 /// thread-count-dependent row order. JSON-LD specifies no canonical node order; see
 /// `research/dict-id-order-determinism-audit.md`.
@@ -2255,11 +2259,12 @@ pub fn write_jsonld(graphs: &[NamedGraph<'_>], form: JsonLdForm, prefixes: &Pref
     let shared = shared_blank_nodes(graphs);
     let mut out = String::new();
 
-    let default_triples: &[Triple] = graphs
-        .iter()
-        .find(|(n, _)| n.is_none())
-        .map(|(_, ts)| *ts)
-        .unwrap_or(&[]);
+    // Group each subject once even when the default graph spans several slices.
+    let mut defaults = graphs.iter().filter(|(n, _)| n.is_none()).map(|(_, ts)| *ts);
+    let mut default_triples = std::borrow::Cow::Borrowed(defaults.next().unwrap_or(&[]));
+    for more in defaults {
+        default_triples.to_mut().extend_from_slice(more);
+    }
     let named: Vec<&NamedGraph<'_>> = graphs.iter().filter(|(n, _)| n.is_some()).collect();
 
     // A bare array is only valid for the *expanded* form when there are no named graphs.
@@ -2271,7 +2276,7 @@ pub fn write_jsonld(graphs: &[NamedGraph<'_>], form: JsonLdForm, prefixes: &Pref
 
     if !needs_graph_object {
         out.push('[');
-        write_nodes(default_triples, pfx, &shared, &mut out);
+        write_nodes(&default_triples, pfx, &shared, &mut out);
         out.push(']');
         return out;
     }
@@ -2286,7 +2291,7 @@ pub fn write_jsonld(graphs: &[NamedGraph<'_>], form: JsonLdForm, prefixes: &Pref
     }
     out.push_str("\"@graph\":[");
     let start = out.len();
-    write_nodes(default_triples, pfx, &shared, &mut out);
+    write_nodes(&default_triples, pfx, &shared, &mut out);
     let mut wrote = out.len() > start;
     for (name, ts) in named {
         let g = name.as_ref().expect("named graph has a name");
@@ -2343,7 +2348,7 @@ pub fn graph_to_jsonld_with(graph: &Graph, form: JsonLdForm, prefixes: &Prefixes
 // ===========================================================================
 mod compact;
 pub use compact::{
-    parse_context_json, write_jsonld_compact, write_jsonld_document, ActiveContext, DocumentLoader,
+    parse_context_json, stop_when as stop_jsonld_when, write_jsonld_compact, write_jsonld_document, ActiveContext, DocumentLoader,
     Json as JsonLdValue, JsonLdDocument, JsonLdError, JsonLdErrorCode, JsonLdOptions, NoopLoader,
     RdfDirection, RemoteDocument,
 };
@@ -2371,9 +2376,8 @@ pub fn graph_to_jsonld_document(
 /// `@id`/`@type` keyword aliasing, performing value + node + IRI compaction.
 ///
 /// `context` is the parsed `@context` JSON (build it with [`parse_context_json`] from a
-/// context string, or construct the [`JsonLdValue`] directly). The compaction is **lossless**:
-/// a round-trip through a JSON-LD-to-RDF processor reconstructs the original dataset. See
-/// [`write_jsonld_compact`] for the behaviour on a rejected `@context`.
+/// context string, or construct the [`JsonLdValue`] directly). See [`write_jsonld_compact`]
+/// for rejected contexts and the treatment of triple terms.
 pub fn graph_to_jsonld_compact(graph: &Graph, context: &JsonLdValue) -> String {
     let owned = dataset_graphs(graph);
     let view: Vec<NamedGraph<'_>> = owned
@@ -2401,8 +2405,9 @@ pub use compact::write_jsonld_framed;
 /// `frame` is the parsed frame JSON (build it with [`parse_context_json`] from a frame string,
 /// or construct the [`JsonLdValue`] directly). The output is a `{"@context": …, "@graph": […]}`
 /// document, collapsing to the bare framed node merged with `@context` for a single matched
-/// root (the `omitGraph` default). Matching runs over the merged graph of the whole dataset,
-/// per the spec.
+/// root (the `omitGraph` default). Matching uses the merged graph unless the frame has
+/// a top-level `@graph`, which selects the default graph. A rejected frame yields
+/// the expanded document.
 pub fn graph_to_jsonld_framed(graph: &Graph, frame: &JsonLdValue) -> String {
     let owned = dataset_graphs(graph);
     let view: Vec<NamedGraph<'_>> = owned
@@ -5852,6 +5857,7 @@ ex:bob
     fn escape_iri_escapes_special_chars() {
         let mut out = String::new();
         escape_iri("http://ex/has>bracket", &mut out);
+        assert_eq!(out, "<http://ex/has\\u003Ebracket>");
         assert!(
             out.contains("\\u003E"),
             "closing angle bracket escaped: {}",
@@ -5865,6 +5871,7 @@ ex:bob
         // A C0 control character (U+0001) hits the same match arm.
         out.clear();
         escape_iri("http://ex/ctrl\u{01}", &mut out);
+        assert_eq!(out, "<http://ex/ctrl\\u0001>");
         assert!(out.contains("\\u0001"), "control char escaped: {}", out);
     }
 

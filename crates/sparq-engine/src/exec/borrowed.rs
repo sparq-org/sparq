@@ -3,7 +3,7 @@
 //!
 //! Unsupported operands, including arguments of the wrong type, go back to the general
 //! evaluator. Only that evaluator decides which error the expression gives.
-use super::compiled::stored_operand;
+use super::compiled::{captured_literal, stored_operand};
 use super::*;
 use spargebra::algebra::Function as F;
 use std::borrow::Cow;
@@ -35,18 +35,27 @@ impl<'a> Text<'a> {
             Cow::Owned(mut value) => {
                 value.truncate(range.end);
                 value.drain(..range.start);
-                Cow::Owned(value)
+                Cow::Owned(computed_strings::compact(value))
             }
         };
         Text { value, ..self }
     }
 }
 
-// All new strings come from these five constructors or Text::slice on owned text.
+// All new strings come from these five constructors or Text::slice on owned text. The two whose
+// result can be long decline then: only the general evaluator counts such a string.
 
 /// A stored IRI's two pieces as one text.
-fn joined(prefix: &str, suffix: &str) -> String {
-    [prefix, suffix].concat()
+#[inline]
+fn joined(prefix: &str, suffix: &str) -> Option<String> {
+    let bytes = prefix.len() + suffix.len();
+    if !computed_strings::transient(bytes) {
+        return None;
+    }
+    let mut text = String::with_capacity(bytes);
+    text.push_str(prefix);
+    text.push_str(suffix);
+    Some(text)
 }
 
 /// The text of an integer that its ID holds.
@@ -54,13 +63,17 @@ fn integer_text(id: Id) -> String {
     (id - dict::INLINE_BASE).to_string()
 }
 
-fn change_case(value: &str, f: &F) -> String {
+fn change_case(value: &str, f: &F) -> Option<String> {
+    // A case mapping at most triples a character's UTF-8 length.
+    if !computed_strings::transient(value.len().saturating_mul(3)) {
+        return None;
+    }
     #[cfg(test)]
     CASE_CHANGES.set(CASE_CHANGES.get() + 1);
-    match f {
+    Some(match f {
         F::LCase => value.to_lowercase(),
         _ => value.to_uppercase(),
-    }
+    })
 }
 
 fn to_value(text: Text) -> Value {
@@ -103,27 +116,39 @@ fn plain_text<'a>(graph: &'a Graph, row: &[Id], e: &'a CompiledExpr) -> Option<C
     read(graph, row, e, true)?.untagged()
 }
 
+/// A stored or constant text. A long one counts as rows. Once the query must stop, the general
+/// evaluator takes over and fails.
+#[inline]
+fn counted(value: &str) -> Option<&str> {
+    (!budget::stop_after_text(value.len())).then_some(value)
+}
+
 /// `plain` stops as soon as the result is known to keep a language tag.
 /// STRBEFORE and STRAFTER must first check whether the substring matches.
 fn read<'a>(graph: &'a Graph, row: &[Id], e: &'a CompiledExpr, plain: bool) -> Option<Text<'a>> {
     #[cfg(test)]
     READS.set(READS.get() + 1);
     match e {
-        CompiledExpr::Literal(l, _) if l.datatype() == xsd::STRING => Some(Text::simple(l.value())),
+        CompiledExpr::Literal(l, _) if l.datatype() == xsd::STRING => {
+            Some(Text::simple(counted(l.value())?))
+        }
+        CompiledExpr::Captured(term) => captured_literal(term)
+            .filter(|l| l.datatype() == xsd::STRING)
+            .and_then(|l| Some(Text::simple(counted(l.value())?))),
         CompiledExpr::Var(_) => match graph.dict().term_parts(stored_operand(row, e)?) {
             dict::TermParts::Lit {
                 value,
                 lang: Some(lang),
                 ..
             } if !plain => Some(Text {
-                value: value.into(),
+                value: counted(value)?.into(),
                 lang: Some(lang),
             }),
             dict::TermParts::Lit {
                 value,
                 datatype,
                 lang: None,
-            } if datatype == xsd::STRING.as_str() => Some(Text::simple(value)),
+            } if datatype == xsd::STRING.as_str() => Some(Text::simple(counted(value)?)),
             _ => None,
         },
         CompiledExpr::FunctionCall(f, args) => text_call(graph, row, f, args, plain),
@@ -169,9 +194,9 @@ fn text_call<'a>(
             }
             match graph.dict().term_parts(stored_operand(row, arg)?) {
                 dict::TermParts::Iri { prefix, suffix } => {
-                    Some(Text::simple(joined(prefix, suffix)))
+                    Some(Text::simple(joined(prefix, suffix)?))
                 }
-                dict::TermParts::Lit { value, .. } => Some(Text::simple(value)),
+                dict::TermParts::Lit { value, .. } => Some(Text::simple(counted(value)?)),
                 _ => None,
             }
         }
@@ -185,7 +210,7 @@ fn text_call<'a>(
         F::LCase | F::UCase => {
             let Text { value, lang } = read(graph, row, arg, plain)?;
             Some(Text {
-                value: change_case(&value, f).into(),
+                value: change_case(&value, f)?.into(),
                 lang,
             })
         }
@@ -334,6 +359,16 @@ impl Computed<'_> {
             _ => 0,
         }
     }
+
+    /// What the bound on computed strings counts while an operator keeps this value.
+    #[inline]
+    pub(super) fn counted_bytes(&self) -> usize {
+        match self {
+            Self::Text(Cow::Owned(s), _) => computed_strings::counted(s.len()),
+            Self::Value(v) => computed_strings::counted_value(v),
+            _ => 0,
+        }
+    }
 }
 
 /// Construct the caller's result in each arm. Ordinary filters can return a boolean directly
@@ -379,7 +414,7 @@ pub(super) fn call<'a, T: From<Computed<'a>>>(
             let pattern = constant(rest.first()?)?;
             let flags = rest.get(1).map_or(Some(""), constant)?;
             let whole = text(graph, row, arg)?;
-            regex_cache::get(pattern, flags)?.is_match(&whole.value)
+            regex_cache::get(pattern, flags, true)?.is_match(&whole.value)
         }
         F::IsIri => matches!(kind(graph, row, arg)?, Kind::Iri),
         F::IsBlank => matches!(kind(graph, row, arg)?, Kind::Blank),
@@ -393,7 +428,7 @@ pub(super) fn call<'a, T: From<Computed<'a>>>(
                 value,
                 datatype,
                 lang: None,
-            } => sparq_core::numeric_literal_valid(value, datatype),
+            } => sparq_core::numeric_literal_valid(counted(value)?, datatype),
             _ => false,
         },
         F::StrLen => {
@@ -425,7 +460,12 @@ fn plain_string<'a>(
     row: &[Id],
     e: &'a CompiledExpr,
 ) -> Result<&'a str, Declined> {
-    if let CompiledExpr::Literal(l, _) = e {
+    let constant = match e {
+        CompiledExpr::Literal(l, _) => Some(l),
+        CompiledExpr::Captured(term) => captured_literal(term),
+        _ => None,
+    };
+    if let Some(l) = constant {
         return (l.datatype() == xsd::STRING)
             .then(|| l.value())
             .ok_or(Declined::Other);
@@ -438,7 +478,7 @@ fn plain_string<'a>(
             value,
             datatype,
             lang: None,
-        } if datatype == xsd::STRING.as_str() => Ok(value),
+        } if datatype == xsd::STRING.as_str() => counted(value).ok_or(Declined::Other),
         dict::TermParts::Lit { .. } => Err(Declined::Other),
         _ => Err(Declined::NonLiteral),
     }
@@ -453,6 +493,32 @@ pub(super) fn plain_strings<'a>(
     c: &'a CompiledExpr,
 ) -> Result<(&'a str, &'a str), Declined> {
     Ok((plain_string(graph, row, a)?, plain_string(graph, row, c)?))
+}
+
+/// Whether two operands are equal, if one is an IRI or a blank node. Such a term equals only
+/// itself, and the dictionary has it once.
+#[inline]
+pub(super) fn same_node(
+    graph: &Graph,
+    row: &[Id],
+    a: &CompiledExpr,
+    c: &CompiledExpr,
+) -> Option<bool> {
+    use dict::TermParts::{Blank, Iri};
+
+    if !enabled() {
+        return None;
+    }
+    if let (CompiledExpr::NamedNode(iri), expr) | (expr, CompiledExpr::NamedNode(iri)) = (a, c) {
+        // Compare both pieces without allocating a joined IRI.
+        return Some(match graph.dict().term_parts(stored_operand(row, expr)?) {
+            Iri { prefix, suffix } => iri.as_str().strip_prefix(prefix) == Some(suffix),
+            _ => false,
+        });
+    }
+    let (x, y) = (stored_operand(row, a)?, stored_operand(row, c)?);
+    let node = |id| matches!(graph.dict().term_parts(id), Iri { .. } | Blank(_));
+    (node(x) || node(y)).then_some(x == y)
 }
 
 /// Whether two operands of `=` are equal.
@@ -472,18 +538,13 @@ pub(super) fn equal(
         | (FunctionCall(F::Datatype, args), NamedNode(iri)) => {
             Ok(datatype(graph, row, args).ok_or(Declined::NonLiteral)? == iri.as_str())
         }
-        (NamedNode(iri), expr) | (expr, NamedNode(iri)) => {
-            // Compare both pieces without allocating a joined IRI.
-            let id = stored_operand(row, expr).ok_or(Declined::NonLiteral)?;
-            let dict::TermParts::Iri { prefix, suffix } = graph.dict().term_parts(id) else {
-                return Err(Declined::NonLiteral);
-            };
-            Ok(iri.as_str().strip_prefix(prefix) == Some(suffix))
+        (NamedNode(_), _) | (_, NamedNode(_)) => {
+            same_node(graph, row, a, c).ok_or(Declined::NonLiteral)
         }
         _ => match plain_strings(graph, row, a, c) {
             Ok((left, right)) => Ok(left == right),
             Err(Declined::Other) => strings(graph, row, a, c).map(|(left, right)| left == right),
-            Err(reason) => Err(reason),
+            Err(reason) => same_node(graph, row, a, c).ok_or(reason),
         },
     }
 }
@@ -508,7 +569,10 @@ pub(super) fn any_equal(
         let found = match (&string, item) {
             (
                 Some(string),
-                CompiledExpr::Literal(..) | CompiledExpr::Var(_) | CompiledExpr::FunctionCall(..),
+                CompiledExpr::Literal(..)
+                | CompiledExpr::Captured(_)
+                | CompiledExpr::Var(_)
+                | CompiledExpr::FunctionCall(..),
             ) => *string == plain_text(graph, row, item)?,
             _ => equal(graph, row, a, item).ok()?,
         };

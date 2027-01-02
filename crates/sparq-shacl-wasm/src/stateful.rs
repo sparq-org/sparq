@@ -55,8 +55,7 @@ impl ParsedGraph {
     /// Validates this graph (as the **data** graph) against `shapes`, returning the
     /// W3C validation report as the same JSON string the stateless
     /// `Validator.validate` documents (`{"conforms":bool,"results":[...]}`).
-    /// Infallible once both sides are parsed — malformed shapes are skipped by the
-    /// engine, never surfaced as an error.
+    /// Malformed shapes can make the report nonconforming without throwing.
     pub fn validate(&self, shapes: &ParsedGraph) -> String {
         sparq_shacl::validate(&self.graph, &shapes.graph).to_js_json()
     }
@@ -68,24 +67,17 @@ impl ParsedGraph {
         sparq_shacl::validate(&self.graph, &shapes.graph).to_turtle()
     }
 
-    /// Like [`validate`](Self::validate) but returns the human-readable rendering
-    /// (one line per result).
+    /// Like [`validate`](Self::validate) but returns human-readable text with a
+    /// summary, result details and diagnostics for skipped constraints.
     #[wasm_bindgen(js_name = validateText)]
     pub fn validate_text(&self, shapes: &ParsedGraph) -> String {
         sparq_shacl::validate(&self.graph, &shapes.graph).to_text()
     }
 
-    /// Validates and returns the boolean conformance flag — the W3C-suite
-    /// `sh:conforms` by default, or (with `violations_only`) conformance ignoring
-    /// `sh:Warning` / `sh:Info` severities, exactly as the stateless
-    /// `Validator.conforms` documents.
+    /// Uses the same conformance test as `Validator.conforms`. With `violations_only`,
+    /// requires a complete shapes model and no `sh:Violation` results.
     pub fn conforms(&self, shapes: &ParsedGraph, violations_only: bool) -> bool {
-        let report = sparq_shacl::validate(&self.graph, &shapes.graph);
-        if violations_only {
-            report.conforms_violations_only()
-        } else {
-            report.conforms
-        }
+        crate::conforms(&self.graph, &shapes.graph, violations_only)
     }
 }
 

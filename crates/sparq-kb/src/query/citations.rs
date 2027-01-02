@@ -9,14 +9,11 @@
 //! > bindings as human- and agent-readable `[source]` citations. The general
 //! > row → provenance tier is explicitly OUT of scope (bead notes, sq-2489d.11).
 //!
-//! ## Load-bearing invariant
+//! ## Citation resolution
 //!
-//! Every rendered `[source]` citation resolves to a real `prov:wasDerivedFrom`
-//! triple in the graph — citation-resolution-rate **1.0**. A citation with no
-//! backing triple is a bug caught by `CitationMetrics::fabricated_count`.
-//! The SHACL shapes (`pkg.shapes.ttl`) additionally forbid a dangling
-//! `cito:citesAsEvidence` edge at write time, so 0 is the expected count by
-//! construction, but the harness **measures** it rather than assuming it.
+//! The canned query supplies the provenance link. The renderer checks only whether
+//! each source IRI occurs in the graph dictionary. It does not verify the link.
+//! `CitationMetrics::fabricated_count` counts source IRIs missing from the dictionary.
 //!
 //! ## Usage
 //!
@@ -52,8 +49,7 @@ pub struct Citation {
     /// The human-readable label used in the `[source]` rendering: the local
     /// name after the last `#` or `/`, falling back to the full IRI.
     pub label: String,
-    /// `true` when the source IRI is present in the live graph dictionary —
-    /// i.e. the citation resolves to a real triple (the load-bearing invariant).
+    /// `true` when the graph dictionary contains the source IRI in any position.
     pub resolves: bool,
 }
 
@@ -63,8 +59,7 @@ pub struct Citation {
 /// not assumed: resolution-rate 1.0 and fabricated-count 0 are MEASURED.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CitationMetrics {
-    /// Total number of `[source]` citations rendered (one per non-empty
-    /// `?source` binding in the `FINDING_PROVENANCE` result set).
+    /// Number of rows with an IRI in the source column, including duplicates.
     pub total_citations: usize,
     /// Citations whose `source_iri` is **absent** from the live graph
     /// dictionary — i.e. citations with no backing `prov:wasDerivedFrom` triple.
@@ -75,7 +70,7 @@ pub struct CitationMetrics {
 
 impl CitationMetrics {
     /// Citation-resolution-rate: the fraction of citations whose source IRI
-    /// resolves to a real triple in the graph. Target: **1.0**.
+    /// occurs in the graph dictionary.
     ///
     /// Returns `1.0` when `total_citations == 0` (no citations → no
     /// fabrications — the honest "none" case).
@@ -95,10 +90,7 @@ impl CitationMetrics {
 pub struct CitedAnswer {
     /// The Finding label (`?label` binding, column 0).
     pub finding_label: String,
-    /// The rendered `[source]` citation for this row, or `None` when the
-    /// `?source` binding is absent (OPTIONAL clause returned nothing — a
-    /// Finding with no `prov:wasDerivedFrom` triple, which SHACL forbids in a
-    /// conformant graph but which the renderer handles defensively).
+    /// The citation, or `None` if the source column is missing, unbound or not an IRI.
     pub citation: Option<Citation>,
     /// The `dcterms:source` section anchor (`?section` binding, column 2),
     /// when present.
@@ -109,9 +101,8 @@ pub struct CitedAnswer {
 /// result set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CitationReport {
-    /// The human- and agent-readable rendered text: one line per Finding,
-    /// each suffixed with its `[source: label]` citation (or `[source: none]`
-    /// when the `prov:wasDerivedFrom` binding is absent).
+    /// The Finding labels in row order, each followed by its source citation and
+    /// optional section. Rows without a source IRI display `none` and omit the section.
     pub rendered_text: String,
     /// The individual answered rows with their citations.
     pub cited_answers: Vec<CitedAnswer>,
@@ -227,6 +218,7 @@ fn render_text(answers: &[CitedAnswer]) -> String {
 fn local_name(iri: &str) -> &str {
     iri.rfind(['#', '/'])
         .map(|i| &iri[i + 1..])
+        .filter(|s| !s.is_empty())
         .unwrap_or(iri)
 }
 

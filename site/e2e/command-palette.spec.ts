@@ -34,12 +34,7 @@ function palette(page: Page) {
   return page.getByRole("dialog", { name: "Command palette" });
 }
 
-// The site ships the coi-serviceworker shim (public/coi-serviceworker.js, registered in
-// app/layout.tsx): on a FRESH visit it registers and reloads the tab ONCE to take effect.
-// That reload tears down any open dialog and resets React state, so a test that opens the
-// palette before the reload settles would race it. Wait for the network to go idle (the
-// post-reload document) before interacting — the same one-time-reload absorption the
-// zk-prewarm spec performs via its readiness pill.
+// The palette's keyboard shortcut works once the shell is hydrated.
 async function gotoSettled(page: Page): Promise<void> {
   await page.goto(ROUTE, { waitUntil: "domcontentloaded" });
   await waitForAppReady(page);
@@ -96,13 +91,13 @@ test("clicking a result row navigates to its surface", async ({ page }) => {
   await expect(dialog).toBeVisible();
 
   // Search a flagship by name and click its row — the mouse path, not the keyboard path.
-  await dialog.getByPlaceholder("Search surfaces, pages, actions…").fill("car-hire");
-  const flagship = dialog.getByRole("option", { name: /car-hire/i });
+  await dialog.getByPlaceholder("Search surfaces, pages, actions…").fill("threshold");
+  const flagship = dialog.getByRole("option", { name: /secure threshold/i });
   await expect(flagship).toBeVisible();
   await flagship.click();
 
-  await page.waitForURL("**/showcase/zk-car-hire/**", { timeout: 15_000 });
-  expect(new URL(page.url()).pathname).toContain("/showcase/zk-car-hire");
+  await page.waitForURL("**/showcase/mpc-100k/**", { timeout: 15_000 });
+  expect(new URL(page.url()).pathname).toContain("/showcase/mpc-100k");
 });
 
 test("finds every built native capability", async ({ page }) => {

@@ -27,13 +27,52 @@ GATE="${ROOT}/scripts/check-site-links.sh"
 
 [ -f "$GATE" ] || { echo "FATAL: gate script not found at ${GATE}"; exit 2; }
 
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+# Check the arguments even when the link checker is unavailable.
+(
+  export OUT="$TMP/export (draft)"
+  mkdir -p "$OUT/dev" "$OUT/guide"
+  touch "$OUT/dev/index.html" "$OUT/guide/index.html"
+  # shellcheck disable=SC2317,SC2329  # called by the script under test
+  lychee() {
+    printf '%s\n' "$@" > "$TMP/args"
+  }
+  export TMP
+  export -f lychee
+  if bash "$GATE" "$OUT"; then
+    echo "FAIL: only overlays were present"
+    exit 1
+  fi
+  touch "$OUT/index.html"
+  bash "$GATE" "$OUT"
+  grep -Fxq -- '--offline' "$TMP/args"
+  grep -Fxq -- '--include-fragments' "$TMP/args"
+  grep -Fxq -- "$OUT/**/*.html" "$TMP/args"
+  grep -Fxq -- "$OUT/dev" "$TMP/args"
+  grep -Fxq -- "$OUT/guide" "$TMP/args"
+  python3 - "$TMP/args" "$OUT" <<'PY'
+from pathlib import Path
+import re
+import sys
+
+args = Path(sys.argv[1]).read_text().splitlines()
+root = "file://" + sys.argv[2].replace(" ", "%20")
+for path in ("", "/about", "/nested/about"):
+    url = root + path + "/#here"
+    for i, arg in enumerate(args):
+        if arg == "--remap":
+            pattern, replacement = args[i + 1].split()
+            url = re.sub(pattern, replacement.replace("$", "\\"), url)
+    assert url == root + path + "/index.html#here", url
+PY
+)
+
 if ! command -v lychee >/dev/null 2>&1; then
   echo "SKIP: 'lychee' not on PATH — install it (cargo install lychee) to run this self-test."
   exit 0
 fi
-
-TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
 
 # --------------------------------------------------------------------------- #
 # Build a minimal export that mirrors the real one: basePath /sparq, trailing-slash

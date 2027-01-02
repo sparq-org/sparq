@@ -24,9 +24,9 @@ use wasm_bindgen::prelude::*;
 /// result for an isomorphism-aware dataset `equals` / `contains` / content hash.
 ///
 /// `input` is parsed as N-Quads (the default graph is a 3-term line; named
-/// graphs carry their graph term). A malformed document, or one containing an
-/// RDF-1.2 triple term (outside the W3C RDFC-1.0 data model), returns the `Err`
-/// (`JsError`) arm rather than trapping.
+/// graphs carry their graph term). Duplicate quads count once. Empty input yields
+/// an empty string. Malformed input, RDF 1.2 triple terms and canonicalization
+/// limit errors return a `JsError` in wasm.
 #[wasm_bindgen(js_name = canonicalizeNQuads)]
 pub fn canonicalize_nquads(input: &str) -> Result<String, JsError> {
     sparq_canon::canonicalize_nquads(input).map_err(|e| JsError::new(&e.to_string()))

@@ -256,7 +256,9 @@ fn expand_element(
     frame_expansion: bool,
     from_map: bool,
 ) -> Result<Option<Json>, JsonLdError> {
-    let _nested = crate::context::budget::nest()?;
+    // A scalar ends the walk, so it is not a level. The depth limits count arrays and objects.
+    let nested = matches!(element, Json::Arr(_) | Json::Obj(_));
+    let _nested = nested.then(crate::context::budget::nest).transpose()?;
     crate::context::budget::check()?;
     // step 1: null expands to null.
     if element.is_null() {
@@ -392,7 +394,7 @@ fn expand_map(
                 continue;
             }
             let mut terms: Vec<&str> = type_names(value).collect();
-            terms.sort_unstable();
+            terms.sort();
             for term in terms {
                 let Some(scope) = scoped(type_scoped_context, term) else {
                     continue;
@@ -1445,7 +1447,7 @@ fn sorted_obj(element: &Json, ordered: bool) -> Vec<(&String, &Json)> {
         _ => Vec::new(),
     };
     if ordered {
-        members.sort_by_key(|&(k, _)| k);
+        crate::sort::sort_by(&mut members, |a, b| a.0.cmp(b.0));
     }
     members
 }
@@ -1497,7 +1499,7 @@ fn members_expanding_to<'a>(
 ) -> Vec<(&'a String, &'a Json)> {
     let mut members = sorted_obj(element, false);
     members.retain(|(k, _)| active_context.key_is(k, keyword));
-    members.sort_by_key(|&(k, _)| k);
+    crate::sort::sort_by(&mut members, |a, b| a.0.cmp(b.0));
     members
 }
 

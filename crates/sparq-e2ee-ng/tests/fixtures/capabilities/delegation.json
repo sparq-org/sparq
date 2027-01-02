@@ -1,0 +1,218 @@
+{
+  "id": "capabilities/delegation",
+  "requirements": ["BR-4"],
+  "why": "Somebody asks for a new grant that is made from an earlier one, the parent. What is asked for replaces what the parent says, and everything else stays. The administrator signs it only if it widens nothing. It names its parent and has a nonce of its own.",
+  "branches": ["a", "b", "c"],
+  "delegations": {
+    "the same": {
+      "parent": {
+        "epoch": 3,
+        "branches": ["a", "b"],
+        "authority": ["read", "publish"],
+        "validity": [10, 20],
+        "publisher": "bob",
+        "lastEpoch": 6
+      },
+      "asks": {},
+      "signedBy": "admin",
+      "delegated": {
+        "epoch": 3,
+        "branches": ["a", "b"],
+        "authority": ["read", "publish"],
+        "validity": [10, 20],
+        "lastEpoch": 6,
+        "publisher": "bob"
+      }
+    },
+    "to read one branch for a shorter time": {
+      "parent": {
+        "epoch": 3,
+        "branches": ["a", "b"],
+        "authority": [
+          "read",
+          "publish"
+        ],
+        "validity": [10, 20],
+        "publisher": "bob",
+        "lastEpoch": 6
+      },
+      "asks": {
+        "branches": ["b"],
+        "authority": ["read"],
+        "validity": [12, 18],
+        "lastEpoch": 4
+      },
+      "signedBy": "admin",
+      "delegated": {
+        "epoch": 3,
+        "branches": ["b"],
+        "authority": [
+          "read"
+        ],
+        "validity": [
+          12,
+          18
+        ],
+        "lastEpoch": 4
+      }
+    },
+    "a last epoch where there was none": {
+      "parent": {
+        "epoch": 3,
+        "branches": ["a", "b"],
+        "authority": [
+          "read",
+          "publish"
+        ],
+        "validity": [10, 20],
+        "publisher": "bob"
+      },
+      "asks": {"lastEpoch": 9},
+      "signedBy": "admin",
+      "delegated": {
+        "epoch": 3,
+        "branches": ["a", "b"],
+        "authority": [
+          "read",
+          "publish"
+        ],
+        "validity": [10, 20],
+        "lastEpoch": 9,
+        "publisher": "bob"
+      }
+    },
+    "another branch": {
+      "parent": {
+        "epoch": 3,
+        "branches": ["a", "b"],
+        "authority": ["read", "publish"],
+        "validity": [10, 20],
+        "publisher": "bob",
+        "lastEpoch": 6
+      },
+      "asks": {"branches": ["a", "c"]},
+      "signedBy": "admin",
+      "delegated": false
+    },
+    "no branch": {
+      "parent": {
+        "epoch": 3,
+        "branches": ["a", "b"],
+        "authority": ["read", "publish"],
+        "validity": [10, 20],
+        "publisher": "bob",
+        "lastEpoch": 6
+      },
+      "asks": {"branches": []},
+      "signedBy": "admin",
+      "delegated": false
+    },
+    "a branch twice": {
+      "parent": {
+        "epoch": 3,
+        "branches": ["a", "b"],
+        "authority": ["read", "publish"],
+        "validity": [10, 20],
+        "publisher": "bob",
+        "lastEpoch": 6
+      },
+      "asks": {"branches": ["a", "a"]},
+      "signedBy": "admin",
+      "delegated": false
+    },
+    "to administer": {
+      "parent": {
+        "epoch": 3,
+        "branches": ["a", "b"],
+        "authority": ["read", "publish"],
+        "validity": [10, 20],
+        "publisher": "bob",
+        "lastEpoch": 6
+      },
+      "asks": {"authority": ["read", "admin"]},
+      "signedBy": "admin",
+      "delegated": false
+    },
+    "an earlier begin": {
+      "parent": {
+        "epoch": 3,
+        "branches": ["a", "b"],
+        "authority": ["read", "publish"],
+        "validity": [10, 20],
+        "publisher": "bob",
+        "lastEpoch": 6
+      },
+      "asks": {"validity": [9, 20]},
+      "signedBy": "admin",
+      "delegated": false
+    },
+    "a later end": {
+      "parent": {
+        "epoch": 3,
+        "branches": ["a", "b"],
+        "authority": ["read", "publish"],
+        "validity": [10, 20],
+        "publisher": "bob",
+        "lastEpoch": 6
+      },
+      "asks": {"validity": [10, 21]},
+      "signedBy": "admin",
+      "delegated": false
+    },
+    "an end before the begin": {
+      "parent": {
+        "epoch": 3,
+        "branches": ["a", "b"],
+        "authority": ["read", "publish"],
+        "validity": [10, 20],
+        "publisher": "bob",
+        "lastEpoch": 6
+      },
+      "asks": {"validity": [18, 12]},
+      "signedBy": "admin",
+      "delegated": false
+    },
+    "a later last epoch": {
+      "parent": {
+        "epoch": 3,
+        "branches": ["a", "b"],
+        "authority": ["read", "publish"],
+        "validity": [10, 20],
+        "publisher": "bob",
+        "lastEpoch": 6
+      },
+      "asks": {"lastEpoch": 7},
+      "signedBy": "admin",
+      "delegated": false
+    },
+    "a last epoch before that of the grant": {
+      "parent": {
+        "epoch": 3,
+        "branches": ["a", "b"],
+        "authority": [
+          "read",
+          "publish"
+        ],
+        "validity": [10, 20],
+        "publisher": "bob",
+        "lastEpoch": 6
+      },
+      "asks": {"lastEpoch": 2},
+      "signedBy": "admin",
+      "delegated": false
+    },
+    "signed by somebody else": {
+      "parent": {
+        "epoch": 3,
+        "branches": ["a", "b"],
+        "authority": ["read", "publish"],
+        "validity": [10, 20],
+        "publisher": "bob",
+        "lastEpoch": 6
+      },
+      "asks": {},
+      "signedBy": "mallory",
+      "delegated": false
+    }
+  }
+}

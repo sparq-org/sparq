@@ -31,6 +31,8 @@ ALLOWED = (
      "& certification_message ( & cert )", 1, "certification; not a graph commitment"),
     ("sparq-trust/examples/admission_cost.rs", "sign_commitment",
      "& certification_message ( & cert )", 2, "certification; not a graph commitment"),
+    ("sparq-zk-compose/examples/hidden_issuer_inputs.rs", "sign_commitment",
+     "& commitment", 1, "test input with a made-up commitment; no graph is issued"),
 )
 
 
@@ -72,6 +74,8 @@ def tokens(source: str) -> list[Token]:
             suffix = '"' + raw[1]
             end = source.find(suffix, raw.end())
             i = len(source) if end < 0 else end + len(suffix)
+        elif source.startswith("r#", i) and source[i + 2:i + 3].isidentifier():
+            i += 2  # Raw identifiers name the same method.
         elif source[i] == '"' or (source[i] == "'" and (
             source[i + 2:i + 3] == "'" or source[i + 1:i + 2] == "\\"
         )):
@@ -176,10 +180,10 @@ def audit(root: Path) -> list[str]:
     test_files = set()
     # Every file is read. Tokenizing is the slow part, and only two kinds of file can change
     # the result: one that spells a signer name, and one that can declare such a file as a
-    # test-only module (`x.rs` from its own directory, `x/mod.rs` from the directory above).
+    # test-only module, including declarations in a parent module file.
     sources = {path: path.read_text(encoding="utf-8") for path in rust_files(crates)}
     naming = {path for path, source in sources.items() if RAW_NAME.search(source)}
-    declaring = {d for path in naming for d in (path.parent, path.parent.parent)}
+    declaring = {d for path in naming for d in (path.parent, path.parent.parent, path.parent.parent.parent)}
     for path, source in sources.items():
         if path not in naming and path.parent not in declaring:
             continue
@@ -187,9 +191,10 @@ def audit(root: Path) -> list[str]:
             scanned = scan(source)
         except ValueError as exc:
             raise ValueError(f"{path.relative_to(root)}: {exc}") from exc
+        base = path.parent if path.stem in {"lib", "main", "mod"} else path.with_suffix("")
         for module in scanned.test_modules:
-            test_files.add(path.parent / f"{module}.rs")
-            test_files.add(path.parent / module / "mod.rs")
+            test_files.add(base / f"{module}.rs")
+            test_files.add(base / module / "mod.rs")
         scans[path] = scanned
 
     counts = Counter()

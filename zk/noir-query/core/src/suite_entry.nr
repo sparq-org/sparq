@@ -89,6 +89,14 @@ fn open_nonliteral_cell<let L: u32, let D: u32, let G: u32, let P: u32>(
         padding()
     }
 }
+// Verification methods and predicates both admit only an IRI or padding.
+// The generic literal arm would hash a datatype that must be empty here.
+pub(crate) fn open_bounded_method<let L: u32, let D: u32, let G: u32>(
+    raw: BoundedTermOpening<L, D, G>,
+) -> TermCell {
+    assert(!raw.bound | (raw.kind == 1), "verification method must be an IRI");
+    open_nonliteral_cell::<L, D, G, 1>(raw, 0)
+}
 pub(crate) fn open_credential_quads<let N: u32, let L: u32>(raw: [[TermOpening<L>; 4]; N], credential: u32) -> [[TermCell; 4]; N] {
     let mut quads = [[padding(); 4]; N];
     for i in 0..N {
@@ -127,11 +135,22 @@ pub struct ResourceDigest {
     pub kind: u8,
     pub framed: Field,
 }
-/// Quad opening whose resources enter by digest; the object keeps its bytes.
-pub struct DigestQuadOpening<let L: u32, let D: u32, let G: u32> {
+/// An object held as its framed term digest and signed key. The key class and the
+/// datatype and language identifiers are claims that a value consumer opens.
+pub struct ObjectDigest {
+    pub bound: bool,
+    pub kind: u8,
+    pub framed: Field,
+    pub key: Field,
+    pub key_class: u8,
+    pub dt: Field,
+    pub lang: Field,
+}
+/// Quad opening whose terms all enter by digest.
+pub struct DigestQuadOpening {
     pub subject: ResourceDigest,
     pub predicate: ResourceDigest,
-    pub object: BoundedTermOpening<L, D, G>,
+    pub object: ObjectDigest,
     pub graph: ResourceDigest,
 }
 fn open_resource_cell<let P: u32>(raw: ResourceDigest, credential: u32) -> TermCell {
@@ -143,14 +162,28 @@ fn open_resource_cell<let P: u32>(raw: ResourceDigest, credential: u32) -> TermC
         padding()
     }
 }
-pub(crate) fn open_credential_digest_quads<let N: u32, let L: u32, let D: u32, let G: u32>(
-    raw: [DigestQuadOpening<L, D, G>; N], credential: u32,
+pub(crate) fn open_object_cell(raw: ObjectDigest, credential: u32) -> TermCell {
+    if raw.bound {
+        crate::term::open_object_digest(raw, credential)
+    } else {
+        assert((raw.kind == 0) & (raw.framed == 0) & (raw.key == 0) & (raw.key_class == 0)
+            & (raw.dt == 0) & (raw.lang == 0), "non-zero padding");
+        padding()
+    }
+}
+/// The optional verification method of a proof configuration.
+pub(crate) fn open_method_cell(raw: ResourceDigest) -> TermCell {
+    assert(!raw.bound | (raw.kind == 1), "verification method must be an IRI");
+    open_resource_cell::<1>(raw, 0)
+}
+pub(crate) fn open_credential_digest_quads<let N: u32>(
+    raw: [DigestQuadOpening; N], credential: u32,
 ) -> [[TermCell; 4]; N] {
     let mut quads = [[padding(); 4]; N];
     for i in 0..N {
         let row = raw[i];
         let quad = [open_resource_cell::<0>(row.subject, credential), open_resource_cell::<1>(row.predicate, credential),
-            open_bounded_cell(row.object, credential), open_resource_cell::<3>(row.graph, credential)];
+            open_object_cell(row.object, credential), open_resource_cell::<3>(row.graph, credential)];
         quads[i] = quad;
     }
     quads
@@ -184,9 +217,17 @@ pub(crate) fn merge_mixed_rows<let N: u32, let S: u32, let K: u32>(
     rows
 }
 
+/// An absent term has the zero opening.
+pub(crate) fn is_absent<let L: u32, let D: u32, let G: u32>(raw: BoundedTermOpening<L, D, G>) -> bool {
+    // Each summand has an integer type, so the sum is zero only if each of them is.
+    raw.bound as Field + raw.kind as Field + raw.lexical_len as Field + raw.datatype_len as Field
+        + raw.language_len as Field + byte_total(raw) == 0
+}
 fn assert_raw_padding<let L: u32, let D: u32, let G: u32>(raw: BoundedTermOpening<L,D,G>) {
-    // Byte ranges make this sum nonnegative and smaller than the field modulus.
-    let sum = crate::term_bytes::byte_sum(raw.lexical) + crate::term_bytes::byte_sum(raw.datatype)
-        + crate::term_bytes::byte_sum(raw.language) + crate::term_bytes::byte_sum(raw.key);
-    assert(sum == 0, "non-zero padding");
+    assert(byte_total(raw) == 0, "non-zero padding");
+}
+/// Byte ranges make this sum nonnegative and smaller than the field modulus.
+fn byte_total<let L: u32, let D: u32, let G: u32>(raw: BoundedTermOpening<L,D,G>) -> Field {
+    crate::term_bytes::byte_sum(raw.lexical) + crate::term_bytes::byte_sum(raw.datatype)
+        + crate::term_bytes::byte_sum(raw.language) + crate::term_bytes::byte_sum(raw.key)
 }

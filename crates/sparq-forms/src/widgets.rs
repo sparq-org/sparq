@@ -41,7 +41,7 @@
 //! | `dash:HyperlinkViewer` | 50 — `xsd:anyURI` literal; manual — `xsd:string` literal |
 //! | `dash:HTMLViewer` | 50 — `rdf:HTML` literal |
 //! | `dash:ValueTableViewer` | manual — always |
-//! | `dash:DetailsViewer` | 15 *(sparq)* — `sh:node` present and value not a literal (DASH: manual); manual — IRIs and blank nodes; 0 — literals |
+//! | `dash:DetailsViewer` | 0 for literals, 15 with `sh:node`, manual for other values |
 //! | `dash:URIViewer` | 1 — IRI value |
 //! | `dash:LangStringViewer` | 10 — `rdf:langString` literal |
 //! | `dash:BlankNodeViewer` | 1 — blank-node value |
@@ -209,7 +209,7 @@ fn resolve(widgets: &[(String, Scorer)], ctx: &WidgetContext) -> Resolution {
     }
     // Best score first; ties on the lexicographically smaller IRI (determinism).
     crate::sort::sort_by(&mut scored, |a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-    manual.sort_unstable();
+    manual.sort();
     let (selected, score) = match scored.first() {
         Some((s, iri)) => (Some((*iri).to_string()), Some(*s)),
         None => (None, None),

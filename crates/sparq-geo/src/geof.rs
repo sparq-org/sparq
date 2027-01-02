@@ -43,8 +43,8 @@
 //! `--no-default-features` rustdoc. sq-wo5jw)
 
 use crate::crossings::{
-    check_buffer, check_clip, check_distance, check_overlay, check_relation, planar_distance,
-    ring_lines, share_near_vertices, sweep, GridRings,
+    check_buffer, check_clip, check_distance, check_overlay, check_relation, overlay,
+    planar_distance, ring_lines, share_near_vertices, sweep, GridRings,
 };
 use crate::literal::{in_range, Crs, GeoGeometry};
 use crate::GeoError;
@@ -53,7 +53,7 @@ use geo::relate::IntersectionMatrix;
 use geo::{
     Area, BoundingRect, Buffer, Centroid, Closest, Contains, ConvexHull, CoordsIter,
     Distance, Euclidean, HasDimensions, Haversine, HaversineClosestPoint, Intersects, Length,
-    LineIntersection, MapCoords, Relate, Winding,
+    LineIntersection, MapCoords, Orient, Relate, Winding,
 };
 use geo_types::{
     Coord, Geometry, LineString, MultiLineString, MultiPoint, MultiPolygon, Point, Polygon,
@@ -367,9 +367,8 @@ pub fn distance_meters(a: &Geometry<f64>, b: &Geometry<f64>) -> Result<f64, GeoE
 /// - Metric units ([`Unit::Metre`] / `Kilometre` / `Mile`) require a
 ///   geographic CRS and measure great-circle distance (see
 ///   [`distance_meters`]).
-/// - [`Unit::Degree`] / [`Unit::Radian`] measure euclidean coordinate-space
-///   distance (degrees of arc for geographic CRSs; raw coordinate units for
-///   [`Crs::Other`]).
+/// - [`Unit::Degree`] returns Euclidean coordinate distance in the stored units.
+///   [`Unit::Radian`] converts that number from degrees to radians, even for [`Crs::Other`].
 ///
 /// For two very detailed geometries that do not intersect it can be
 /// [`GeoError::Unsupported`].
@@ -518,7 +517,7 @@ sf_relation!(
     sf_crosses, is_crosses
 );
 sf_relation!(
-    /// `geof:sfWithin` — `a` lies in the interior+boundary of `b`.
+    /// `geof:sfWithin` — `a` lies in `b` and their interiors intersect.
     sf_within, is_within
 );
 sf_relation!(
@@ -706,7 +705,7 @@ pub fn min_y(g: &GeoGeometry) -> Result<f64, GeoError> {
 // ---- Geometry-producing functions -------------------------------------------------
 
 /// `geof:envelope` — the minimum bounding rectangle, as a polygon (degenerate
-/// for points / vertical / horizontal inputs, matching the spec's "envelope").
+/// for points / vertical / horizontal inputs). Empty inputs give [`GeoError::Unsupported`].
 pub fn envelope(g: &GeoGeometry) -> Result<GeoGeometry, GeoError> {
     let rect = g
         .geometry
@@ -733,8 +732,8 @@ pub fn convex_hull(g: &GeoGeometry) -> Result<GeoGeometry, GeoError> {
 /// A non-positive tolerance returns `g` unchanged. Points, multipoints, and a
 /// two-vertex [`geo_types::Line`] are also unchanged because they have no
 /// removable vertices. `LineString`, `MultiLineString`, `Polygon`, and
-/// `MultiPolygon` give the same result as `geo`'s Douglas–Peucker implementation,
-/// which recurses once per vertex in the worst case.
+/// `MultiPolygon` use an iterative Douglas–Peucker pass. Exceeding its work limit
+/// returns [`GeoError::Unsupported`].
 /// Rectangles, triangles, and geometry collections return
 /// [`GeoError::Unsupported`] because `geo` does not implement `Simplify` for
 /// those types. A positive tolerance must be finite. sq-lsp7k.23
@@ -907,14 +906,14 @@ fn boundary_geometry(g: &Geometry<f64>) -> Result<Geometry<f64>, GeoError> {
 
 use geo::coordinate_position::CoordPos;
 use geo::line_intersection::line_intersection;
+use geo::orient::Direction;
 use geo::CoordinatePosition;
 use geo_types::Line;
 
-use geo_overlay::core::fill_rule::FillRule;
-use geo_overlay::core::overlay::{IntOverlayOptions, Overlay, ShapeType};
-use geo_overlay::core::overlay_rule::OverlayRule;
-use geo_overlay::i_float::int::point::IntPoint;
-use i_overlay::core::fill_rule::FillRule as ClipFillRule;
+use i_overlay::core::fill_rule::FillRule;
+use i_overlay::core::overlay::{IntOverlayOptions, Overlay, ShapeType};
+use i_overlay::core::overlay_rule::OverlayRule;
+use i_overlay::i_float::int::point::IntPoint;
 use i_overlay::float::clip::FloatClip;
 use i_overlay::string::clip::ClipRule;
 
@@ -1058,14 +1057,18 @@ fn polygon_overlay(
 ) -> Result<Geometry<f64>, GeoError> {
     check_overlay(ring_lines(a).chain(ring_lines(b)).collect())?;
     let lattice = Lattice::new(a, b);
-    let mut operands = [a, b].map(|operand| -> GridRings {
-        let rings = operand.iter().flat_map(|p| std::iter::once(p.exterior()).chain(p.interiors()));
-        // Closing vertices are implicit.
-        rings.map(|ring| ring.0.iter().skip(1).map(|c| lattice.cell(*c)).collect()).collect()
-    });
+    let mut operands = [a, b].map(|operand| lattice.rings(operand));
     share_near_vertices(&mut operands)?;
+    overlay_rings(&lattice, &operands, rule, FillRule::EvenOdd)
+}
 
-    let mut overlay = Overlay::new_custom(
+fn overlay_rings(
+    lattice: &Lattice,
+    operands: &[GridRings; 2],
+    rule: OverlayRule,
+    fill: FillRule,
+) -> Result<Geometry<f64>, GeoError> {
+    let mut operation = Overlay::new_custom(
         operands.iter().flatten().map(Vec::len).sum(),
         IntOverlayOptions {
             // A vertex of one part on another part's edge stays a vertex of
@@ -1079,7 +1082,7 @@ fn polygon_overlay(
     for (rings, role) in operands.iter().zip([ShapeType::Subject, ShapeType::Clip]) {
         for ring in rings {
             let cells = ring.iter().map(|c| IntPoint::new(c.x as i32, c.y as i32));
-            overlay.add_path_iter(cells, role);
+            operation.add_path_iter(cells, role);
         }
     }
     let polygon = |shape: Vec<Vec<IntPoint>>| {
@@ -1091,7 +1094,7 @@ fn polygon_overlay(
         polygon.interiors_mut(|holes| holes.iter_mut().for_each(Winding::make_cw_winding));
         polygon
     };
-    let shapes = overlay.overlay(rule, FillRule::EvenOdd);
+    let shapes = overlay(|| operation.overlay(rule, fill))?;
     Ok(collect_polygons(shapes.into_iter().map(polygon).collect()))
 }
 
@@ -1147,6 +1150,12 @@ impl Lattice {
         let mut lattice = Lattice { scale, middle: Coord::zero() };
         lattice.middle = rect.map_or(Coord::zero(), |r| lattice.cell(r.center()));
         lattice
+    }
+
+    fn rings(&self, polygons: &MultiPolygon<f64>) -> GridRings {
+        let rings = polygons.iter().flat_map(|p| std::iter::once(p.exterior()).chain(p.interiors()));
+        // Closing vertices are implicit.
+        rings.map(|ring| ring.0.iter().skip(1).map(|c| self.cell(*c)).collect()).collect()
     }
 
     fn cell(&self, c: Coord<f64>) -> Coord<f64> {
@@ -1397,20 +1406,20 @@ fn clip_line_by_polygon(
     // correctly regardless of how the WKT oriented the rings (verified by
     // spike); the positive/negative rules are NOT — do not use them.
     let rule = ClipRule { invert, boundary_included };
-    let mut out: Vec<LineString<f64>> = Vec::new();
-    for ls in lines {
-        if ls.0.len() < 2 {
-            continue;
+    // One limit for all lines: each of them is compared with the whole polygon.
+    let pieces = overlay(|| {
+        let mut pieces = Vec::new();
+        for ls in lines.iter().filter(|ls| ls.0.len() >= 2) {
+            let path: Vec<[f64; 2]> = ls.0.iter().map(|c| [c.x, c.y]).collect();
+            pieces.extend(path.clip_by(&shapes, FillRule::EvenOdd, rule));
         }
-        let path: Vec<[f64; 2]> = ls.0.iter().map(|c| [c.x, c.y]).collect();
-        for piece in path.clip_by(&shapes, ClipFillRule::EvenOdd, rule) {
-            if piece.len() < 2 {
-                continue;
-            }
-            out.push(LineString(piece.into_iter().map(|p| Coord { x: p[0], y: p[1] }).collect()));
-        }
-    }
-    Ok(out)
+        pieces
+    })?;
+    Ok(pieces
+        .into_iter()
+        .filter(|piece| piece.len() >= 2)
+        .map(|piece| LineString(piece.into_iter().map(|p| Coord { x: p[0], y: p[1] }).collect()))
+        .collect())
 }
 
 /// `a − b` for two 1-D operands (line − line): the portions of `a` not
@@ -1473,7 +1482,7 @@ fn line_minus_lines(
 /// `geof:union` — the geometry of the points in `a` OR `b`.
 ///
 /// - polygon ∪ polygon → POLYGON or MULTIPOLYGON (polygon overlay),
-/// - point ∪ point → MULTIPOINT (the union of the coordinate sets),
+/// - point ∪ point → MULTIPOINT, keeping the first point within `1e-12` on both axes,
 /// - line ∪ line → MULTILINESTRING (the constituent curves, concatenated; this
 ///   is a valid OGC union — overlapping curves are NOT dissolved/noded, which
 ///   `geo` cannot do for 1-D geometry),
@@ -1510,13 +1519,32 @@ fn union_geometry(a: &Geometry<f64>, b: &Geometry<f64>) -> Result<Geometry<f64>,
     }
 }
 
+/// The union of polygons that can share borders, such as the patches of a surface. They are
+/// overlaid all at once, so a vertex that several of them have stays the same.
+pub(crate) fn union_of_polygons(polygons: Vec<Polygon<f64>>) -> Result<Geometry<f64>, GeoError> {
+    let polygons = MultiPolygon(polygons);
+    if polygons.0.len() < 2 {
+        return Ok(collect_polygons(polygons));
+    }
+    check_overlay(ring_lines(&polygons).collect())?;
+    let lattice = Lattice::new(&polygons, &MultiPolygon(Vec::new()));
+    // Shells turn one way and holes the other, so a place counts as covered if any polygon
+    // covers it.
+    let rings = lattice.rings(&polygons.orient(Direction::Default));
+    // Only vertices near the other operand are shared, so the polygons are both operands.
+    let mut operands = [rings.clone(), rings];
+    share_near_vertices(&mut operands)?;
+    operands[1].clear();
+    overlay_rings(&lattice, &operands, OverlayRule::Subject, FillRule::NonZero)
+}
+
 // ---- difference / symDifference ---------------------------------------------------
 
 /// `geof:difference` — the geometry of the points in `a` but NOT in `b`.
 ///
 /// - polygon − polygon → POLYGON or MULTIPOLYGON (polygon overlay),
 /// - point − anything → the points of `a` that do NOT lie on `b` (MULTIPOINT),
-/// - point − point (special-cased by the above): exact set subtraction,
+/// - line − point → the line unchanged,
 /// - line − polygon → the portions of the line OUTSIDE the polygon, as a
 ///   (MULTI)LINESTRING (`i_overlay` string-line clip),
 /// - line − line → the portions of `a` not collinearly overlapped by `b`
@@ -1576,14 +1604,14 @@ fn difference_geometry(a: &Geometry<f64>, b: &Geometry<f64>) -> Result<Geometry<
 /// (i.e. (a−b) ∪ (b−a)).
 ///
 /// - polygon ∆ polygon → POLYGON or MULTIPOLYGON (polygon overlay),
-/// - point ∆ point → MULTIPOINT (the symmetric difference of the coord sets),
+/// - point ∆ point → MULTIPOINT, comparing coordinates within `1e-12` on both axes,
 /// - point ∆ line/polygon (either order) → the points of the 0-D operand not on
 ///   the other, unioned with the other operand (a GEOMETRYCOLLECTION when mixed
 ///   dimension),
 /// - line ∆ line → (a−b) ∪ (b−a): the non-shared portions of both curves, as a
 ///   (MULTI)LINESTRING (linear-referencing subtraction),
-/// - line ∆ polygon (either order) → (line outside polygon) ∪ polygon, a
-///   GEOMETRYCOLLECTION (polygon − line is the polygon unchanged).
+/// - line ∆ polygon (either order) → polygon plus any outside line pieces, as a
+///   GEOMETRYCOLLECTION if any pieces remain.
 pub fn sym_difference(a: &GeoGeometry, b: &GeoGeometry) -> Result<GeoGeometry, GeoError> {
     ensure_compatible(a, b)?;
     let geometry = sym_difference_geometry(&a.geometry, &b.geometry)?;
@@ -1632,11 +1660,13 @@ fn sym_difference_geometry(
 ///   LOCAL EQUIRECTANGULAR metre frame about its bounding-box centre, buffered
 ///   there, and unprojected — accurate at local scale and increasingly
 ///   distorted for continent-scale geometries or near the poles.
-/// - [`Unit::Degree`] / [`Unit::Radian`] buffer in euclidean coordinate space
-///   (degrees for geographic CRSs, raw units for [`Crs::Other`]).
+/// - [`Unit::Degree`] uses the radius in coordinate units. [`Unit::Radian`]
+///   first converts it to degrees, even for [`Crs::Other`].
 ///
-/// A radius that is not finite is [`GeoError::Unsupported`], and so is one below 2^-25 of
-/// the extent, or 2^-40 of the largest coordinate, if `g` contains a line.
+/// A non-finite radius or a magnitude above `1e50` after conversion gives
+/// [`GeoError::Unsupported`]. Magnitudes below `1e-50` become zero. For lines,
+/// a nonzero magnitude below 2^-25 of the extent or 2^-40 of the largest
+/// absolute coordinate also gives this error.
 pub fn buffer(g: &GeoGeometry, radius: f64, unit: Unit) -> Result<GeoGeometry, GeoError> {
     let buffered = match unit.meters_scale() {
         Some(scale) => {
@@ -1689,7 +1719,7 @@ fn planar_buffer(g: &Geometry<f64>, radius: f64) -> Result<MultiPolygon<f64>, Ge
     }
     let g = without_short_paths(g, ShortPaths::ForBuffer);
     check_buffer(&g, radius)?;
-    Ok(g.buffer(radius))
+    overlay(|| g.buffer(radius))
 }
 
 // ---- Lexical-level mirrors (the engine-builtin shape) ------------------------------

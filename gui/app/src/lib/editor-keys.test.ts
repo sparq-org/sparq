@@ -1,8 +1,6 @@
 // (sq-rcuvq) [SONNET-4.6] — unit tests for editor-keys.ts pure transforms.
 //
-// Covers: applyCommentToggle, applyTabIndent, applyShiftTabDedent.
-// handleEditorKeyDown is not unit-tested here (it wires into the DOM/React lifecycle);
-// its behaviour is exercised by the Playwright e2e spec (editor-hotkeys.spec.ts).
+// Covers the text transforms and the textarea shortcuts.
 //
 // Run via:   npm run test:unit   (gui/app)
 import { test } from "node:test";
@@ -12,6 +10,7 @@ import {
   applyCommentToggle,
   applyTabIndent,
   applyShiftTabDedent,
+  handleEditorKeyDown,
 } from "./editor-keys.js";
 
 // ---------------------------------------------------------------------------
@@ -191,4 +190,67 @@ test("applyShiftTabDedent – multi-line selection: result selects the whole mod
   assert.equal(result.text, "a\nb");
   assert.equal(result.selStart, 0);
   assert.equal(result.selEnd, result.text.length);
+});
+
+test("a leading newline belongs to the empty first line", () => {
+  const start = { text: "\n  second", selStart: 0, selEnd: 0 };
+  assert.deepEqual(applyCommentToggle(start, "#"), { text: "# \n  second", selStart: 2, selEnd: 2 });
+  assert.deepEqual(applyShiftTabDedent(start), start);
+});
+
+test("uncommenting across a blank line keeps the selection on the same text", () => {
+  const text = "# one\n\n# two";
+  const next = applyCommentToggle({ text, selStart: 2, selEnd: text.indexOf("w") }, "#");
+  assert.equal(next.text, "one\n\ntwo");
+  assert.equal(next.text.slice(next.selStart, next.selEnd), "one\n\nt");
+});
+
+test("an end inside the removed prefix stays on that line", () => {
+  const text = "# abc\n# xyz";
+  const next = applyCommentToggle({ text, selStart: 0, selEnd: 7 }, "#");
+  assert.equal(next.text.slice(next.selStart, next.selEnd), "abc\n");
+});
+
+test("dedent leaves the next line alone and removes at most two spaces", () => {
+  const text = "first\n    a\n  b";
+  assert.deepEqual(applyShiftTabDedent({ text, selStart: 7, selEnd: 12 }),
+    { text: "first\n  a\n  b", selStart: 6, selEnd: 9 });
+});
+
+test("keyboard shortcuts restore selection after the text changes and leave other keys alone", () => {
+  const original = globalThis.requestAnimationFrame;
+  const frames: FrameRequestCallback[] = [];
+  globalThis.requestAnimationFrame = (callback) => frames.push(callback);
+  try {
+    const events: (string | number[])[] = [];
+    const textarea = {
+      value: "  abc", selectionStart: 3, selectionEnd: 3,
+      setSelectionRange: (start: number, end: number) => events.push([start, end]),
+    };
+    const press = (key: string, modifiers = {}) => handleEditorKeyDown({
+      key, ctrlKey: false, metaKey: false, shiftKey: false, ...modifiers,
+      currentTarget: textarea as unknown as HTMLTextAreaElement,
+      preventDefault: () => events.push("prevent"),
+    }, "#", (value) => events.push(value));
+
+    press("/");
+    press("Enter", { ctrlKey: true });
+    textarea.selectionEnd = 4;
+    press("Tab");
+    assert.deepEqual(events, []);
+    press("/", { metaKey: true });
+    assert.deepEqual(events, ["prevent", "#   abc"]);
+    frames.shift()!(0);
+    assert.deepEqual(events.at(-1), [5, 6]);
+    textarea.selectionEnd = 3;
+    press("Tab", { shiftKey: true });
+    frames.shift()!(0);
+    assert.deepEqual(events.slice(-3), ["prevent", "abc", [1, 1]]);
+    press("Tab");
+    frames.shift()!(0);
+    assert.deepEqual(events.slice(-3), ["prevent", "  a  bc", [5, 5]]);
+  } finally {
+    if (original === undefined) Reflect.deleteProperty(globalThis, "requestAnimationFrame");
+    else globalThis.requestAnimationFrame = original;
+  }
 });

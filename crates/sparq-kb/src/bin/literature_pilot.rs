@@ -266,13 +266,13 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     let ledger = RefCell::new(CapLedger::new(effective_caps));
 
     // FETCH (charged per-request through the ledger — fail-stop).
-    let (batch_json, fetch, endpoint) = fetch_batch(&f, &source, &seed, &ledger)?;
-    // Charge the actual requests made against the day budget (fail-stop already applied
-    // per-request via the narrowed per-run cap, so this cannot exceed the daily cap).
-    let requests_made = ledger.borrow().api_requests_used();
-    if requests_made > 0 {
-        daily_ledger.charge(&today, requests_made, caps.max_api_requests_per_day)?;
-    }
+    let (batch_json, fetch, endpoint) = account_fetch(
+        fetch_batch(&f, &source, &seed, &ledger),
+        &daily_ledger,
+        &today,
+        caps.max_api_requests_per_day,
+        &ledger.borrow(),
+    )?;
 
     // EXTRACT + GROUND + TIER + SHACL + STAGING + METRICS (all inside the lib protocol).
     let batch_size = f.get_usize("--batch-size")?.unwrap_or(6).max(1);
@@ -380,6 +380,20 @@ fn execute<E: Extractor>(
     }
 }
 
+fn account_fetch(
+    fetched: Result<(String, FetchStats, &'static str), String>,
+    daily: &DailyLedger,
+    today: &str,
+    cap: usize,
+    ledger: &CapLedger,
+) -> Result<(String, FetchStats, &'static str), String> {
+    let requests = ledger.api_requests_used();
+    if requests > 0 {
+        daily.charge(today, requests, cap)?;
+    }
+    fetched
+}
+
 /// A `Transport` that charges every request to the cap ledger BEFORE performing it
 /// (fail-stop: a request past the cap is never made).
 struct LedgerTransport<'a, T: Transport> {
@@ -419,12 +433,7 @@ impl Transport for PlainTransport {
             .get("retry-after")
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok());
-        let body = resp
-            .body_mut()
-            .with_config()
-            .limit(64 * 1024 * 1024)
-            .read_to_string()
-            .map_err(|e| format!("OpenAlex: reading response body: {}", e))?;
+        let body = read_page(resp.body_mut())?;
         Ok(HttpResponse {
             status,
             retry_after,
@@ -463,8 +472,13 @@ fn fetch_batch(
                 "https://sparq.dev/ns/pkg/example#fixture",
             ))
         }
-        "openalex" => fetch_openalex(seed, max_records, ledger),
-        "core" => fetch_core(seed, max_records, ledger),
+        "openalex" => fetch_openalex(
+            seed, max_records, ledger,
+            PlainTransport { timeout: Duration::from_secs(30) },
+            std::env::var("OPENALEX_MAILTO").ok(),
+            std::env::var("OPENALEX_API_KEY").ok(),
+        ),
+        "core" => fetch_core(seed, max_records, ledger, core_transport()?),
         "s2" | "semantic-scholar" => Err(
             "the Semantic Scholar slot is PLUGGABLE but GATED (#1139: no key provisioned; \
              S2 data additionally carries a no-redistribution licensing constraint) — use \
@@ -483,20 +497,18 @@ fn fetch_openalex(
     seed: &SeedSpec,
     max_records: usize,
     ledger: &RefCell<CapLedger>,
+    inner: impl Transport,
+    mailto: Option<String>,
+    api_key: Option<String>,
 ) -> Result<(String, FetchStats, &'static str), String> {
     let per_page = max_records.clamp(1, 25);
     let policy = RetryPolicy {
         page_size: per_page,
         ..RetryPolicy::default()
     };
-    let transport = LedgerTransport {
-        inner: PlainTransport {
-            timeout: Duration::from_secs(30),
-        },
-        ledger,
-    };
-    let mailto = std::env::var("OPENALEX_MAILTO").ok().filter(|s| !s.is_empty());
-    let api_key = std::env::var("OPENALEX_API_KEY").ok().filter(|s| !s.is_empty());
+    let transport = LedgerTransport { inner, ledger };
+    let mailto = mailto.filter(|s| !s.is_empty());
+    let api_key = api_key.filter(|s| !s.is_empty());
 
     let mut records = Vec::new();
     let mut stats = FetchStats::default();
@@ -542,12 +554,12 @@ fn fetch_openalex(
         }
         page += 1;
     }
+    stats.fetched_records = records.len();
     if records.len() > max_records {
         records.truncate(max_records);
         stats.records_capped = true;
         stats.complete = false;
     }
-    stats.fetched_records = records.len();
     stats.api_requests = ledger.borrow().api_requests_used();
     Ok((combine_records(&records), stats, OPENALEX_WORKS_URL))
 }
@@ -581,29 +593,31 @@ fn get_with_retry<T: Transport>(
     }
 }
 
-/// Paged CORE v3 fetch through the existing `connector_core` machinery (key in the
-/// `Authorization` header only), with every request charged through the ledger.
-fn fetch_core(
-    seed: &SeedSpec,
-    max_records: usize,
-    ledger: &RefCell<CapLedger>,
-) -> Result<(String, FetchStats, &'static str), String> {
+fn core_transport() -> Result<UreqTransport, String> {
     let api_key = std::env::var("CORE_API_KEY").map_err(|_| {
         "CORE: CORE_API_KEY is not set (load it locally; never committed or logged)".to_string()
     })?;
     if api_key.trim().is_empty() {
         return Err("CORE: CORE_API_KEY is set but empty".to_string());
     }
+    Ok(UreqTransport::new(api_key, Duration::from_secs(30)))
+}
+
+/// Paged CORE v3 fetch through the existing `connector_core` machinery (key in the
+/// `Authorization` header only), with every request charged through the ledger.
+fn fetch_core(
+    seed: &SeedSpec,
+    max_records: usize,
+    ledger: &RefCell<CapLedger>,
+    inner: impl Transport,
+) -> Result<(String, FetchStats, &'static str), String> {
     let page_size = max_records.clamp(1, 25);
     let policy = RetryPolicy {
         page_size,
         max_pages: max_records.div_ceil(page_size),
         ..RetryPolicy::default()
     };
-    let transport = LedgerTransport {
-        inner: UreqTransport::new(api_key, Duration::from_secs(30)),
-        ledger,
-    };
+    let transport = LedgerTransport { inner, ledger };
     let result = fetch_paginated(
         &transport,
         CORE_SEARCH_WORKS_URL,
@@ -611,6 +625,7 @@ fn fetch_core(
         &policy,
         &mut |d| std::thread::sleep(d),
     )?;
+    let fetched_records = result.stubs.len() + result.skipped;
     let mut stubs = result.stubs;
     let mut records_capped = false;
     if stubs.len() > max_records {
@@ -619,15 +634,263 @@ fn fetch_core(
     }
     let complete = result.pages_fetched < policy.max_pages && !records_capped;
     let stats = FetchStats {
-        fetched_records: stubs.len(),
+        fetched_records,
         api_requests: ledger.borrow().api_requests_used(),
         pages_fetched: result.pages_fetched,
         complete,
         records_capped,
     };
     Ok((
-        combine_records(&records_from_stubs(&stubs)),
+        serde_json::json!({
+            "results": records_from_stubs(&stubs),
+            "core_skipped": result.skipped,
+        }).to_string(),
         stats,
         CORE_SEARCH_WORKS_URL,
     ))
+}
+
+fn read_page(body: &mut ureq::Body) -> Result<String, String> {
+    body.with_config()
+        .limit(64 * 1024 * 1024)
+        .read_to_string()
+        .map_err(|e| format!("OpenAlex: reading response body: {}", e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::VecDeque;
+
+    struct Pages<'a> {
+        requests: &'a RefCell<Vec<String>>,
+        responses: RefCell<VecDeque<HttpResponse>>,
+    }
+
+    impl Transport for Pages<'_> {
+        fn get(&self, url: &str) -> Result<HttpResponse, String> {
+            self.requests.borrow_mut().push(url.to_string());
+            self.responses
+                .borrow_mut()
+                .pop_front()
+                .ok_or_else(|| "unexpected request".into())
+        }
+    }
+
+    fn page(count: usize, total: usize) -> HttpResponse {
+        let records = vec![json!({"title":"Title","doi":"10.1/a"}); count];
+        HttpResponse {
+            status: 200,
+            retry_after: None,
+            body: json!({"results":records,"meta":{"count":total},"totalHits":total}).to_string(),
+        }
+    }
+
+    fn seed() -> SeedSpec {
+        parse_seed_registry(include_str!("../../ingest/literature-seeds.toml"))
+            .unwrap()
+            .remove(0)
+    }
+
+    #[test]
+    fn core_counts_skipped_records() {
+        let requests = RefCell::default();
+        let pages = Pages {
+            requests: &requests,
+            responses: RefCell::new(
+                [HttpResponse {
+                    status: 200,
+                    retry_after: None,
+                    body: sparq_kb::literature::FIXTURE_CORE_BATCH.to_string(),
+                }]
+                .into(),
+            ),
+        };
+        let ledger = RefCell::new(CapLedger::new(HardCaps::default()));
+        let (batch, stats, _) = fetch_core(&seed(), 30, &ledger, pages).unwrap();
+        let (_, skipped) = sparq_kb::literature::connector::parse_openalex_batch(&batch).unwrap();
+        assert_eq!((stats.fetched_records, skipped), (3, 1));
+        assert_eq!(stats.api_requests, 1);
+        assert!(stats.complete);
+        assert_eq!(normalise_openalex_records(&batch).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn openalex_counts_the_whole_last_page_before_truncation() {
+        let requests = RefCell::default();
+        let pages = Pages {
+            requests: &requests,
+            responses: RefCell::new([page(25, 40), page(15, 40)].into()),
+        };
+        let ledger = RefCell::new(CapLedger::new(HardCaps::default()));
+        let (batch, stats, _) = fetch_openalex(&seed(), 30, &ledger, pages, None, None).unwrap();
+        assert_eq!(stats.fetched_records, 40);
+        assert_eq!(normalise_openalex_records(&batch).unwrap().len(), 30);
+        assert!(stats.records_capped && !stats.complete);
+    }
+
+    #[test]
+    fn failed_fetch_still_counts_against_the_daily_budget() {
+        let path = std::env::temp_dir().join(format!("failed-fetch-{}.json", std::process::id()));
+        let daily = DailyLedger::new(path.clone());
+        let mut ledger = CapLedger::new(HardCaps::default());
+        ledger.try_charge_api_request().unwrap();
+        let result = account_fetch(Err("page failed".into()), &daily, "2026-01-01", 3, &ledger);
+        let used = daily.used_today("2026-01-01").unwrap();
+        let _ = std::fs::remove_file(path);
+        assert_eq!(result.unwrap_err(), "page failed");
+        assert_eq!(used, 1);
+    }
+
+    #[test]
+    fn full_pages_stop_at_reported_total_and_encode_options() {
+        let requests = RefCell::default();
+        let pages = Pages {
+            requests: &requests,
+            responses: RefCell::new([page(25, 50), page(25, 50)].into()),
+        };
+        let ledger = RefCell::new(CapLedger::new(HardCaps::default()));
+        let (_, stats, _) = fetch_openalex(
+            &seed(),
+            75,
+            &ledger,
+            pages,
+            Some("a+b@example.org".into()),
+            Some("x/y".into()),
+        )
+        .unwrap();
+        assert!(stats.complete && !stats.records_capped);
+        assert_eq!(stats.pages_fetched, 2);
+        assert_eq!(stats.fetched_records, 50);
+        let urls = requests.borrow();
+        assert!(urls[0].contains("&page=1&"));
+        assert!(urls[1].contains("&page=2&"));
+        assert!(urls[1].contains("&mailto=a%2Bb%40example.org&api_key=x%2Fy"));
+    }
+
+    #[test]
+    fn exact_page_cap_prevents_a_second_request() {
+        let requests = RefCell::default();
+        let pages = Pages {
+            requests: &requests,
+            responses: RefCell::new([page(5, 8)].into()),
+        };
+        let ledger = RefCell::new(CapLedger::new(HardCaps::default()));
+        let (batch, stats, _) = fetch_openalex(
+            &seed(),
+            5,
+            &ledger,
+            pages,
+            Some(String::new()),
+            Some(String::new()),
+        )
+        .unwrap();
+        assert_eq!(normalise_openalex_records(&batch).unwrap().len(), 5);
+        assert!(stats.records_capped && !stats.complete);
+        let urls = requests.borrow();
+        assert_eq!(urls.len(), 1);
+        assert!(urls[0].ends_with("&per-page=5&page=1"));
+    }
+
+    #[test]
+    fn an_exhausted_openalex_result_exactly_at_the_limit_is_complete() {
+        let requests = RefCell::default();
+        let pages = Pages {
+            requests: &requests,
+            responses: RefCell::new([page(5, 5)].into()),
+        };
+        let ledger = RefCell::new(CapLedger::new(HardCaps::default()));
+        let (_, stats, _) = fetch_openalex(&seed(), 5, &ledger, pages, None, None).unwrap();
+        assert!(stats.complete && !stats.records_capped);
+    }
+
+    #[test]
+    fn core_caps_the_last_page_and_preserves_the_raw_count() {
+        let requests = RefCell::default();
+        let pages = Pages {
+            requests: &requests,
+            responses: RefCell::new([page(25, 50), page(25, 50)].into()),
+        };
+        let ledger = RefCell::new(CapLedger::new(HardCaps::default()));
+        let (batch, stats, _) = fetch_core(&seed(), 30, &ledger, pages).unwrap();
+        assert_eq!(stats.fetched_records, 50);
+        assert!(stats.records_capped && !stats.complete);
+        assert_eq!(normalise_openalex_records(&batch).unwrap().len(), 30);
+    }
+
+    #[test]
+    fn reaching_the_core_page_cap_keeps_the_run_incomplete() {
+        let requests = RefCell::default();
+        let pages = Pages {
+            requests: &requests,
+            responses: RefCell::new([page(5, 8)].into()),
+        };
+        let ledger = RefCell::new(CapLedger::new(HardCaps::default()));
+        let (_, stats, _) = fetch_core(&seed(), 5, &ledger, pages).unwrap();
+        assert!(requests.borrow()[0].ends_with("&limit=5&offset=0"));
+        assert!(!stats.records_capped && !stats.complete);
+    }
+
+    #[test]
+    fn retry_count_and_http_error_boundary() {
+        let policy = RetryPolicy {
+            max_retries: 2,
+            ..RetryPolicy::default()
+        };
+        for (statuses, expected) in [
+            (vec![429, 503, 200], Ok(200)),
+            (vec![399], Ok(399)),
+            (vec![400], Err("non-retryable")),
+            (vec![503; 3], Err("gave up after 2 retries")),
+        ] {
+            let requests = RefCell::default();
+            let pages = Pages {
+                requests: &requests,
+                responses: RefCell::new(
+                    statuses
+                        .iter()
+                        .map(|&status| HttpResponse {
+                            status,
+                            retry_after: Some(0),
+                            body: String::new(),
+                        })
+                        .collect(),
+                ),
+            };
+            let result = get_with_retry(&pages, "fixture", &policy);
+            match expected {
+                Ok(status) => assert_eq!(result.unwrap().status, status),
+                Err(reason) => assert!(result.unwrap_err().contains(reason)),
+            }
+            assert_eq!(requests.borrow().len(), statuses.len());
+        }
+    }
+
+    #[test]
+    fn a_short_openalex_page_needs_no_total() {
+        let requests = RefCell::default();
+        let pages = Pages {
+            requests: &requests,
+            responses: RefCell::new(
+                [HttpResponse {
+                    status: 200,
+                    retry_after: None,
+                    body: r#"{"results":[{"doi":"10.1/a","title":"Title"}]}"#.into(),
+                }]
+                .into(),
+            ),
+        };
+        let ledger = RefCell::new(CapLedger::new(HardCaps::default()));
+        let (_, stats, _) = fetch_openalex(&seed(), 5, &ledger, pages, None, None).unwrap();
+        assert!(stats.complete && !stats.records_capped);
+        assert_eq!(stats.fetched_records, 1);
+    }
+
+    #[test]
+    fn a_large_page_is_read_in_full() {
+        let page = format!(r#"{{"results":[{{"abstract":"{}"}}]}}"#, "x".repeat(1_100_000));
+        let mut body = ureq::Body::builder().data(page.as_bytes());
+        assert_eq!(read_page(&mut body).unwrap().len(), page.len());
+    }
 }

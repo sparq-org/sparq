@@ -284,6 +284,12 @@ RDF term identity is key-independent: use `TermCell::identity()` in Noir and
 parameters and released terms use identity; blank nodes also compare credential
 scope. `enc` stays for commitments; value consumers keep full key checks.
 
+In Noir, `suite_constants::DT_DATETIMESTAMP` identifies an
+`xsd:dateTimeStamp` literal. Its Poseidon2 cell has no compact order key.
+For ordering against an `xsd:dateTime` parameter, the query circuit checks
+the lexical opening against the row and requires a timezone on the stamp.
+Keep the opening even when the cell matches a public parameter.
+
 ## Noir constructors and openings
 
 Import `sparq_noir_query_core` from `zk/noir-query/core`. Its `term::open_term`
@@ -380,13 +386,18 @@ the trailing indices. Short rows fill the remaining tree positions in order, so 
 leaves, root and returned `OpenedCredential<N>` equal the uniform opening. A quad
 too long for the short bound needs a long slot; otherwise no proof exists.
 
-To skip resource bytes, call `suite::{open_digest_credential_hidden,
-open_digest_credential_revealed}` or their `_mixed_` forms with
-`DigestQuadOpening<L, D, G>` rows: subject, predicate and graph are
-`ResourceDigest { bound, kind, framed }`, where `framed` is the term's
-`TERM_DOMAIN` hash over its typed byte frame; the object keeps its bytes. The
-signed root binds `P(kind, framed, 0)`, so leaves, root and identities equal the
-byte opening. Reopen a resource's bytes with `term::open_lexical` if a read needs them.
+To skip term bytes, call `suite::{open_digest_credential_hidden,
+open_digest_credential_revealed}` with `DigestQuadOpening` rows: subject, predicate
+and graph are `ResourceDigest { bound, kind, framed }`, where `framed` is the term's
+`TERM_DOMAIN` hash over its typed byte frame. The object is an `ObjectDigest`, which
+adds `key`, `key_class`, `dt` and `lang`. The signed root binds `P(kind, framed, key)`,
+so leaves, root and identities equal the byte opening. The key class, datatype and
+language of a literal are claims: a caller that uses them MUST open the literal's
+bytes with `term::open_lexical` or a query read. Non-literals carry zero metadata.
+
+Digest rows have no capacity parameter. The query adapter
+`ops_core_profile::QuadOpening` normalizes them from the generated witness;
+the opening profile's object bounds apply to the expression reads.
 
 Both fixture entry points expose the issuer-key coordinates and verifier-agreed
 configuration digest halves. Hidden mode returns nothing; revealed mode releases
@@ -522,8 +533,12 @@ schema and epoch. Give the holder the credential, signed root and
 `Imported::import_registry` checks both signatures and the path.
 
 For holder binding use `registry::holder_multikey(&secret)` with a dedicated
-`registry::HolderSecret::from_seed(seed)` per issuer. Keep the seed separate
-from curve keys. See [post-quantum exact answers](../zk-answers/SKILL.md#post-quantum-exact-answers).
+`registry::HolderSecret::from_seed(seed)` per issuer. Only
+[pseudonyms](../zk-answers/references/exact-pseudonym.md#post-quantum-method) over
+several credentials need one secret for all of them. Keep the seed separate from
+curve keys. `key.sign_status(&status)` signs status summaries under a context of its
+own. Call it through [`Snapshot::sign_registry`](../zk-answers/references/exact-status.md).
+See [post-quantum exact answers](../zk-answers/SKILL.md#post-quantum-exact-answers).
 
 ## Signed tables
 

@@ -52,16 +52,21 @@ pub struct ExactTimeline<'a> {
 }
 
 impl<'a> ExactTimeline<'a> {
+    /// From local seconds, the digits after the decimal point, and the offset of the time zone.
+    pub(super) fn new(seconds: i64, fraction: &'a str, tz: Option<i64>) -> Self {
+        Self {
+            seconds: i128::from(seconds) - i128::from(tz.unwrap_or(0)),
+            fraction: fraction.trim_end_matches('0'),
+            has_timezone: tz.is_some(),
+        }
+    }
+
     /// Parses a validated dateTime without rounding its comparison key.
     ///
     /// Returns `None` for malformed input or an unsupported calendar magnitude.
     pub fn parse_datetime(value: &'a str) -> Option<Self> {
         let parsed = super::parse_datetime_parts(value)?;
-        Some(Self {
-            seconds: i128::from(parsed.secs) - i128::from(parsed.tz.unwrap_or(0)),
-            fraction: parsed.fraction.trim_end_matches('0'),
-            has_timezone: parsed.tz.is_some(),
-        })
+        Some(Self::new(parsed.secs, parsed.fraction, parsed.tz))
     }
 
     /// Parses a validated date at midnight.
@@ -69,11 +74,12 @@ impl<'a> ExactTimeline<'a> {
     /// Returns `None` for malformed input or an unsupported calendar magnitude.
     pub fn parse_date(value: &'a str) -> Option<Self> {
         let timeline = Timeline::parse_date(value)?;
-        Some(Self {
-            seconds: i128::from(timeline.secs) - i128::from(timeline.tz.unwrap_or(0)),
-            fraction: "",
-            has_timezone: timeline.tz.is_some(),
-        })
+        Some(Self::new(timeline.secs, "", timeline.tz))
+    }
+
+    /// The digits after the decimal point of the seconds, without trailing zeros.
+    pub fn fraction(self) -> &'a str {
+        self.fraction
     }
 
     /// The value in microseconds on the UTC timeline, rounded towards the past.

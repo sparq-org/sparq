@@ -22,6 +22,9 @@
 //! - [`NotApplicable`](OdrlVerdict::NotApplicable) leaves the WAC decision untouched — a policy
 //!   governs ONLY the graphs it targets.
 //!
+//! Under Access Control Policy (`acp`) a deny works the same, but a permit adds nothing: a refusal
+//! there may be an `acp:deny`, which nothing overrides.
+//!
 //! ## Fail-closed scope (mirroring the server lane, sq-lrtc3.1)
 //! The shipped [`PolicyOdrlGate`] refuses AT CONSTRUCTION any policy it cannot faithfully enforce:
 //! an unparseable body, an `odrl:conflict` strategy other than deny-overrides
@@ -200,6 +203,23 @@ mod tests {
 "#
         ))
         .expect("admissible policy")
+    }
+
+    /// The gate has no membership evidence, so a prohibition on a group covers whoever asks.
+    #[test]
+    fn a_prohibition_on_a_group_is_enforced() {
+        for group in ["<https://agents.example/team>", "odrl:AllAuthenticated"] {
+            let gate = PolicyOdrlGate::from_turtle(&format!(
+                r#"@prefix odrl: <http://www.w3.org/ns/odrl/2/> .
+<https://agents.example/team> a odrl:PartyCollection .
+<urn:pol> a odrl:Set ;
+  odrl:permission [ odrl:action odrl:read ; odrl:target <{DOC}> ] ;
+  odrl:prohibition [ odrl:action odrl:read ; odrl:target <{DOC}> ; odrl:assignee {group} ] .
+"#
+            ))
+            .expect("admissible policy");
+            assert_eq!(gate.decide_read(DOC, Some(ALICE)), OdrlVerdict::Deny, "{group}");
+        }
     }
 
     #[test]

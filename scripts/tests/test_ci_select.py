@@ -746,16 +746,13 @@ class MapSafeChangeClassTests(unittest.TestCase):
         self.assertEqual(cs.classify_change(["site/index.tsx"], []), "engine")
 
     def test_first_match_wins_keeps_the_zk_anchor_engine(self):
-        # sq-1s2.4 attributes two site/ files to sparq-zk-compose with entries that
-        # sit BEFORE the `site/**` safe entry. A `crates = [...]` first match is not
-        # a safe verdict, so the anchor edit still classifies engine and re-runs the
-        # drift guard.
+        # The entry for the recorded CLI sessions sits BEFORE the `site/**` safe entry. A
+        # `crates = [...]` first match is not a safe verdict, so a change of the file
+        # still classifies engine and re-runs sparq-cli's walkthrough test.
+        anchor = "site/src/data/terminal-walkthroughs.json"
+        self.assertEqual(cs.classify_change([anchor], self.real_map), "engine")
         self.assertEqual(
-            cs.classify_change(["site/src/lib/zk-prover.ts"], self.real_map), "engine"
-        )
-        self.assertEqual(
-            cs.classify_change(["site/scripts/capture-zk-manifest.mjs"], self.real_map),
-            "engine",
+            cs.classify_change(["site/src/lib/surfaces.ts"], self.real_map), "map-safe"
         )
 
     def test_a_safe_entry_cannot_rescue_a_full_run_trigger(self):
@@ -1232,13 +1229,14 @@ class RealMetadataShapeTests(unittest.TestCase):
                 self.assertIn("sparq-zk-exact-wasm", sel.affected)
                 self.assertTrue(cs.lane_runs(sel, seeds))
 
-    def test_policy_bundle_runs_wasm(self):
-        for crate in ("sparq-policy-wasm", "sparq-policy"):
-            with self.subTest(crate=crate):
-                sel = cs.select([f"crates/{crate}/src/lib.rs"], self.meta)
-                self.assertEqual(sel.mode, "selected")
-                self.assertIn("sparq-policy-wasm", sel.affected)
-                self.assertTrue(cs.lane_runs(sel, cs._LANE_SEEDS["wasm"]))
+    def test_policy_and_mpc_bundles_run_wasm(self):
+        for name in ("policy", "mpc"):
+            for crate in (f"sparq-{name}-wasm", f"sparq-{name}"):
+                with self.subTest(crate=crate):
+                    sel = cs.select([f"crates/{crate}/src/lib.rs"], self.meta)
+                    self.assertEqual(sel.mode, "selected")
+                    self.assertIn(f"sparq-{name}-wasm", sel.affected)
+                    self.assertTrue(cs.lane_runs(sel, cs._LANE_SEEDS["wasm"]))
 
     def test_geo_and_vector_prs_run_their_wasm_bundles_without_core_fuzz(self):
         for crate in ("sparq-geo", "sparq-vectors"):

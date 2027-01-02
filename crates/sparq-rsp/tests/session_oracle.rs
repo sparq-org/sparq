@@ -206,3 +206,75 @@ fn flushing_an_empty_stream_does_not_make_timestamp_zero_late() {
 fn zero_gap_is_rejected() {
     let _ = WindowSpec::session(0);
 }
+
+/// The sessions of a stream that is flushed at its end, as inclusive bounds, and how many
+/// events were too late.
+fn bounds(stream: &mut WindowedStream<u64>) -> (Vec<(u64, u64)>, u64) {
+    let sessions = stream.flush();
+    let bounds = sessions.iter().map(|session| (session.start, session.end));
+    (bounds.collect(), stream.late_dropped())
+}
+
+#[test]
+fn events_up_to_the_flushed_one_are_late() {
+    let mut stream = WindowedStream::empty(WindowSpec::session(GAP));
+    stream.push(5_u64, 5);
+    assert_eq!(bounds(&mut stream), (vec![(5, 5)], 0));
+    stream.push(4, 4);
+    stream.push(5, 5);
+    assert_eq!(bounds(&mut stream), (vec![], 2));
+    stream.push(6, 6);
+    assert_eq!(bounds(&mut stream), (vec![(6, 6)], 2));
+}
+
+/// The events of the open session go from 20 to 28, and time has moved on to 37.
+#[test]
+fn a_past_event_joins_the_open_session_only_within_the_gap() {
+    for (ts, joined, late) in [
+        (9, (20, 28), 1),
+        (10, (20, 28), 1),
+        (11, (11, 28), 0),
+        (12, (12, 28), 0),
+        (20, (20, 28), 0),
+        (25, (20, 28), 0),
+        (27, (20, 28), 0),
+        (28, (20, 28), 0),
+        (29, (20, 29), 0),
+        (36, (20, 36), 0),
+    ] {
+        let mut stream = WindowedStream::empty(WindowSpec::session(GAP));
+        for ts in [20, 28] {
+            stream.push(ts, ts);
+        }
+        stream.advance(37);
+        stream.push(ts, ts);
+        assert_eq!(bounds(&mut stream), (vec![joined], late), "{ts}");
+    }
+}
+
+/// A new session may start in the past, as long as it is not over.
+#[test]
+fn an_event_after_a_closed_session_is_late_once_its_own_gap_has_passed() {
+    for (ts, sessions, late) in [(29, vec![], 1), (30, vec![], 1), (31, vec![(31, 31)], 0)] {
+        let mut stream = WindowedStream::empty(WindowSpec::session(GAP));
+        stream.push(5, 5);
+        stream.advance(40);
+        assert_eq!(stream.take_closed().len(), 1);
+        stream.push(ts, ts);
+        assert_eq!(bounds(&mut stream), (sessions, late), "{ts}");
+    }
+}
+
+/// A session whose deadline would be past every timestamp stays open until the flush.
+#[test]
+fn sessions_at_the_end_of_time() {
+    let last = u64::MAX;
+    let mut stream = WindowedStream::empty(WindowSpec::session(GAP));
+    for ts in [last - 20, last - 9, last, last - 5, last - 19] {
+        stream.push(ts, ts);
+    }
+    let closed = stream.take_closed();
+    assert_eq!(closed.len(), 1);
+    assert_eq!((closed[0].start, closed[0].end), (last - 20, last - 20));
+    assert_eq!(bounds(&mut stream), (vec![(last - 9, last)], 1));
+}

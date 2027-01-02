@@ -12,7 +12,7 @@ use oxrdf::{BlankNode, Literal, NamedOrBlankNode, Term, Variable};
 use rustc_hash::FxHashMap;
 use sparq_core::dict::{self, Id, NO_ID};
 use sparq_core::store::Pattern as IdPattern;
-use sparq_core::temporal::{ExactTemporal, ExactTimeline, Temporal};
+use sparq_core::temporal::{ExactTemporal, ExactTimeline, OtherTime, Temporal};
 use sparq_core::Graph;
 // sq-ev41x (epic sq-qonbz): the id-level numeric value tower (`Num` / `Dec` /
 // `ArithOp` / `RoundMode` and the XSD lexical helpers) now lives in the `sparq-substrate`
@@ -88,6 +88,10 @@ fn filter_reordering_allowed() -> bool {
 
 #[path = "numeric_capacity.rs"]
 mod numeric_capacity;
+#[cfg(feature = "sep-0002")]
+mod date_arithmetic;
+#[cfg(feature = "sep-0002")]
+mod date_functions;
 
 // ---- Cooperative query budget (T15 server hardening) -------------------------
 //
@@ -99,6 +103,7 @@ mod numeric_capacity;
 // suffices; the rayon-parallel branches use a captured `Limits` snapshot to cap
 // their own work and the next on-thread check converts that into the error.
 pub(crate) mod budget;
+pub(crate) mod computed_strings;
 
 // ---- EXPLAIN ANALYZE operator trace (T22) -------------------------------------
 //
@@ -189,6 +194,8 @@ pub(crate) mod distinct_pushdown;
 
 mod sip_rewrite;
 use self::sip_rewrite::*;
+#[cfg(feature = "algebra-rewrite")]
+pub(crate) use self::sip_rewrite::{can_skip_call, is_cast};
 
 // ---- Extension-function registry (SPARQL 17.6) --------------------------------
 //
@@ -337,7 +344,29 @@ impl sjoin::Budget for EngineBudget {
 
     #[inline]
     fn poll_within_group(&self) -> bool {
-        !budget::working_set_limited()
+        true
+    }
+
+    /// A row or byte cap would refuse the finished group anyway.
+    #[inline]
+    fn refuses(&self, rows: usize) -> bool {
+        budget::working_set_limited() && budget::exhausted(rows)
+    }
+}
+
+/// [`EngineBudget`] for a join whose rows leave in blocks. It never holds a whole group, so the
+/// size of a group is no reason to refuse it.
+struct BlockBudget;
+
+impl sjoin::Budget for BlockBudget {
+    #[inline]
+    fn exhausted(&self, rows: usize) -> bool {
+        EngineBudget.exhausted(rows)
+    }
+
+    #[inline]
+    fn poll_within_group(&self) -> bool {
+        EngineBudget.poll_within_group()
     }
 }
 
@@ -356,8 +385,9 @@ fn is_local(id: Id) -> bool {
 /// byte-accounted budget's local-vocab accounting. The struct itself plus the lexical
 /// bytes of the value/IRI (+ datatype IRI / language tag for a literal). A LOWER bound
 /// (ignores allocator overhead), conservative in the same direction the rest of the cap
-/// is. The vocabulary and computed values charge the same estimate under a byte limit.
-fn local_term_bytes(t: &Term) -> usize {
+/// is. The vocabulary, computed values and the triples of a CONSTRUCT or DESCRIBE charge
+/// the same estimate under a byte limit.
+pub(crate) fn local_term_bytes(t: &Term) -> usize {
     let base = std::mem::size_of::<Term>();
     match t {
         Term::NamedNode(n) => base + n.as_str().len(),
@@ -377,6 +407,8 @@ fn local_term_bytes(t: &Term) -> usize {
 #[derive(Default)]
 pub struct LocalVocab<'dataset> {
     ebv_semantics: crate::EbvSemantics,
+    /// Bounds the strings this evaluation computes, on every thread it uses.
+    strings: computed_strings::ComputedStrings,
     terms: Vec<Term>,
     ids: FxHashMap<Term, Id>,
     /// Parallel to `terms`: the f64 value of each numeric local literal (NaN
@@ -387,7 +419,8 @@ pub struct LocalVocab<'dataset> {
     /// Bound outer terms for EXISTS expression substitution. Kept with
     /// this evaluation's vocabulary, so nested queries and Rayon workers cannot
     /// inherit another evaluation's bindings through thread-local state.
-    correlation: FxHashMap<Variable, Term>,
+    /// Each nested EXISTS inherits them all, so they are shared.
+    correlation: FxHashMap<Variable, std::sync::Arc<Term>>,
     /// The active dataset catalog is independent of the active graph.
     /// Nested GRAPH switches graph dictionaries without losing this borrowed
     /// catalog; it is scoped to this evaluation, with no cloning or global state.
@@ -417,6 +450,7 @@ impl<'dataset> LocalVocab<'dataset> {
         };
         Self {
             ebv_semantics: budget::ebv_semantics(),
+            strings: computed_strings::ComputedStrings::new(budget::max_bytes()),
             dataset: Some(dataset),
             blank_nodes: Some(blank_nodes),
             ..Self::default()
@@ -427,6 +461,7 @@ impl<'dataset> LocalVocab<'dataset> {
     fn nested(&self) -> Self {
         Self {
             ebv_semantics: self.ebv_semantics,
+            strings: self.strings.nested(),
             dataset: self.dataset,
             blank_nodes: self.blank_nodes.clone(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -438,6 +473,17 @@ impl<'dataset> LocalVocab<'dataset> {
     /// Interns a term, returning a stable id: equal terms get the same id so
     /// DISTINCT, GROUP BY, joins and equality work on computed values.
     fn intern(&mut self, t: Term) -> Id {
+        let computed = self.terms.len();
+        let id = self.intern_stored(t);
+        if self.terms.len() > computed {
+            self.strings.retain(id, &self.terms[computed]);
+        }
+        id
+    }
+    /// [`Self::intern`] for a term copied from another graph of the dataset, which
+    /// does not count as a computed string.
+    #[inline]
+    fn intern_stored(&mut self, t: Term) -> Id {
         if let Term::Literal(literal) = &t {
             // Sticky: interning cannot turn an evaluation-capacity failure into unbound.
             let _ = budget::check_temporal(literal.value(), literal.datatype().as_str());
@@ -469,6 +515,7 @@ impl<'dataset> LocalVocab<'dataset> {
     /// already present at the mark did not append an entry, so it keeps its original ID.
     #[cfg(any(not(target_arch = "wasm32"), feature = "service", feature = "service-local"))]
     fn rollback_to(&mut self, mark: usize) {
+        self.strings.forget_from(mark);
         for t in self.terms.drain(mark..) {
             self.ids.remove(&t);
         }
@@ -586,9 +633,10 @@ impl Bindings {
 
 mod entry;
 pub use self::entry::*;
+pub(crate) mod answer_part;
 #[path = "stream_pipeline.rs"]
 pub(crate) mod stream_pipeline;
-use self::stream_pipeline::{JoinSink, Sink};
+use self::stream_pipeline::{JoinSink, Probe, Sink};
 
 mod dispatch;
 pub(crate) use self::dispatch::*;
@@ -657,12 +705,17 @@ mod bind_join_run_grouping;
 mod compose;
 use self::compose::*;
 
+/// Joins of rows that do not all bind the shared variables.
+mod partial_keys;
+
 mod antijoin;
 use self::antijoin::*;
 
 /// Evaluation seeded from the keys of an already known operand.
 #[cfg(not(target_arch = "wasm32"))]
 mod restrict;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod restrict_tests;
 #[cfg(not(target_arch = "wasm32"))]
 mod path_walk;
 #[cfg(not(target_arch = "wasm32"))]
@@ -672,8 +725,12 @@ mod path_group_tests;
 /// Set-at-a-time EXISTS.
 #[cfg(not(target_arch = "wasm32"))]
 mod exists_join;
+#[cfg(not(target_arch = "wasm32"))]
+mod exists_group;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod exists_join_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod exists_group_tests;
 
 #[cfg(feature = "parallel")]
 mod worker;
@@ -682,6 +739,10 @@ use self::worker::WorkerState;
 
 mod aggregation;
 pub(crate) use self::aggregation::*;
+#[cfg(not(target_arch = "wasm32"))]
+mod integers;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod integers_tests;
 #[cfg(not(any(target_arch = "wasm32", feature = "vectorized")))]
 mod id_groups;
 /// Whether the differentials of this crate walk every combination of their axes.
@@ -742,6 +803,8 @@ mod computed_tests;
 
 mod compiled;
 pub(crate) use self::compiled::*;
+mod binary_data;
+use self::binary_data::Binary;
 
 /// Whether a unary call to this IRI is an XSD constructor handled by the
 /// engine before consulting the extension function registry.
@@ -795,6 +858,8 @@ mod exact_decimal_tests;
 #[cfg(test)]
 mod wcoj_tests;
 #[cfg(test)]
+mod compressed_tests;
+#[cfg(test)]
 mod function_tests;
 /// sq-98w7z.1 — per-row builtin memoisation: (A) the REGEX/REPLACE
 /// compile memo, (B) the RAND() thread-local PRNG, (C) NOW() query-constancy
@@ -832,8 +897,7 @@ mod builtin_memo_tests;
 /// behaviour; a row that the engine cannot yet satisfy correctly would be `#[ignore]`d
 /// with a comment + a filed bead rather than asserting the wrong value as "expected".
 ///
-/// The table shape (a variant-indexed list of probes, driven once) mirrors
-/// `sparq-zk-compose/tests/forge_gates.rs`'s gate-indexed map.
+/// The table is a variant-indexed list of probes, driven once.
 #[cfg(test)]
 mod builtin_error_paths;
 #[cfg(test)]
@@ -931,6 +995,8 @@ mod columnar_filter_seam;
 /// shared variable triggering the compatibility scan with bound-domain-overlap check).
 #[cfg(test)]
 mod minus_bindings_unit;
+#[cfg(test)]
+mod partial_keys_tests;
 /// Direct unit tests for `effective_boolean` / `ebv`: the three-valued logic gate
 /// used by every FILTER application. Pins the SPARQL 3VL contract at the function
 /// level so a mutation that collapses error→false or error→true is caught here.

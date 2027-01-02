@@ -17,13 +17,13 @@ use sparq_shacl::view::GraphView;
 use sparq_shacl::{validate_with_model, ShapesModel, ValidationReport, ValidationResult};
 use std::collections::{HashMap, HashSet};
 
-/// `source_component` of the hint a field gets for a value that is no RDF term.
+/// `source_component` used for a review refusal attached to a matching field.
 pub const INVALID_VALUE: &str = "urn:sparq:forms:InvalidValue";
 
 /// An edit to one form, as a renderer holds it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FormEdit {
-    /// The description the person started from. When given, the edit is refused
+    /// The original description. Unless rebasing, the review marks the edit
     /// as [`RefusalReason::Stale`] if the data no longer derives these values.
     #[serde(default)]
     pub before: Option<FormDescription>,
@@ -76,10 +76,9 @@ pub struct Violation {
 
 /// The outcome of guard mode.
 ///
-/// Policy: an edit is blocked by a violation the data did not have before it. A
-/// violation is the same one if its focus node, path, value, shape, constraint
-/// and severity are equal, so a repeated edit of an invalid value counts as new
-/// while an untouched one, on this or another resource, does not. Only results
+/// The guard reports new violations. The caller decides whether to block the update.
+/// It counts matches by focus node, path, value, shape, component, constraint and severity.
+/// An additional occurrence counts as new. Only results
 /// whose severity `sh:conformanceDisallows` names count, or `sh:Violation` when
 /// the shapes graph names none; others are left to the form's own hints.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -92,8 +91,7 @@ pub struct GuardReport {
     pub remaining: usize,
     /// Blocking violations the edit resolves.
     pub resolved: usize,
-    /// Constraints the validator had to skip, which the guard therefore did not
-    /// check.
+    /// Sorted, distinct diagnostic messages from validation after the edit.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub unchecked: Vec<String>,
 }
@@ -121,14 +119,16 @@ pub struct Review {
     /// The changes no field of `description` carries: the patch to send with the
     /// next edit.
     pub outside: ChangeSet,
-    /// The one SPARQL update that makes exactly `changes`. Absent when there is
-    /// nothing to change or the edit is refused; `refusals` tells which.
+    /// The SPARQL update for `changes`, absent for an empty change set. Check `refusals`
+    /// and `guard` before writing. A working-copy refusal or failed guard can coexist
+    /// with an update.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub update: Option<String>,
     /// Why the edit cannot be written. Empty for an edit that can.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub refusals: Vec<Refusal>,
-    /// During rebase, changes left out because their fields no longer exist.
+    /// During rebase, changes left out because their field, or the value they are about,
+    /// no longer exists.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub unavailable: Vec<crate::UnavailableEdit>,
     /// Consequences worth telling the person about.
@@ -137,7 +137,7 @@ pub struct Review {
     /// Guard-mode outcome, when asked for.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub guard: Option<GuardReport>,
-    /// Working-copy updates, when a working copy was named.
+    /// Working-copy updates, when a working copy was named and no refusal occurred.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub working_copy: Option<WorkingCopyUpdates>,
 }
@@ -147,12 +147,12 @@ pub struct Review {
 /// an overlay that shares the data graph's storage.
 ///
 /// The form is derived again here, so `edit` cannot make a read-only field
-/// writable, and a data graph that changed since is noticed. Blank-node labels
+/// writable. Stale values are checked against `before` when supplied. Blank-node labels
 /// in `edit` must be those of `data`, as [`BlankNodeLabels::Source`] gives; a
 /// label the data does not have is a new node.
 ///
 /// # Errors
-/// Returns a refusal if the focus differs, the working copy cannot be read or
+/// Returns a refusal if the focus differs, a cascade fails, a working copy is invalid or
 /// the query budget runs out. Other problems appear in [`Review::refusals`]
 /// beside the validated form.
 pub fn review(
@@ -165,7 +165,7 @@ pub fn review(
 ) -> Result<Review, Refusal> {
     sparq_shacl::with_query_budget(decorate::budget(), |_| {
         let context = Context::new(data, shapes, focus, form);
-        let mut baseline = context.derive(&context.data);
+        let mut baseline = context.derive(&context.data)?;
         if edit.before.is_some() && !opts.rebase {
             decorate::attach(&mut baseline, &context.data, shapes, &context.model);
         }
@@ -227,7 +227,7 @@ fn review_patch(
     let prepare =
         |limits: &QueryBudget| {
             let context = Context::new(data, shapes, focus, form);
-            let baseline = context.derive(&context.data);
+            let baseline = context.derive(&context.data)?;
             let mut current = baseline.clone();
             decorate::attach(&mut current, &context.data, shapes, &context.model);
             validate::attach(&mut current, &context.data, shapes, &context.model);
@@ -446,15 +446,19 @@ impl<'a> Context<'a> {
         }
     }
 
-    fn derive(&self, data: &Graph) -> FormDescription {
-        crate::derive_raw(
+    fn derive(&self, data: &Graph) -> Result<FormDescription, Refusal> {
+        let (form, stopped) = crate::derive_raw(
             data,
             self.shapes,
             &self.model,
             self.focus,
             &self.form,
             &self.registry,
-        )
+        );
+        match stopped {
+            None => Ok(form),
+            Some(message) => Err(Refusal::new(RefusalReason::TooLarge, message)),
+        }
     }
 }
 
@@ -495,7 +499,7 @@ fn review_inner(
     let mut unavailable = Vec::new();
     let carried = rebase.map(|before| {
         let mut draft = edited.clone();
-        crate::diff::retain_available(before, &mut draft, Some(&baseline), &mut unavailable);
+        unavailable = crate::diff::take_unavailable(before, &mut draft, &baseline);
         draft
     });
     let edited = carried.as_ref().unwrap_or(edited);
@@ -553,27 +557,29 @@ fn review_inner(
         }
         changes = effective.then(changes);
     }
-    match Changes::from_set(&edit.patch) {
-        Ok(mut patch) => {
+    let mut patch = edit.patch.clone();
+    match Changes::from_set(&patch) {
+        Ok(mut next) => {
             if matches!(input, Input::Patch) {
-                crate::cascade::move_annotations(&mut patch, &view)?;
-            } else if patch.removed.iter().any(|triple| {
-                !changes.added.contains(triple)
-                    && !view.contains(
-                        &triple.subject.clone().into(),
-                        triple.predicate.as_str(),
-                        &triple.object,
-                    )
-            }) {
-                // An outside repair can go stale without any visible field changing.
-                refusals.push(stale_edit());
+                crate::cascade::move_annotations(&mut next, &view)?;
+            } else {
+                let count = next.removed.len();
+                if !drop_done(&view, &changes, &mut next, &mut patch) {
+                    // An outside repair can go stale without any visible field changing.
+                    refusals.push(stale_edit());
+                }
+                if next.removed.len() < count {
+                    notes.push(format!(
+                        "{} removal(s) of a repair already hold in the data and are left out",
+                        count - next.removed.len()
+                    ));
+                }
             }
-            changes = changes.then(patch);
+            changes = changes.then(next);
         }
         Err(refusal) => refusals.push(refusal),
     }
     let mut direct = changes.effective(&view);
-    let mut patch = edit.patch.clone();
     if matches!(input, Input::Draft) {
         drop_unused_nodes(&view, &mut direct, &mut patch);
     }
@@ -594,7 +600,7 @@ fn review_inner(
         }
     };
     let (mut description, outside) = if opts.rederive || opts.rebase || opts.load_working_copy {
-        let mut fresh = context.derive(&after);
+        let mut fresh = context.derive(&after)?;
         let diff = FormDiff::between(&baseline, &fresh);
         let carried = |changes: &[FieldValueDiff]| {
             changes
@@ -684,6 +690,35 @@ fn review_inner(
         },
         after,
     ))
+}
+
+/// Drops the removals of a repair that somebody else has made as well. False if one is
+/// left that cannot be made: it belongs to a replacement, and the new value would stand
+/// beside whatever has taken the place of the old one.
+fn drop_done(data: &GraphView, form: &Changes, next: &mut Changes, patch: &mut ChangeSet) -> bool {
+    let present = |triple: &oxrdf::Triple| {
+        data.contains(
+            &triple.subject.clone().into(),
+            triple.predicate.as_str(),
+            &triple.object,
+        )
+    };
+    let missing = |triple: &oxrdf::Triple| !form.added.contains(triple) && !present(triple);
+    let (done, blocked): (Vec<_>, Vec<_>) = next
+        .removed
+        .iter()
+        .filter(|triple| missing(triple))
+        .cloned()
+        .partition(|old| {
+            !next.added.iter().any(|new| {
+                new.subject == old.subject && new.predicate == old.predicate && !present(new)
+            })
+        });
+    next.removed.retain(|triple| !done.contains(triple));
+    patch.removed.retain(|triple| {
+        !crate::changes::to_triple(triple).is_ok_and(|triple| done.contains(&triple))
+    });
+    blocked.is_empty()
 }
 
 /// Drops the class of a new unnamed node that no longer has a place: once a created
@@ -855,7 +890,7 @@ fn guard(
         .iter()
         .map(|diagnostic| diagnostic.message.clone())
         .collect();
-    unchecked.sort_unstable();
+    unchecked.sort();
     unchecked.dedup();
     GuardReport {
         passes: new.is_empty(),

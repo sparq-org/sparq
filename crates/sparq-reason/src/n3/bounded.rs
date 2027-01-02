@@ -1009,6 +1009,11 @@ impl JoinWork {
         self.unbounded
     }
 
+    /// The rows that the round may still produce, or `None` when they are not counted.
+    pub(super) fn rows_left(&self) -> Option<usize> {
+        (!self.unbounded).then(|| self.left.get().min(self.total_left.get()))
+    }
+
     /// Whether the closure runs inside another one.
     pub(super) fn is_nested(&self) -> bool {
         self.nested
@@ -1933,10 +1938,18 @@ const TERM_DEPTH: usize = 2 * PARSE_DEPTH;
 /// Why a generated term was dropped.
 const TERM_DEPTH_CUT: &str = "a term built during evaluation passed the term-depth limit";
 
+#[cfg(test)]
+thread_local! {
+    /// The terms [`fits`] has looked at.
+    pub(super) static DEPTH_STEPS: Cell<usize> = const { Cell::new(0) };
+}
+
 /// Whether `t` nests at most `room` levels deep. It recurses at most `room + 1` levels,
 /// however deep `t` is.
 fn fits(t: &super::Term, room: usize) -> bool {
     use super::Term;
+    #[cfg(test)]
+    DEPTH_STEPS.set(DEPTH_STEPS.get() + 1);
     match t {
         Term::List(ms) => room > 0 && ms.iter().all(|m| fits(m, room - 1)),
         Term::Formula(ts) => room > 0 && ts.iter().flatten().all(|m| fits(m, room - 1)),
@@ -1984,6 +1997,11 @@ pub(crate) fn given_terms<'a>(run: &Truncation, terms: impl IntoIterator<Item = 
     if deepest > run.term_depth.get() {
         run.term_depth.set(deepest);
     }
+}
+
+/// The run's term allowance, as [`generated`] applies it.
+pub(crate) fn term_room(run: &Truncation) -> usize {
+    run.term_depth.get()
 }
 
 /// Terms evaluation built (a conclusion, the values of a binding) in the run `run`:
@@ -2376,6 +2394,130 @@ mod tests {
         assert_eq!(taken, UNIFICATION_BUDGET);
         steps.enter_formula(10);
         assert!(!steps.take(), "a spent budget stays spent");
+    }
+
+    /// A suspended formula match resumes with the free steps it had left, and a nested match
+    /// has none of its own to return.
+    #[test]
+    fn only_the_outermost_formula_match_returns_its_free_steps() {
+        let mut steps = StepBudget::unification();
+        steps.enter_formula(5);
+        assert!(steps.take());
+        steps.enter_formula(100);
+        assert!(steps.take());
+        assert_eq!(steps.exit_formula(), 0);
+        assert!(steps.take());
+        assert_eq!(steps.exit_formula(), 2);
+        steps.enter_formula(0);
+        assert_eq!(steps.exit_formula(), 0);
+    }
+
+    /// A value is resolved inside lists, formulae and triple terms alike, and its size is
+    /// known before it is built.
+    #[test]
+    fn a_value_is_resolved_and_sized_at_every_depth() {
+        use crate::n3::Binding;
+        let var = |v: &str| Term::Var(v.into());
+        let iri = |v: &str| Term::Iri(format!("http://ex/{v}"));
+        let mut b = Binding::default();
+        b.insert("x", var("y"));
+        b.insert("y", Term::Triple(Box::new([iri("s"), var("z"), var("free")])));
+        b.insert("z", iri("a-longer-name"));
+        let nested = |x: Term, z: Term| {
+            Term::List(vec![
+                x.clone(),
+                Term::Formula(vec![[z.clone(), iri("p"), x.clone()]]),
+                Term::Triple(Box::new([z, iri("q"), Term::List(vec![x])])),
+            ])
+        };
+        let (t, fuel) = (nested(var("x"), var("z")), b.len() + 1);
+        let y = Term::Triple(Box::new([iri("s"), iri("a-longer-name"), var("free")]));
+        let want = nested(y, iri("a-longer-name"));
+        let run = Truncation::top_level();
+        assert_eq!(substitute_resolved(&t, &b, fuel, &run), Some(want.clone()));
+        let bytes = resolved_bytes_deep(&t, &b, fuel, 10, &mut HashSet::new(), &mut HashMap::new());
+        assert_eq!(bytes, Some(term_bytes(&want)));
+    }
+
+    /// Both engines count the same bytes for a term, however the dictionary keeps it.
+    #[cfg(feature = "compiled-rules")]
+    #[test]
+    fn a_dictionary_term_counts_the_bytes_of_the_text_engines_term() {
+        const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
+        let lit = |v: &str, dt: &str, tag: Option<&str>| Term::Lit(v.into(), dt.into(), tag.map(Into::into));
+        let integer = |v: &str| lit(v, &format!("{XSD}integer"), None);
+        let iri = Term::Iri("http://ex/dir#name".into());
+        let mut dict = sparq_core::dict::Dict::new();
+        let mut inline = 0;
+        for t in [
+            integer("0"),
+            integer("7"),
+            integer("10"),
+            integer("123456"),
+            integer("1000000000000000000000"),
+            integer("-5"),
+            integer("007"),
+            lit("1.5", &format!("{XSD}decimal"), None),
+            lit("text", &format!("{XSD}string"), None),
+            lit("text", "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString", Some("en")),
+            iri.clone(),
+        ] {
+            let id = match &t {
+                Term::Iri(i) => dict.intern_iri(i),
+                Term::Lit(v, dt, tag) => dict.intern_lit(v, dt, tag.as_deref()),
+                t => panic!("{t:?}"),
+            };
+            inline += usize::from(sparq_core::dict::is_inline(id));
+            assert_eq!(dict_term_bytes(&dict, id), term_bytes(&t), "{t:?}");
+            // Alone, and as the object of a triple term.
+            let node = oxrdf::NamedNode::new_unchecked("http://ex/dir#name");
+            let outer = oxrdf::Triple::new(node.clone(), node, dict.term(id));
+            let outer = dict.intern(&outer.into());
+            let quoted = Term::Triple(Box::new([iri.clone(), iri.clone(), t]));
+            assert_eq!(dict_term_bytes(&dict, outer), term_bytes(&quoted), "{quoted:?}");
+        }
+        assert!(inline >= 4, "the dictionary keeps small integers in the id");
+    }
+
+    #[test]
+    fn only_an_exact_numeral_past_the_tower_is_a_cut() {
+        for (lex, cut) in [
+            ("1", true),
+            ("-12.50", true),
+            ("+.5", true),
+            ("5.", true),
+            ("1.5e0", false),
+            ("1E400", false),
+            ("INF", false),
+            ("-INF", false),
+            ("NaN", false),
+            ("1.2.3", false),
+            (".", false),
+            ("-", false),
+            ("", false),
+            ("+-1", false),
+        ] {
+            assert_eq!(cut_of(exact_numeral(lex)), ((), cut), "{lex}");
+        }
+    }
+
+    #[test]
+    fn the_whole_part_of_a_double_is_a_cut_past_i64() {
+        for (n, whole, cut) in [
+            (0.0, Some(0), false),
+            (-2.75, Some(-2), false),
+            (2.75, Some(2), false),
+            (i64::MIN as f64, Some(i64::MIN), false),
+            // The largest double below 2^63.
+            (9_223_372_036_854_774_784.0, Some(i64::MAX - 1023), false),
+            (i64::MAX as f64, None, true),
+            (-9_223_372_036_854_777_856.0, None, true),
+            (f64::INFINITY, None, true),
+            (f64::NEG_INFINITY, None, true),
+            (f64::NAN, None, false),
+        ] {
+            assert_eq!(cut_of(int_of_f64(n)), (whole, cut), "{n}");
+        }
     }
 
     #[test]

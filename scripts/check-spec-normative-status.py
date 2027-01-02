@@ -14,7 +14,7 @@ import sys
 
 
 BEAD_RE = re.compile(r"\bsq-[a-z0-9.]+\b")
-HEADING_RE = re.compile(r"^(?P<marks>=+)\s+(?P<title>.*)$")
+HEADING_RE = re.compile(r"^[ \t]*(?P<marks>=+)\s+(?P<title>.*)$")
 DEFERRED_HEADING_RE = re.compile(r"\bdeferred\s+normative\s+cores?\b", re.IGNORECASE)
 NOT_DEFINED_RE = re.compile(r"\bnot\s+defined\s+in\s+this\s+document\b", re.IGNORECASE)
 
@@ -104,6 +104,10 @@ This section is fully normative.
     assert missing_tracking_beads(tracked) == []
     assert missing_tracking_beads(tracked_after_subsection) == []
     assert missing_tracking_beads(ordinary) == []
+    wrapped = "== Scope\r\nThis is not defined in\r\nthis document.\r\n"
+    assert len(missing_tracking_beads(wrapped)) == 1
+    assert len(missing_tracking_beads("  == Deferred normative cores\n")) == 1
+    assert len(missing_tracking_beads(untracked + "  == Next\nsq-example\n")) == 1
     print("check-spec-normative-status: self-test passed")
     return 0
 

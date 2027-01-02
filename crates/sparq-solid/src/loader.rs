@@ -182,9 +182,9 @@ const ANNOTATION_NAMESPACES: [&str; 5] = [
 ];
 
 /// Whether the rules implement every ACP term triple `t` of an access-control resource uses:
-/// one of ACP's authorization-graph properties, a matcher attribute whose value is a concrete
-/// IRI or a named individual implemented for that attribute, and, in the `acp:`/`acl:`
-/// namespaces, one of the four modes the view decides.
+/// one of ACP's authorization-graph properties that links to an IRI or a blank node, a matcher
+/// attribute whose value is a concrete IRI or a named individual implemented for that attribute,
+/// and, in the `acp:`/`acl:` namespaces, one of the four modes the view decides.
 fn evaluates_acp(t: &[Term; 3]) -> bool {
     let Term::NamedNode(p) = &t[1] else { return false };
     let iri = match &t[2] {
@@ -211,12 +211,15 @@ fn evaluates_acp(t: &[Term; 3]) -> bool {
         };
     };
     match term {
-        "resource" | "accessControlResource" | "accessControl" | "memberAccessControl"
-        | "apply" | "allOf" | "anyOf" | "noneOf" => true,
-        // Applies a policy to the access-control resource itself. The rules do not read it, so
-        // an allow stated this way grants nothing; a deny must not be lost (see
+        // Each links to a node. The rules find nothing behind a literal, such as an IRI in quotes.
+        //
+        // `access` applies a policy to the access-control resource itself. The rules do not read
+        // it, so an allow stated this way grants nothing; a deny must not be lost (see
         // [`Role::AcrPolicy`]).
-        "access" => true,
+        "resource" | "accessControlResource" | "accessControl" | "memberAccessControl"
+        | "apply" | "allOf" | "anyOf" | "noneOf" | "access" => {
+            matches!(t[2], Term::NamedNode(_) | Term::BlankNode(_))
+        }
         "allow" | "deny" => value(ACL_NS, &["Read", "Write", "Append", "Control"]),
         "agent" => value(
             ACP_NS,
@@ -657,7 +660,7 @@ fn speaks_for(t: &[Term; 3], graph_iri: &str) -> bool {
 
 /// The ACP edges along which a control document depends on the document defining the
 /// object: the access controls, policies and matchers ACP evaluation reads.
-const ACP_DEPENDENCY_PREDICATES: [&str; 7] = [
+pub const ACP_DEPENDENCY_PREDICATES: [&str; 7] = [
     "http://www.w3.org/ns/solid/acp#accessControl",
     "http://www.w3.org/ns/solid/acp#memberAccessControl",
     "http://www.w3.org/ns/solid/acp#apply",

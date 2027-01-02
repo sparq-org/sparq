@@ -102,7 +102,16 @@ pub const DIFFERENTIAL_QUERIES: &[&str] = &[
 #[allow(dead_code)]
 pub fn assert_engine_sequence(query: &str, rdf: &str, answer: &sparq_zk_query::answer::Answer) {
     let graph = sparq_core::Graph::load_str(rdf, "ntriples").unwrap();
-    let expected = sparq_engine::query(&graph, query).unwrap();
+    assert_engine_sequence_on_graph(query, &graph, answer);
+}
+
+#[allow(dead_code)]
+pub fn assert_engine_sequence_on_graph(
+    query: &str,
+    graph: &sparq_core::Graph,
+    answer: &sparq_zk_query::answer::Answer,
+) {
+    let expected = sparq_engine::query(graph, query).unwrap();
     let sparq_zk_query::answer::Answer::Select { rows, .. } = answer else {
         panic!("expected SELECT");
     };
@@ -226,7 +235,6 @@ pub fn assert_filter_controls(
     prover: &sparq_zk_compose::driver::ProgramProver,
     plan: &sparq_zk_query::plan::Plan,
     trace: &sparq_zk_query::interp::Trace,
-    honest: &str,
     render: impl Fn(&sparq_zk_query::interp::Trace, u8) -> String,
 ) {
     use sparq_zk_query::{plan::Operator, plan_closed::ClosedOperator};
@@ -249,7 +257,6 @@ pub fn assert_filter_controls(
         "operator length",
     );
     assert_result_refused(prover, trace, |changed| render(changed, 7));
-    assert_digest_refused(prover, honest, &render(trace, 8));
 }
 
 #[allow(dead_code)]
@@ -315,23 +322,6 @@ pub fn assert_result_refused(
 }
 
 #[allow(dead_code)]
-pub fn assert_digest_refused(
-    prover: &sparq_zk_compose::driver::ProgramProver,
-    input: &str,
-    alternate: &str,
-) {
-    fn binding(toml: &str) -> &str {
-        toml.lines()
-            .find(|line| line.starts_with("statement_binding = "))
-            .unwrap()
-    }
-    assert_ne!(binding(input), binding(alternate));
-    // Keep the alternate request's derived graph names and reuse the original binding.
-    let changed = alternate.replacen(binding(alternate), binding(input), 1);
-    assert_execution_refused(prover, &changed, "altered_digest", "statement binding");
-}
-
-#[allow(dead_code)]
 pub fn assert_execution_refused(
     prover: &sparq_zk_compose::driver::ProgramProver,
     input: &str,
@@ -339,7 +329,9 @@ pub fn assert_execution_refused(
     diagnostic: &str,
 ) {
     use sparq_zk_compose::driver::DriverError;
-    let error = prover.execute(input, tag).unwrap_err();
+    let Err(error) = prover.execute(input, tag) else {
+        panic!("{tag}: the altered witness is accepted, expected {diagnostic:?}")
+    };
     assert!(
         matches!(&error, DriverError::Tool { tool, stderr } if tool == "nargo execute" && stderr.contains(diagnostic)),
         "expected {diagnostic:?}: {error}"
@@ -465,13 +457,16 @@ pub fn n0_cases() -> Vec<N0Case> {
 }
 
 #[allow(dead_code)]
+/// The answer of the specification and the one of the engine, which reports an
+/// error for `=` between two kinds of values and gives a value to a string
+/// with an excluded code point.
 pub fn mixed_string_queries() -> Vec<(String, bool, bool)> {
     let mut cases = vec![];
     for lhs in [
         "\"a\"",
         "\"a-long-string-with-the-same-prefix-and-an-extra-suffix\"",
     ] {
-        for (rhs, expected) in [
+        for (rhs, engine) in [
             ("\"a\"@en", true),
             ("1", false),
             (
@@ -482,15 +477,12 @@ pub fn mixed_string_queries() -> Vec<(String, bool, bool)> {
             ("<urn:a>", true),
         ] {
             for (left, right) in [(lhs, rhs), (rhs, lhs)] {
-                cases.push((
-                    format!("ASK {{ FILTER(!({left} = {right})) }}"),
-                    true,
-                    expected,
-                ));
+                let query = format!("ASK {{ FILTER(!({left} = {right})) }}");
+                cases.push((query, true, engine));
             }
         }
     }
-    for (lhs, rhs, expected) in [
+    for (lhs, rhs, engine) in [
         (r#""a\u0000""#, r#""a""#, true),
         (r#""\u0000""#, r#""\u0000""#, false),
         (r#""\u0000""#, r#""""#, true),
@@ -503,11 +495,8 @@ pub fn mixed_string_queries() -> Vec<(String, bool, bool)> {
         ("\"a\"@en", "\"a\"@en", false),
         ("\"a\"@en", "\"a\"@fr", true),
     ] {
-        cases.push((
-            format!("ASK {{ FILTER(!({lhs} = {rhs})) }}"),
-            expected,
-            expected,
-        ));
+        let query = format!("ASK {{ FILTER(!({lhs} = {rhs})) }}");
+        cases.push((query, engine && !lhs.contains("\\u0000"), engine));
     }
     cases
 }

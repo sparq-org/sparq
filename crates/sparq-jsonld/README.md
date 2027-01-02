@@ -75,15 +75,15 @@ JSON-LD and HTML/XHTML. Unsupported types and invalid JSON raise
 
 ### Context reuse
 
-The processor already reuses self-contained root contexts. The optional `context-cache` Cargo
-feature, off by default and without dependencies, also reuses local and scoped contexts applied to
-a populated active context. This helps when documents share a vocabulary and property scopes.
+Documents that name the same context by URL share its processed form, in every thread, as long as the
+loader returns the same text. It is asked for each document. Up to 16 such contexts are kept, with 2 MiB
+of text together. Each thread also reuses self-contained root contexts.
 
-Each thread keeps up to eight additional successful results, including their
-parent contexts and local JSON. This limits the entry count, so the memory
-retained until eviction or thread exit depends on context size. This cache excludes
-contexts with remote references or imports and results that change the previous
-context link. Compaction can still reuse matching scopes within a call.
+The optional `context-cache` Cargo feature, off by default and without dependencies, extends this to
+local and scoped contexts applied to a populated active context, which helps when documents share a
+vocabulary and property scopes. It keeps up to eight more results per thread, whose memory depends on
+the size of the contexts. It excludes contexts with remote references or imports and results that change
+the previous context link. Compaction can still reuse matching scopes within a call.
 
 ### Optional HTML extraction
 
@@ -104,9 +104,9 @@ references inside script data remain literal; XHTML uses XML references and CDAT
 
 ### Opt-in by construction
 
-Consumers control whether they link this crate. The engine uses it behind the
-default-off `serialize-rdf` feature, enabled by the native binaries' default-on
-`jsonld` feature. Enabling those consumer features does not enable `html`. `api` is a stub.
+`sparq-core` always uses this crate for nesting checks. Its `jsonld` feature enables JSON-LD
+loading. The engine's `serialize-rdf` feature enables writing. Both are off by default in the
+libraries and on via `jsonld` in the native binaries. Neither enables `html`. `api` is a stub.
 
 ## 📚 Learn more
 

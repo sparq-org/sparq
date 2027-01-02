@@ -308,6 +308,46 @@ fn protected_term_redefinition_is_rejected_but_identical_is_allowed() {
     assert!(ok2.is_ok());
 }
 
+/// The order of the terms, `@reverse` and an ignored `@id` are no way around `@protected`.
+#[test]
+fn no_later_context_changes_a_protected_term() {
+    let then = |first: &str, second: &str| process(&format!("[{first},{second}]"));
+    let term = r#"{"@protected":true,"t":{"@id":"urn:t"}}"#;
+    let reverse = r#"{"@protected":true,"t":{"@reverse":"urn:t","@container":"@set"}}"#;
+    let refused = [
+        (term, r#"{"t":{"@reverse":"urn:evil"}}"#),
+        (term, r#"{"t":{"@reverse":"urn:t"}}"#),
+        (reverse, r#"{"t":{"@reverse":"urn:evil","@container":"@set"}}"#),
+        (reverse, r#"{"t":{"@reverse":"urn:t"}}"#),
+        (reverse, r#"{"t":"urn:t"}"#),
+        // Another term needs the prefix before its own turn.
+        (r#"{"@protected":true,"p:x":{"@type":"@id"},"p":"urn:p:"}"#, r#"{"p":"urn:evil:"}"#),
+        (r#"{"@protected":true,"a":{"@id":"p:x"},"p":"urn:p:"}"#, r#"{"p":"urn:evil:"}"#),
+        (r#"{"@protected":true,"a":{"@id":"urn:a","@type":"p:x"},"p":"urn:p:"}"#, r#"{"p":null}"#),
+        (r#"{"@protected":true,"p":"urn:p:"}"#, r#"{"a":"p:x","p":"urn:evil:"}"#),
+    ];
+    for (first, second) in refused {
+        let error = then(first, second).unwrap_err();
+        assert_eq!(error.code(), JsonLdErrorCode::ProtectedTermRedefinition, "{first} {second}");
+    }
+    let kept = [
+        (term, r#"{"t":{"@id":"@evil"}}"#),
+        (term, r#"{"t":{"@reverse":"@evil"}}"#),
+        (reverse, r#"{"t":{"@id":"@evil"}}"#),
+        (reverse, r#"{"t":{"@reverse":"urn:t","@container":"@set"}}"#),
+    ];
+    for (first, second) in kept {
+        let (before, after) = (ok(first), then(first, second).unwrap());
+        assert_eq!(before.term_definition("t"), after.term_definition("t"), "{first} {second}");
+        assert!(after.term_definition("t").unwrap().is_protected());
+    }
+    // An ignored definition still removes a term that is not protected, and a term says for itself
+    // that it is not.
+    assert!(then(r#"{"t":"urn:t"}"#, r#"{"t":{"@id":"@evil"}}"#).unwrap().term_definition("t").is_none());
+    let own = r#"{"@protected":true,"a":"p:x","p":{"@id":"urn:p:","@prefix":true,"@protected":false}}"#;
+    assert!(then(own, r#"{"p":"urn:q:"}"#).is_ok());
+}
+
 #[test]
 fn a_protected_term_may_be_stated_again_by_another_document() {
     let base = ok(r#"{"@protected": true, "t": {"@id": "urn:t", "@context": {"a": "urn:a", "b": {"@id": "urn:b", "@type": "@id"}}}}"#);
@@ -333,14 +373,81 @@ fn a_protected_term_may_be_stated_again_by_another_document() {
 }
 
 #[test]
-fn a_relative_context_in_a_protected_term_belongs_to_its_document() {
-    struct Any;
-    impl DocumentLoader for Any {
-        fn load_document(&self, url: &str) -> Result<RemoteDocument, JsonLdError> {
-            Ok(RemoteDocument::new(r#"{"@context": {"a": "urn:a"}}"#, url))
+fn the_items_of_a_container_in_a_protected_term_have_no_order() {
+    let term = |container: &str| format!(r#"{{"@id": "urn:t", "@container": {container}}}"#);
+    let scoped = |container: &str| {
+        format!(r#"{{"@id": "urn:s", "@context": {{"t": {}}}}}"#, term(container))
+    };
+    for around in [&term as &dyn Fn(&str) -> String, &scoped] {
+        let again = |first: &str, second: &str| {
+            ok(&format!(r#"{{"@protected": true, "x": {}}}"#, around(first)))
+                .process(
+                    &json(&format!(r#"{{"x": {}}}"#, around(second))),
+                    Some(BASE),
+                    &NoopLoader,
+                    &JsonLdOptions::default(),
+                )
+                .map(|_| ())
+                .map_err(|e| e.code())
+        };
+        assert_eq!(again(r#"["@index", "@set"]"#, r#"["@set", "@index"]"#), Ok(()));
+        assert_eq!(
+            again(r#"["@graph", "@id", "@set"]"#, r#"["@set", "@graph", "@id"]"#),
+            Ok(())
+        );
+        assert_eq!(again(r#""@set""#, r#"["@set"]"#), Ok(()));
+        for other in [r#"["@set", "@id"]"#, r#""@index""#, r#"["@graph", "@index", "@set"]"#] {
+            assert_eq!(
+                again(r#"["@index", "@set"]"#, other),
+                Err(JsonLdErrorCode::ProtectedTermRedefinition),
+                "{other}"
+            );
         }
     }
-    for scoped in [r#""rel""#, r#"{"@import": "rel"}"#, r#"[{"n": {"@id": "urn:n", "@context": "rel"}}]"#] {
+}
+
+/// Gives the same context for each URL.
+struct Any;
+
+impl DocumentLoader for Any {
+    fn load_document(&self, url: &str) -> Result<RemoteDocument, JsonLdError> {
+        Ok(RemoteDocument::new(r#"{"@context": {"a": "urn:a"}}"#, url))
+    }
+}
+
+#[test]
+fn an_absolute_context_in_a_protected_term_is_the_same_in_each_document() {
+    let load = |active: &ActiveContext, scoped: &str, url: &str| {
+        let context = json(&format!(r#"{{"@protected": true, "t": {{"@id": "urn:t", "@context": {scoped}}}}}"#));
+        active.process(&context, Some(url), &Any, &JsonLdOptions::default())
+    };
+    let shapes: [fn(&str) -> String; 3] = [
+        |url| format!("{url:?}"),
+        |url| format!(r#"{{"@import": {url:?}}}"#),
+        |url| format!(r#"[{{"n": {{"@id": "urn:n", "@context": [{url:?}]}}}}]"#),
+    ];
+    for scoped in shapes {
+        let first = scoped("https://shared.example/v2");
+        let active = load(&ActiveContext::new(None), &first, "http://one.example/c").unwrap();
+        assert!(load(&active, &first, "http://two.example/c").is_ok(), "{first}");
+        for other in ["https://shared.example/v1", "//shared.example/v2", "v2"] {
+            assert_eq!(
+                load(&active, &scoped(other), "http://two.example/c").unwrap_err().code(),
+                JsonLdErrorCode::ProtectedTermRedefinition
+            );
+        }
+    }
+}
+
+#[test]
+fn a_relative_context_in_a_protected_term_belongs_to_its_document() {
+    for scoped in [
+        r#""rel""#,
+        r#""//shared.example/c""#,
+        r#"{"@import": "rel"}"#,
+        r#"[{"n": {"@id": "urn:n", "@context": "rel"}}]"#,
+        r#"["https://shared.example/c", "rel"]"#,
+    ] {
         let context = json(&format!(r#"{{"@protected": true, "t": {{"@id": "urn:t", "@context": {scoped}}}}}"#));
         let load = |active: &ActiveContext, url: &str| {
             active.process(&context, Some(url), &Any, &JsonLdOptions::default())

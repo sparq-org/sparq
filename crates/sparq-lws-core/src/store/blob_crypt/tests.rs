@@ -499,6 +499,7 @@ async fn folding_trashed_inserts_uses_the_original_pod() {
                 trashed_at: crate::clock::now(),
                 deleted_by: None,
                 deleter_could_read: true,
+                rules: None,
             },
         )
         .await
@@ -814,6 +815,280 @@ async fn boot_with_only_retired_keys_still_refuses_a_wrong_kek() {
     assert!(matches!(result, Err(BlobError::Backend(ref e)) if e == "wrong KEK"));
     // The record names another KEK, so nothing is unwrapped.
     assert_eq!(wrong.unwraps.load(Ordering::SeqCst), 0);
+}
+
+/// A provider that is not local, and can return another key than the one it wrapped.
+struct Remote {
+    inner: Provider,
+    swapped: bool,
+}
+
+#[async_trait]
+impl KeyProvider for Remote {
+    fn id(&self) -> &str {
+        "remote"
+    }
+    fn check_kek(&self, _: &WrappedKey) -> sparq_lws_crypt::Result<()> {
+        Ok(())
+    }
+    async fn generate_data_key(
+        &self,
+        ctx: &KeyContext,
+    ) -> sparq_lws_crypt::Result<(SecretKey, WrappedKey)> {
+        let (key, mut wrapped) = self.inner.generate_data_key(ctx).await?;
+        wrapped.provider_id = self.id().into();
+        Ok((key, wrapped))
+    }
+    async fn unwrap(
+        &self,
+        wrapped: &WrappedKey,
+        ctx: &KeyContext,
+    ) -> sparq_lws_crypt::Result<SecretKey> {
+        let mut wrapped = wrapped.clone();
+        if self.swapped {
+            wrapped = self.inner.inner.generate_data_key(ctx).await?.1;
+        }
+        wrapped.provider_id = self.inner.id().into();
+        self.inner.unwrap(&wrapped, ctx).await
+    }
+}
+
+/// Nothing stored can show that a remote key works, so the first start tries it.
+#[tokio::test]
+async fn the_first_start_tries_a_remote_key_before_it_writes() {
+    for (swapped, refuse, error) in [
+        (false, false, None),
+        (true, false, Some("encryption authentication failed")),
+        (false, true, Some("key provider unavailable")),
+    ] {
+        let f = Fixture::new();
+        f.provider.refuse.store(refuse, Ordering::SeqCst);
+        let remote = Remote {
+            inner: f.provider.clone(),
+            swapped,
+        };
+        let opened = f
+            .plain()
+            .encrypt_blobs(remote, CryptScheme::Solid, f.options())
+            .await;
+        match opened {
+            Ok(_) => assert_eq!(error, None),
+            Err(BlobError::Backend(e)) => assert_eq!(Some(&*e), error),
+            Err(e) => panic!("{e}"),
+        }
+        assert_eq!(f.provider.generations.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            f.index.exists(DATA_KEY_CONTAINER).await.unwrap(),
+            error.is_none(),
+            "{error:?}"
+        );
+    }
+}
+
+/// Whatever an index can hold in place of a key record, only a whole one is used.
+#[tokio::test]
+async fn a_changed_key_record_is_refused() {
+    let f = Fixture::new();
+    let store = f.encrypted().await;
+    store
+        .write(ALICE, Bytes::from_static(BODY), "text/plain")
+        .await
+        .unwrap();
+    let good = current(&store, "https://pod.example/alice/").await;
+    let id = good.id().unwrap();
+    let put = async |change: &dyn Fn(&mut KeyRecord, &mut ResourceMeta)| {
+        let mut record = good.clone();
+        change(&mut record, &mut good.meta().unwrap());
+        let mut meta = record.meta().unwrap();
+        change(&mut record, &mut meta);
+        f.index.put_meta(&record_iri(&id), meta).await.unwrap();
+        store.blob.records.load(&id).await
+    };
+    for right in [
+        put(&|_, _| ()).await,
+        put(&|r, _| r.scheme = "lws".into()).await,
+        put(&|r, _| r.reserved_seals = ROTATE_AT).await,
+        put(&|r, _| r.reserved_seals = 0).await,
+        put(&|r, _| r.current = false).await,
+    ] {
+        assert!(right.is_ok());
+    }
+    let other = "0123456789abcdef".repeat(2);
+    for wrong in [
+        put(&|r, _| r.dek_id = other.clone()).await,
+        put(&|r, _| r.dek_id = r.dek_id.to_uppercase() + "00").await,
+        put(&|r, _| r.dek_id.truncate(30)).await,
+        put(&|r, _| r.dek_id.replace_range(..1, "+")).await,
+        put(&|r, _| r.reserved_seals = ROTATE_AT + 1).await,
+        put(&|r, _| r.reserved_seals = u64::MAX).await,
+        put(&|r, _| r.scheme = "other".into()).await,
+        put(&|r, _| r.pod.clear()).await,
+        put(&|_, m| m.content_type = "text/plain".into()).await,
+        put(&|_, m| m.blob_key = "b1-key".into()).await,
+        put(&|_, m| m.etag.clear()).await,
+    ] {
+        let Err(BlobError::Backend(error)) = wrong else {
+            panic!("a changed record is used");
+        };
+        assert_eq!(error, "invalid data-key record");
+    }
+    // The name is the key's own, in lower case.
+    let mut upper = good.clone();
+    upper.dek_id = "0123456789ABCDEF".repeat(2);
+    assert!(upper.id().is_err());
+    f.index.delete_meta(&record_iri(&id)).await.unwrap();
+    assert!(matches!(
+        store.blob.records.load(&id).await,
+        Err(BlobError::UnknownDataKey)
+    ));
+}
+
+/// A key is used for its own pod and scheme only, whatever the slot of a pod says.
+#[tokio::test]
+async fn the_key_of_another_pod_or_scheme_seals_nothing() {
+    let f = Fixture::new();
+    let store = f.encrypted().await;
+    for iri in [ALICE, BOB] {
+        store
+            .write(iri, Bytes::from_static(BODY), "text/plain")
+            .await
+            .unwrap();
+    }
+    let alice = BlobScope("https://pod.example/alice/".into());
+    let bob = current(&store, "https://pod.example/bob/").await;
+    let id = bob.id().unwrap();
+    let sealed = seal_count(&store, id).await;
+    let body = Bytes::from_static(BODY);
+    let key = "b1-0123456789abcdef0123456789abcdef";
+
+    let mut slot = Some(PodKey::Pending(id));
+    assert!(store.blob.resolve_current(&alice, &mut slot).await.is_err());
+    let mut slot = Some(PodKey::Current(id));
+    let result = store
+        .blob
+        .encrypt_current(&alice, key, body.clone(), &mut slot);
+    assert!(result.await.is_err());
+    assert_eq!(seal_count(&store, id).await, sealed);
+    {
+        let cached = store.blob.key_slot(id).await;
+        let mut cached = cached.lock().await;
+        let result = store.blob.retire(&alice, &mut slot, &mut cached).await;
+        assert!(result.is_err());
+    }
+    assert!(current(&store, "https://pod.example/bob/").await.current);
+
+    // The same pod under the other protocol has a key of its own.
+    let mut lws = bob.clone();
+    lws.scheme = "lws".into();
+    f.index
+        .put_meta(&record_iri(&id), lws.meta().unwrap())
+        .await
+        .unwrap();
+    let scope = BlobScope("https://pod.example/bob/".into());
+    let mut slot = Some(PodKey::Pending(id));
+    assert!(store.blob.resolve_current(&scope, &mut slot).await.is_err());
+    let mut cached = store.blob.unwrap_record(id, bob).await.unwrap();
+    cached.record = lws;
+    let slot_of_key = store.blob.key_slot(id).await;
+    let mut state = slot_of_key.lock().await;
+    state.value = Some(cached);
+    drop(state);
+    let sealed = seal_count(&store, id).await;
+    let mut slot = Some(PodKey::Current(id));
+    let result = store.blob.encrypt_current(&scope, key, body, &mut slot);
+    assert!(result.await.is_err());
+    assert_eq!(seal_count(&store, id).await, sealed);
+    let mut state = slot_of_key.lock().await;
+    let result = store.blob.retire(&scope, &mut slot, &mut state).await;
+    assert!(result.is_err());
+}
+
+/// What a snapshot carries can be read with its keys, and no new body is sealed with them.
+#[cfg(feature = "embedded-sparq")]
+#[tokio::test]
+async fn retired_keys_still_read_and_are_replaced_by_the_next_write() {
+    let f = Fixture::new();
+    let store = f.encrypted().await;
+    for iri in [ALICE, BOB] {
+        store
+            .write(iri, Bytes::from_static(BODY), "text/plain")
+            .await
+            .unwrap();
+    }
+    drop(store);
+    retire_write_keys(f.index.clone()).await.unwrap();
+    let store = f.encrypted().await;
+    let records = store.blob.records.all().await.unwrap();
+    assert_eq!(records.len(), 2);
+    assert!(records.iter().all(|r| !r.current));
+    assert_eq!(store.read(ALICE).await.unwrap().body, BODY);
+    store
+        .write(ALICE, Bytes::from_static(b"new"), "text/plain")
+        .await
+        .unwrap();
+    let records = store.blob.records.all().await.unwrap();
+    assert_eq!(records.len(), 3);
+    assert_eq!(records.iter().filter(|r| r.current).count(), 1);
+    assert_eq!(store.read(ALICE).await.unwrap().body, &b"new"[..]);
+}
+
+#[tokio::test]
+async fn what_the_backend_lists_and_deletes_is_passed_on() {
+    let f = Fixture::new();
+    let store = f.encrypted().await;
+    store
+        .write(ALICE, Bytes::from_static(BODY), "text/plain")
+        .await
+        .unwrap();
+    let blob = &store.blob;
+    let listed = blob.list().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    let (key, generation) = (&*listed[0].key, listed[0].generation.unwrap());
+    let entry = blob.stat(key).await.unwrap().unwrap();
+    assert_eq!((&*entry.key, entry.generation), (key, Some(generation)));
+    assert!(blob.stat("b1-other").await.unwrap().is_none());
+    assert!(!blob.delete_if_unchanged(key, generation + 1).await.unwrap());
+    assert!(blob.exists(key).await.unwrap());
+    assert!(blob.delete_if_unchanged(key, generation).await.unwrap());
+    assert!(!blob.exists(key).await.unwrap());
+}
+
+#[test]
+fn the_clock_of_the_key_cache_moves() {
+    let clock = CryptOptions::default().clock;
+    let start = clock.now();
+    std::thread::sleep(Duration::from_millis(2));
+    assert!(clock.now() > start);
+}
+
+/// A key in use while it expires is looked at again with the next insert, and no other.
+#[tokio::test]
+async fn an_expired_key_in_use_is_erased_later() {
+    let f = Fixture::new();
+    let store = f.encrypted().await;
+    for iri in [ALICE, BOB] {
+        store
+            .write(iri, Bytes::from_static(BODY), "text/plain")
+            .await
+            .unwrap();
+    }
+    let blob = &store.blob;
+    let id = current(&store, "https://pod.example/alice/").await.id();
+    let id = id.unwrap();
+    let swept = || blob.swept.load(Ordering::SeqCst);
+    f.clock.0.store(DEFAULT_DEK_TTL.as_secs(), Ordering::SeqCst);
+    let slot = blob.key_slot(id).await;
+    let held = slot.lock().await;
+    blob.sweep_expired_keys().await;
+    assert_eq!(swept(), 2);
+    assert_eq!(blob.keys.lock().await.keys().collect::<Vec<_>>(), [&id]);
+    drop(held);
+    drop(slot);
+    for _ in 0..2 {
+        blob.sweep_expired_keys().await;
+        assert_eq!(swept(), 3);
+        assert!(blob.keys.lock().await.is_empty());
+    }
 }
 
 /// A sweep on every insert must not walk the whole cache: that is quadratic in the pods.
@@ -2685,6 +2960,7 @@ async fn retained_bodies_keep_their_original_pod_after_encryption_and_cloning() 
                 trashed_at: crate::clock::now(),
                 deleted_by: None,
                 deleter_could_read: true,
+                rules: None,
             },
         )
         .await
@@ -2784,6 +3060,7 @@ async fn encrypted_subtree_records_keep_the_original_pod() {
             trashed_at: crate::clock::now(),
             deleted_by: None,
             deleter_could_read: true,
+            rules: None,
         },
     )
     .await

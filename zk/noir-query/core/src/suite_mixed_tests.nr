@@ -92,7 +92,7 @@ fn mixed_long_index_within_capacity() {
     let s = ordered::<32>();
     let _o = mixed([s[0], s[1], pad()], [pad()], [4]);
 }
-#[test(should_fail_with = "quads not strictly increasing")]
+#[test(should_fail_with = "field order")]
 fn mixed_placement_cannot_reorder_the_tree() {
     let (s, l) = (ordered::<32>(), ordered::<64>());
     let _o = mixed([s[0], pad(), pad()], [l[1]], [0]);
@@ -109,18 +109,16 @@ fn digest_of<let L: u32>(cell: BoundedTermOpening<L, 64, 8>) -> crate::suite_ent
     } else { 0 };
     crate::suite_entry::ResourceDigest { bound: cell.bound, kind: cell.kind, framed }
 }
-fn digest_row<let L: u32>(row: [BoundedTermOpening<L, 64, 8>; 4]) -> crate::suite_entry::DigestQuadOpening<L, 64, 8> {
-    crate::suite_entry::DigestQuadOpening { subject: digest_of(row[0]), predicate: digest_of(row[1]), object: row[2], graph: digest_of(row[3]) }
+fn digest_row<let L: u32>(row: [BoundedTermOpening<L, 64, 8>; 4]) -> crate::suite_entry::DigestQuadOpening {
+    crate::suite_entry::DigestQuadOpening { subject: digest_of(row[0]), predicate: digest_of(row[1]), graph: digest_of(row[3]),
+        object: crate::ops_core_profile::optional_object(crate::ops_core_profile::object_digest(row[2])) }
 }
 #[test]
 fn digest_openings_match_the_byte_opening() {
-    let (s, l) = (ordered::<32>(), ordered::<64>());
+    let l = ordered::<64>();
     let uniform_digest = crate::suite::open_digest_credential_revealed(
-        [digest_row(l[0]), digest_row(l[1]), digest_row(pad()), digest_row(pad())], salts(), 7, 2,
-        [0x09090909090909090909090909090909; 2], created::<32>(), method::<32>(), pk(), 0);
+        [digest_row(l[0]), digest_row(l[1]), digest_row(pad::<64>()), digest_row(pad::<64>())], salts(), 7, 2,
+        [0x09090909090909090909090909090909; 2], crate::ops_core_profile::optional_object(crate::ops_core_profile::object_digest(created::<32>())),
+        digest_of(method::<32>()), Option::some(std::collections::bounded_vec::BoundedVec::from_parts_unchecked(created::<32>().lexical, created::<32>().lexical_len)), pk(), 0);
     same(uniform_digest, uniform());
-    let mixed_digest = crate::suite::open_digest_credential_mixed_revealed(
-        [digest_row(s[0]), digest_row(pad()), digest_row(pad())], [digest_row(l[1])], [1], salts(), 7, 2,
-        [0x09090909090909090909090909090909; 2], created::<32>(), method::<32>(), pk(), 0);
-    same(mixed_digest, uniform());
 }

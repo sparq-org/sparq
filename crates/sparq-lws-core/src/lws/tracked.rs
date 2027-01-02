@@ -206,6 +206,7 @@ impl<S> std::ops::Deref for Tracked<S> {
     }
 }
 
+#[deny(clippy::missing_trait_methods)]
 #[async_trait]
 impl<S: Store> Store for Tracked<S> {
     /// Shared encrypted-store administration, absent on plaintext backends.
@@ -415,6 +416,20 @@ impl<S: Store> Store for Tracked<S> {
         .await?
     }
 
+    async fn delete_with_rules(
+        &self,
+        iri: &str,
+        parent: Option<&str>,
+        rules: &str,
+    ) -> ServerResult<DeleteOutcome> {
+        let keys: Vec<&str> = [iri, rules].into_iter().chain(parent).collect();
+        self.change(async {
+            let _m = self.gens.mutating(&keys);
+            self.inner.delete_with_rules(iri, parent, rules).await
+        })
+        .await?
+    }
+
     /// A write not settled ([`crate::error::ServerError::Unsettled`]) may still land after its
     /// call returned, until its fence has succeeded: the fence is marked as a change to what that
     /// write changes (the fence carries it, so nothing is kept per unsettled write).
@@ -490,6 +505,26 @@ impl<S: Store> Store for Tracked<S> {
 mod tests {
     use super::super::test_store::state;
     use super::*;
+
+    #[test]
+    fn a_change_moves_the_counts_of_its_resource_and_of_the_container() {
+        const ROOT: &str = "https://pod.example/";
+        let gens = Generations::new(ROOT.into());
+        let count = |uri: &str| gens.generation(uri);
+        for uri in [format!("{ROOT}box/a"), format!("{ROOT}box/a.meta")] {
+            let before = [
+                count(&format!("{ROOT}box/a")),
+                count(&format!("{ROOT}box/")),
+            ];
+            gens.changed(&uri);
+            assert!(count(&format!("{ROOT}box/a")) > before[0], "{uri}");
+            assert!(count(&format!("{ROOT}box/")) > before[1], "{uri}");
+        }
+        // Few resources share a counter, so few listings are made again without need.
+        let slots: std::collections::BTreeSet<_> =
+            (0..SLOTS).map(|n| slot(&format!("{ROOT}{n}"))).collect();
+        assert!(slots.len() > SLOTS / 2, "{}", slots.len());
+    }
 
     #[cfg(feature = "sparql-endpoint")]
     #[tokio::test]

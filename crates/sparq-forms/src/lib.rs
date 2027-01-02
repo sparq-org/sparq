@@ -63,9 +63,9 @@ pub struct FormOptions {
     /// Opaque role echoed into the description.
     pub role: Option<String>,
     /// Explicit node-shape choice: derive against THIS shape (it need not
-    /// target the focus node) instead of the first applicable one.
+    /// target the focus node). An unknown shape leaves the form without a selected shape.
     pub shape: Option<Term>,
-    /// Maximum `sh:node` sub-form nesting depth (default 3); deeper values
+    /// Maximum nesting depth for `sh:node` and annotation forms (default 3). Deeper values
     /// render without a nested form (the renderer can derive on demand).
     pub max_depth: usize,
     /// How blank nodes are labelled in the description.
@@ -102,6 +102,10 @@ impl Default for FormOptions {
 /// Parses the shapes graph on every call — use [`derive_form_with_model`] to
 /// amortise shape parsing (and/or supply a custom [`WidgetRegistry`]) across
 /// many focus nodes.
+///
+/// Query limits are 100,000 rows and 64 MiB, with a two-second deadline outside wasm32.
+/// A stopped derivation reports `urn:sparq:forms:QueryBudget` in [`FormDescription::validation`].
+/// The separate sub-form limit sets [`FormDescription::sub_forms_cut`].
 pub fn derive_form(
     data: &Graph,
     shapes: &Graph,
@@ -125,56 +129,35 @@ pub fn derive_form_with_model(
     opts: &FormOptions,
     registry: &WidgetRegistry,
 ) -> FormDescription {
-    let mut form = derive_raw(data, shapes, model, focus, opts, registry);
-    decorate::attach(&mut form, data, shapes, model);
-    if opts.blank_nodes == BlankNodeLabels::Renamed {
-        derive::rename_blank_nodes(&mut form);
-    }
-    form
+    derive_with(data, shapes, model, focus, opts, registry, |form| {
+        decorate::attach(form, data, shapes, model);
+    })
 }
 
-fn derive_raw(
+/// Derives a form and lets `finish` complete it, all under the limits of one form.
+fn derive_with(
     data: &Graph,
     shapes: &Graph,
     model: &ShapesModel,
     focus: &Term,
     opts: &FormOptions,
     registry: &WidgetRegistry,
+    finish: impl FnOnce(&mut FormDescription),
 ) -> FormDescription {
-    derive::derive(
-        &GraphView::new(data),
-        &GraphView::new(shapes),
-        model,
-        focus,
-        opts,
-        registry,
-    )
-}
-
-#[cfg(feature = "review")]
-/// Derives a form and attaches live SHACL results, with suggested repairs,
-/// without mutating `data`.
-///
-/// Validation is additive and opt-in: [`derive_form`] and
-/// [`derive_form_with_model`] continue to return empty validation vectors.
-/// `focus` is checked against every shape that targets it and against the form's
-/// selected shape, and each nested sub-form's node against that sub-form's shape.
-/// A result is attached to the declared, editable field with the same node and
-/// rendered SHACL path ([`FormField::path`]); any other result about a node of
-/// the form goes to its [`FormDescription::validation`].
-pub fn derive_form_validated(
-    data: &Graph,
-    shapes: &Graph,
-    model: &ShapesModel,
-    focus: &Term,
-    opts: &FormOptions,
-    registry: &WidgetRegistry,
-) -> FormDescription {
-    let mut form = derive_raw(data, shapes, model, focus, opts, registry);
-    if let Err(message) = sparq_shacl::with_query_budget(decorate::budget(), |_| {
-        decorate::attach(&mut form, data, shapes, model);
-        validate::attach(&mut form, data, shapes, model);
-    }) {
+    // Kept outside the scope, whose result is lost when a limit is hit.
+    let mut form = None;
+    let limited = sparq_shacl::with_query_budget(decorate::budget(), |_| {
+        let (derived, stopped) = derive_raw(data, shapes, model, focus, opts, registry);
+        let form = form.insert(derived);
+        if stopped.is_none() {
+            finish(form);
+        }
+        stopped
+    });
+    // An enclosing budget had already run out: the form without its fields.
+    let mut form =
+        form.unwrap_or_else(|| derive_raw(data, shapes, model, focus, opts, registry).0);
+    if let Some(message) = limited.unwrap_or_else(Some) {
         form.validation.push(ValidationHint {
             source_component: "urn:sparq:forms:QueryBudget".into(),
             message,
@@ -189,17 +172,57 @@ pub fn derive_form_validated(
     form
 }
 
-/// The node shapes applicable to `focus` — the renderer's shape switcher,
+fn derive_raw(
+    data: &Graph,
+    shapes: &Graph,
+    model: &ShapesModel,
+    focus: &Term,
+    opts: &FormOptions,
+    registry: &WidgetRegistry,
+) -> (FormDescription, Option<String>) {
+    derive::derive(
+        &GraphView::new(data),
+        &GraphView::new(shapes),
+        model,
+        focus,
+        opts,
+        registry,
+    )
+}
+
+#[cfg(feature = "review")]
+/// Derives a form and attaches live SHACL results, with suggested repairs in edit mode,
+/// without mutating `data`.
+///
+/// Validation is additive and opt-in: [`derive_form`] and
+/// [`derive_form_with_model`] only report a form that hit a limit.
+/// `focus` is checked against every shape that targets it and against the form's
+/// selected shape, and each nested sub-form's node against that sub-form's shape.
+/// A result is attached to the first declared, editable field with the same node and
+/// rendered SHACL path ([`FormField::path`]); any other result about a node of
+/// the form goes to its [`FormDescription::validation`].
+pub fn derive_form_validated(
+    data: &Graph,
+    shapes: &Graph,
+    model: &ShapesModel,
+    focus: &Term,
+    opts: &FormOptions,
+    registry: &WidgetRegistry,
+) -> FormDescription {
+    derive_with(data, shapes, model, focus, opts, registry, |form| {
+        decorate::attach(form, data, shapes, model);
+        validate::attach(form, data, shapes, model);
+    })
+}
+
+/// Active node shapes applicable to `focus`, with ties sorted by shape identifier,
 /// strongest rationale first: `sh:targetNode`, `sh:targetClass` / implicit
 /// class targets (matched against the focus node's `rdf:type`s with
 /// `rdfs:subClassOf` closure in the data graph), `dash:applicableToClass`,
 /// then the predicate targets `sh:targetSubjectsOf` / `sh:targetObjectsOf`
 /// (the focus node is a subject, resp. object, of the named predicate).
 ///
-/// SHACL 1.2 `sh:targetWhere` and SPARQL-valued targets still do NOT drive
-/// applicability: both need evaluation machinery (single-node conformance
-/// against an inline shape; running a node expression) that `sparq-shacl` keeps
-/// crate-private. sq-vfcxv
+/// `sh:targetWhere` and SPARQL-valued targets do not drive applicability.
 pub fn applicable_shapes(
     data: &Graph,
     shapes: &Graph,

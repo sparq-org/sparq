@@ -455,7 +455,8 @@ ordinary syntax error for each of these.
   written once and copied at every use, and each level of nested `SELECT *` lists the
   variables in scope again. The copies may add `EXPANSION_PER_BYTE`
   bytes per byte of the request plus `EXPANSION_FLOOR`, reported as `ExpandsTooFar`.
-  A relative IRI counts at least the length of the base, which resolution reads.
+  A relative IRI counts at least the length of the base, which resolution reads, and is
+  kept without the room that resolution reserves for the base.
   So a request of nearly a megabyte that repeats a long subject, predicate and graph
   name over a hundred thousand very short relative IRIs can be refused, although its
   copies alone would fit.
@@ -572,3 +573,48 @@ boundary scans or copies earlier labels. UPDATE retains that map across
 `WHERE` clauses. Template labels are separate and `INSERT DATA` keeps its
 own request-wide check. The query and update cases are in
 `parser::blank_node_scope_tests`.
+
+## 25. Incomplete codepoint escapes
+
+With the feature `standard-unicode-escaping`, which nothing in the workspace enables, an
+incomplete `\u` or `\U` could make the parser panic or skip the escape after it. An
+incomplete escape now stays in the text as it is, and the grammar judges it.
+`tests/size_limits.rs` has the cases.
+
+## 26. Print one level of solution modifiers at a time
+
+`src/algebra.rs` reverses `build_select` once per query level. Repeated
+modifiers start a subquery. A narrower projection under ASK or CONSTRUCT
+keeps its LIMIT with its ORDER BY. SPARQL has no syntax for an empty
+projection over a pattern with variables, so it prints as `*`.
+
+Each SELECT restores its own aggregate calls, grouping, HAVING and VALUES.
+The printer preserves expression precedence, group scope and §17's tree
+shapes. It caches subtree facts for one rendering to avoid repeated walks.
+A FILTER between two triples blocks keeps a shared blank node label in one
+basic graph pattern. If a group has fewer FILTERs than block boundaries, they
+go where a label is shared. An aggregate call in WHERE, which SPARQL does not
+allow but the parser accepts, can still pull a FILTER away from its boundary.
+
+In `src/update.rs`, `WITH <g>` denotes one default graph with `named: None`,
+and `USING <g>` denotes one with `named: Some([])`. In `src/term.rs`, when
+Unicode preprocessing would read a literal backslash followed by `u` or
+`U` as a codepoint escape, the printer spells the letter as `\u0075` or
+`\u0055`.
+
+`tests/roundtrip.rs` compares reparsed algebra. The workspace also checks
+seeded inputs, the W3C suites and a `PodStore` rewrite. Fresh aggregate
+names are compared by binding position and use.
+
+## 27. One table for the built-in functions
+
+`src/built_in.rs` lists the functions with ordinary arguments: name, least and
+most arguments, and what the call becomes. One grammar rule reads the name, looks it
+up and reads the arguments. Upstream has an alternative for each function. The
+parser tried them one after another, and each compiled its own copy of the argument
+list, which made the rule the largest function in the browser build. A new function
+is one line in the table.
+
+White space and comments may stand between `CONCAT`, `COALESCE` or `BNODE` and the
+bracket, as the SPARQL grammar allows between any two tokens. `tests/built_in.rs`
+checks every name with every number of arguments.

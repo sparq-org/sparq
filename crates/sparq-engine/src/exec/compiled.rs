@@ -12,12 +12,15 @@ use std::borrow::Cow;
 /// Expression with all `Variable` / `Bound` nodes pre-resolved to column indices in the
 /// operator's `Bindings`. Built once before the row loop by [`compile_expr`]; evaluated
 /// per-row by [`eval_compiled`] without any per-row `Bindings` column-map scan.
+// Every step of an evaluation branches on the variant. A tag of its own is one load, where a
+// tag folded into a field of a variant takes several instructions to decode.
 #[derive(Clone, Debug)]
+#[repr(u8)]
 pub(super) enum CompiledExpr {
     /// Pre-resolved column: `Some(c)` → `row[c]`; `None` → variable not in scope (always unbound).
     Var(Option<usize>),
     /// An outer EXISTS term, including blank nodes and computed literals.
-    Captured(Term),
+    Captured(std::sync::Arc<Term>),
     CapturedBound,
     /// `BOUND(?v)`: `Some(c)` → `row[c] != NO_ID`; `None` → always `false`.
     BoundCol(Option<usize>),
@@ -141,14 +144,26 @@ pub(super) fn compiled_literal(l: &Literal) -> CompiledExpr {
     CompiledExpr::Literal(l.clone(), exact_lexical_of_literal(l).is_some())
 }
 
+/// A captured literal takes the same shortcuts as a constant.
+pub(super) fn captured_literal(term: &Term) -> Option<&Literal> {
+    match term {
+        Term::Literal(l) => Some(l),
+        _ => None,
+    }
+}
+
 /// Walk `e` once, resolving all `Variable`/`Bound` nodes to column indices. sq-7d3dj.4.
 pub(super) fn compile_expr(e: &Expression, b: &Bindings, local: &LocalVocab) -> CompiledExpr {
     use Expression::*;
     match e {
         Variable(v) => match local.correlation.get(v) {
-            Some(Term::NamedNode(n)) => CompiledExpr::NamedNode(n.clone()),
-            Some(Term::Literal(l)) => compiled_literal(l),
-            Some(term) => CompiledExpr::Captured(term.clone()),
+            // An expression can name a long outer string many times.
+            Some(term) if computed_strings::is_long(term) => CompiledExpr::Captured(term.clone()),
+            Some(term) => match &**term {
+                Term::NamedNode(n) => CompiledExpr::NamedNode(n.clone()),
+                Term::Literal(l) => compiled_literal(l),
+                _ => CompiledExpr::Captured(term.clone()),
+            },
             None => CompiledExpr::Var(b.col(v)),
         },
         Bound(v) if local.correlation.contains_key(v) => CompiledExpr::CapturedBound,
@@ -265,7 +280,11 @@ pub(super) fn ebv(v: &Value, semantics: crate::EbvSemantics) -> Option<bool> {
 }
 
 /// General expression operands share the constructor capacity boundary.
+///
+/// A long text counts as rows here and where a function returns one, so that every operand is
+/// counted once, however many of them one expression has.
 pub(super) fn checked_term_value(term: Term) -> Result<Value, String> {
+    budget::check_text(computed_strings::term_bytes(&term))?;
     if let Term::Literal(literal) = &term {
         budget::check_temporal(literal.value(), literal.datatype().as_str())?;
     }
@@ -275,7 +294,7 @@ pub(super) fn checked_term_value(term: Term) -> Result<Value, String> {
 pub(super) fn eval_expr(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[Id], e: &Expression) -> Result<Value, String> {
     use Expression::*;
     match e {
-        Variable(v) if local.correlation.contains_key(v) => checked_term_value(local.correlation[v].clone()),
+        Variable(v) if local.correlation.contains_key(v) => checked_term_value(Term::clone(&local.correlation[v])),
         Variable(v) => match b.col(v) {
             // Always return the original term so term identity is preserved
             // (sameTerm, BIND passthrough, STR, etc.). The numeric fast path that
@@ -287,6 +306,7 @@ pub(super) fn eval_expr(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[
         NamedNode(n) => Ok(Value::Term(Term::NamedNode(n.clone()))),
         Literal(l) => {
             budget::check_temporal(l.value(), l.datatype().as_str())?;
+            budget::check_text(l.value().len())?;
             Ok(Value::Term(Term::Literal(l.clone())))
         },
         And(a, c) => {
@@ -315,7 +335,8 @@ pub(super) fn eval_expr(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[
         }),
         Equal(a, c) => equal_expr(graph, local, b, row, a, c),
         SameTerm(a, c) => {
-            let (x, y) = (eval_expr(graph, local, b, row, a)?, eval_expr(graph, local, b, row, c)?);
+            let x = eval_expr(graph, local, b, row, a)?;
+            let y = while_held(local, &x, || eval_expr(graph, local, b, row, c))?;
             Ok(same_term_value(&x, &y))
         }
         Greater(a, c) => cmp_expr(graph, local, b, row, a, c, |o| o == Ordering::Greater),
@@ -361,8 +382,12 @@ pub(super) fn eval_expr(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[
             // errored (e.g. an unbound operand), else false. Preserving the error
             // matters outside a plain FILTER (BIND, COALESCE).
             let x = eval_expr(graph, local, b, row, a)?;
+            let held = local.strings.scoped();
+            held.add_value(&x)?;
+            let bytes = computed_strings::value_bytes(&x);
             let mut errored = false;
             for c in list {
+                budget::check_text(bytes)?;
                 let y = eval_expr(graph, local, b, row, c)?;
                 match values_equal(&x, &y) {
                     Some(true) => return Ok(Value::Bool(true)),
@@ -418,11 +443,13 @@ pub(super) fn eval_exists_inner(
         ..local.nested()
     };
     for (column, variable) in b.vars.iter().enumerate() {
+        if row[column] == NO_ID || inner_local.correlation.contains_key(variable) {
+            continue;
+        }
+        // The copy lives as long as the inner vocabulary, which counts it.
+        inner_local.strings.hold_id_of(&local.strings, row[column])?;
         if let Some(term) = term_of(graph, local, row[column]) {
-            inner_local
-                .correlation
-                .entry(variable.clone())
-                .or_insert(term);
+            inner_local.correlation.insert(variable.clone(), std::sync::Arc::new(term));
         }
     }
 
@@ -464,7 +491,7 @@ pub(super) fn eval_exists_inner(
             inner_local
                 .correlation
                 .get(v)
-                .map(|term| (ic, term, graph.id_of(term)))
+                .map(|term| (ic, &**term, graph.id_of(term)))
         })
         .collect();
     Ok(inner_b.rows.iter().any(|irow| {
@@ -712,6 +739,7 @@ pub(super) fn eval_compiled_numeric(graph: &Graph, local: &LocalVocab, row: &[Id
         }
         // sq-6b1lj: datatype-aware, verbatim-validated constant, matching `eval_numeric`.
         Literal(l, _) => numeric_cache_f64(l),
+        Captured(term) => captured_literal(term).and_then(numeric_cache_f64),
         UnaryPlus(a) => eval_compiled_numeric(graph, local, row, a),
         UnaryMinus(a) => cached_negation(eval_compiled_numeric(graph, local, row, a)?),
         _ => None,
@@ -734,6 +762,7 @@ pub(super) fn eval_compiled_temporal<'a>(graph: &'a Graph, local: &'a LocalVocab
             }
         }
         Literal(l, _) => temporal_of_lit(l),
+        Captured(term) => temporal_of_term(term),
         _ => None,
     }
 }
@@ -743,14 +772,19 @@ pub(super) fn eval_compiled_approx_temporal(graph: &Graph, row: &[Id], e: &Compi
     if budget::temporal_capacity_active() {
         return None;
     }
-    match e {
+    let literal = match e {
         CompiledExpr::Var(col) => {
             let id = row[(*col)?];
-            if id == NO_ID || is_local(id) { None } else { graph.temporal_value(id) }
+            return if id == NO_ID || is_local(id) { None } else { graph.temporal_value(id) };
         }
-        CompiledExpr::Literal(l, _) if l.language().is_none() => Temporal::of_lit(l.value(), l.datatype().as_str()),
-        _ => None,
+        CompiledExpr::Literal(l, _) => l,
+        CompiledExpr::Captured(term) => captured_literal(term)?,
+        _ => return None,
+    };
+    if literal.language().is_some() {
+        return None;
     }
+    Temporal::of_lit(literal.value(), literal.datatype().as_str())
 }
 
 /// Borrow the digits only after checking the original datatype, including integer subtype facets.
@@ -763,14 +797,16 @@ fn exact_digits<'a>(graph: &'a Graph, local: &'a LocalVocab, id: Id) -> Option<&
         let Term::Literal(l) = local.term(id) else {
             return None;
         };
-        return exact_lexical_of_literal(l);
+        return exact_lexical_of_literal(l).filter(|digits| !budget::stop_after_text(digits.len()));
     }
     match graph.dict().term_parts(id) {
         dict::TermParts::Lit {
             value,
             datatype,
             lang: None,
-        } if sparq_core::exact_numeric_literal_valid(value, datatype) => Some(value),
+        } if sparq_core::exact_numeric_literal_valid(value, datatype) => {
+            (!budget::stop_after_text(value.len())).then_some(value)
+        }
         _ => None,
     }
 }
@@ -792,6 +828,7 @@ pub(super) fn eval_compiled_dec(graph: &Graph, local: &LocalVocab, row: &[Id], e
             }
         }
         Literal(l, exact) => if *exact { Dec::parse(l.value()) } else { None },
+        Captured(term) => exact_lexical_of_term(term).and_then(|s| Dec::parse(&s)),
         Add(a, d) => eval_compiled_dec(graph, local, row, a)?.checked_add(eval_compiled_dec(graph, local, row, d)?),
         Subtract(a, d) => {
             eval_compiled_dec(graph, local, row, a)?.checked_sub(eval_compiled_dec(graph, local, row, d)?)
@@ -824,6 +861,7 @@ pub(super) fn eval_compiled_exact_lexical<'a>(
             }
         }
         Literal(l, exact) => exact.then(|| Cow::Borrowed(l.value())),
+        Captured(term) => captured_literal(term).and_then(exact_lexical_of_literal).map(Cow::Borrowed),
         UnaryPlus(a) => eval_compiled_exact_lexical(graph, local, row, a),
         UnaryMinus(a) => eval_compiled_exact_lexical(graph, local, row, a).map(|s| Cow::Owned(match s.strip_prefix('-') {
             Some(r) => r.to_string(),
@@ -885,7 +923,8 @@ pub(super) fn eval_dec(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[I
 /// used by ORDER BY / MIN / MAX, which must order across every type.)
 pub(super) fn cmp_expr(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[Id], a: &Expression, c: &Expression, f: impl Fn(Ordering) -> bool) -> Result<Value, String> {
     if budget::full_comparison() {
-        let (x, y) = (eval_expr(graph, local, b, row, a)?, eval_expr(graph, local, b, row, c)?);
+        let x = eval_expr(graph, local, b, row, a)?;
+        let y = while_held(local, &x, || eval_expr(graph, local, b, row, c))?;
         return Ok(relational_value(&x, &y, false, f));
     }
     // EXACT path: integer/decimal arithmetic (`+ - *`) must not round through f64, which
@@ -937,7 +976,8 @@ pub(super) fn cmp_expr(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[I
             None => Value::Error,
         });
     }
-    let (x, y) = (eval_expr(graph, local, b, row, a)?, eval_expr(graph, local, b, row, c)?);
+    let x = eval_expr(graph, local, b, row, a)?;
+    let y = while_held(local, &x, || eval_expr(graph, local, b, row, c))?;
     Ok(relational_value(&x, &y, arith, f))
 }
 
@@ -955,7 +995,7 @@ pub(super) fn relational_value(x: &Value, y: &Value, arith: bool, f: impl Fn(Ord
             return Value::Bool(false);
         }
     }
-    match value_compare_strict(x, y) {
+    match value_compare_strict(x, y).or_else(|| binary_cmp(x, y)) {
         Some(o) => Value::Bool(f(o)),
         None if arith && as_numeric(x).is_some() && as_numeric(y).is_some() => Value::Bool(false),
         None => Value::Error,
@@ -965,7 +1005,8 @@ pub(super) fn relational_value(x: &Value, y: &Value, arith: bool, f: impl Fn(Ord
 /// SPARQL `=` (and, negated, `!=`). See [`values_equal`].
 pub(super) fn equal_expr(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[Id], a: &Expression, c: &Expression) -> Result<Value, String> {
     if budget::full_comparison() {
-        let (x, y) = (eval_expr(graph, local, b, row, a)?, eval_expr(graph, local, b, row, c)?);
+        let x = eval_expr(graph, local, b, row, a)?;
+        let y = while_held(local, &x, || eval_expr(graph, local, b, row, c))?;
         return Ok(values_equal(&x, &y).map(Value::Bool).unwrap_or(Value::Error));
     }
     // EXACT integer/decimal arithmetic equality (see `cmp_expr`) — `0.1 + 0.2 = 0.3`.
@@ -1006,7 +1047,8 @@ pub(super) fn equal_expr(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &
             None => Value::Error,
         });
     }
-    let (x, y) = (eval_expr(graph, local, b, row, a)?, eval_expr(graph, local, b, row, c)?);
+    let x = eval_expr(graph, local, b, row, a)?;
+    let y = while_held(local, &x, || eval_expr(graph, local, b, row, c))?;
     Ok(match values_equal(&x, &y) {
         Some(eq) => Value::Bool(eq),
         None => Value::Error,
@@ -1026,7 +1068,11 @@ pub(super) enum LitKind<'a> {
     DateTime(Option<ExactTimeline<'a>>),
     /// xsd:date on the timeline (midnight); `None` = ill-formed.
     Date(Option<ExactTimeline<'a>>),
-    /// Another XSD datatype (time, duration, gYear, …): (datatype IRI, lexical).
+    /// xsd:time, a duration, or a Gregorian datatype such as xsd:gYear; `None` = ill-formed.
+    OtherTime(Option<OtherTime<'a>>),
+    /// xsd:hexBinary or xsd:base64Binary; `None` = ill-formed.
+    Binary(Option<Binary<'a>>),
+    /// Another XSD datatype (anyURI, token, …): (datatype IRI, lexical).
     OtherXsd(&'a str, &'a str),
     /// Language-tagged: (lowercased tag, value).
     Lang(String, &'a str),
@@ -1058,7 +1104,13 @@ pub(super) fn lit_kind(v: &Value) -> LitKind<'_> {
             } else if dt == xsd::DATE {
                 LitKind::Date(temporal_of_lit(l).map(|value| value.timeline))
             } else if dt.as_str().starts_with("http://www.w3.org/2001/XMLSchema#") && !budget::canonical_answers() {
-                LitKind::OtherXsd(dt.as_str(), l.value())
+                if OtherTime::covers(dt.as_str()) {
+                    LitKind::OtherTime(OtherTime::of_lit(l.value(), dt.as_str()))
+                } else if Binary::covers(dt.as_str()) {
+                    LitKind::Binary(Binary::of_lit(l.value(), dt.as_str()))
+                } else {
+                    LitKind::OtherXsd(dt.as_str(), l.value())
+                }
             } else {
                 LitKind::Unknown
             }
@@ -1147,7 +1199,10 @@ pub(super) fn values_equal(x: &Value, y: &Value) -> Option<bool> {
         // An ill-formed operand (e.g. a timezone-free dateTimeStamp) is not a value: error.
         (DateTime(Some(_)), Date(Some(_))) | (Date(Some(_)), DateTime(Some(_))) => Some(false),
         // Nor is it known different from a language-tagged literal (#3902): still an error.
-        (DateTime(None) | Date(None), _) | (_, DateTime(None) | Date(None)) => None,
+        (DateTime(None) | Date(None) | OtherTime(None) | Binary(None), _)
+        | (_, DateTime(None) | Date(None) | OtherTime(None) | Binary(None)) => None,
+        (OtherTime(Some(a)), OtherTime(Some(b))) => a.equals(b),
+        (Binary(Some(a)), Binary(Some(b))) => a.compare(b).map(|o| o == Ordering::Equal),
         // A language-tagged literal equals only a literal with the same (ci) tag.
         (Lang(t1, v1), Lang(t2, v2)) => Some(t1 == t2 && v1 == v2),
         (Lang(..), _) | (_, Lang(..)) => Some(false),
@@ -1172,8 +1227,19 @@ pub(super) fn value_compare_strict(x: &Value, y: &Value) -> Option<Ordering> {
         (Lang(..), Lang(..)) | (OtherXsd(..), OtherXsd(..)) if budget::canonical_answers() => None,
         // Same language tag: compare values (the suites' lenient extension).
         (Lang(t1, v1), Lang(t2, v2)) if t1 == t2 => Some(v1.cmp(v2)),
-        // Same other-XSD datatype: lexical order (correct for time, gYear, …).
+        (OtherTime(Some(a)), OtherTime(Some(b))) => a.compare(b),
+        // Same other-XSD datatype: lexical order.
         (OtherXsd(d1, l1), OtherXsd(d2, l2)) if d1 == d2 => Some(l1.cmp(l2)),
+        _ => None,
+    }
+}
+
+/// Binary values by their bytes. ORDER BY keeps the order of their text, which it needs for
+/// the ill-formed ones among them, so [`value_compare_strict`] leaves them out.
+#[cold]
+fn binary_cmp(x: &Value, y: &Value) -> Option<Ordering> {
+    match (lit_kind(x), lit_kind(y)) {
+        (LitKind::Binary(Some(a)), LitKind::Binary(Some(b))) => a.compare(b),
         _ => None,
     }
 }
@@ -1246,7 +1312,8 @@ fn check_comparison_capacity(x: &Value, y: &Value) {
 }
 
 /// The TOTAL-order verdict for a same-family temporal pair `value_compare_strict` left
-/// indeterminate (the mixed-timezone ±14h window) — `None` for every other pair, which
+/// indeterminate (the mixed-timezone ±14h window, a month against 30 days) — `None` for
+/// every other pair, which
 /// keeps the caller's own fallback. Reached ONLY from the `CompareTerm` total order, never
 /// from a relational operator. sq-2k5py
 #[cold]
@@ -1254,6 +1321,7 @@ pub(super) fn temporal_total_cmp(x: &Value, y: &Value) -> Option<Ordering> {
     match (lit_kind(x), lit_kind(y)) {
         (LitKind::DateTime(Some(a)), LitKind::DateTime(Some(b)))
         | (LitKind::Date(Some(a)), LitKind::Date(Some(b))) => Some(ExactTimeline::compare_total(a, b)),
+        (LitKind::OtherTime(Some(a)), LitKind::OtherTime(Some(b))) => Some(a.compare_total(b)),
         _ => None,
     }
 }
@@ -1298,11 +1366,20 @@ pub(super) fn or3(x: Option<bool>, y: Option<bool>) -> Value {
 /// aggregates) — the comparison operators keep their f64 fast path (`eval_numeric`),
 /// where only the value matters.
 pub(super) fn arith(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[Id], a: &Expression, c: &Expression, op: ArithOp) -> Result<Value, String> {
-    let (x, y) = (eval_expr(graph, local, b, row, a)?, eval_expr(graph, local, b, row, c)?);
-    Ok(match (as_numeric(&x), as_numeric(&y)) {
-        (Some(p), Some(q)) => numeric_capacity::binop(p, q, op).map(Value::Num).unwrap_or(Value::Error),
-        _ => Value::Error,
-    })
+    let x = eval_expr(graph, local, b, row, a)?;
+    let y = while_held(local, &x, || eval_expr(graph, local, b, row, c))?;
+    binary(&x, &y, op)
+}
+
+/// The value of `+`, `-`, `*` or `/`.
+pub(super) fn binary(x: &Value, y: &Value, op: ArithOp) -> Result<Value, String> {
+    match (as_numeric(x), as_numeric(y)) {
+        (Some(p), Some(q)) => Ok(numeric_capacity::binop(p, q, op).map_or(Value::Error, Value::Num)),
+        #[cfg(feature = "sep-0002")]
+        _ => date_arithmetic::binop(x, y, op),
+        #[cfg(not(feature = "sep-0002"))]
+        _ => Ok(Value::Error),
+    }
 }
 
 /// The TYPED numeric value of an evaluated operand: a computed numeric as-is, a
@@ -1445,6 +1522,7 @@ impl CompareTerm for Value {
             LitKind::Lang(..) => LiteralKind::Lang,
             LitKind::DateTime(Some(_)) => LiteralKind::DateTime,
             LitKind::Date(Some(_)) => LiteralKind::Date,
+            LitKind::OtherTime(Some(_)) => LiteralKind::OtherTime,
             // Ill-formed numerics/booleans/temporals, other-XSD, unknown datatypes (and the
             // unreachable non-literal case — `compare_terms` gates on the class).
             _ => LiteralKind::Other,
@@ -1528,8 +1606,8 @@ impl CompareTerm for Value {
 /// The TOTAL order for ORDER BY (and the MIN/MAX fallback): SPARQL orders
 /// unbound < blank nodes < IRIs < literals (< triple terms), then literals KIND-FIRST —
 /// a fixed `LiteralKind` rank between literal kinds (numeric < boolean < dateTime <
-/// date < string < language-tagged < other), value order only WITHIN a kind (numerics
-/// by exact value with NaN first, dateTimes by timeline, else lexically).
+/// date < string < language-tagged < other times < other), value order only WITHIN a kind (numerics
+/// by exact value with NaN first, dates, times and durations by value, else lexically).
 ///
 /// sq-vezew: the algorithm lives in `sparq_substrate::compare::compare_terms`,
 /// generic over the `CompareTerm` trait the engine implements for `Value` above — a thin
@@ -1551,6 +1629,19 @@ pub(crate) fn compare_numeric_literals(a: &Literal, b: &Literal) -> Ordering {
     compare_values(&a, &b).unwrap_or(Ordering::Equal)
 }
 
+/// Evaluates the second operand of a binary operator while the first one is counted: each
+/// level of a nested expression keeps one.
+#[inline]
+fn while_held<T>(
+    local: &LocalVocab,
+    first: &Value,
+    second: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let held = local.strings.scoped();
+    held.add_value(first)?;
+    second()
+}
+
 /// SPARQL built-in function calls (`STR`, `LANG`, `CONCAT`, `SUBSTR`, type tests, numeric, …).
 /// Unsupported functions return an error. SPARQL type errors map to
 /// `Value::Error` (EBV false, unbound on BIND).
@@ -1558,23 +1649,27 @@ pub(crate) fn compare_numeric_literals(a: &Literal, b: &Literal) -> Ordering {
 /// Inner body of SPARQL function evaluation, generic over the per-argument evaluator `ev`.
 /// Called both from [`eval_function`] (with `eval_expr` as evaluator) and from [`eval_compiled`]
 /// (with `eval_compiled` as evaluator). sq-7d3dj.4.
+///
+/// `written_pattern`: the second argument is a constant of the query text. Any other pattern
+/// of REGEX and REPLACE is bounded by [`computed_strings::ComputedStrings::check_pattern`].
 pub(super) fn eval_function_inner<E: Fn(usize) -> Result<Value, String>>(
     graph: &Graph,
     local: &LocalVocab,
     b: &Bindings,
     f: &spargebra::algebra::Function,
     nargs: usize,
+    #[cfg_attr(not(feature = "regex"), allow(unused_variables))] written_pattern: bool,
     ev: E,
 ) -> Result<Value, String> {
     use spargebra::algebra::Function as F;
-    let simple = |s: String| Value::Term(Term::Literal(Literal::new_simple_literal(s)));
+    let simple = |s: String| Value::Term(Term::Literal(Literal::new_simple_literal(computed_strings::compact(s))));
     // Both operands as ARGUMENT-COMPATIBLE string literals (second simple/xsd:string,
     // or same language tag as the first), else `Value::Error`.
     let str_compat2 = |a: &Value, c: &Value, g: &dyn Fn(&str, &str) -> bool| match (str_lit(a), str_lit(c)) {
         (Some((x, lx)), Some((y, ly))) if ly.is_none() || ly == lx => Value::Bool(g(&x, &y)),
         _ => Value::Error,
     };
-    Ok(match f {
+    let result = match f {
         // (sq-qeltv) STR is defined over LITERALS and IRIs only, per SPARQL 1.1
         // §17.4.2.5 (`simple literal STR(literal ltrl)` / `simple literal STR(IRI rsrc)`).
         // A blank-node operand is a TYPE ERROR — the old `value_str` coercion leaked the
@@ -1592,11 +1687,17 @@ pub(super) fn eval_function_inner<E: Fn(usize) -> Result<Value, String>>(
         // UCASE/LCASE/SUBSTR operate on string literals and preserve the language tag
         // of the argument (simple in, simple out; "bar"@en in, "BAR"@en out).
         F::UCase => match str_lit(&ev(0)?) {
-            Some((s, lang)) => lit_with_lang(s.to_uppercase(), lang.as_deref()),
+            Some((s, lang)) => {
+                computed_strings::check_case(&local.strings, &s, char::to_uppercase)?;
+                lit_with_lang(s.to_uppercase(), lang.as_deref())
+            }
             None => Value::Error,
         },
         F::LCase => match str_lit(&ev(0)?) {
-            Some((s, lang)) => lit_with_lang(s.to_lowercase(), lang.as_deref()),
+            Some((s, lang)) => {
+                computed_strings::check_case(&local.strings, &s, char::to_lowercase)?;
+                lit_with_lang(s.to_lowercase(), lang.as_deref())
+            }
             None => Value::Error,
         },
         F::Lang => match ev(0)? {
@@ -1617,10 +1718,18 @@ pub(super) fn eval_function_inner<E: Fn(usize) -> Result<Value, String>>(
         F::Concat => {
             let mut s = String::new();
             let mut lang: Option<Option<String>> = None; // common-tag accumulator
+            // Evaluating a nested argument keeps the text gathered so far.
+            let held = local.strings.scoped();
             for i in 0..nargs {
                 match str_lit(&ev(i)?) {
                     Some((p, l)) => {
-                        s.push_str(&p);
+                        local.strings.check_len(s.len().saturating_add(p.len()))?;
+                        if i == 0 {
+                            s = p;
+                        } else {
+                            s.push_str(&p);
+                        }
+                        held.grow_to(s.len())?;
                         lang = Some(match lang {
                             None => l,
                             Some(prev) if prev == l => prev,
@@ -1683,7 +1792,13 @@ pub(super) fn eval_function_inner<E: Fn(usize) -> Result<Value, String>>(
         // §17.4.3.12 `simple literal ENCODE_FOR_URI(string literal)`. A number / IRI /
         // boolean is a TYPE ERROR — the old `value_str` coercion wrongly encoded e.g.
         // `ENCODE_FOR_URI(123)` to the simple literal "123".
-        F::EncodeForUri => str_lit(&ev(0)?).map(|(s, _)| simple(sparq_core::percent::encode(&s))).unwrap_or(Value::Error),
+        F::EncodeForUri => match str_lit(&ev(0)?) {
+            Some((s, _)) => {
+                computed_strings::check_encode_for_uri(&local.strings, &s)?;
+                simple(sparq_core::percent::encode(&s))
+            }
+            None => Value::Error,
+        },
         F::Iri => match ev(0)? {
             // An IRI argument passes through unchanged.
             Value::Term(Term::NamedNode(n)) => Value::Term(Term::NamedNode(n)),
@@ -1838,6 +1953,8 @@ pub(super) fn eval_function_inner<E: Fn(usize) -> Result<Value, String>>(
         #[cfg(all(not(target_os = "zkvm"), any(not(target_arch = "wasm32"), feature = "wasm-volatile-builtins")))]
         F::StrUuid => rand_unit::uuid_v4().map_or(Value::Error, simple),
         // xsd:dateTime accessors — parse the lexical form and return the numeric component.
+        #[cfg(feature = "sep-0002")]
+        F::Adjust if !budget::canonical_answers() => date_functions::adjust(&ev(0)?, &ev(1)?)?,
         F::Year => datetime_field(&ev(0)?, 0),
         F::Month => datetime_field(&ev(0)?, 1),
         F::Day => datetime_field(&ev(0)?, 2),
@@ -1853,7 +1970,14 @@ pub(super) fn eval_function_inner<E: Fn(usize) -> Result<Value, String>>(
                 _ => return Ok(Value::Error),
             };
             let flags = if nargs >= 3 { value_str(&ev(2)?).unwrap_or_default() } else { String::new() };
-            match regex_cache::get(&pat, &flags) {
+            if !written_pattern {
+                local.strings.check_pattern(pat.len())?;
+            }
+            #[cfg(target_arch = "wasm32")]
+            if regex_cache::is_plain_text(&pat, &flags) {
+                return Ok(Value::Bool(text.contains(pat.as_str())));
+            }
+            match regex_cache::get(&pat, &flags, written_pattern) {
                 Some(re) => Value::Bool(re.is_match(&text)),
                 None => Value::Error,
             }
@@ -1865,8 +1989,14 @@ pub(super) fn eval_function_inner<E: Fn(usize) -> Result<Value, String>>(
                 _ => return Ok(Value::Error),
             };
             let flags = if nargs >= 4 { value_str(&ev(3)?).unwrap_or_default() } else { String::new() };
-            match regex_cache::get(&pat, &flags) {
-                Some(re) => lit_with_lang(re.replace_all(&text, rep.as_str()).into_owned(), lang.as_deref()),
+            if !written_pattern {
+                local.strings.check_pattern(pat.len())?;
+            }
+            match regex_cache::get(&pat, &flags, written_pattern) {
+                Some(re) => {
+                    let replaced = computed_strings::replace_all(&local.strings, &re, &text, &rep)?;
+                    lit_with_lang(replaced, lang.as_deref())
+                }
                 None => Value::Error,
             }
         }
@@ -1966,8 +2096,11 @@ pub(super) fn eval_function_inner<E: Fn(usize) -> Result<Value, String>>(
                 });
             }
             let mut vals = Vec::with_capacity(nargs);
+            let held = local.strings.scoped();
             for i in 0..nargs {
-                vals.push(ev(i)?);
+                let v = ev(i)?;
+                held.add_value(&v)?;
+                vals.push(v);
             }
             if vals.len() == 1 {
                 if let Value::Term(Term::Literal(literal)) = &vals[0] {
@@ -1998,6 +2131,7 @@ pub(super) fn eval_function_inner<E: Fn(usize) -> Result<Value, String>>(
                 }
                 return Ok(match f(&terms) {
                     Ok(t) => {
+                        local.strings.check_len(computed_strings::term_bytes(&t))?;
                         if let Term::Literal(literal) = &t {
                             budget::check_temporal(literal.value(), literal.datatype().as_str())?;
                         }
@@ -2014,7 +2148,9 @@ pub(super) fn eval_function_inner<E: Fn(usize) -> Result<Value, String>>(
         // any argument. Scalar programs must preserve that order.
         #[allow(unreachable_patterns)]
         other => return Err(format!("unsupported SPARQL function: {other:?}")),
-    })
+    };
+    budget::check_text(computed_strings::value_bytes(&result))?;
+    Ok(result)
 }
 
 /// Thin wrapper — the hot inner body lives in [`eval_function_inner`]. sq-7d3dj.4.
@@ -2026,9 +2162,48 @@ pub(super) fn eval_function(
     f: &spargebra::algebra::Function,
     args: &[Expression],
 ) -> Result<Value, String> {
-    eval_function_inner(graph, local, b, f, args.len(), |i| {
-        eval_expr(graph, local, b, row, &args[i])
+    use Expression::*;
+    let nested = |e: &Expression| !matches!(e, Variable(_) | Bound(_) | NamedNode(_) | Literal(_));
+    let written = matches!(args.get(1), Some(Literal(_)));
+    let ev = |i: usize| eval_expr(graph, local, b, row, &args[i]);
+    let holds = holds_arguments(f, args, nested);
+    if holds || ONE_FUNCTION_BODY {
+        return eval_function_dyn(graph, local, b, f, args.len(), written, holds, &ev);
+    }
+    eval_function_inner(graph, local, b, f, args.len(), written, ev)
+}
+
+/// The body of [`eval_function_inner`] is large, and the browser bundle has a size limit. So
+/// WebAssembly has one copy of it for both evaluators, at the cost of a dynamic call per argument.
+const ONE_FUNCTION_BODY: bool = cfg!(target_arch = "wasm32");
+
+/// [`eval_function_inner`] without a copy per evaluator. If `holds`, the evaluated arguments
+/// are counted until the call ends.
+#[allow(clippy::too_many_arguments)]
+fn eval_function_dyn(
+    graph: &Graph,
+    local: &LocalVocab,
+    b: &Bindings,
+    f: &spargebra::algebra::Function,
+    nargs: usize,
+    written_pattern: bool,
+    holds: bool,
+    ev: &dyn Fn(usize) -> Result<Value, String>,
+) -> Result<Value, String> {
+    let held = holds.then(|| local.strings.scoped());
+    eval_function_inner(graph, local, b, f, nargs, written_pattern, |i| match &held {
+        Some(held) => held.keep(ev(i)),
+        None => ev(i),
     })
+}
+
+/// Whether a call must count its arguments: a later one is itself an expression, which may
+/// keep strings of its own, down to the depth the parser allows. CONCAT and extension
+/// functions count what they keep in any case.
+#[inline]
+fn holds_arguments<E>(f: &spargebra::algebra::Function, args: &[E], nested: impl Fn(&E) -> bool) -> bool {
+    use spargebra::algebra::Function as F;
+    args.len() > 1 && !matches!(f, F::Concat | F::Custom(_)) && args[1..].iter().any(nested)
 }
 
 // Compiled comparisons and arithmetic use pre-resolved columns (sq-7d3dj.4).
@@ -2043,7 +2218,7 @@ fn exact_pair(
     a: &CompiledExpr,
     b: &CompiledExpr,
 ) -> Option<Ordering> {
-    let direct = |e: &CompiledExpr| matches!(e, CompiledExpr::Var(_) | CompiledExpr::Literal(..));
+    let direct = |e: &CompiledExpr| matches!(e, CompiledExpr::Var(_) | CompiledExpr::Literal(..) | CompiledExpr::Captured(_));
     if !direct(a) || !direct(b) || !borrowed::enabled() {
         return None;
     }
@@ -2085,7 +2260,8 @@ pub(super) fn cmp_compiled(
     f: impl Fn(Ordering) -> bool,
 ) -> Result<Value, String> {
     if budget::full_comparison() {
-        let (x, y) = (eval_compiled(graph, local, b, row, a)?, eval_compiled(graph, local, b, row, c)?);
+        let x = eval_compiled(graph, local, b, row, a)?;
+        let y = while_held(local, &x, || eval_compiled(graph, local, b, row, c))?;
         return Ok(relational_value(&x, &y, false, f));
     }
     let arith = compiled_expr_has_arith(a) || compiled_expr_has_arith(c);
@@ -2155,7 +2331,7 @@ pub(super) fn cmp_compiled(
         }
     }
     let x = comparison_operand(graph, local, b, row, a, skip_left, numeric)?;
-    let y = comparison_operand(graph, local, b, row, c, false, numeric)?;
+    let y = while_held(local, &x, || comparison_operand(graph, local, b, row, c, false, numeric))?;
     Ok(relational_value(&x, &y, arith, f))
 }
 
@@ -2204,7 +2380,8 @@ pub(super) fn equal_compiled(
     c: &CompiledExpr,
 ) -> Result<Value, String> {
     if budget::full_comparison() {
-        let (x, y) = (eval_compiled(graph, local, b, row, a)?, eval_compiled(graph, local, b, row, c)?);
+        let x = eval_compiled(graph, local, b, row, a)?;
+        let y = while_held(local, &x, || eval_compiled(graph, local, b, row, c))?;
         return Ok(values_equal(&x, &y).map(Value::Bool).unwrap_or(Value::Error));
     }
     // Equal bound IDs pass value equality unless the literal is NaN.
@@ -2250,6 +2427,15 @@ pub(super) fn equal_compiled(
             return Ok(Value::Bool(x == y));
         }
     }
+    // Text and nodes come before dates, which take a lookup for each operand.
+    #[cfg(not(target_arch = "wasm32"))]
+    let (skip_left, numeric) = match borrowed::equal(graph, row, a, c) {
+        Ok(eq) => return Ok(Value::Bool(eq)),
+        Err(borrowed::Declined::NonLiteral) => (false, false),
+        Err(reason) => (reason == borrowed::Declined::LeftRead, true),
+    };
+    #[cfg(target_arch = "wasm32")]
+    let (skip_left, numeric) = (false, false);
     if let (Some(ta), Some(tb)) =
         (eval_compiled_temporal(graph, local, row, a), eval_compiled_temporal(graph, local, row, c))
     {
@@ -2262,25 +2448,35 @@ pub(super) fn equal_compiled(
         });
     }
     #[cfg(not(target_arch = "wasm32"))]
-    let (skip_left, numeric) = match borrowed::equal(graph, row, a, c) {
-        Ok(eq) => return Ok(Value::Bool(eq)),
-        Err(borrowed::Declined::NonLiteral) => (false, false),
-        Err(reason) => (reason == borrowed::Declined::LeftRead, true),
-    };
-    #[cfg(target_arch = "wasm32")]
-    let (skip_left, numeric) = (false, false);
-    #[cfg(not(target_arch = "wasm32"))]
     if numeric {
         if let Some(order) = exact_pair(graph, local, row, a, c) {
             return Ok(Value::Bool(order == Ordering::Equal));
         }
     }
     let x = comparison_operand(graph, local, b, row, a, skip_left, numeric)?;
-    let y = comparison_operand(graph, local, b, row, c, false, numeric)?;
+    let y = while_held(local, &x, || comparison_operand(graph, local, b, row, c, false, numeric))?;
     Ok(match values_equal(&x, &y) {
         Some(eq) => Value::Bool(eq),
         None => Value::Error,
     })
+}
+
+/// `sameTerm` of two compiled operands.
+pub(super) fn same_term_compiled(
+    graph: &Graph,
+    local: &LocalVocab,
+    b: &Bindings,
+    row: &[Id],
+    a: &CompiledExpr,
+    c: &CompiledExpr,
+) -> Result<Value, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(same) = borrowed::same_node(graph, row, a, c) {
+        return Ok(Value::Bool(same));
+    }
+    let x = eval_compiled(graph, local, b, row, a)?;
+    let y = while_held(local, &x, || eval_compiled(graph, local, b, row, c))?;
+    Ok(same_term_value(&x, &y))
 }
 
 /// The number that a stored term or a constant stands for, read without building the term.
@@ -2304,6 +2500,9 @@ fn stored_number(graph: &Graph, row: &[Id], e: &CompiledExpr) -> Option<Option<N
                     datatype,
                     lang: None,
                 } => {
+                    if budget::stop_after_text(value.len()) {
+                        return None;
+                    }
                     // The cache holds the exact floating value, including the single rounding
                     // of xsd:float. Its missing sentinel also represents NaN.
                     if datatype == xsd::DOUBLE.as_str() || datatype == xsd::FLOAT.as_str() {
@@ -2324,6 +2523,7 @@ fn stored_number(graph: &Graph, row: &[Id], e: &CompiledExpr) -> Option<Option<N
             })
         }
         CompiledExpr::Literal(l, _) => Some(numeric_capacity::operand(l)),
+        CompiledExpr::Captured(term) => Some(captured_literal(term).and_then(numeric_capacity::operand)),
         _ => None,
     }
 }
@@ -2341,6 +2541,45 @@ fn number_compiled(
         return Ok(number);
     }
     Ok(as_numeric(&eval_compiled(graph, local, b, row, e)?))
+}
+
+/// An operand of an operator that also takes times. A number leaves `other` empty, and so does
+/// a stored term that is neither.
+#[cfg(feature = "sep-0002")]
+fn number_or_time(
+    graph: &Graph,
+    local: &LocalVocab,
+    b: &Bindings,
+    row: &[Id],
+    e: &CompiledExpr,
+    other: &mut Option<Value>,
+) -> Result<Option<Num>, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(number) = stored_number(graph, row, e) {
+        if number.is_some() || !stored_time(graph, row, e) {
+            return Ok(number);
+        }
+    }
+    let value = eval_compiled(graph, local, b, row, e)?;
+    let number = as_numeric(&value);
+    if number.is_none() {
+        *other = Some(value);
+    }
+    Ok(number)
+}
+
+/// Whether a stored term or a constant that is no number has a datatype of times.
+#[cfg(all(feature = "sep-0002", not(target_arch = "wasm32")))]
+#[cold]
+fn stored_time(graph: &Graph, row: &[Id], e: &CompiledExpr) -> bool {
+    match e {
+        CompiledExpr::Literal(l, _) => date_arithmetic::covers(l.datatype().as_str()),
+        CompiledExpr::Captured(term) => captured_literal(term).is_some_and(|l| date_arithmetic::covers(l.datatype().as_str())),
+        _ => stored_operand(row, e).is_some_and(|id| match graph.dict().term_parts(id) {
+            dict::TermParts::Lit { datatype, lang: None, .. } => date_arithmetic::covers(datatype),
+            _ => false,
+        }),
+    }
 }
 
 /// For casts, only inline integers justify a shortcut. Check the ID before looking up
@@ -2367,15 +2606,29 @@ pub(super) fn arith_compiled(
 ) -> Result<Value, String> {
     // Under capacity limits, evaluate both operands before converting either.
     // A failure on the right must precede a conversion failure on the left.
-    let (x, y) = if budget::evaluation_capacity_active() {
+    if budget::evaluation_capacity_active() {
         let x = eval_compiled(graph, local, b, row, a)?;
-        let y = eval_compiled(graph, local, b, row, c)?;
-        (as_numeric(&x), as_numeric(&y))
-    } else {
-        (number_compiled(graph, local, b, row, a)?, number_compiled(graph, local, b, row, c)?)
-    };
-    Ok(match (x, y) {
-        (Some(p), Some(q)) => numeric_capacity::binop(p, q, op).map(Value::Num).unwrap_or(Value::Error),
+        let y = while_held(local, &x, || eval_compiled(graph, local, b, row, c))?;
+        return binary(&x, &y, op);
+    }
+    #[cfg(feature = "sep-0002")]
+    {
+        let (mut left, mut right) = (None, None);
+        let x = number_or_time(graph, local, b, row, a, &mut left)?;
+        let mut second = || number_or_time(graph, local, b, row, c, &mut right);
+        let y = match &left {
+            None => second()?,
+            Some(value) => while_held(local, value, second)?,
+        };
+        let value = |number: Option<Num>, other| number.map(Value::Num).or(other).unwrap_or(Value::Error);
+        match (x, y) {
+            (Some(p), Some(q)) => Ok(numeric_capacity::binop(p, q, op).map_or(Value::Error, Value::Num)),
+            _ => date_arithmetic::binop(&value(x, left), &value(y, right), op),
+        }
+    }
+    #[cfg(not(feature = "sep-0002"))]
+    Ok(match (number_compiled(graph, local, b, row, a)?, number_compiled(graph, local, b, row, c)?) {
+        (Some(p), Some(q)) => numeric_capacity::binop(p, q, op).map_or(Value::Error, Value::Num),
         _ => Value::Error,
     })
 }
@@ -2431,12 +2684,13 @@ fn eval_compiled_inner(
             Some(c) if row[*c] != NO_ID => checked_term_value(term_of(graph, local, row[*c]).unwrap()),
             _ => Ok(Value::Unbound),
         },
-        Captured(term) => checked_term_value(term.clone()),
+        Captured(term) => checked_term_value(Term::clone(term)),
         CapturedBound => Ok(Value::Bool(true)),
         BoundCol(col) => Ok(Value::Bool(col.map(|c| row[c] != NO_ID).unwrap_or(false))),
         NamedNode(n) => Ok(Value::Term(Term::NamedNode(n.clone()))),
         Literal(l, _) => {
             budget::check_temporal(l.value(), l.datatype().as_str())?;
+            budget::check_text(l.value().len())?;
             Ok(Value::Term(Term::Literal(l.clone())))
         },
         And(a, c) => {
@@ -2462,10 +2716,7 @@ fn eval_compiled_inner(
         Equal(a, c) => equal_compiled(graph, local, b, row, a, c),
         #[cfg(feature = "id-filter-fastpath")]
         IdEqNonLit(a, c) => Ok(equal_idfast(graph, row, a, c)),
-        SameTerm(a, c) => {
-            let (x, y) = (eval_compiled(graph, local, b, row, a)?, eval_compiled(graph, local, b, row, c)?);
-            Ok(same_term_value(&x, &y))
-        }
+        SameTerm(a, c) => same_term_compiled(graph, local, b, row, a, c),
         Greater(a, c) => cmp_compiled(graph, local, b, row, a, c, |o| o == Ordering::Greater),
         GreaterOrEqual(a, c) => cmp_compiled(graph, local, b, row, a, c, |o| o != Ordering::Less),
         Less(a, c) => cmp_compiled(graph, local, b, row, a, c, |o| o == Ordering::Less),
@@ -2499,8 +2750,12 @@ fn eval_compiled_inner(
                 return Ok(Value::Bool(found));
             }
             let x = eval_compiled(graph, local, b, row, a)?;
+            let held = local.strings.scoped();
+            held.add_value(&x)?;
+            let bytes = computed_strings::value_bytes(&x);
             let mut errored = false;
             for c in list {
+                budget::check_text(bytes)?;
                 let y = eval_compiled(graph, local, b, row, c)?;
                 match values_equal(&x, &y) {
                     Some(true) => return Ok(Value::Bool(true)),
@@ -2523,7 +2778,11 @@ fn eval_compiled_inner(
             let skip_args = false;
             #[cfg(not(target_arch = "wasm32"))]
             let as_number = takes_a_number(f, row, args);
-            eval_function_inner(graph, local, b, f, args.len(), |i| {
+            let nested = |e: &CompiledExpr| {
+                !matches!(e, Var(_) | Captured(_) | CapturedBound | BoundCol(_) | NamedNode(_) | Literal(..))
+            };
+            let written = matches!(args.get(1), Some(Literal(..)));
+            let ev = |i: usize| {
                 #[cfg(not(target_arch = "wasm32"))]
                 if as_number {
                     if let Some(Some(n)) = stored_number(graph, row, &args[i]) {
@@ -2531,7 +2790,12 @@ fn eval_compiled_inner(
                     }
                 }
                 eval_compiled_inner(graph, local, b, row, &args[i], skip_args)
-            })
+            };
+            let holds = holds_arguments(f, args, nested);
+            if holds || ONE_FUNCTION_BODY {
+                return eval_function_dyn(graph, local, b, f, args.len(), written, holds, &ev);
+            }
+            eval_function_inner(graph, local, b, f, args.len(), written, ev)
         }
         Exists(inner) => Ok(Value::Bool(eval_exists(graph, local, b, row, inner)?)),
     }
@@ -2649,6 +2913,9 @@ pub(super) enum XsdCast {
     Decimal,
     Float,
     Double,
+    /// `xsd:time` or a datatype for durations.
+    #[cfg(feature = "sep-0002")]
+    Sep0002(oxrdf::NamedNodeRef<'static>),
 }
 
 impl XsdCast {
@@ -2664,6 +2931,10 @@ impl XsdCast {
             xsd::DECIMAL => Self::Decimal,
             xsd::FLOAT => Self::Float,
             xsd::DOUBLE => Self::Double,
+            #[cfg(feature = "sep-0002")]
+            _ if !budget::canonical_answers() => {
+                Self::Sep0002(date_functions::CASTS.into_iter().find(|target| *target == iri)?)
+            }
             _ => return None,
         })
     }
@@ -2691,7 +2962,8 @@ fn eval_cast(iri: oxrdf::NamedNodeRef<'_>, v: &Value) -> Option<Value> {
     if target == XsdCast::String {
         // STR semantics with VALUE canonicalisation for typed sources: booleans print
         // true/false, decimals trim trailing zeros ("0.0" -> "0"), float/double print
-        // plain when integral ("0E1" -> "0") — everything else keeps its lexical.
+        // plain digits unless they are large or small ("0E1" -> "0", "1e6" -> "1.0E6") —
+        // everything else keeps its lexical.
         if let Some(b) = as_bool_val(v) {
             return Some(typed(b.to_string(), xsd::STRING));
         }
@@ -2699,11 +2971,11 @@ fn eval_cast(iri: oxrdf::NamedNodeRef<'_>, v: &Value) -> Option<Value> {
             let s = match n {
                 Num::Int(i) => i.to_string(),
                 Num::Dec(d) => dec_trim(d),
-                // plain shortest decimal form, never scientific ("0E1" -> "0",
-                // "1.25"^^xsd:float -> "1.25")
-                Num::Float(f) if f.is_finite() => format!("{f}"),
-                Num::Double(f) if f.is_finite() => format!("{f}"),
-                other => other.lexical(),
+                // XPath F&O §19.1.2.2: plain digits if 0.000001 <= |x| < 1000000 or zero,
+                // else the canonical form.
+                Num::Float(f) if f == 0.0 || (1e-6..1e6).contains(&f.abs()) => format!("{f}"),
+                Num::Double(f) if f == 0.0 || (1e-6..1e6).contains(&f.abs()) => format!("{f}"),
+                other => other.canonical_lexical(),
             };
             return Some(typed(s, xsd::STRING));
         }
@@ -2725,6 +2997,10 @@ fn eval_cast(iri: oxrdf::NamedNodeRef<'_>, v: &Value) -> Option<Value> {
             _ => Value::Error,
         });
     }
+    #[cfg(feature = "sep-0002")]
+    if let XsdCast::Sep0002(datatype) = target {
+        return Some(date_functions::cast(datatype, v, src_str()));
+    }
     if target == XsdCast::DateTime {
         return Some(match v {
             Value::Term(Term::Literal(l))
@@ -2732,6 +3008,14 @@ fn eval_cast(iri: oxrdf::NamedNodeRef<'_>, v: &Value) -> Option<Value> {
                     && temporal_of_lit(l).is_some() =>
             {
                 typed(l.value().to_string(), xsd::DATE_TIME)
+            }
+            // XPath F&O §19.1.6: a date becomes its midnight, in its timezone.
+            Value::Term(Term::Literal(l)) if l.datatype() == xsd::DATE && temporal_of_lit(l).is_some() => {
+                // `Z` or `+hh:mm`; the date itself has no colon.
+                let date = l.value();
+                let end = if date.ends_with('Z') { 1 } else if date.contains(':') { 6 } else { 0 };
+                let (date, tz) = date.split_at(date.len() - end);
+                typed(format!("{date}T00:00:00{tz}"), xsd::DATE_TIME)
             }
             _ => match src_str() {
                 Some(s) if parse_datetime(&s).is_some() => typed(s, xsd::DATE_TIME),
@@ -3041,6 +3325,7 @@ pub(super) fn str_lit(v: &Value) -> Option<(String, Option<String>)> {
 /// A simple or language-tagged literal value, per the (possibly `lang--dir` combined,
 /// see [`str_lit`]) tag the operand carried.
 pub(super) fn lit_with_lang(s: String, lang: Option<&str>) -> Value {
+    let s = computed_strings::compact(s);
     Value::Term(Term::Literal(match lang {
         Some(slot) => {
             let (tag, dir) = dict::split_lang_dir(slot);
@@ -3073,6 +3358,12 @@ pub(super) fn datetime_arg_tz(v: &Value) -> Option<String> {
         {
             l
         }
+        #[cfg(feature = "sep-0002")]
+        _ => {
+            let date = date_functions::as_datetime(v, xsd::DATE);
+            return datetime_arg_tz(&date.or_else(|| date_functions::as_datetime(v, xsd::TIME))?);
+        }
+        #[cfg(not(feature = "sep-0002"))]
         _ => return None,
     };
     temporal_of_lit(l)?; // Shared datatype validation includes dateTimeStamp's required timezone.
@@ -3118,16 +3409,20 @@ pub(super) fn tz_to_duration(tz: &str) -> Option<String> {
 /// Build a regex honouring the SPARQL flag string (`i` case-insensitive, `s` dot-all, `m`
 /// multi-line, `x` extended/ignore-whitespace, `q` literal-pattern mode per XPath F&O —
 /// every pattern character is matched literally, combinable with `i`).
-/// Returns `None` on an invalid pattern or an unknown flag (→ type error).
+/// `size_limit` bounds the compiled program.
+/// Fails on an invalid pattern or an unknown flag (→ type error), and with `true` when only
+/// the size limit was exceeded.
 /// Compile-per-call — go through [`regex_cache::get`] on any per-row path.
 #[cfg(feature = "regex")]
-pub(super) fn build_regex(pattern: &str, flags: &str) -> Option<regex::Regex> {
+pub(super) fn build_regex(pattern: &str, flags: &str, size_limit: usize) -> Result<regex::Regex, bool> {
     if !flags.chars().all(|c| matches!(c, 'i' | 's' | 'm' | 'x' | 'q')) {
-        return None;
+        return Err(false);
     }
     let literal = flags.contains('q');
-    let pattern = if literal { regex::escape(pattern) } else { pattern.to_string() };
-    regex::RegexBuilder::new(&pattern)
+    let pattern = if literal { Cow::Owned(regex::escape(pattern)) } else { Cow::Borrowed(pattern) };
+    let mut builder = regex::RegexBuilder::new(&pattern);
+    builder
+        .size_limit(size_limit)
         .case_insensitive(flags.contains('i'))
         // `q` suppresses the meaning of the OTHER flags' metacharacters too (per
         // XPath, only `i` keeps its effect alongside `q`).
@@ -3135,7 +3430,7 @@ pub(super) fn build_regex(pattern: &str, flags: &str) -> Option<regex::Regex> {
         .multi_line(!literal && flags.contains('m'))
         .ignore_whitespace(!literal && flags.contains('x'))
         .build()
-        .ok()
+        .map_err(|e| matches!(e, regex::Error::CompiledTooBig(_)))
 }
 
 /// Extract a numeric `xsd:dateTime` component (0=year…5=seconds) from a value's lexical
@@ -3157,7 +3452,13 @@ pub(super) fn datetime_field(v: &Value, idx: usize) -> Value {
                 }
                 l.value()
             },
-        _ => return Value::Error,
+        _ => {
+            #[cfg(feature = "sep-0002")]
+            if let Some(v) = date_functions::as_datetime(v, if idx < 3 { xsd::DATE } else { xsd::TIME }) {
+                return datetime_field(&v, idx);
+            }
+            return Value::Error;
+        }
     };
     let fields = match parse_datetime(s) {
         Some(f) => f,
@@ -3240,12 +3541,17 @@ pub(super) fn string_form(v: &Value) -> Option<String> {
 }
 
 pub(super) fn value_str(v: &Value) -> Option<String> {
+    value_text(v).map(Cow::into_owned)
+}
+
+/// [`value_str`] without copying the text of a term.
+pub(super) fn value_text(v: &Value) -> Option<Cow<'_, str>> {
     match v {
-        Value::Term(Term::Literal(l)) => Some(l.value().to_string()),
-        Value::Term(Term::NamedNode(n)) => Some(n.as_str().to_string()),
-        Value::Term(Term::BlankNode(b)) => Some(b.as_str().to_string()),
-        Value::Bool(b) => Some(b.to_string()),
-        Value::Num(n) => Some(numeric_lexical(*n)),
+        Value::Term(Term::Literal(l)) => Some(l.value().into()),
+        Value::Term(Term::NamedNode(n)) => Some(n.as_str().into()),
+        Value::Term(Term::BlankNode(b)) => Some(b.as_str().into()),
+        Value::Bool(b) => Some(b.to_string().into()),
+        Value::Num(n) => Some(numeric_lexical(*n).into()),
         Value::Unbound | Value::Error => None,
         Value::Term(_) => None,
     }

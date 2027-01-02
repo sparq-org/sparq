@@ -232,7 +232,7 @@ Without a data directory, the native binary uses in-memory blobs.
 | `SOLID_SERVER_ALLOW_INCONSISTENT_DURABILITY` | `1` permits only the durable-blob/ephemeral-index mismatch (default unset). |
 
 See [native storage](references/native-storage.md) for the `format.json` contract,
-`EmbeddedSparqClient::open_or_create` / `compact`, lock ownership and shutdown.
+`EmbeddedSparqClient::open_or_create` / `compact` / `compact_graph`, lock ownership and shutdown.
 On Unix the server creates [owner-only storage directories](references/native-storage.md#owner-only-storage-directories)
 and logs a warning when an existing data directory is accessible by other users.
 Journal checkpoints can upgrade the index's named-graph manifest. With the outside
@@ -379,7 +379,7 @@ semantics. Keep **one replica**; this is a single-instance index and blob store.
 
 ### Backup and restore
 
-With `SOLID_SERVER_DATA_DIR`, set `SOLID_SERVER_SNAPSHOT_TOKEN` (default unset, nonempty visible ASCII without spaces) to enable `POST /admin/snapshot` at the native origin in both protocols. Other methods at that URL still reach the resource router. Send `Authorization: Bearer <token>` and save the `timestamp` string from the `201` JSON response. Stop the server before running `sparq-lws-core restore-snapshot <timestamp>` with the same storage settings. The snapshot keeps a compacted index and pins its immutable blobs on the existing backend. For encrypted restores, `EmbeddedSparqClient::into_restore_image` keeps the saved keys for reads and the next write gets a new key. See [online snapshots](references/native-storage.md#online-snapshots) for the Rust methods, retention, bucket lifecycle and recovery checks.
+With `SOLID_SERVER_DATA_DIR`, set `SOLID_SERVER_SNAPSHOT_TOKEN` (default unset, nonempty visible ASCII without spaces) to enable `POST /admin/snapshot` at the native origin in both protocols. Other methods at that URL still reach the resource router. Send `Authorization: Bearer <token>` and save the `timestamp` string from the `201` JSON response. Stop the server before running `sparq-lws-core restore-snapshot <timestamp>` with the same storage settings. The snapshot keeps a compacted index and pins its immutable blobs on the existing backend. On an object backend its key list is stored there too, so expire a snapshot by moving its directory away **and** running `sparq-lws-core forget-snapshot <timestamp>` on the stopped server. For encrypted restores, `EmbeddedSparqClient::into_restore_image` keeps the saved keys for reads and the next write gets a new key. See [online snapshots](references/native-storage.md#online-snapshots) for the Rust methods, retention, bucket lifecycle and recovery checks.
 
 An offline copy of the whole data directory covers the embedded index and the
 filesystem blob backend in both Solid and LWS modes. Stop the server with SIGTERM
@@ -525,7 +525,9 @@ rewritten or reused, even after deletion; composite writes mint opaque keys with
 no resource IRI embedded. Existing keys fail. The filesystem must support hard
 links and directory sync. Fan-out initialization is synced on first use per open
 store and shared across clones; reopening clears that record. The standalone
-`exists` checks for a readable regular file and errors on a non-file.
+`exists` checks for a readable regular file. Like `get` and `stat`, it rejects
+non-files and symbolic links at the blob key. Opening fails if a regular file
+occupies a required directory.
 `list()` returns `Listing { blobs, foreign }`, excluding `tmp/`. Invalid names,
 misplaced keys and non-files are reported as foreign entries. The async adapter
 warns once per listing and returns the valid blobs, so foreign entries do not
@@ -598,7 +600,7 @@ generation. A later independent request can retry after a failed call.
 | `SOLID_SERVER_CRYPT_AZURE_WRAP_ALG` | `RSA-OAEP-256` | `RSA-OAEP-256` or `A256KW` (Managed HSM). Only `A256KW` authenticates wrapped keys; see the threat model below. Any other value aborts the boot. |
 | `SOLID_SERVER_CRYPT_DEK_TTL_SECS` | `600` | Non-negative integer seconds for every unwrapped DEK, including the current write key. `0` expires immediately; expiry re-unwraps and skips the unused reservation. |
 | `SOLID_SERVER_CRYPT_POD_SCOPE` | unset | Non-empty fixed Solid pod identity, otherwise the first path segment. LWS and subscription pools use the storage root and ignore this override. |
-| `SOLID_SERVER_SPARQ_WAL_COMPACT_BYTES` | unset | Integer bytes across all index WALs. Unset or `0` runs no size check, and shutdown still compacts. With a positive value a directory-backed embedded server checks once per minute, independently of encryption, and compacts while running. Index requests wait meanwhile, for a time that grows with the number of resources and can exceed the request timeout. Compaction needs free space for a second copy of the index, on the same device as the index directory, which must not be a mount point itself, and is otherwise skipped with a warning. See [durability and shutdown](references/native-storage.md#durability-and-shutdown). |
+| `SOLID_SERVER_SPARQ_WAL_COMPACT_BYTES` | `268435456` (256 MiB) | Integer bytes across all index WALs that start a compaction while the server runs, with or without encryption. A directory-backed embedded server checks once per minute and folds single graphs, the largest log first, until the logs are under half of the value. Requests are served between two graphs. `0` runs no check. Shutdown and online snapshots always rewrite the whole index. A fold needs free space for a second copy of that graph and otherwise leaves the graph's log and warns. See [durability and shutdown](references/native-storage.md#durability-and-shutdown). |
 
 Each provider reads only its own key variables. `aws-kms` signs `GenerateDataKey`/`Decrypt`
 (and `ReEncrypt` for a rewrap from the previous key) with SigV4 under a KMS `EncryptionContext` of `{pod, scheme}`, taking the workload
@@ -692,7 +694,9 @@ ETags, so equal bodies need not have equal tags.
 ## Authenticate requests
 
 Except for public reads and discovery/health routes, requests pass through
-Solid-OIDC access-token verification and DPoP proof verification, then WAC.
+Solid-OIDC access-token verification and DPoP proof verification, then WAC (or, in a build with
+the default-off `acp` feature and `SOLID_SERVER_ACCESS_CONTROL=acp`, Access Control Policy: see
+[access-control-policy.md](references/access-control-policy.md)).
 Supply both headers:
 
 ```text
@@ -763,7 +767,15 @@ point where the subscriber may read the topic, a notification or a tick, closes
 the socket (`1011`, "reconnect and reconcile") instead of delivering, so nothing
 is delivered after a gap without saying so, also when read access came back
 before the timer ticked; a subscriber that may not read the topic at that point
-gets the revocation close and is never told. Residual: a subscriber whose read
+gets the revocation close and is never told. A `Delete` is decided by the rules in
+force when the resource went, since its own rules go with it: a subscriber who could
+read it only through them receives the notification, and the timer then closes
+its socket (`1008`) unless the inherited rules let it read; if the timer is due first,
+the close is all it gets. A subscriber those rules
+left out receives nothing but the revocation close, even where the inherited rules
+would let it in, unless an earlier change or the timer was still being checked when the
+resource went: that check uses the inherited rules. Only the resource is announced, not
+the `.acl` that goes with it. Residual: a subscriber whose read
 access is revoked and restored between two ticks learns, from that reconcile
 close, that the topic changed while it could not read it (not what changed). A
 socket closes when the client
@@ -872,6 +884,36 @@ while `If-Range`, when sent on one header line, is the strong `ETag` of the
 representation selected; otherwise the whole body is served. As with a concrete
 ETag validator, a writer without Read on the target is refused rather than told
 the outcome.
+On the Solid surface, `DELETE` of a document or an empty container also deletes its own access
+rules, the `.acl` document named after it ([under ACP](references/access-control-policy.md) its
+`.acr`), in the same index update. The document of the system that is not in force stays. A resource created at that
+name later starts from the rules it inherits. With trash enabled a document's rules wait with
+its entry instead ([history](references/history.md#access-rules-of-a-document)). The rules are
+not a member of their container, so they never keep it from being empty. `DELETE` of the
+storage root answers `405`, and its `Allow` header leaves `DELETE` out. On the LWS surface a document named `x.acl` is an ordinary resource,
+and deleting `x` leaves it alone.
+
+Rules may also be stored before their resource exists, and then apply to whatever is created
+at that name. Deleting a container does not remove such rules for an absent name inside it:
+`/box/a.acl` outlives `/box/` when `/box/a` does not exist. This query over the index lists rules whose resource is absent, for an operator to
+review. It changes nothing, and the server never deletes such rules by itself:
+
+```sparql
+PREFIX pss: <urn:pss:index#>
+SELECT ?rules WHERE {
+  GRAPH ?rules { pss:record pss:contentType ?type }
+  FILTER (STRSTARTS(STR(?rules), "http") && STRENDS(STR(?rules), ".acl"))
+  BIND (IRI(REPLACE(STR(?rules), "[.]acl$", "")) AS ?resource)
+  FILTER NOT EXISTS { GRAPH ?resource { pss:record pss:contentType ?any } }
+}
+```
+
+For the embedded index, run it with `sparq-cli query-mmap <dir>/index` on an online snapshot
+(`snapshots/<id>`); for a remote index, send it to that endpoint. Delete unwanted rules with
+`DELETE <resource>.acl`, which needs `acl:Control` under those rules, or replace them first. Rules of
+a document that an earlier version moved to the trash are listed too: they stayed in place, and
+the document needs them when it is restored.
+
 Container reads include generated `ldp:contains` triples. A container's `ETag`
 covers its own record and its membership: a tag read in any format is a valid
 `If-Match` for the container until it or its membership changes. Creating a
@@ -887,9 +929,10 @@ applies, `is_control_document_name` (shared through the dependency-free `sparq-c
 crate): `.acl` and `.acr`, in any case, percent-encoded, or with trailing slashes or dots. A
 `POST` whose `Slug` reads as one is refused for everyone. A `PUT` or `PATCH` to such a name, a
 missing ancestor container of such a name, and a restore from trash to one need `acl:Control`; for
-every spelling but `.acl` that is in addition to the mode the operation needs on any name. Only
-`.acl` itself governs access: what is stored under the other names is read and deleted as an
-ordinary resource. `WAC-Allow` leaves `write` (and, on a document, `append`) out for a caller who may
+every spelling but `.acl` that is in addition to the mode the operation needs on any name. Under
+WAC, only `.acl` itself governs access: what is stored under the other names is read and deleted
+as an ordinary resource. (Under [Access Control Policy](references/access-control-policy.md) it is
+`.acr` that governs, and `.acr` and `.acl` both need Control for every operation.) `WAC-Allow` leaves `write` (and, on a document, `append`) out for a caller who may
 not `PUT` such a name, although a holder of `acl:Write` may still delete it. A name ending in `.meta` (any case, %-decoded too)
 is where the LWS surface keeps a resource's linkset record, so the LDP surface answers `404` for
 it on every method a request is routed for (a CORS preflight is answered before routing),
@@ -913,7 +956,7 @@ The server reads UTF-8 JSON-LD with `sparq-jsonld`, resolving relative IRIs agai
 the resource IRI and refusing remote contexts. Only default-graph triples enter
 the resource. Nested nodes can precede their links in re-serialised output. An object with
 the same key twice is a `400`. A stored access control document that does not parse grants
-nothing.
+nothing, and the server's log names it once.
 
 A JSON-LD body whose arrays and objects nest more than about 125 levels deep, or whose
 `@context` chains term definitions more than about 125 long (or holds an array of more than 128
@@ -1018,11 +1061,11 @@ one blocking task after release. Both modes share `SparqlLimits` (`LwsConfig::sp
 timeout bounds the whole query (`504`), and the working limit what collecting the view holds
 in memory (`413`). Setting the working limit also bounds the evaluation and a SELECT response,
 and [disables some query plans](references/query.md#limits). At most one query per processor
-parses and evaluates at a time. LWS also bounds the
-readable resources (`507`), the RDF bytes (`413`) and the `barrier_budget`, which is 500 ms
-for waiting and reads together (`503` with `Retry-After`). Solid has no default for these three:
-a barrier then lasts until the view is collected or the request times out. A listing, authorization check or body that cannot be read fails the
-query instead of leaving a graph out; the server logs which resource. Independent LWS mutations retain shared leases.
+parses and evaluates at a time. The `barrier_budget` bounds how long a query may hold changes,
+waiting and reads together: 500 ms by default in both modes (`503` with `Retry-After`). LWS also
+bounds the readable resources (`507`) and the RDF bytes (`413`); Solid has no default for these
+two. A listing, authorization check or body that cannot be read fails the query instead of leaving
+a graph out; the server logs which resource. Independent LWS mutations retain shared leases.
 Recovery publishes restored resource visibility through the same generation gate.
 
 See [query requests, access context and bounds](references/query.md) for examples,
@@ -1143,7 +1186,8 @@ A state that replaces another must be built after the
 old one is dropped. Running a second process over the same store directory is unsupported, and
 nothing at this release keeps one out. The mark changes only through `Store::raise_marker` and
 `Store::reset_marker`: the generic mutators of the store (`write`, `create_in_container`,
-`restore`, `hold`, `reinstate`, `delete`, `delete_container_if_empty`) refuse an IRI shaped like
+`restore`, `hold`, `reinstate`, `delete`, `delete_container_if_empty`,
+`delete_with_rules`) refuse an IRI shaped like
 the mark (`ServerError::Forbidden`). Marker recognition includes path-based storage roots,
 such as `https://pod.example/alice/.lws/subscriptions/#high-water`, using the exact marker suffix
 below any HTTP(S) root without a query or fragment. The `.lws/` segment at a storage root is
@@ -1202,7 +1246,7 @@ cargo run -p sparq-lws-core
 | `SOLID_SERVER_LWS_SPARQL_MAX_RESOURCES` | Positive integer; default 10000 in LWS mode, no limit in Solid mode. With `sparql-endpoint`, bounds readable resources assembled by one query; exceeding it returns `507`. |
 | `SOLID_SERVER_LWS_SPARQL_MAX_BYTES` | Positive integer bytes; default 67108864 (64 MiB) in LWS mode, no limit in Solid mode. With `sparql-endpoint`, bounds authorized RDF bytes passed to parsers per query; exceeding it returns `413`. |
 | `SOLID_SERVER_LWS_SPARQL_MAX_WORKING_BYTES` | Positive integer bytes; unset by default. With `sparql-endpoint`, bounds what each stage of one query holds in memory, in both modes; exceeding it returns `413`. While unset, only collecting the view is bounded, at 16 GiB, and an evaluation can use any amount of memory until its first check after the deadline. Setting it, to any value, [disables some query plans](references/query.md#limits). The process needs more than this, so set it well below what the host can spare. |
-| `SOLID_SERVER_LWS_SPARQL_BARRIER_MS` | Positive integer milliseconds; default 500 in LWS mode and on a read replica, no limit but the request timeout in Solid mode otherwise. Empty means unset. With `sparql-endpoint`, bounds the combined query barrier wait, enumeration, authorization and reads. Expiry releases the barrier and returns `503` with `Retry-After`. Must be less than the mutation admission wait (2000 ms), otherwise startup fails. |
+| `SOLID_SERVER_LWS_SPARQL_BARRIER_MS` | Positive integer milliseconds; default 500 in every mode. Empty means unset. With `sparql-endpoint`, bounds the combined query barrier wait, enumeration, authorization and reads. Expiry releases the barrier and returns `503` with `Retry-After`. Must be less than the mutation admission wait (2000 ms), otherwise startup fails. |
 | `SOLID_SERVER_LWS_PAGE_SIZE` | Container and type-search page size (default 100). |
 | `SOLID_SERVER_LWS_AS_KEY_FILE`, `SOLID_SERVER_LWS_NOTIFY_KEY_FILE` | P-256 private JWKs for access tokens and webhook signatures. A missing file is created with a fresh key (mode 0600); a generated access-token key's `kid` is its RFC 7638 thumbprint (the webhook key's is `notify-key`). Without a file a key lives only for the process. |
 | `SOLID_SERVER_LWS_AS_PREVIOUS_KEY_FILE` | Key rotation: the P-256 JWK (public or private; only the public part is used) the access-token key replaced. It must exist and be a different key from the current one. Keys generated by older builds all carry `kid` `lws-as-1`; when both keys do, the current key goes by its thumbprint instead and the previous key keeps `lws-as-1`, so its tokens still verify. Startup still fails when both files hold the same key, or when the kids collide even after that. It is published in the JWKS, and tokens whose `kid` names it still validate until they expire. To rotate, move the old key file here and point `SOLID_SERVER_LWS_AS_KEY_FILE` at a new path; drop this variable once the token lifetime has passed. |
@@ -1974,9 +2018,11 @@ reconstructed from the code and cites it line by line; it also maps the source-r
   default-off `redis-replay` feature and
   `SOLID_SERVER_REPLAY_REDIS_URL`; otherwise DPoP replay state is
   per-instance.
-- Use `crates/sparq-lws-core/README.md` and `src/main.rs` as the authoritative
-  inventory for advanced cache, transport, identity-host, reconciliation, and
-  proof-of-possession environment variables.
+- Before exposing the server, read [limits, timeouts and caches](references/limits-and-tuning.md):
+  concurrency, request size and time, rate per client address, connections, TLS resumption and
+  proof of possession, each with its default. Two of them depend on the deployment. The rate limit
+  does nothing behind a proxy until `SOLID_SERVER_TRUSTED_PROXY` is set, and the limits on
+  connections need in-process TLS.
 - Use `skills/usage-control-policy/SKILL.md` for the default-off
   `odrl-authz` read/query gate.
 - Use `skills/access-control/SKILL.md` § *LWS-server admission seam* for the

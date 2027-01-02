@@ -292,6 +292,10 @@ def test_leg2_fails_when_the_files_cannot_be_listed() -> bool:
     """An empty or incomplete list of files is red before anything is built."""
     lacks = "lacks the marker"
     cases = {
+        "a multiline inner gate": (
+            _edit(f"{_SRC}/plain.rs", "//! Ordinary code.\n", '#![cfg(\n  feature = "vectorized"\n)]\n'), lacks),
+        "a split feature condition": (
+            _add(f"{_SRC}/plain.rs", '#[cfg(feature =\n "vectorized")]\nmod missing;\n'), "cannot be found"),
         "nothing to poison": ({"crates/a/src/lib.rs": "pub fn f() {}\n"}, "nothing to look for"),
         "a gated file": (_edit(_REDUCE, _HEADER, "//! Uses the `vectorized` feature.\n"),
                          f"{_REDUCE}: belongs to the feature"),
@@ -319,6 +323,15 @@ def test_leg2_fails_when_the_files_cannot_be_listed() -> bool:
         if rc != 1 or message not in text or "poisoned" in text:
             wrong[name] = (rc, text)
     return _verdict(wrong)
+
+
+def test_leg2_feature_on_must_fail() -> bool:
+    def compile_bundle(tree, crate, args):
+        hits = set(_check.vectorized_files(tree)[0]) if (crate, args) == _check._FEATURE_ON else set()
+        return 0, hits, ""
+
+    rc, _, _ = _leg2(_TREE, _compile_bundle=compile_bundle)
+    return _verdict({} if rc == 1 else {"unexpected success": rc})
 
 
 def test_leg2_reads_test_only_cfgs() -> bool:
@@ -487,6 +500,16 @@ def test_leg3_cfg_parser() -> bool:
     return False
 
 
+def test_leg3_reference_scope() -> bool:
+    lines = [
+        '#[cfg(all( // only here\n', '    feature = "vectorized", test))]\n',
+        'fn guarded() {\n', '    let _: DataChunk;\n', '}\n',
+        'fn ordinary() { let _: DataChunk; }\n',
+    ]
+    hits = list(_check._guarded_references(lines, _check._CHUNK_IMPORT_PATTERN))
+    return _verdict({} if hits == [(4, True), (6, False)] else {"references": hits})
+
+
 def test_leg3_cfg_attr_path_rejected() -> bool:
     """cfg_attr(..., path = ...) on a mod declaration fails as unsupported."""
     bad = _all_rc(_check._LEG3_TREES_CFG_ATTR_PATH, want_fail=True)
@@ -561,6 +584,7 @@ def main() -> int:
         ("leg2 accepts ordinary and gated changes", test_leg2_accepts_ordinary_and_gated_changes),
         ("leg2 proves that the poison works", test_leg2_proves_that_the_poison_works),
         ("leg2 fails when the files cannot be listed", test_leg2_fails_when_the_files_cannot_be_listed),
+        ("leg2 feature-on build must fail", test_leg2_feature_on_must_fail),
         ("leg2 reads test-only cfgs", test_leg2_reads_test_only_cfgs),
         ("leg2 reads the bundles from package.json", test_leg2_reads_the_bundles_from_package_json),
         ("leg2 checks this repo's wasm bundles", test_leg2_checks_the_wasm_bundles_of_this_repo),
@@ -573,6 +597,7 @@ def main() -> int:
         ("leg3 unresolvable mod fails closed", test_leg3_unresolvable_mod_rejected),
         ("leg3 gating cfg spellings accepted", test_leg3_gating_cfg_spellings_accepted),
         ("leg3 cfg predicate parser", test_leg3_cfg_parser),
+        ("leg3 reference scope", test_leg3_reference_scope),
         ("leg3 cfg_attr(path) on mod rejected", test_leg3_cfg_attr_path_rejected),
         ("leg3 cfg_attr without path accepted", test_leg3_cfg_attr_without_path_accepted),
         ("leg3 gated+ungated declarations do not exempt a file", test_leg3_mixed_declarations_not_gated),

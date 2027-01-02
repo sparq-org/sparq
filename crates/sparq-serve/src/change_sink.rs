@@ -49,9 +49,9 @@
 //!   one partition — a per-record key would shard the stream and destroy commit order.
 //! - **Fail-closed on a trimmed offset.** If retention dropped the records a resuming relay
 //!   still needs, [`pump`](BrokerRelay::pump) returns an error rather than silently skipping
-//!   them. Feed [`delivered_through_seq`](BrokerRelay::delivered_through_seq) into
-//!   [`RetentionPolicy::acked_through_seq`](crate::change_stream::RetentionPolicy::acked_through_seq)
-//!   and that cannot happen: retention will not drop a segment the relay has not delivered.
+//!   them. Set `RetentionPolicy::acked_through_seq` to the lowest acknowledged
+//!   offset across consumers. Until all have an offset, defer retention. A value
+//!   of `None` leaves age and size pruning unrestricted.
 //! - **A re-base gap record is delivered, not swallowed.** A
 //!   [`ChangeRecord::rebase`](crate::change_stream::ChangeRecord::rebase) marker is encoded as
 //!   an explicit `"op": "REBASE"` entry with `"rebase": true`, so a downstream consumer sees
@@ -62,7 +62,7 @@
 //!
 //! Payloads are **plaintext JSON** and carry no signature: transport security, authenticity
 //! and at-rest encryption are the deployment's concern, exactly as for
-//! [`backup`](crate::backup) and [`change_stream`](crate::change_stream). In particular
+//! `backup` and [`change_stream`](crate::change_stream). In particular
 //! [`NatsSink`] speaks **plain TCP with no TLS** — it is appropriate for a trusted network or
 //! a sidecar on localhost. A deployment that needs TLS, authentication beyond a NATS token,
 //! or broker-side acknowledgement stronger than a `PING`/`PONG` round-trip should implement
@@ -77,13 +77,14 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::backup::BackupError;
-use crate::change_stream::{earliest_retained_seq, read_from, ChangeOp, ChangeRecord};
+use crate::change_stream::{
+    earliest_retained_seq, read_from, sync_parent_dir, ChangeOp, ChangeRecord,
+};
 
 /// Everything that can go wrong delivering a change record to a broker.
 #[derive(Debug)]
 pub enum SinkError {
-    /// Local I/O failed — reading the change log's segments, or persisting the relay's
-    /// delivered-through watermark.
+    /// I/O failed, for example while connecting to NATS or saving the relay watermark.
     Io(io::Error),
     /// The durable change log could not be read (corruption, or a poll offset that retention
     /// already trimmed away — see [`BrokerRelay::pump`]).
@@ -152,8 +153,8 @@ pub struct BrokerMessage {
     /// order is lost. Sinks whose broker has no such concept ignore it.
     pub key: String,
     /// Broker headers (`content-type` plus the seq/generation/rebase metadata). Brokers
-    /// without header support (core NATS `PUB`) ignore these — the same values are in the
-    /// payload.
+    /// without header support (core NATS `PUB`) ignore these. The JSON payload
+    /// includes the sequence number, generation and rebase flag.
     pub headers: Vec<(String, String)>,
     /// The encoded record body — JSON, UTF-8.
     pub payload: Vec<u8>,
@@ -394,16 +395,23 @@ impl fmt::Debug for NatsOptions {
 /// watermark meaningful. Server-initiated `PING`s are answered while waiting; a `-ERR` line
 /// becomes [`SinkError::Broker`].
 ///
+/// **One error ends the connection.** After a timeout or a `-ERR` it is unknown what the server
+/// has read, and a late `PONG` would confirm messages it never saw. So the sink sends nothing
+/// more and every later call fails. Connect again and put the new sink in the relay's place
+/// ([`BrokerRelay::sink_mut`]); the next pump sends the unconfirmed records again.
+///
 /// **Core NATS, not JetStream:** a published message is not persisted by the broker, so
 /// delivery is only as durable as the subscriber that is listening. The durable, replayable
 /// copy is the [`change_stream`](crate::change_stream) log this relay reads from — that is the
-/// source of truth, and a relay can always be re-pointed and replayed from it.
-/// [`BrokerMessage::key`] and [`BrokerMessage::headers`] are ignored (core `PUB` carries
-/// neither; the same values are in the payload).
+/// source of truth for as long as the records are retained. Core `PUB` omits
+/// [`BrokerMessage::key`] and [`BrokerMessage::headers`]. The JSON payload
+/// includes the sequence number, generation and rebase flag.
 pub struct NatsSink<S: Read + Write> {
     io: BufReader<S>,
     /// Messages written but not yet confirmed by a `PING`/`PONG` round-trip.
     pending: usize,
+    /// An exchange with the server did not end well: nothing more may be sent.
+    failed: bool,
 }
 
 // Hand-written so a sink over a non-`Debug` transport is still `Debug` (and so no part of the
@@ -412,6 +420,7 @@ impl<S: Read + Write> fmt::Debug for NatsSink<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NatsSink")
             .field("pending", &self.pending)
+            .field("failed", &self.failed)
             .finish_non_exhaustive()
     }
 }
@@ -439,6 +448,7 @@ impl<S: Read + Write> NatsSink<S> {
         let mut sink = NatsSink {
             io: BufReader::new(stream),
             pending: 0,
+            failed: false,
         };
         let greeting = sink.read_line()?;
         if !greeting.starts_with("INFO") {
@@ -470,6 +480,22 @@ impl<S: Read + Write> NatsSink<S> {
     /// The underlying byte stream (diagnostics; the sink keeps owning it).
     pub fn stream(&self) -> &S {
         self.io.get_ref()
+    }
+
+    /// Runs one exchange with the server, unless an earlier one failed.
+    fn exchange(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> Result<(), SinkError>,
+    ) -> Result<(), SinkError> {
+        if self.failed {
+            return Err(SinkError::Protocol(
+                "an earlier exchange on this NATS connection failed; connect again".to_string(),
+            ));
+        }
+        self.failed = true;
+        run(self)?;
+        self.failed = false;
+        Ok(())
     }
 
     fn write_frame(&mut self, bytes: &[u8]) -> Result<(), SinkError> {
@@ -524,20 +550,24 @@ impl<S: Read + Write> ChangeSink for NatsSink<S> {
     fn deliver(&mut self, message: &BrokerMessage) -> Result<(), SinkError> {
         validate_nats_subject(&message.subject)?;
         let header = format!("PUB {} {}\r\n", message.subject, message.payload.len());
-        self.write_frame(header.as_bytes())?;
-        self.write_frame(&message.payload)?;
-        self.write_frame(b"\r\n")?;
+        self.exchange(|sink| {
+            sink.write_frame(header.as_bytes())?;
+            sink.write_frame(&message.payload)?;
+            sink.write_frame(b"\r\n")
+        })?;
         self.pending += 1;
         Ok(())
     }
 
     fn flush(&mut self) -> Result<(), SinkError> {
-        if self.pending == 0 {
+        if self.pending == 0 && !self.failed {
             return Ok(());
         }
-        self.write_frame(b"PING\r\n")?;
-        self.io.get_mut().flush()?;
-        self.await_pong()?;
+        self.exchange(|sink| {
+            sink.write_frame(b"PING\r\n")?;
+            sink.io.get_mut().flush()?;
+            sink.await_pong()
+        })?;
         self.pending = 0;
         Ok(())
     }
@@ -691,10 +721,9 @@ impl<S: ChangeSink> BrokerRelay<S> {
         &self.consumer
     }
 
-    /// The highest `seq` this relay has delivered AND flushed (`None` before the first
-    /// delivery). Feed it to
-    /// [`RetentionPolicy::acked_through_seq`](crate::change_stream::RetentionPolicy::acked_through_seq)
-    /// so retention never drops a segment this consumer still needs.
+    /// The last offset saved after a successful flush. `None` means no offset has
+    /// been saved. Defer retention in that case because an unset acknowledgement
+    /// bound permits age and size pruning.
     pub fn delivered_through_seq(&self) -> Option<u64> {
         self.delivered_through
     }
@@ -761,7 +790,10 @@ impl<S: ChangeSink> BrokerRelay<S> {
         // Flush the prefix that WAS accepted, then commit the watermark. A flush failure means
         // nothing is confirmed, so the watermark does not move at all.
         if delivered > 0 {
-            self.sink.flush()?;
+            if let Err(e) = self.sink.flush() {
+                // After a failed delivery that error names the cause, this one a consequence.
+                return Err(deliver_err.unwrap_or(e));
+            }
             if last_ok != self.delivered_through {
                 if let Some(seq) = last_ok {
                     write_offset(&self.offset_path, seq)?;
@@ -831,30 +863,6 @@ fn read_offset(path: &Path) -> Result<Option<u64>, SinkError> {
             ))
         })?;
     Ok(Some(seq))
-}
-
-/// fsyncs the directory CONTAINING `path`, committing the directory entry a preceding
-/// `create`/`rename` only staged. Syncing a file's CONTENTS does not persist the name that
-/// points at them: on POSIX, without this a crash right after the rename can resurrect the
-/// old directory entry (the previous watermark) or lose a freshly-created one entirely.
-#[cfg(unix)]
-fn sync_parent_dir(path: &Path) -> Result<(), SinkError> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::File::open(parent)?.sync_all()?;
-        }
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn sync_parent_dir(_path: &Path) -> Result<(), SinkError> {
-    // Directory fsync is a POSIX notion — a directory cannot be opened as a file here. On
-    // these platforms the watermark's durability is only what the filesystem gives a
-    // replacing rename, which is weaker than the Unix guarantee; a crash in that window can
-    // still expose the previous watermark, so consumers must dedupe on `sequenceNumber`
-    // (which the delivery contract requires regardless).
-    Ok(())
 }
 
 /// Persists a relay's watermark durably: write a temp file, fsync it, rename over the old one,
@@ -1496,7 +1504,8 @@ mod tests {
     /// protocol violation.
     #[test]
     fn nats_sink_answers_a_server_ping_while_awaiting_pong() {
-        let io = MockIo::new("INFO {}\r\nPING\r\nPONG\r\n");
+        // It may also send new server information, or an acknowledgement nobody asked for.
+        let io = MockIo::new("INFO {}\r\n+OK\r\nPING\r\nINFO {}\r\nPONG\r\n");
         let sink = NatsSink::handshake(io, &NatsOptions::default()).expect("handshake");
         let written = String::from_utf8(sink.stream().writes.clone()).expect("utf8");
         assert!(written.contains("PONG\r\n"), "answered the server ping: {}", written);
@@ -1515,6 +1524,236 @@ mod tests {
             assert!(matches!(err, SinkError::Config(_)), "{:?} for {:?}", err, bad);
             let written = String::from_utf8_lossy(&sink.stream().writes).to_string();
             assert!(!written.contains("PUB"), "nothing was written: {}", written);
+        }
+    }
+
+    /// A connection that takes `room` more bytes, and whose reads can time out in between.
+    struct FlakyIo {
+        reads: std::collections::VecDeque<Option<&'static str>>,
+        writes: Vec<u8>,
+        room: usize,
+    }
+
+    impl Read for FlakyIo {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.reads.pop_front() {
+                Some(Some(line)) => {
+                    buf[..line.len()].copy_from_slice(line.as_bytes());
+                    Ok(line.len())
+                }
+                Some(None) => Err(io::ErrorKind::TimedOut.into()),
+                None => Ok(0),
+            }
+        }
+    }
+
+    impl Write for FlakyIo {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let n = buf.len().min(self.room);
+            if n == 0 {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            self.room -= n;
+            self.writes.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn flaky_sink(replies: &[Option<&'static str>]) -> NatsSink<FlakyIo> {
+        let greeting = [Some("INFO {}\r\n"), Some("PONG\r\n")];
+        let io = FlakyIo {
+            reads: greeting.iter().chain(replies).copied().collect(),
+            writes: Vec::new(),
+            room: usize::MAX,
+        };
+        NatsSink::handshake(io, &NatsOptions::default()).expect("handshake")
+    }
+
+    /// A `PONG` that comes too late, or after an error, answers an older `PING`. It must not
+    /// confirm what was sent after that.
+    #[test]
+    fn nats_sink_does_not_take_a_late_pong_for_a_new_flush() {
+        for first_reply in [None, Some("-ERR 'Permissions Violation'\r\n")] {
+            let mut sink = flaky_sink(&[first_reply, Some("PONG\r\n")]);
+            sink.deliver(&message("{}")).expect("publish");
+            assert_eq!(format!("{sink:?}"), "NatsSink { pending: 1, failed: false, .. }");
+            sink.flush().expect_err("no answer");
+            assert_eq!(format!("{sink:?}"), "NatsSink { pending: 1, failed: true, .. }");
+            let sent = sink.stream().writes.len();
+            sink.deliver(&message("{}")).expect_err("the connection is unusable");
+            sink.flush().expect_err("and stays so");
+            assert_eq!(sink.stream().writes.len(), sent, "nothing more is sent");
+        }
+    }
+
+    /// A message that went out only in part would swallow the next one as its payload.
+    #[test]
+    fn nats_sink_sends_nothing_after_a_partial_message() {
+        for room in 0.."PUB sparq.changes 2\r\n{}\r\n".len() {
+            let mut sink = flaky_sink(&[Some("PONG\r\n")]);
+            sink.io.get_mut().room = room;
+            sink.deliver(&message("{}")).expect_err("no room");
+            sink.io.get_mut().room = usize::MAX;
+            let sent = sink.stream().writes.len();
+            sink.deliver(&message("{}")).expect_err("the connection is unusable");
+            sink.flush().expect_err("and stays so");
+            assert_eq!(sink.stream().writes.len(), sent, "nothing more is sent");
+        }
+    }
+
+    /// Without anything to confirm, a flush sends nothing. A refused subject sends nothing
+    /// either, so the connection stays usable.
+    #[test]
+    fn nats_sink_flushes_only_what_it_sent() {
+        let mut sink = flaky_sink(&[Some("PONG\r\n")]);
+        let sent = sink.stream().writes.len();
+        sink.flush().expect("nothing to confirm");
+        let mut refused = message("{}");
+        refused.subject = "a b".to_string();
+        sink.deliver(&refused).expect_err("refused");
+        assert_eq!(sink.stream().writes.len(), sent);
+        sink.deliver(&message("{}")).expect("publish");
+        sink.flush().expect("flush");
+        sink.flush().expect("nothing left to confirm");
+        assert!(sink.stream().writes.ends_with(b"{}\r\nPING\r\n"));
+    }
+
+    /// The relay reports what broke the connection, stays where it was, and sends everything
+    /// again over the next connection.
+    #[test]
+    fn a_relay_goes_on_over_a_new_connection() {
+        let tmp = scratch("reconnect");
+        let _ = fs::remove_dir_all(&tmp);
+        let dir = seeded_log(&tmp, ChangeLogConfig::default());
+        let config = SinkConfig::new("sparq.changes");
+        let mut relay = BrokerRelay::open(&dir, "c", flaky_sink(&[]), config).expect("open");
+        let shown = format!("{relay:?}");
+        assert!(shown.starts_with("BrokerRelay { dir: "), "{shown}");
+        assert!(shown.ends_with("delivered_through: None, .. }"), "{shown}");
+        assert!(shown.contains("consumer: \"c\", config: SinkConfig { "), "{shown}");
+        // Room for the first message, but not for the second one.
+        relay.sink_mut().io.get_mut().room = 400;
+        let err = relay.pump().expect_err("no room");
+        assert!(matches!(&err, SinkError::Io(e) if e.kind() == io::ErrorKind::TimedOut), "{err}");
+        assert_eq!(relay.delivered_through_seq(), None);
+
+        *relay.sink_mut() = flaky_sink(&[Some("PONG\r\n")]);
+        let report = relay.pump().expect("pump");
+        assert_eq!((report.delivered, report.delivered_through_seq), (3, Some(2)));
+        let sent = String::from_utf8(relay.into_sink().stream().writes.clone()).expect("text");
+        assert_eq!(sent.matches("PUB sparq.changes ").count(), 3);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// The whole message, with several changes in one commit.
+    #[test]
+    fn a_message_has_exactly_this_form() {
+        let change = |op, quad: &str| crate::change_stream::Change { op, quad: quad.to_string() };
+        let mut record = ChangeRecord {
+            seq: 4,
+            generation: 9,
+            timestamp_unix_nanos: u128::MAX,
+            changes: vec![
+                change(ChangeOp::Insert, "<a:a> <a:p> \"x\" ."),
+                change(ChangeOp::Insert, "<a:b> <a:p> <a:o> <a:g> ."),
+                change(ChangeOp::Delete, "<a:c> <a:p> <a:o> ."),
+            ],
+            rebase: false,
+        };
+        let config = SinkConfig::new("sparq.changes").with_partition_key("key");
+        let message = encode_message(&record, &config);
+        assert_eq!((message.subject.as_str(), message.key.as_str()), ("sparq.changes", "key"));
+        let headers: Vec<_> = message.headers.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
+        let expected = [
+            ("content-type", "application/json"),
+            ("sparq-change-seq", "4"),
+            ("sparq-change-generation", "9"),
+            ("sparq-change-rebase", "false"),
+        ];
+        assert_eq!(headers, expected);
+        assert_eq!(
+            payload_of(&message),
+            concat!(
+                r#"{"sequenceNumber":4,"generation":9,"#,
+                r#""commitTimestampNanos":"340282366920938463463374607431768211455","#,
+                r#""rebase":false,"records":["#,
+                r#"{"eventId":{"commitNum":4,"opNum":1},"op":"ADD","data":{"stmt":"<a:a> <a:p> \"x\" ."}},"#,
+                r#"{"eventId":{"commitNum":4,"opNum":2},"op":"ADD","data":{"stmt":"<a:b> <a:p> <a:o> <a:g> ."}},"#,
+                r#"{"eventId":{"commitNum":4,"opNum":3},"op":"REMOVE","data":{"stmt":"<a:c> <a:p> <a:o> ."}}]}"#,
+            )
+        );
+        (record.rebase, record.changes) = (true, Vec::new());
+        record.timestamp_unix_nanos = 0;
+        assert_eq!(
+            payload_of(&encode_message(&record, &config)),
+            concat!(
+                r#"{"sequenceNumber":4,"generation":9,"commitTimestampNanos":"0","rebase":true,"#,
+                r#""records":[{"eventId":{"commitNum":4,"opNum":1},"op":"REBASE"}]}"#,
+            )
+        );
+    }
+
+    /// A sink has nothing to flush when it took no record, and a flush would cost a round trip.
+    #[test]
+    fn a_pump_without_a_new_record_does_not_flush() {
+        let tmp = scratch("idle");
+        let _ = fs::remove_dir_all(&tmp);
+        let dir = seeded_log(&tmp, ChangeLogConfig::default());
+        let config = SinkConfig::new("sparq.changes");
+        let mut relay = BrokerRelay::open(&dir, "indexer", RecordingSink::new(), config).expect("open");
+        assert_eq!(relay.consumer(), "indexer");
+        for (delivered, flushes) in [(3, 1), (0, 1)] {
+            let report = relay.pump().expect("pump");
+            assert_eq!((report.delivered, report.delivered_through_seq), (delivered, Some(2)));
+            assert_eq!((report.has_more, relay.sink().flush_count()), (false, flushes));
+        }
+        // A batch that is exactly as large as the backlog leaves nothing behind either.
+        for (max_batch, has_more) in [(2, true), (3, false)] {
+            let config = SinkConfig::new("sparq.changes").with_max_batch(max_batch);
+            let consumer = format!("batch-{max_batch}");
+            let mut relay = BrokerRelay::open(&dir, &consumer, RecordingSink::new(), config).expect("open");
+            let report = relay.pump().expect("pump");
+            assert_eq!((report.delivered, report.has_more), (max_batch, has_more));
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn recording_sink_counts_and_hands_over() {
+        let mut sink = RecordingSink::new();
+        assert_eq!((sink.messages().len(), sink.flush_count()), (0, 0));
+        sink.deliver(&message("a")).expect("deliver");
+        sink.flush().expect("flush");
+        sink.flush().expect("flush");
+        assert_eq!((sink.messages(), sink.flush_count()), (&[message("a")][..], 2));
+        assert_eq!(sink.take(), [message("a")]);
+        assert_eq!((sink.messages().len(), sink.flush_count()), (0, 2));
+    }
+
+    /// Only a file that is not there means "nothing delivered yet".
+    #[test]
+    fn read_offset_reports_a_file_that_cannot_be_read() {
+        let tmp = scratch("offset-read");
+        fs::create_dir_all(&tmp).expect("create");
+        assert_eq!(read_offset(&tmp.join("missing")).expect("no file"), None);
+        assert!(matches!(read_offset(&tmp), Err(SinkError::Io(_))), "a directory");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// A name is a part of a file name: 1 to 64 of the allowed characters.
+    #[test]
+    fn consumer_names_are_checked_exactly() {
+        let long = "x".repeat(64);
+        for name in ["a", "A-b_c.9", long.as_str()] {
+            validate_consumer_name(name).expect(name);
+        }
+        for name in ["", "a/b", "a b", "\u{e9}", &format!("{long}x")] {
+            let err = validate_consumer_name(name).expect_err(name);
+            assert!(matches!(err, SinkError::Config(_)), "{err}");
         }
     }
 }

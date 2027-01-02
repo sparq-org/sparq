@@ -86,15 +86,17 @@ sparq-trust = { path = "crates/sparq-trust", features = ["cert-graph"] }
 
 # Pod-side wiring: PodStore admission-install methods over <urn:sparq:auth>.
 sparq-solid = { path = "crates/sparq-solid", features = ["trust-graph"] }
-# + DID-resolved issuer keys (trust:issuerDid) instead of operator-asserted hex:
-sparq-solid = { path = "crates/sparq-solid", features = ["trust-graph-did"] }
+# For DID-resolved issuer keys (trust:issuerDid), replace the sparq-solid line above with
+# sparq-solid = { path = "crates/sparq-solid", features = ["trust-graph-did"] }
 ```
 
-The HTTP surface (`sparq-server`) exposes the same closure behind its own opt-in
-`solid-authz-trust` feature: the request's JSON trust block may carry a
+For `POST /authz/decide`, build `sparq-server` with `--features solid-authz-trust`
+and start it with `--solid-authz` and `SPARQ_SOLID_AUTHZ_TRUST=1` (both off by default).
+The request's JSON trust block may carry a
 `"certifications"` array (wire schema in `crates/sparq-server/src/solid_authz.rs`), and
 the handler runs `derive_effective_rules(..., depth_bound = 1)` ahead of admission,
-reporting `certGraphDerived` in the decision JSON. Both `CertScope` kinds are on the wire:
+reporting the boolean `trustJustification.certGraphDerived` when a justification is present.
+Both `CertScope` kinds are on the wire:
 `"scopeKind": "anyService"`, and `"scopeKind": "shape"` + `"scopeShapePredicateIri"` for a
 statement-type-scoped edge (`sq-sllu4`). A shape scope travels as a `trust:forPredicate`
 IRI, not an arbitrary shape closure, because the certifier's signature covers the scope
@@ -108,7 +110,7 @@ Anchors are the trust ROOT: only a certifier that already appears in the Control
 policy (as a rule `trust:source` with the matching key) can confer anything. The policy
 graph is parsed by `sparq_trust::parse_policy` (possession of a `ControlGate` is the
 authoring channel — same discipline as `.acl`/`.acr`). Reified authoring form
-(namespace `trust:` = `https://sparq.dev/ns/trust#`):
+(namespace `trust:` = `https://sparq.dev/ns/trust#`). Replace `a1b2…` with the full hex verification key before parsing.
 
 ```turtle
 @prefix trust: <https://sparq.dev/ns/trust#> .
@@ -222,12 +224,12 @@ matrix asserts against these). The variants, in gate order:
 
 | Variant | The edge is dropped because … |
 | --- | --- |
-| `Cyclic` | `certifier == certified_issuer` (self-certification), or the certified issuer already anchors the certifier — a cycle could launder a broadening, and adds no authority. Checked FIRST, before the signature. |
+| `OverDepth` | `depth_bound` is zero. |
+| `Cyclic` | The certifier and certified issuer have the same IRI, or the certified issuer is already a direct anchor with the same key. |
 | `NoAnchor` | no `direct_rules` anchor has this certifier's `source` **and** matching key — the pod does not anchor this certifier, so it can confer nothing. |
 | `SignatureInvalid` | the signature is absent, unparseable, or does not verify under the certifier's key over the domain-separated `certification_message` (a self-asserted / forged edge). |
 | `OutOfWindow` | the window is ill-formed (`valid_until < valid_from`) or does not cover `now` — expired / not-yet-valid; fail-closed on time. |
 | `Broadening` | the certification scope is NOT provably contained in the certifier's anchor shape — a broadening attempt **or** an undecidable containment (undecidable ⇒ not contained ⇒ contributes nothing). |
-| `OverDepth` | `depth_bound` was `0`, or the edge would only be reachable beyond the bound (v1 depth-1: derived rules are never anchors). |
 
 ## Pod-side wiring — `sparq-solid` (`trust-graph` feature)
 
@@ -250,6 +252,10 @@ the wrong one is a soundness bug (the `sq-xc4y` static/dynamic split):
   **single-request snapshot** path: runs the combined gate against one live `Session` and
   installs an unconditional grant valid for *that* request only. Never use it to populate
   a long-lived view.
+
+All install access to `target` only, which the rule has to name by exactly that IRI. The
+snapshot path also installs an `auth:deny*` that the rule derives, on any resource, and refuses a
+rule that derives any other `auth:` property; the materialise-time paths install no denies.
 
 Feed `effective_rules` from the closure to `admit_trust_credential_static` or to the snapshot
 path as the `rules` argument. Derive them once per change of the rules or certifications: a
@@ -329,11 +335,12 @@ contract calls:
    constant. Hardening only: nothing here can *detect* a reused nonce, and the ZK/trust
    estate remains externally unaudited (`sq-qhy4`).
 1. **`parse_request(query, tr_triples, &nonce)` → `ContractRequest`** — fail-closed on a
-   missing/duplicated requirements node, a missing `trustx:question` /
+   missing requirements node, multiple distinct requirements nodes, a missing `trustx:question` /
    `trustx:requiresValidStatusAt`, a non-UTC `xsd:dateTime`, a malformed `did:` issuer,
    or a `TR` naming **no trust mode** (neither `trustx:trustsIssuer` nor
    `trustx:trustsFramework` — such a document admits nothing and is refused up front,
-   never evaluated vacuously). `trustx:question` is an **opaque label** at this layer:
+   never evaluated vacuously). Repeated copies of one RDF triple count once.
+   `trustx:question` is an **opaque label** at this layer:
    it is parsed for presence and IRI-ness but never resolved or compared against the
    query, so the question↔query association is a caller-owned trust boundary (request
    authentication / trusted question resolution — see the module's honest-scope docs).
@@ -341,8 +348,10 @@ contract calls:
    of `Q`'s triple patterns is wrapped in a `GRAPH ?g { … }` over the holder's
    attestation bundles and conjoined with issuer-membership (mode 1), positive
    status-attestation validity at *t* (the existence of a covering window — never
-   evidence-of-absence), and certification-window + scope-conformance (mode 2) patterns;
-   the two modes compose by plain `UNION`.
+   evidence-of-absence), and certification-window patterns (mode 2). Mode 2 also
+   requires `trustx:AnyServiceScope` or the matching predicate IRI when
+   `trustx:requiresScopeConformance` is true (the default).
+   The two modes compose by plain `UNION`.
 3. **`evaluate_contract(&request, &holder, precheck)` → `ContractOutcome`** — runs the
    optional `trustx:methodPolicy` ODRL pre-check (the existing
    `sparq_trust::admissibility::admissible` reduction), then `Q'` via `sparq-engine`
@@ -365,16 +374,15 @@ lossless **named-graph + PROV-O TriG mapping** — the latter is what `verify_re
 re-checks, runnable on any SPARQL 1.1 engine today.
 
 **Limitations (v1 — each a fail-closed refusal, never a partial evaluation):** `Q` must
-be an ASK or SELECT (optionally DISTINCT) over ONE basic graph pattern — no property
+be an ASK or SELECT (optionally DISTINCT) over one nonempty basic graph pattern — no property
 paths, FILTER, OPTIONAL, UNION, dataset clauses, blank-node patterns, or RDF 1.2
-triple-term patterns (the engine cannot *match* triple terms yet, design §7.5) — and no
-variables in the reserved `?__tx_*` namespace the rewrite mints.
+triple-term patterns — and no variables in the reserved `?__tx_*` namespace the rewrite mints.
 
 **Fail-closed trust boundaries (load-bearing):**
 
-- **No admissible derivation ⇒ no binding.** An untrusted issuer, a stale or missing
-  status window, a scope violation, an expired or status-uncovered certification — each
-  yields `false` / zero rows AND a response with zero bundles. Every check is the
+- **No admissible derivation ⇒ no binding.** If a required issuer, status, scope or
+  certification check fails and no other derivation matches, the result is
+  `false` / zero rows and a response with zero bundles. Every check is the
   monotone existence of a positive attestation (OWA); "reject" is never a derived denial.
 - **The clear path re-checks admissibility, not cryptography.** The verifier must trust
   the underlying attestations' signatures and the completeness of what the holder

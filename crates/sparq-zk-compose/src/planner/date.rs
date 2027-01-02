@@ -1,6 +1,6 @@
 //! Query-side date-key admission; committed RDF terms retain their lexical identity.
 use super::{canonical_integer, unsupported, IntegerFilter, PlanError, PredicateDatatype};
-use crate::manifest::FilterOp;
+use crate::types::FilterOp;
 use oxrdf::Term;
 use sparq_zk::verify::{fragment_typed_filters, FilterCmp};
 

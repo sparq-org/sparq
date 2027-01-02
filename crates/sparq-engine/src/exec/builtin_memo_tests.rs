@@ -20,6 +20,28 @@ fn wide_graph(rows: usize) -> Graph {
 
 // ---- (A) REGEX / REPLACE compile memo ---------------------------------------
 
+/// A pattern that counts as plain text finds the same as its regex.
+#[cfg(feature = "regex")]
+#[test]
+fn plain_text_patterns_match_like_their_regex() {
+    let parts = ["a", "é", "-", " ", "#", "&", "~", "/", "\n", "\"", "\\", ".", "+", "*", "?", "(", ")", "|", "[", "]", "{", "}", "^", "$"];
+    let texts: Vec<String> = parts.iter().flat_map(|a| parts.iter().map(move |b| format!("x{a}{b}a"))).collect();
+    let mut plain = 0;
+    for pattern in parts.iter().flat_map(|a| ["", "a", "x"].map(|b| format!("{b}{a}"))).chain([String::new()]) {
+        for flags in ["", "i", "s", "m", "x", "q"] {
+            if !regex_cache::is_plain_text(&pattern, flags) {
+                continue;
+            }
+            plain += 1;
+            let regex = build_regex(&pattern, flags, 10 << 20).unwrap();
+            for text in &texts {
+                assert_eq!(text.contains(&pattern), regex.is_match(text), "{pattern:?} {flags:?} {text:?}");
+            }
+        }
+    }
+    assert_eq!(plain, 31);
+}
+
 /// Result-equivalence differential: over a mixed (pattern, flags) set — valid,
 /// invalid pattern, unknown flag, each of i/s/m/x/q — the memoised regex must
 /// behave IDENTICALLY to a fresh `build_regex` compile, on both the first
@@ -42,15 +64,15 @@ fn regex_cache_fresh_equivalence_differential() {
     ];
     let texts = ["Alice", "bob", "BOB", "a.c", "aXc", "abc\nbcd", "a b"];
     for (pat, flags) in cases {
-        let fresh = build_regex(pat, flags);
+        let fresh = build_regex(pat, flags, 10 << 20);
         for round in 0..2 {
-            let cached = regex_cache::get(pat, flags);
+            let cached = regex_cache::get(pat, flags, true);
             assert_eq!(
                 cached.is_some(),
-                fresh.is_some(),
+                fresh.is_ok(),
                 "compile outcome diverged for ({pat:?}, {flags:?}) round {round}"
             );
-            if let (Some(c), Some(f)) = (&cached, &fresh) {
+            if let (Some(c), Ok(f)) = (&cached, &fresh) {
                 for t in &texts {
                     assert_eq!(c.is_match(t), f.is_match(t), "is_match diverged: ({pat:?}, {flags:?}) on {t:?}");
                     assert_eq!(
@@ -118,7 +140,7 @@ fn regex_compiles_once_not_per_row() {
 fn regex_cache_cap_overflow_stays_correct() {
     for i in 0..131 {
         let pat = format!("^p{i}$");
-        let re = regex_cache::get(&pat, "").expect("valid pattern");
+        let re = regex_cache::get(&pat, "", true).expect("valid pattern");
         assert!(re.is_match(&format!("p{i}")));
         assert!(!re.is_match("nope"));
     }

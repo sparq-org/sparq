@@ -5,7 +5,7 @@
 > `controls.md`. Each entry is a repo-relative path with what it proves. Verified against the
 > codebase at the head of `cert-cdmc`. NON-CANONICAL timing — no measured numbers here.
 
-## E1 — Cataloguing surface (Component 2.1, maturity 4)
+## E1 — Cataloguing surface (Component 2.1, maturity 3)
 
 > **Posture (material):** the catalogue is **opt-in / default-OFF** — `descriptors.rs` is compiled
 > only behind the `federation-descriptors` cargo feature (declared at
@@ -82,8 +82,8 @@
   guarantee.** This remains binding: ZK/MPC contributes **zero** to any CDMC protection-by-cryptography
   maturity until that external sign-off completes.
 - `SECURITY.md` — codifies the "remediated, but NOT externally audited" ZK posture + the MPC-deferred
-  caveat as the public security posture (§"`sparq-zk` and `sparq-zk-compose` — ZK verifier:
-  remediated, but NOT externally audited"). [OPUS-4.8]
+  caveat as the public security posture (§"`sparq-zk` and `sparq-zk-compose`: research code,
+  NOT externally audited"). [OPUS-4.8]
 - `compliance/data-flow.md` / `compliance/dpia.md` (privacy slice) — the operator-is-controller
   scoping; what the binary can touch (loaded RDF, query logs, WASM client surface).
 
@@ -109,7 +109,8 @@
 - `crates/sparq-hdt/` + the `fused-decompress-parse` ingest path — HDT archives + compressed RDF.
 - **Lineage gap (6.2):** provenance is only *partial* — named-graph quad model
   (`crates/sparq-engine/src/dataset.rs`) + per-mutation WAL + `sparq-reason`
-  `explain.rs`/`incremental_explain.rs` (inferred-triple derivations). No end-to-end W3C-PROV
+  `explain.rs`/`incremental_explain.rs` (inferred-triple derivations) + `crates/sparq-prov` (W3C
+  PROV-O for CONSTRUCT/DESCRIBE, SPARQL UPDATE and reasoner results). No end-to-end
   ingest-event → graph → result capture. Tracked as CD-1 (P0).
 
 ## Verification notes

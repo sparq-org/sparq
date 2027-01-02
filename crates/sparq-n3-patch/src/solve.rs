@@ -25,6 +25,10 @@ pub trait GraphView {
     fn id(&self, term: &Term) -> Option<Self::Id>;
 
     /// The term of an id this view gave out.
+    ///
+    /// # Panics
+    ///
+    /// [`Triples`] panics if `id` is outside its term table.
     fn term(&self, id: Self::Id) -> Term;
 
     /// The triples (subject, predicate, object) that fit `pattern`, each once. `None` fits any
@@ -34,8 +38,9 @@ pub trait GraphView {
         pattern: [Option<Self::Id>; 3],
     ) -> impl Iterator<Item = Result<[Self::Id; 3], Self::Error>> + '_;
 
-    /// About how many triples fit `pattern`: zero only when none does. Conditions with fewer are
-    /// tried first, so any other wrong answer costs time, never a wrong result.
+    /// Estimate how many triples fit `pattern`. Return zero only if none fit.
+    /// The search starts each connected group with its lowest estimate and
+    /// then prefers fewer free positions. Estimates can affect the step budget.
     fn estimate(&self, pattern: [Option<Self::Id>; 3]) -> usize;
 
     /// Whether the graph has `triple`.
@@ -53,8 +58,8 @@ pub trait GraphView {
     }
 }
 
-/// The triples of a document in memory, as a [`GraphView`]. What a patch does not need is not
-/// built: one without conditions costs no index.
+/// A [`GraphView`] over in-memory triples. Conditions build a search index on demand.
+/// Checking deletes builds a membership set even without conditions.
 pub struct Triples<'a> {
     triples: &'a [Triple],
     index: OnceCell<Index<'a>>,
@@ -195,7 +200,8 @@ pub struct Changes {
 pub enum Conflict {
     /// No variable mapping meets the conditions.
     NoSolution,
-    /// More than one does.
+    /// A connected group has multiple mappings and no group was shown to have none.
+    /// The step limit may have interrupted a later group.
     MultipleSolutions,
     /// A triple to delete is not in the graph.
     MissingDelete,
@@ -220,7 +226,7 @@ impl std::error::Error for Conflict {}
 pub enum ResolveError<E> {
     /// The patch does not fit the graph.
     Conflict(Conflict),
-    /// The mapping makes something that is not a triple, such as a literal subject.
+    /// A template variable is unbound or a substitution makes an invalid triple.
     Invalid(&'static str),
     /// One of the caller's [`Limits`] was reached first. The text says which.
     Limit(&'static str),
@@ -236,8 +242,14 @@ impl N3Patch {
     /// The concrete deletes and inserts of this patch for `graph`: the conditions must have
     /// exactly one variable mapping, and the graph must have every triple to delete.
     ///
-    /// Past one of the `limits` the answer is [`ResolveError::Limit`], since whether there is
-    /// exactly one mapping is then not known.
+    /// Template order and duplicates are preserved.
+    ///
+    /// # Errors
+    ///
+    /// Returns a conflict for a missing delete or a failed uniqueness check, and
+    /// propagates graph errors and invalid substitutions. Exceeding either limit
+    /// returns [`ResolveError::Limit`] unless a previous group already had multiple
+    /// mappings when the search ran out of steps (see [`Conflict::MultipleSolutions`]).
     pub fn resolve<G: GraphView + ?Sized>(
         &self,
         graph: &G,

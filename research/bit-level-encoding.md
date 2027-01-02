@@ -25,7 +25,7 @@ SPARQL — but learned **cardinality estimation** is a legitimate, separable upg
 to the planner.
 
 This report is grounded in: sparq's own code and docs
-(`research/ARCHITECTURE.md`, `research/BENCHMARKS.md`, `dict.rs`, `store.rs`); the
+(`research/architecture-blueprint.md`, `research/BENCHMARKS.md`, `dict.rs`, `store.rs`); the
 prior hardware-research suite (`research/hardware/`, which already measured that
 this workload is **memory-latency/bandwidth bound** and that a NEON
 merge-intersection gives 1.6–2.8×); the cited literature (URLs in §7); and a
@@ -115,7 +115,7 @@ predicate** (`?s ?p ?o`) and **path** queries don't fit the per-predicate-slice
 model cleanly. (iv) **Worst-case-optimality.** BitMat's pruning is a powerful
 heuristic but is **not** the AGM/ρ\* guarantee that sparq's Leapfrog Triejoin gives
 on cyclic queries; on a triangle, the bit-prune helps but the enumeration can still
-chase intermediates. sparq's WCOJ is asymptotically safer there (`ARCHITECTURE.md`
+chase intermediates. sparq's WCOJ is asymptotically safer there (`architecture-blueprint.md`
 §4).
 
 **Verdict on BitMat.** It is the *closest* published match to the idea and it
@@ -212,7 +212,7 @@ operations rather than AND/popcount.
   `research/hardware/consumer-and-targets.md`, or fitting >1 T triples on one box).
   But rank/select descents are **pointer-chasing**, i.e. *latency-bound* — the worst
   fit for sparq's already-bandwidth-bound profile — so they trade **scan speed for
-  space**. They belong in `ARCHITECTURE.md`'s already-listed "ultra-compressed read
+  space**. They belong in `architecture-blueprint.md`'s already-listed "ultra-compressed read
   tiers (M5+)", not the hot path.
 
 - **The Ring** `[ring-tods2024]`, `[ring-pvldb-wco]`. Arroyuelo, Hogan, Navarro et
@@ -233,7 +233,7 @@ operations rather than AND/popcount.
   cache-resident data — so on the small/dense in-RAM datasets where sparq currently
   *wins*, the Ring would likely **regress latency to buy memory**. It is the
   technique to adopt when sparq is **memory-bound at billion-triple scale**, not
-  before. It is already (correctly) parked in `ARCHITECTURE.md` as
+  before. It is already (correctly) parked in `architecture-blueprint.md` as
   `[ring-csa-single-perm]`, M5+.
 
 - **Wavelet trees** are the substrate under the Ring (and give per-symbol rank/select
@@ -343,7 +343,7 @@ joins; SpMV is a scale-out story; GPU helps only resident.
 - **Where learned models *do* fit sparq — cardinality estimation.** The single
   acknowledged weak spot of every RDF engine (and of sparq's planner) is
   **cardinality estimation for non-star / path patterns**, which is "routinely off by
-  orders of magnitude" (`ARCHITECTURE.md` §4). **GNCE** `[gnce-2024]` uses KG
+  orders of magnitude" (`architecture-blueprint.md` §4). **GNCE** `[gnce-2024]` uses KG
   embeddings + a GNN to estimate **conjunctive-query cardinality** accurately. This is
   a legitimate, *separable* upgrade: it touches only the **planner's cost model**, not
   the exact execution path, so it cannot corrupt answers — a wrong estimate only
@@ -455,7 +455,7 @@ re-sorting permutation Vecs per write. Defer until the write tier is scoped.
 gives the **same WCOJ guarantee in ≈1 permutation's space** instead of six. It is a
 large research-grade build (BWT + wavelet trees + LFTJ over rank/select) and trades
 per-op latency for space, so it is wrong for today's in-RAM small/dense wins. Leave
-it at M5+ exactly where `ARCHITECTURE.md` already has it.
+it at M5+ exactly where `architecture-blueprint.md` already has it.
 
 **P4 — Consider learned cardinality estimation (GNCE-style) only if path-query plans
 prove bad. [literature]** Separable, answer-safe (touches only the planner), but adds
@@ -518,7 +518,7 @@ permutations + WCOJ, and no bitmap/succinct/neural structure should replace it.
 - RDF stores & SPARQL engines survey (context for MAGiQ/scale) — Ali et al., 2021 —
   <https://arxiv.org/pdf/2102.13027>
 
-*Internal references:* `research/ARCHITECTURE.md`, `research/BENCHMARKS.md`,
+*Internal references:* `research/architecture-blueprint.md`, `research/BENCHMARKS.md`,
 `research/hardware/README.md`, `research/hardware/m1-apple-silicon.md`,
 `research/hardware/gpu-and-cloud.md`, `crates/sparq-core/src/dict.rs`,
 `crates/sparq-core/src/store.rs`. *Spike:* `/tmp/bit-spike` (this machine,

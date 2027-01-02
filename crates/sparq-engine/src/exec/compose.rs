@@ -113,7 +113,7 @@ fn eval_conditional_unmatched(
                 budget::check(0)?;
                 // Use the same left sort as the merge, including its tie order.
                 let mut rows = l.rows;
-                rows.sort_unstable_by_key(|row| row[lk]);
+                sort_rows(&mut rows, lk);
                 rows.retain(|row| !keys.contains(row[lk]));
                 for (i, row) in rows.iter_mut().enumerate() {
                     if i.is_multiple_of(1024) {
@@ -148,7 +148,22 @@ fn optional_right(
     if let Some(r) = try_bound_join_service(graph, local, _left, right)? {
         return Ok(r);
     }
-    eval_graph_pattern(graph, local, right)
+    eval_operand(graph, local, right, _left)
+}
+
+/// The solutions of `p` that can be compatible with a row of `_known`, and
+/// possibly others.
+pub(super) fn eval_operand(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    p: &GraphPattern,
+    _known: &Bindings,
+) -> Result<Bindings, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(b) = restrict::operand(graph, local, p, _known)? {
+        return Ok(b);
+    }
+    eval_graph_pattern(graph, local, p)
 }
 
 /// In L OPTIONAL (M OPTIONAL T), a bound T-only flag excludes every
@@ -300,6 +315,7 @@ fn left_outer_join_impl(
         right_only: &right_only,
         cap,
         rejected: 0,
+        cost: budget::rows_for_expressions(expr),
         output: Bindings::unsorted(out_vars, Vec::new()),
     };
     if cap == 0 {
@@ -342,23 +358,21 @@ fn left_outer_join_impl(
             None
         };
 
+    // The rows of the right side for a row of the left side, if either has unbound cells.
+    let mut keys = partial_keys::PartialKeys::new(&right.rows, shared.iter().map(|&(lc, rc)| (rc, lc)).collect());
+    let mut found = Vec::new();
     for lrow in &left.rows {
         // Coarse budget check once per left row.
         if budget::exhausted(join.output.rows.len()) {
             break;
         }
-        let full = if let Some(t) = &table {
+        let list = if let Some(t) = &table {
             let key: Key = lcols.iter().map(|&c| lrow[c]).collect();
-            let matches = t.get(&key).into_iter().flatten().map(|&ri| &right.rows[ri]);
-            join.emit(lrow, matches)?
+            Some(t.get(&key).map_or(&[][..], |matches| matches))
         } else {
-            let matches = right
-                .rows
-                .iter()
-                .filter(|rrow| compatible(lrow, rrow, &shared));
-            join.emit(lrow, matches)?
+            keys.find(lrow, &mut found).then_some(&found[..])
         };
-        if full {
+        if join.emit(lrow, keys.matches(lrow, list).map(|ri| &right.rows[ri]))? {
             break;
         }
     }
@@ -373,6 +387,8 @@ struct LeftJoin<'a> {
     right_only: &'a [usize],
     cap: usize,
     rejected: u64,
+    /// The rows that one candidate counts as.
+    cost: usize,
     output: Bindings,
 }
 
@@ -402,6 +418,7 @@ impl LeftJoin<'_> {
     ) -> Result<bool, String> {
         let before = self.output.rows.len();
         for rrow in candidates {
+            budget::check_rows(self.cost)?;
             #[cfg(all(test, not(target_arch = "wasm32")))]
             {
                 use unmatched_tests::COMBINED;
@@ -418,8 +435,12 @@ impl LeftJoin<'_> {
                 }
             }
             self.output.rows.push(combined);
-            if self.output.rows.len() == self.cap {
+            let rows = self.output.rows.len();
+            if rows == self.cap {
                 return Ok(true);
+            }
+            if rows.is_multiple_of(sjoin::GROUP_POLL) {
+                budget::check_with_width(rows, self.output.vars.len())?;
             }
         }
         if self.output.rows.len() == before {
@@ -440,7 +461,7 @@ fn left_outer_merge(
 ) -> Result<Bindings, String> {
     // Both sides come from index scans that are usually already key-sorted, so
     // these sorts are near-linear (pattern-defeating quicksort detects sortedness).
-    left.rows.sort_unstable_by_key(|r| r[lk]);
+    sort_rows(&mut left.rows, lk);
     #[cfg(not(target_arch = "wasm32"))]
     if unmatched_only && right.vars.len() > Row::new().inline_size() {
         // The condition has already been applied. Only membership matters,
@@ -479,7 +500,7 @@ fn left_outer_merge(
             return Ok(join.output);
         }
     }
-    right.rows.sort_unstable_by_key(|r| r[rk]);
+    sort_rows(&mut right.rows, rk);
     let (l, r) = (&left.rows, &right.rows);
     join.output.rows.reserve(l.len().min(join.cap));
     let mut j = 0usize;
@@ -504,6 +525,13 @@ fn left_outer_merge(
         // With the condition already applied, a nonempty right run
         // rejects the entire left run, including every duplicate.
         if !unmatched_only || j == j2 {
+            // Without a condition every pair is a row. Refuse a large group
+            // before it is expanded.
+            let pairs = (i2 - i).saturating_mul(j2 - j);
+            if join.expr.is_none() && pairs > sjoin::GROUP_POLL {
+                let rows = join.output.rows.len().saturating_add(pairs);
+                budget::check_with_width(rows.min(join.cap), join.output.vars.len())?;
+            }
             for lrow in &l[i..i2] {
                 if join.emit(lrow, r[j..j2].iter())? {
                     break 'groups;
@@ -517,13 +545,13 @@ fn left_outer_merge(
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-mod unmatched_tests {
+pub(super) mod unmatched_tests {
     use super::*;
     use crate::QueryBudget;
     use spargebra::SparqlParser;
 
     std::thread_local! {
-        pub(super) static COMBINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(in crate::exec) static COMBINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     #[test]
@@ -683,7 +711,7 @@ mod unmatched_tests {
             if captured {
                 local
                     .correlation
-                    .insert(Variable::new("w").unwrap(), Literal::from(1).into());
+                    .insert(Variable::new("w").unwrap(), std::sync::Arc::new(Literal::from(1).into()));
             }
             COMBINED.take();
             let mut expected = eval_graph_pattern(&graph, &mut local, optional).unwrap();

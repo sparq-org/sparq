@@ -579,7 +579,7 @@ dependencies = [
  "float_next_after",
  "geo-types",
  "geographiclib-rs",
- "i_overlay 4.5.2",
+ "i_overlay",
  "log",
  "num-traits",
  "rand 0.10.2",
@@ -776,15 +776,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "i_float"
-version = "3.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "519b2780a1187eeed09145e5d168863c87f0d704abe84084206ebd897f99c6dc"
-dependencies = [
- "libm",
-]
-
-[[package]]
 name = "i_key_sort"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -797,23 +788,11 @@ dependencies = [
 name = "i_overlay"
 version = "4.5.2"
 dependencies = [
- "i_float 1.16.0",
+ "i_float",
  "i_key_sort",
- "i_shape 1.18.0",
- "i_tree 0.18.0",
+ "i_shape",
+ "i_tree",
  "rayon",
-]
-
-[[package]]
-name = "i_overlay"
-version = "7.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf284de04038af713dad8b4a88d2bc97f1c8c0a87fc1f43e28e3b965d0136d9e"
-dependencies = [
- "i_float 3.0.0",
- "i_key_sort",
- "i_shape 3.0.0",
- "i_tree 0.19.0",
 ]
 
 [[package]]
@@ -822,16 +801,7 @@ version = "1.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bfa9eac533d7509a8ab87672b60ac610c17240f9ea4851d26227689fdfe349c8"
 dependencies = [
- "i_float 1.16.0",
-]
-
-[[package]]
-name = "i_shape"
-version = "3.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "90b2ee7bae072887c579a2f2fd2a7fa1c29cceecfae1998ef940061c5570afff"
-dependencies = [
- "i_float 3.0.0",
+ "i_float",
 ]
 
 [[package]]
@@ -839,12 +809,6 @@ name = "i_tree"
 version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4804bdc1dc124eb7e1aa9e144ecc04096bcf787a10a15fa44af682b51f0f6cce"
-
-[[package]]
-name = "i_tree"
-version = "0.19.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e9d4a992a9fe83130f41ceacceac3bb116a4355dfc9c8d6ecea4f1e4b4c6caf"
 
 [[package]]
 name = "id-arena"
@@ -1763,7 +1727,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-canon"
-version = "0.1.10"
+version = "0.2.2"
 dependencies = [
  "base16ct",
  "digest 0.10.7",
@@ -1780,7 +1744,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-codec"
-version = "0.1.10"
+version = "0.2.2"
 dependencies = [
  "bzip2",
  "flate2",
@@ -1793,7 +1757,7 @@ version = "0.1.0"
 
 [[package]]
 name = "sparq-core"
-version = "0.1.10"
+version = "0.2.2"
 dependencies = [
  "fs4",
  "hashbrown 0.17.1",
@@ -1815,7 +1779,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-engine"
-version = "0.1.10"
+version = "0.2.2"
 dependencies = [
  "md-5",
  "oxiri",
@@ -1834,7 +1798,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-engine-service"
-version = "0.1.10"
+version = "0.2.2"
 dependencies = [
  "oxrdf 0.3.3",
  "quick-xml",
@@ -1866,12 +1830,11 @@ dependencies = [
 
 [[package]]
 name = "sparq-geo"
-version = "0.1.10"
+version = "0.2.2"
 dependencies = [
  "geo",
  "geo-types",
- "i_overlay 4.5.2",
- "i_overlay 7.0.2",
+ "i_overlay",
  "oxrdf 0.3.3",
  "quick-xml",
  "rstar 0.13.0",
@@ -1882,7 +1845,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-hdt"
-version = "0.1.10"
+version = "0.2.2"
 dependencies = [
  "crc",
  "hdt",
@@ -1893,11 +1856,11 @@ dependencies = [
 
 [[package]]
 name = "sparq-jsonld"
-version = "0.1.10"
+version = "0.2.2"
 
 [[package]]
 name = "sparq-reason"
-version = "0.1.10"
+version = "0.2.2"
 dependencies = [
  "oxiri",
  "oxrdf 0.3.3",
@@ -1914,7 +1877,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-shacl"
-version = "0.1.10"
+version = "0.2.2"
 dependencies = [
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
@@ -1928,7 +1891,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-solid"
-version = "0.1.10"
+version = "0.2.2"
 dependencies = [
  "oxrdf 0.3.3",
  "rustc-hash",
@@ -1953,7 +1916,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-substrate"
-version = "0.1.10"
+version = "0.2.2"
 dependencies = [
  "hashbrown 0.17.1",
  "oxrdf 0.3.3",
@@ -1964,7 +1927,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-terse"
-version = "0.1.10"
+version = "0.2.2"
 dependencies = [
  "sparq-spargebra",
 ]

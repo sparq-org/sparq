@@ -241,6 +241,11 @@ const CRATE_LOCAL_FLOORS: &[(&str, &str, &str)] = &[
         "tests/http_protocol_suite.rs",
         "HTTP_PROTOCOL_FLOOR",
     ),
+    (
+        "W3C SPARQL 1.1 Protocol and Graph Store manifests",
+        "tests/http_protocol_suite.rs",
+        "PROTOCOL_MANIFEST_FLOOR",
+    ),
     // sq-1uuxz (epic sq-my8wd) — the SPARQL 1.1 SERVICE-DESCRIPTION +
     // GRAPH-STORE PROTOCOL ratchet. `pub const SD_GSP_FLOOR` lives in this crate's
     // `tests/sd_gsp_suite.rs` (behind the opt-in `federation-descriptors` feature, inside

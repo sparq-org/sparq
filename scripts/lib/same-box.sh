@@ -206,36 +206,42 @@ sb_http_inputs() {
 
 _sb_adapter() {
   local engine=$1 url=$2 runs=$3 cap=$4 mode=$5 q=$6
-  local -a flags=()
+  # Keep the array nonempty under nounset on older Bash.
+  local -a flags=(--engine "$engine" --iters "$runs")
+  local scalar=0
+  if [[ $q == "$TMP/q04_count.rq" ]]; then scalar=1; fi
   case "$mode" in
-    profile) flags=(--profile) ;;
-    count) flags=(--json) ;;
+    profile) flags+=(--profile) ;;
+    count) flags+=(--json) ;;
     decimal)
       # QLever times each prepared POST through JSON decoding. The adapter CLI
       # excludes decoding and rounds to whole microseconds. Use its parser directly.
       local total
       total=$(awk -v n="$runs" -v t="$cap" 'BEGIN {print n*t}')
-      sb_timed "$total" python3 - "${ADAPTER%/*}" "$engine" "$url" "$q" "$runs" "$cap" <<'PY'
+      sb_timed "$total" python3 - "${ADAPTER%/*}" "$engine" "$url" "$q" "$runs" "$cap" "$scalar" <<'PY'
 import sys, time, urllib.parse, urllib.request
-directory, engine, url, path, runs, cap = sys.argv[1:]
+directory, engine, url, path, runs, cap, scalar = sys.argv[1:]
 sys.path.insert(0, directory)
-from http_sparql_adapter import parse_sparql_json
+from http_sparql_adapter import parse_sparql_json, scalar_count
 
 with open(path, encoding="utf-8") as f:
     data = urllib.parse.urlencode({"query": f.read()}).encode()
 best = float("inf")
+count = None
 for _ in range(int(runs)):
     req = urllib.request.Request(url, data, {"Accept": "application/sparql-results+json"})
     start = time.perf_counter()
     with urllib.request.urlopen(req, timeout=float(cap)) as response:
-        count = parse_sparql_json(response.read())["count"]
+        parsed = parse_sparql_json(response.read())
+        count = scalar_count(parsed, count) if scalar == "1" else parsed["count"]
     best = min(best, (time.perf_counter() - start) * 1e6)
 print(f"{engine}\t{count}\t{best:.1f}")
 PY
       return ;;
   esac
+  if [[ $scalar == 1 ]]; then flags+=(--count-value); fi
   sb_timed "$cap" python3 "$ADAPTER" --endpoint "$url" --query-file "$q" \
-    --engine "$engine" --iters "$runs" "${flags[@]}"
+    "${flags[@]}"
 }
 
 # sb_query ENGINE ENDPOINT ITERS CAP MODE NAME FILE
@@ -274,6 +280,15 @@ sb_http_queries() {
   shopt -s nullglob
   for q in "$QUERIES_DIR"/*.rq; do
     name=${q##*/}
+    if [[ ${SP2B_Q04_COMPUTE:-0} == 1 && $name == q04.rq ]] &&
+        cmp -s "$q" "${ADAPTER%/*}/../../bench/sp2b/queries/q04.rq"; then
+      # Keep the prefixes outside the subquery and the original DISTINCT inside it.
+      name=q04_count.rq
+      awk '/^SELECT DISTINCT/ {print "SELECT (COUNT(*) AS ?n) WHERE { {"}
+           {print}
+           END {print "} }"}' "$q" > "$TMP/$name"
+      q="$TMP/$name"
+    fi
     if sb_query "$1" "$ENDPOINT" "$ITERS" "$2" "$mode" "${name%.rq}" "$q"; then ok=1; fi
   done > "$OUT_TSV"
   shopt -u nullglob

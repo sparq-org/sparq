@@ -2,7 +2,7 @@ use std::fmt::Write;
 
 use serde::{Deserialize, Serialize};
 use sparq_fedclient::discovery::{discover, well_known_void_url, MapFetcher};
-use sparq_fedclient::{discovery, Capability, FilterClass};
+use sparq_fedclient::Capability;
 use sparq_fedplan::{SourceDescriptor, SourceId};
 
 const MAX_URL_BYTES: usize = 4096;
@@ -70,16 +70,7 @@ impl Source {
             .descriptor
             .unwrap_or_else(|| SourceDescriptor::builder(SourceId::new(&self.url)).build());
         let capability = match self.interface {
-            Interface::Sparql => Capability {
-                pushable_filters: match found.capability.pushable_filters {
-                    discovery::FilterClass::Full => FilterClass::Full,
-                    discovery::FilterClass::None => FilterClass::None,
-                },
-                order_limit: found.capability.order_limit,
-                aggregates: found.capability.aggregates,
-                property_paths: found.capability.property_paths,
-                ..Capability::endpoint()
-            },
+            Interface::Sparql => found.capability.into(),
             Interface::Brtpf => Capability::brtpf(self.max_bindings.unwrap_or(1)),
             Interface::Tpf => Capability::tpf(),
         };

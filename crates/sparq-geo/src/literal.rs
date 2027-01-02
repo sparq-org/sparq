@@ -29,9 +29,9 @@ pub enum Crs {
     Crs84,
     /// `<http://www.opengis.net/def/crs/EPSG/0/4326>` — WGS84 LAT/LONG axis order.
     Epsg4326,
-    /// Any other CRS IRI: coordinates are kept exactly as written (no axis
-    /// metadata, no transformation). Topological relations still work within
-    /// the same CRS; metric distance does not (no projection support in v1).
+    /// Any other CRS IRI. Parsing preserves axis order. Topological relations
+    /// work within the same CRS. For metric distance, first convert supported
+    /// CRSs with `reproject::to_crs84` (optional `reproject` feature).
     Other(String),
 }
 
@@ -101,6 +101,8 @@ pub(crate) fn swap_xy(g: Geometry<f64>) -> Geometry<f64> {
 /// Empty geometries parse to geo-types' empty representations (`POINT EMPTY`
 /// becomes an empty `MultiPoint` — geo-types has no empty point); they have no
 /// bounding box and are skipped by the [`GeoIndex`](crate::GeoIndex).
+/// As for GML, non-finite coordinates and magnitudes above `1e50` give
+/// [`GeoError::Parse`]. Magnitudes below `1e-50` become zero.
 pub fn parse_wkt_literal(lex: &str) -> Result<GeoGeometry, GeoError> {
     let s = lex.trim_start();
     if s.is_empty() {

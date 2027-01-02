@@ -75,7 +75,7 @@ export function CapabilityLaneGrid({
 
   return (
     <>
-      <div className="grid gap-3 sm:grid-cols-2">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         {rows.map((r) => (
           <CapabilityRowItem
             key={r.slug}
@@ -120,8 +120,7 @@ function PrivacyCaveatStrip() {
         <span className="font-semibold text-foreground">
           Research-grade, labelled as such.
         </span>{" "}
-        The v1 ZK verifier is not externally audited — sound as landed under its
-        stated threat model, pending re-review. MPC runs as a faithful in-tab
+        The zero-knowledge proof methods are not externally audited. MPC runs as a faithful in-tab
         simulation of the native protocol, not a proof of correctness. Indicative
         engineering, not an audited cryptographic guarantee.
       </span>

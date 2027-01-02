@@ -19,15 +19,15 @@ two pull requests that add to it can conflict.
 - **Measure first.** Probes like `probe-compress`, `compare-compress`,
   `bench-remap`, and the `bench/parse` baseline exist to *gate a design on
   numbers before building it*. No optimisation lands without a before/after.
-- **Differential correctness is a gate, not an afterthought.** Every query
-  result is cross-checked against an independent implementation:
+- **Differential correctness is a gate, not an afterthought.** Some suites check pinned counts.
+  Others compare against an independent implementation.
   - **Oxigraph** (embedded Rust crate) — `sparq-bench` compare/fuzz/diff, the
     selective harness, the continuous fuzzer.
   - **QLever** (external, Docker or native) — the `bench/qlever-*` harnesses
     compare COUNT *values* and result *sizes*, not just "1 row == 1 row".
   - **oxttl / EYE / nargo** — parser, N3 reasoner, and ZK circuit semantics are
     each pinned against a reference (oxttl for parsing, EYE for N3 closures,
-    `nargo`/`bb` for circuits). A harness fails hard on disagreement.
+    `nargo`/`bb` for circuits). The EYE column itself is timing-only.
 - **QUIET-BOX requirement for wall-clock numbers.** Any entry with
   `quiet_box_sensitive = true` (throughput / latency) must run on an *otherwise
   idle* machine — this box is frequently busy, so do NOT trust absolute
@@ -37,13 +37,14 @@ two pull requests that add to it can conflict.
   (see `bench/inference/eye-comparison.md` for the worked example). Entries with
   `quiet_box_sensitive = false` (gate counts, B/triple, byte-identity, pass-rates)
   are deterministic and load-robust.
-- **Min-of-N, cold vs warm.** Wall-clock harnesses report the **min of K**
-  iterations. State the regime: `sparq-bench`/`cli bench` are **warm** (load
+- **Min-of-N, cold vs warm.** Many harnesses report the **min of K**
+  iterations. Check each runner for the statistic it uses. `sparq-bench` and
+  `cli bench` are **warm** (load
   once, query K times); QLever comparisons are **cold** (cache cleared each run,
   sparq has no query cache); `bench-mmap` open is **cold** first-touch. Keep the
   regime fixed when comparing.
-- **Disk discipline.** `bench/*` data is **git-ignored and regenerable** — never
-  commit datasets. Scratch goes in `/tmp` (the inference/owl scripts `mktemp -d`
+- **Disk discipline.** Keep generated datasets outside the checkout. Preserve
+  tracked fixtures, pinned results and expected counts. Scratch goes in `/tmp` (the inference/owl scripts `mktemp -d`
   + trap-clean). Delete large datasets after a run; the wikidata-8b runbook caps
   dataset size and runs a `df` watchdog (abort < 50 GB free). Tracked scripts /
   `.gitignore` are never deleted.
@@ -52,9 +53,8 @@ two pull requests that add to it can conflict.
   knob each entry names: `--scale`, fanout, thread list, w3c-rdf-tests commit,
   nargo/bb versions, QLever version + dataset version.
 - **Opt-in features cost zero in the core.** `ci-bench` tracks
-  `wasm_bundle_bytes` and `store_bytes_per_triple`/`dict_bytes_per_term` per
-  commit precisely so a feature leaking into the browser bundle or growing memory
-  shows up as a deterministic regression.
+  `store_bytes_per_triple` and `dict_bytes_per_term`. With the wasm target
+  installed it also tracks `wasm_bundle_bytes`.
 
 ## Categories
 
@@ -105,7 +105,7 @@ Notes on a few that need care:
   `GSP_N3_PATCH=1`) against sparq-server / Fuseki / Oxigraph server, plus Community
   Solid Server as a **LOOSE** LDP-architecture column (labelled, never averaged; the
   only Solid-PATCH peer). A HARD content-agreement gate (returned triple set must equal
-  the sent/reference set exactly) runs BEFORE any timing; the driver is loopback-only
+  the sent/reference set exactly) gates timing reports; the driver is loopback-only
   (refuses non-loopback URLs). `bash bench/gsp/run.sh --smoke` is the self-contained
   acceptance run. First-read record: `research/gap-gsp-2026-07.md`. [FABLE-5]
 - **`construct-stream` (`bench/construct-stream`) is a SELF-DIFFERENTIAL harness** — see
@@ -133,10 +133,9 @@ Notes on a few that need care:
   sha256-pinned DBpedia Databus slice (CC-BY-SA; `mappingbased-objects_lang=en` 2019.09.01,
   N-Triples despite the `.ttl` ext) and emits a DETERMINISTIC head cut of 750k triples, then
   runs 13 sub-second curated FEASIBLE/DBPSB queries emitting `dbpsb_<query>_<mode>_us`
-  (trend-only) plus a HARD expected-rows correctness diff. Three unselective queries
-  (`queries-heavy/`) and the **full ~11.8M artifact** (the `.bz2` ingested directly via the
-  fused-decompress path) — up to DBpedia 'latest-core' ~1B triples — belong to the
-  EC2/nightly tier.
+  (trend-only) plus a HARD expected-rows correctness diff. The manual `dbpsb` lane runs
+  `queries-heavy/` on the verified compressed file. It requires independent full-file
+  counts in `expected-counts-ec2.tsv` before launch.
 - **`watdiv` (WatDiv) is tiered** — see [`bench/watdiv/README.md`](./watdiv/README.md). The
   per-commit path builds+caches the real Waterloo v0.6 generator (research-use; sha256-pinned,
   g++ + Boost, RNG seed-pinned to `1u`) and runs the 16 sub-ms Basic-Testing queries on a fixed
@@ -175,8 +174,8 @@ Notes on a few that need care:
   cleanest competitor surface — Jena-SHACL / pySHACL / rdf-validate-shacl run the *identical*
   `(data, shapes)` pair (see the competitor map below + `scripts/bench-adapters/`).
 - **`text-index-bench` is the FULL-TEXT-SEARCH suite** — see
-  [`bench/fts/README.md`](./fts/README.md). It exercises `sparq-text` (BM25 inverted index +
-  `text:` magic predicates) over a **synthetic** corpus generated **in-process** (no external
+  [`bench/fts/README.md`](./fts/README.md). It times the `sparq-text` index methods
+  behind the `text:` predicates over a **synthetic** corpus generated **in-process** (no external
   generator — no `javac`/`rapper`): N seeded 8-word literals over a ~10k-term Zipf vocab. `run.sh`
   is self-asserting: it runs the `bench_text` example and asserts each workload's **total hit
   count** (`and_terms` / `or_terms` / `prefix4` / `phrase` / `near_slop2`, summed over a FIXED
@@ -184,7 +183,8 @@ Notes on a few that need care:
   `expected.tsv` (deterministic at the pinned `N=100000 seed=0` corpus; exit 1 on drift).
   `fts_bytes_per_doc` also has a `mode:auto` ratchet in `bench/perf-baseline.json`. CI emits
   `text_<workload>_us` + `text_build_s` (trend-only, advisory). Heavy/latency tier: `N=1000000`.
-  An IR-quality BEIR axis (Recall@100 / nDCG@10) is gather-only and not yet wired (follow-up bead).
+  The BEIR gather uses `scripts/bench-adapters/beir_ir_adapter.py` for Recall@100 and nDCG@10.
+  Fuseki with `jena-text` is the SPARQL peer. Lucene/Anserini is the BM25 reference.
 - **`rsp-ql` is the RSP-QL STREAMING suite** — see [`bench/rsp/README.md`](./rsp/README.md). It
   exercises `sparq-rsp` (windowed continuous SPARQL: S2R `RANGE/STEP` windows, three `EvalMode`s,
   RSP-QL multi-window joins). Because `sparq-rsp` is **clock-free** (a window closes on the
@@ -212,28 +212,26 @@ Notes on a few that need care:
   `SCALED=1 bench/rsp/gather-rsp4j.sh` driving BOTH engines from that one file — but the gather
   run that would publish the side-by-side has not been performed. No sustained `triples_per_s`
   comparison row is on the dashboard until it is; see `research/gap-rsp-2026-07.md`.
-  Competitor honesty: **Solr/ES are NOT SPARQL competitors and stay off the dashboard**; the
-  surface peer is Fuseki + `jena-text` (`http-sparql`), the kernel ref is Lucene/Anserini (labelled
-  *sub-component, not an RDF benchmark*).
 - **`hdt-suite` is the HDT LOAD-AND-DECODE suite** — see [`bench/hdt/README.md`](./hdt/README.md).
   It exercises `sparq-hdt` loading the **vendored real-world `snikmeta.hdt`** (a hdt-cpp/java-shaped
   FourSectDict+BitmapTriples archive, 328 triples) straight into a native sparq `Graph`. Like
-  FTS/RSP the runner is a crate **example** (`bench_oracle` — `sparq-hdt` is isolated, not a
-  `sparq-cli` dependency, and is behind the `hdt` cargo feature). `run.sh` is self-asserting: it
+  FTS/RSP the runner is a crate **example** (`bench_oracle` in `sparq-hdt`). The CLI's optional `hdt`
+  feature is separate. `run.sh` is self-asserting: it
   gates the **load-and-decode counts** (`snikmeta_triples` / `snikmeta_terms`), **triple-pattern
   resolution** over the decoded graph (`snikmeta_distinct_predicates` / `snikmeta_rdf_type_triples`)
   and the **id-translation oracle** (`snikmeta_direct_eq_upstream` = direct decoder vs the
   upstream-backed `Hdt::read` path on the same bytes) vs `expected.tsv` (exit 1 on drift),
   complementing the differential + rejection oracles in `crates/sparq-hdt/tests/roundtrip.rs`. CI
-  emits `hdt_load_s` (advisory wall-clock) + `hdt_vs_ntgz_load_s` (an advisory **ratio** — survives
+  emits `snikmeta_decode_s` for the fixture and, when synthetic timing succeeds,
+  `hdt_load_s` (advisory wall-clock) + `hdt_vs_ntgz_load_s` (an advisory **ratio** — survives
   box contention; trend-only). **CRITICAL honest caveat:** load-and-decode-to-native is the **ONLY**
   like-for-like axis vs **hdt-cpp / hdt-java** — `sparq-hdt` decodes HDT into sparq's own
   `Dict`/`Graph` then queries its **own** indexes, whereas hdt-cpp/java query the compressed
   BitmapTriples **in place**; so a **query-over-HDT head-to-head is NOT like-for-like and is OUT OF
   SCOPE**. The `hdt-cpp` competitor (`bench/competitors.json`) is **decode-only**, gather-only via
-  docker (zero recurring CI cost). The write-side **bytes-on-disk** gate is deferred until the
-  in-memory PFC+BitmapTriples encoder (`sq-ashy`) is the production write path (encode-perf parity
-  is a non-goal today).
+  docker (zero recurring CI cost). No write metric is gated: `save` encodes the
+  archive directly from the in-memory graph (`sq-ashy`), but no **bytes-on-disk** baseline exists yet
+  (encode-perf parity is a non-goal today).
 - **`vector-ann-bench` is the VECTOR / ANN suite** — see
   [`bench/vector/README.md`](./vector/README.md). It exercises `sparq-vectors` (mmap'd `.spqv`
   vector store + HNSW / Vamana / PQ ANN) over a **synthetic** corpus generated **in-process** (no
@@ -261,7 +259,8 @@ Notes on a few that need care:
   (**COUNTS-NOT-COORDINATES** — float geometry is not bit-stable, so only sizes + pass/fail are
   gated; exit 1 on drift). The OGC compliance ratchet is the **hard-gated DEFICIT**
   `geo_compliance_deficit` (= 25 − passing, `mode:auto` in `bench/perf-baseline.json`, only-tightens;
-  the related fixture ratchet lives in `crates/sparq-geo/tests/ogc_compliance_ratchet.rs`). CI emits
+  the related fixture ratchet lives in `crates/sparq-geo/tests/ogc_compliance_ratchet.rs`).
+  CI also gates `geo_join_exact_checks`. It emits
   `geo_<name>_us` (trend-only, advisory). Competitor: GeoSPARQL-Jena/Fuseki (full GML+WKT compliance
   bar, `http-sparql`); PostGIS as a loose non-SPARQL lower bound (see the competitor map below).
 - **`jsonld-bench` is the JSON-LD PROCESSING suite** — see
@@ -327,13 +326,20 @@ Notes on a few that need care:
   row-count oracle + cross-library agreement gate every timing row). First-read gap record:
   `research/gap-wasm-2026-07.md`.
 - **`wikidata-8b` is external-cost and gated.** It builds the full Wikidata
-  truthy dump (~8-9.4B triples) on a 16 GB EC2 box (~$5-17). It is **blocked
-  until dict-spill merges to public main** — see
-  [`bench/wikidata-8b/RUNBOOK.md`](./wikidata-8b/RUNBOOK.md) §0 (hard launch gate)
-  and `STATUS.md`. Do not launch without the budget + gate checks.
-- **CI tracking**: `bench.yml` runs `ci-bench` after merges to main (free
-  runners, trend + large-regression alert, no hard-fail); `bench-ec2.yml` runs
-  the heavier version on spot. **`bench-ec2.yml` is MANUAL DISPATCH ONLY** — its
+  truthy dump (~8-9.4B triples) on a 16 GB EC2 box (~$5-17). Dictionary spill
+  is built into the default CLI. Enable it as described in
+  [`bench/wikidata-8b/RUNBOOK.md`](./wikidata-8b/RUNBOOK.md) §0 (hard launch gate). Do not launch without the budget + gate checks.
+- **CI tracking** — `bench.yml` runs `scripts/ci-bench.sh` on dispatch, including
+  grouped post-merge runs on main, and on pull requests labelled `bench`. The small
+  tiers called “per-commit” here describe workloads. PRs skip the extra
+  toolchain installation, so some suites depend on runner tools and caches. Geo, FTS,
+  vector, RSP and HDT run only on main or with `GITHUB_REF` unset. Correctness
+  checks and deterministic performance floors can fail the run. Timing noise
+  in `scripts/perf-gate.py` is advisory. Here “trend-only” refers to that
+  floor check. On main, `scripts/bench_hardzone.py` separately compares
+  eligible metrics with published history. Confirmed slowdowns can fail that
+  check. Only main publishes the hosted results.
+  **`bench-ec2.yml` is MANUAL DISPATCH ONLY** — its
   crons were retired in [#3784](https://github.com/sparq-org/sparq/issues/3784)
   because the AWS OIDC role it assumes was descoped, so every scheduled tick
   failed at the credentials step *before any benchmark ran* and gated `main`. Its
@@ -351,8 +357,7 @@ Notes on a few that need care:
   watchdog, cleans `/tmp` scratch, and writes a results file per engine recording
   the competitor's **version + host env** into git-ignored `bench/competitor-results/`.
   The script never edits the tracked JSON; a maintainer maps a reviewed result into
-  the dashboard SEAM (`engines`/`values` in `competitors.json`) deliberately — and
-  per the *No hard-coded performance numbers* rule, no figures are baked into git.
+  the appropriate file under `bench/dashboard/competitors.d/`.
   Comparable-suite map (registry-driven): **Oxigraph** ↔ `sparq-bench-compare`,
   `sp2b`, `watdiv`, `bsbm`, `dbpsb`, `lubm` (extensional only); **QLever** ↔
   `qlever-olympics`, `qlever-synthetic-10m/100m`, `watdiv`, `bsbm`, `lubm`
@@ -379,9 +384,9 @@ Notes on a few that need care:
   query → teardown** dance. That dance lives in [`scripts/qlever-same-box.sh`](../scripts/qlever-same-box.sh),
   which the gather invokes on the bench box. Recipe (all via the
   `docker.io/adfreiburg/qlever:latest` image):
-  1. **index** — `IndexBuilderMain -i <base> -F ttl|nt -s <settings> < corpus` into a
+  1. **index** — `qlever-index -i /data/idx -F <format> -f /in/<corpus>` into a
      `mktemp -d` index dir (df-guarded, hard `QLEVER_INDEX_TIMEOUT`, default 20 min);
-  2. **server** — `ServerMain -i <base> -p <port> -j <jobs>` detached with a fixed
+  2. **server** — `qlever-server -i /data/idx -p <port> -j <jobs>` detached with a fixed
      `--name`, then a **bounded** readiness poll (a counted for-loop, default 2 min,
      aborts early if the container exits) — this is the fix for the prior ~53-min hang;
   3. **query** — one bounded HTTP POST per (query, iter), min-of-K wall micros, emitting
@@ -391,10 +396,8 @@ Notes on a few that need care:
      no leaked disk. The gather also wraps the whole recipe in an outer `timeout 1800`.
   Run it: `GATHER_QLEVER=1 AWS_PROFILE=pss scripts/gather-ec2-sparql.sh <branch>`.
   With `GATHER_QLEVER=0` (the default) the QLever block is a complete no-op and the
-  Oxigraph-only path is byte-for-byte unchanged. The recipe is **bench-only and
-  documented-untested in the authoring worktree** (no Docker there) — validate on the
-  next `GATHER_QLEVER=1` gather. (The separate `bench/qlever-*` suites use the upstream
-  `qlever` Python CLI instead; this same-box recipe is the standalone Docker variant.)
+  Oxigraph-only path is byte-for-byte unchanged. The standalone recipe uses Docker directly. The
+  `bench/qlever-*` suites use the QLever Python CLI.
 - **Same-box SPARQL gather — diagnose-and-avoid-the-stall hardening of the sparq+Oxigraph
   half** (sq-sxso). The Oxigraph half of [`scripts/gather-ec2-sparql.sh`](../scripts/gather-ec2-sparql.sh)
   used to have NO per-step timeout and NO timestamped sentinel, so a hung step (a heavy
@@ -422,11 +425,8 @@ Notes on a few that need care:
      `ERROR` (honest-n/a) and the gather moves on instead of hanging. The default corpus is
      smaller (`SP2B_TRIPLES` default **100000**, was 250000) for a cheap smoke/gather; raise to
      250000 for the full per-commit scale.
-  **HONESTY:** this is the SCRIPT-side diagnostic + avoidance hardening, authored + locally
-  reproduced on the aarch64 work box (the prebuilt-CLI load/query lane was run end to end). The
-  actual confirmation that a real gather now reaches `GATHER_DONE` without stalling **requires
-  one EC2 gather run** — that green-gather confirmation is a follow-up. Competitor numbers from
-  this gather remain **non-canonical** (ephemeral EC2 / work box), per the QUIET-BOX note above.
+  Check `/root/GATHER_DONE` for completion and `step_log` for the last phase.
+  Results from this gather remain **non-canonical** under the QUIET-BOX convention.
 
 ## Replicate everything — quickstart
 
@@ -439,54 +439,54 @@ cargo run -p sparq-bench --release -- --scale 50000 --iters 4
 # continuous correctness fuzz (deterministic, shardable by category):
 cargo run -p sparq-bench --release -- fuzz 0 5000 all
 
-# --- well-known query suites (self-contained runners: gen/fetch + run + hard row diff) ---
+# --- query suites (the first two commands time queries only, CI also checks rows) ---
 CORPUS=$(bench/sp2b/gen.sh 250000)   && ./target/release/sparq-cli bench "$CORPUS" turtle    bench/sp2b/queries 3 count
 CUT=$(bench/dbpsb/fetch.sh 750000)   && ./target/release/sparq-cli bench "$CUT"    ntriples bench/dbpsb/queries 3 count
 bench/watdiv/run.sh 1                 # WatDiv SF=1 (g++ + Boost): gen + count/materialize/json + row diff
 bench/bsbm/run.sh                     # BSBM Explore -pc 300 (JRE + unzip): gen + materialize + row diff
 bench/lubm/run.sh                     # LUBM(1) (javac + rapper): gen + OWL-RL closure + both tiers + row diff
-bench/shacl/run.sh                    # SHACL (javac + rapper): LUBM ABox x 5 shapes + violations/conforms/focus_nodes diff
+cargo build --release -p sparq-shacl --example bench_shacl && bench/shacl/run.sh   # SHACL (javac + rapper): LUBM ABox x 5 shapes + violations/conforms/focus_nodes diff
 cargo build --release -p sparq-text --example bench_text && bench/fts/run.sh   # Full-text (no external tool): synthetic BM25 corpus + hit-count/bytes-per-doc diff
 cargo build --release -p sparq-vectors --example bench_vectors --features approx-ann && bench/vector/run.sh   # Vector/ANN (no external tool; --features approx-ann required — example links HNSW VectorIndex): synthetic corpus + recall@10-deficit gate (HNSW/Vamana/PQ)
-bench/geo/run.sh                      # GeoSPARQL (cargo only): fixed ~100k point corpus + within/nearest/geof: result-set-size + compliance-pass diff (counts-not-coords)
+cargo build --release -p sparq-geo --example bench_geo && bench/geo/run.sh   # GeoSPARQL (cargo only): fixed ~100k point corpus + within/nearest/geof: result-set-size + compliance-pass diff (counts-not-coords)
 cargo build --release -p sparq-rsp --example rsp_oracle && bench/rsp/run.sh   # RSP-QL (cargo only): clock-free fixed (triple,ts) replay + DETERMINISTIC per-window row-count gate (3 EvalModes) + SRBench correctness oracle
 bench/deep-taxonomy/run.sh            # DeepTaxonomy (python3 only): N3 closure per depth tier + closure-size + query-row gate
 bench/owl-sameas/run.sh               # OWL sameAs (python3 only): OWL-RL closure per size tier + closure-size (K·N·(N+M)) + query-row (K·N) gate
 bench/python/run.sh                   # Python bindings (pip pyoxigraph+rdflib + maturin sparq-py): SP2B tiny tier from Python + row-count agreement gate + binding-overhead floor/slope
 
 # --- selective bind-join + u64 value-id probes ---
-python3 bench/selective/gen.py 500000 > bench/selective/selective.nt
-./target/release/sparq-cli bench bench/selective/selective.nt ntriples bench/selective/queries 3 count
+python3 bench/selective/gen.py 500000 > /tmp/selective.nt
+./target/release/sparq-cli bench /tmp/selective.nt ntriples bench/selective/queries 3 count
 python3 bench/u64-valueids/gen.py 1000000 /tmp/t3-literals.nt
 ./target/release/sparq-cli bench /tmp/t3-literals.nt ntriples bench/u64-valueids/queries 3 materialize
 
 # --- ingest / compression probes ---
-./target/release/sparq-cli ingest <truthy-slice.nt.zst> full
-./target/release/sparq-cli save  <data.nt> ntriples /tmp/idx
-./target/release/sparq-cli probe-compress /tmp/idx/spo.perm   # B/triple schemes
+./target/release/sparq-bench dump 100000 /tmp/data.nt
+./target/release/sparq-cli ingest /tmp/data.nt full
+./target/release/sparq-cli save /tmp/data.nt ntriples /tmp/idx
+./target/release/sparq-cli probe-compress /tmp/idx/perm0.bin   # B/triple schemes
 ./target/release/sparq-cli bench-mmap /tmp/idx bench/qlever-synthetic/queries 5 count
 
 # --- scaling sweep (OWN the box: idle, all cores) ---
-./target/release/sparq-cli scaling <data.nt> ntriples bench/qlever-synthetic/queries 1,2,4,8 3
+./target/release/sparq-cli scaling /tmp/data.nt ntriples bench/qlever-synthetic/queries 1,2,4,8 3
 
 # --- inference ---
 SPARQ_CLI=target/release/sparq-cli bench/inference/owl-bench.sh
 EYE=$HOME/.local/bin/eye SPARQ_CLI=target/release/sparq-cli bench/inference/eye-comparison.sh
 cargo run -p sparq-reason --example incremental_olympics_bench --release
-# access-controlled-query oracle (WAC/ACP/ODRL, sparq-acbench) — fail-closed pass/fail, no engine link:
-bench/ac/run.sh --smoke                              # per-commit smoke tier (bench/ac/run.sh --sf N = nightly)
+# Access control runs the independent oracle and then the live engine.
+bench/ac/run.sh --smoke                              # ACBENCH_NO_LIVE=1 selects the oracle alone
 
 # --- zk (standalone projects + Noir toolchain) ---
 ( cd bench/zk        && cargo bench )
 ( cd bench/zk-trace  && cargo bench )
-bench/zk-compose/scripts/gate_counts.sh > bench/zk-compose/gate_counts_latest.json
-bench/zk-compose/scripts/prove_verify.sh filter_int_d1
+python3 bench/zk-compose/scripts/gate_files.py --measure
 
 # --- conformance (correctness gates) ---
 scripts/fetch-conformance.sh && cargo run -p sparq-conformance
 scripts/fetch-inference-suites.sh && cargo run -p sparq-conformance --bin sparq-inference-conformance
 
-# --- vs QLever (needs QLever installed; see each dir's README) ---
+# --- vs QLever (start the Olympics server first, see bench/qlever-olympics/README.md) ---
 ( cd bench/qlever-olympics && ../../.qlever-venv/bin/python compare.py 5 compute )
 
 # --- versioned competitor comparison (Oxigraph / QLever / eye) — registry: bench/competitors.json ---

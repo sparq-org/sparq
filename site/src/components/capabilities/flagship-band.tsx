@@ -1,15 +1,15 @@
 // [OPUS-4.8] sq-vw3ax — bold /capabilities redesign FLAGSHIP band (server component).
 //
-// Faithful to the approved mockup (web-capabilities.html §FLAGSHIPS): the three flagship demos
+// Faithful to the approved mockup (web-capabilities.html §FLAGSHIPS): the flagship demos
 // promoted to a hero band ("start here") as large depth cards, BEFORE the long tail. Each card
 // is a real Surface from FLAGSHIPS (data/surfaces.ts) — real title, blurb, tier badge, and the
 // real /showcase/<slug> route. The lead card gets extra glow + a span. NO fabricated metrics:
 // the card shows only the honest blurb + tier badge; the proof itself runs on the linked page.
 
-import Link from "next/link";
 import { ArrowRight, Star } from "lucide-react";
 
 import { cn } from "@/lib/utils";
+import Link from "next/link";
 import { Badge } from "@/components/ui/badge";
 import { FLAGSHIPS, TIER_LABEL, TIER_VARIANT } from "@/data/surfaces";
 
@@ -19,7 +19,7 @@ export function FlagshipBand() {
       <div className="space-y-2">
         <p className="kicker">Start here</p>
         <h2 id="flagships-heading" className="display-2 font-semibold">
-          Three proofs that the breadth is real
+          Two demos that show the breadth is real
         </h2>
         <p className="measure text-[15px] text-muted-foreground">
           Not feature checkboxes — complete, runnable demos that each prove one hard
@@ -27,7 +27,7 @@ export function FlagshipBand() {
         </p>
       </div>
 
-      <ul className="grid gap-4 lg:grid-cols-[1.25fr_1fr_1fr]">
+      <ul className="grid gap-4 lg:grid-cols-[1.25fr_1fr]">
         {FLAGSHIPS.map((surface, i) => {
           const Icon = surface.icon;
           const lead = i === 0;

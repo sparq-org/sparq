@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use oxrdf::Triple;
 use sparq_engine::serialize::{
-    default_prefixes, write_jsonld, write_jsonld_document, DocumentLoader, JsonLdDocument,
+    default_prefixes, stop_jsonld_when, write_jsonld, write_jsonld_document, DocumentLoader, JsonLdDocument,
     JsonLdError, JsonLdErrorCode, JsonLdForm, JsonLdOptions, JsonLdValue, NamedGraph,
     RemoteDocument,
 };
@@ -233,7 +233,7 @@ impl JsonLdOutput {
     /// Whether the context or frame is one the processor accepts, so a bad one is a client
     /// error before the query runs. The outer error is as in [`write`](Self::write).
     pub fn check(&self) -> std::io::Result<Result<(), JsonLdError>> {
-        Ok(self.write(&[])?.map(drop))
+        Ok(self.write(&[], || false)?.map(drop))
     }
 
     /// The response `Content-Type`, naming the profile.
@@ -256,7 +256,13 @@ impl JsonLdOutput {
     }
 
     /// The whole document for `triples`. The outer error is the host's: it has no thread to spare.
-    pub fn write(&self, triples: &[Triple]) -> std::io::Result<Result<String, JsonLdError>> {
+    ///
+    /// Applying a context or frame fails soon after `stopped` returns true.
+    pub fn write(
+        &self,
+        triples: &[Triple],
+        stopped: impl Fn() -> bool + Send + 'static,
+    ) -> std::io::Result<Result<String, JsonLdError>> {
         let view: [NamedGraph<'_>; 1] = [(None, triples)];
         let plain = |form| Ok(Ok(write_jsonld(&view, form, &default_prefixes())));
         let document = match &self.document {
@@ -269,7 +275,9 @@ impl JsonLdOutput {
         // The processor recurses up to its nesting limit, which an unoptimised build does not
         // fit in the stack of a blocking worker.
         on_own_stack(STACK_BYTES, || {
-            write_jsonld_document(&view, document, &JsonLdOptions::default(), &self.documents)
+            stop_jsonld_when(stopped, || {
+                write_jsonld_document(&view, document, &JsonLdOptions::default(), &self.documents)
+            })
         })
     }
 }
@@ -327,6 +335,47 @@ mod tests {
         }
     }
 
+    /// Only a named context or frame can be wrong, so only those are checked before the query.
+    #[test]
+    fn a_named_context_or_frame_is_a_template() {
+        let mut documents = JsonLdDocuments::default();
+        documents.add("http://ex/f", "{}".into()).unwrap();
+        let output = |form: &str, link: &str| {
+            let accept = format!("application/ld+json;profile=\"{NS}{form}\"");
+            let links = [format!("<http://ex/f>; rel=\"{NS}{link}\"").into()];
+            JsonLdOutput::negotiate(Some(&accept), &links, &documents)
+        };
+        for (form, link, template) in [
+            ("expanded", "context", false),
+            ("flattened", "context", false),
+            ("compacted", "frame", false),
+            ("compacted", "context", true),
+            ("framed", "frame", true),
+        ] {
+            let output = output(form, link).unwrap().unwrap();
+            assert_eq!(output.has_template(), template, "{form} with a {link}");
+            assert!(output.content_type().ends_with(&format!("#{form}\"")));
+        }
+        let error = output("framed", "context").unwrap_err();
+        assert_eq!(error.code(), JsonLdErrorCode::InvalidFrame);
+    }
+
+    /// The check finds what the processor refuses, without any data.
+    #[test]
+    fn a_frame_is_checked_before_there_is_an_answer() {
+        let accept = format!("application/ld+json;profile=\"{NS}framed\"");
+        let links = [format!("<http://ex/f>; rel=\"{NS}frame\"").into()];
+        let check = |frame: &str| {
+            let mut documents = JsonLdDocuments::default();
+            documents.add("http://ex/f", frame.into()).unwrap();
+            let output = JsonLdOutput::negotiate(Some(&accept), &links, &documents);
+            output.unwrap().unwrap().check().unwrap()
+        };
+        assert!(check(r#"{"@embed": "@never"}"#).is_ok());
+        let error = check(r#"{"@embed": "@sometimes"}"#).unwrap_err();
+        assert_eq!(error.code(), JsonLdErrorCode::InvalidEmbedValue);
+    }
+
     #[test]
     fn a_thread_that_does_not_start_is_an_error() {
         assert_eq!(on_own_stack(STACK_BYTES, || 1).unwrap(), 1);
@@ -351,6 +400,8 @@ mod tests {
             link_targets(&[header, more], &context),
             ["http://ex/a,b", "c", "d"]
         );
+        // Outside a quoted string a backslash escapes nothing.
+        assert_eq!(link_targets(&[r"<a>;x=\, <b>;rel=style".into()], "style"), ["b"]);
         for none in [
             "",
             "<",
@@ -361,6 +412,7 @@ mod tests {
             "<x>; rel=next; rel=style",
             "<x>; rel=style; anchor=\"http://ex/other\"",
             "<x>; Anchor=\"#a\"; rel=style",
+            "<x>; anchor=\"#a\"; anchor=\"#b\"; rel=style",
         ] {
             assert!(link_targets(&[none.into()], "style").is_empty(), "{none}");
         }
@@ -373,6 +425,8 @@ mod tests {
         assert!(documents.add("http://ex/c", "{".into()).is_err());
         documents.add("http://ex/c", "{}".into()).unwrap();
         assert!(documents.add("http://ex/c", "{}".into()).is_err());
+        // Without the texts, which can be long.
+        assert_eq!(format!("{documents:?}"), "{\"http://ex/c\"}");
         assert!(documents.load_document("http://ex/c").is_ok());
         let error = documents.load_document("http://ex/d").unwrap_err();
         assert_eq!(error.code(), JsonLdErrorCode::LoadingDocumentFailed);

@@ -147,3 +147,24 @@ fn constant_numeric_facet_uses_the_closed_final_bucket() {
     assert!(summary.buckets[..9].iter().all(|bucket| bucket.count == 0));
     assert_eq!(summary.buckets[9].count, 2);
 }
+
+#[test]
+fn extreme_finite_values_keep_ordered_buckets_and_a_closed_midpoint() {
+    let graph =
+        Graph::load_str(&format!("<urn:s> <{AGE}> -1.7e308, 0, 1.7e308 ."), "turtle").unwrap();
+    let response = facets(&graph, &requested_age());
+    let summary = &response.numeric[0];
+    assert_eq!(
+        (summary.min, summary.max, summary.count),
+        (-1.7e308, 1.7e308, 3)
+    );
+    assert_eq!(summary.buckets[5].lo, 0.0);
+    assert!(summary
+        .buckets
+        .iter()
+        .all(|b| b.lo.is_finite() && b.hi.is_finite() && b.lo < b.hi));
+    assert_eq!(
+        summary.buckets.iter().map(|b| b.count).collect::<Vec<_>>(),
+        [1, 0, 0, 0, 0, 1, 0, 0, 0, 1]
+    );
+}

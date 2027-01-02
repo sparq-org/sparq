@@ -130,7 +130,7 @@ skip metadata.** *(perm-indexes / columnar — QLever, COTTAS)*
   from block metadata; RDF-3X shows the dedicated structure is near-free and exact.
   **[literature]**
 - **Cost:** small — largely already available since permutation block metadata yields
-  exact 1-/2-prefix counts (ARCHITECTURE §3.2 "aggregated indexes for stats"); the
+  exact 1-/2-prefix counts (blueprint §3.2 "aggregated indexes for stats"); the
   work is making them a first-class planner input + COUNT fast-path.
 - **Composes:** feeds the DPccp/DPhyp planner and the AGM/ρ* LP; complements
   characteristic sets (which cover stars) on the cheaper exact-pair side.
@@ -174,7 +174,7 @@ inner loop.** *(graph-native / WCOJ — Aberger SIGMOD'16)*
 - **Win:** a SIMD-vectorized uint-intersection kernel for the leapfrog inner
   intersection, plus an adaptive bitset path for **dense join variables** that
   auto-selects when bitset-AND beats sorted-merge — the same crossover the bit-report
-  measured for Roaring. ARCHITECTURE.md already flags `[wcoj-emptyheaded]` as a
+  measured for Roaring. architecture-blueprint.md already flags `[wcoj-emptyheaded]` as a
   target; the hardware research measured **NEON merge-intersection at 1.6–2.8×**.
   **[measured (NEON); claimed-by-authors (EmptyHeaded ~3 orders on triangle/clique)]**
 - **Cost:** small-medium — replace the scalar inner-loop multiway intersection in
@@ -183,7 +183,7 @@ inner loop.** *(graph-native / WCOJ — Aberger SIGMOD'16)*
 - **Composes:** serves the WCOJ subsystem sparq differentiates on vs QLever;
   converges with the Roaring P1 dense recommendation (shared density-crossover
   validation). **Do NOT** adopt EmptyHeaded's full persistent trie store (redundant
-  with the permutations) or its GHD code-generator (ARCHITECTURE defers JIT).
+  with the permutations) or its GHD code-generator (the blueprint defers JIT).
 - **Goal:** native primarily; the bitset path degrades gracefully under WASM's
   128-bit SIMD ceiling (it wins on bytes-moved, not lane width).
 
@@ -224,7 +224,7 @@ increment.** *(columnar — Lemire/Boytsov; `bitpacking` Rust crate)*
   on numeric columns it often improves **both** ZSTD ratio and decode speed. Ready
   Rust crate (`bitpacking`, port of simdcomp) with a scalar WASM fallback.
   **[literature]**
-- **Cost:** small. ARCHITECTURE.md already names it (`[gap-delta-pfor]`,
+- **Cost:** small. architecture-blueprint.md already names it (`[gap-delta-pfor]`,
   `[simd-01-simd-bp128-fastpfor]`).
 - **Composes:** a pre-transform inside the M3 block path; gives **no compressed
   seek** (that is EF's job) — it is a refinement, not the differentiator.
@@ -370,7 +370,7 @@ m-n / streaming wedge.** *(WCOJ-and-factorized)*
   the win only materialises when results actually factorise (cyclic/Boolean queries
   may not).
 - **When to adopt:** it targets two real sparq weaknesses — **high-fan-out
-  intermediates** (QLever's OOM regime; ARCHITECTURE already lists factorised/
+  intermediates** (QLever's OOM regime; the blueprint already lists factorised/
   vector-group output at M4+) and **large result serialisation** (emit factorised +
   enumerate). Adopt the Kuzu blueprint when M4 tackles m-n/streaming intermediates.
   Goal: native (the OOM fix) + result-export.
@@ -661,7 +661,7 @@ TripleID-Q <https://arxiv.org/pdf/1807.01409> · Wukong+G
 <https://www.usenix.org/system/files/conference/atc18/atc18-wang-siyuan.pdf> ·
 gStore-GPU <https://dl.acm.org/doi/10.14778/2002974.2002976>
 
-**Internal cross-references.** `research/ARCHITECTURE.md` (§3.2 permutations + M3
+**Internal cross-references.** `research/architecture-blueprint.md` (§3.2 permutations + M3
 plan, §3.4 planner + WCOJ, §5 roadmap, §6 WASM), `research/bit-level-encoding.md`
 (Roaring dense-tier P1/P2, Ring M5+ P3, BSI/tensor/embedding rejections, the measured
 density crossover + bandwidth-bound thesis), `research/BENCHMARKS.md` (the measured

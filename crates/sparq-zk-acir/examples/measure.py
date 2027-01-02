@@ -24,7 +24,7 @@ from cases import ROOT, cases
 
 TARGET = ["-t", "noir-recursive"]
 CRS = ["--crs_path", "/tmp/sparq_noir_query_crs"]
-CONTROLS = ["table", "result", "request_digest", "credential"]
+CONTROLS = ["table", "result", "credential"]
 BIN = Path(os.environ["CARGO_TARGET_DIR"]) / "release/examples/campaign"
 MANIFEST = Path(__file__).resolve().parents[1] / "coverage.json"
 ENVIRONMENT = ("environment", "cpu", "nproc", "ram", "rust", "nargo", "bb", "target")
@@ -169,14 +169,14 @@ def controls(directory, pkg, outputs):
             raise RuntimeError(f"Noir produced a witness after altering {name}")
 
     # Result.toml is rendered from the same alternate answer as direct ACIR.
-    # Only the result and its binding may differ from the honest inputs.
+    # Only the result may differ from the honest inputs.
     altered = (directory / pkg / "Result.toml").read_text()
     changed = {
         a.partition(" = ")[0]
         for a, b in zip(source.splitlines(), altered.splitlines(), strict=True)
         if a != b
     }
-    if changed != {"result", "statement_binding"}:
+    if changed != {"result"}:
         raise ValueError(f"unexpected result control changes: {changed}")
     expected = (
         ("Assertion failed: ASK result", "ops_core.nr:")
@@ -185,14 +185,12 @@ def controls(directory, pkg, outputs):
     )
     reject("result", "Result", expected)
 
-    for name in ["t0", "request_digest", "credential_proof_0"]:
+    for name in ["t0", "credential_proof_0"]:
         match = re.search(rf"^{name} = (.*)$", source, re.MULTILINE)
         if match is None:
             raise ValueError(f"missing witness input {name}")
         old = match[1]
-        if name == "request_digest":
-            new = old.replace("7", "8", 1)
-        elif name == "credential_proof_0":
+        if name == "credential_proof_0":
             new = re.sub(r'\bs\s*=\s*"[^"]+"', 's = "1"', old, count=1)
         else:
             new = re.sub(

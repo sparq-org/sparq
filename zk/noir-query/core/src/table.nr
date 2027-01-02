@@ -61,19 +61,24 @@ pub fn same_row<let V: u32>(a: [TermCell; V], b: [TermCell; V]) -> bool {
 }
 
 pub fn row_less<let V: u32>(a: [TermCell; V], b: [TermCell; V]) -> bool {
-    let mut less = false;
-    let mut equal = true;
-    for v in 0..V {
-        let cell_less = (!a[v].bound & b[v].bound)
-            | ((a[v].bound == b[v].bound) & a[v].bound
-                & (a[v].enc.lt(b[v].enc) | ((a[v].enc == b[v].enc) & ((a[v].kind < b[v].kind) | ((a[v].kind == b[v].kind) & (a[v].scope < b[v].scope))))));
-        less = less | (equal & cell_less);
-        equal = equal & same_term(a[v], b[v]);
+    // The first column that differs decides. Without one, the last column does.
+    let mut x = order_fields(a[V - 1]);
+    let mut y = order_fields(b[V - 1]);
+    for i in 1..V {
+        let v = V - 1 - i;
+        if !same_term(a[v], b[v]) { x = order_fields(a[v]); y = order_fields(b[v]); }
     }
-    less
+    (!x.bound & y.bound)
+        | (x.bound & y.bound & (crate::term::field_lt(x.enc, y.enc)
+            | ((x.enc == y.enc) & crate::term::bounded_lt::<40>(x.tie, y.tie))))
+}
+// Terms of one encoding are ordered by kind and then by credential scope.
+struct OrderFields { bound: bool, enc: Field, tie: Field }
+fn order_fields(c: TermCell) -> OrderFields {
+    OrderFields { bound: c.bound, enc: c.enc, tie: c.kind as Field * 0x100000000 + c.scope as Field }
 }
 
-fn check_storage<let R:u32,let V:u32>(table:Table<R,V>) {
+pub(crate) fn check_storage<let R:u32,let V:u32>(table:Table<R,V>) {
     assert(table.len<=R,"table capacity");
     for i in 0..R {for v in 0..V {
         check_cell(table.rows[i][v]);
@@ -188,17 +193,17 @@ pub fn canonicalize<let R: u32, let V: u32>(mut table: Table<R, V>) -> Table<R, 
         let (b, c) = exchange(b, c);
         rows = [a.row, b.row, c.row, d.row];
         for i in 0..R { table.rows[i] = rows[i]; }
-    } else if (R == 8) | (R == 16) | (R == 32) {
+    } else if (R == 8) | (R == 16) | (R == 32) | (R == 64) {
         let mut wires = [SortRow {row:[unbound();V],active:false,ordinal:0};R];
         for i in 0..R {
             wires[i] = SortRow {row:table.rows[i],active:i < table.len,ordinal:i};
         }
         // Bitonic stages compare a total key including the original ordinal.
         // Reversing intermediate runs therefore preserves stable final order.
-        for stage in 0..5 {
+        for stage in 0..6 {
             let width = 1u32 << (stage + 1);
             if width <= R {
-                for pass in 0..5 {
+                for pass in 0..6 {
                     if pass <= stage {
                         let stride = width >> (pass + 1);
                         for i in 0..R {

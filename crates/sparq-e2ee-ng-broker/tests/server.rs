@@ -2,42 +2,14 @@
 
 mod common;
 
+use common::net::*;
 use common::*;
 use sparq_e2ee_ng::broker_protocol::*;
-use sparq_e2ee_ng_broker::{Broker, BrokerConfig, Server, ServerConfig};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
+use sparq_e2ee_ng::capability::Validity;
+use sparq_e2ee_ng_broker::{BrokerConfig, ServerConfig};
+use std::io::{Read, Write};
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
-
-const PATIENCE: Duration = Duration::from_secs(20);
-
-fn serve(cfg: BrokerConfig, server: ServerConfig) -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let broker = Broker::new(cfg).unwrap();
-    std::thread::spawn(move || Server::new(listener, broker, server).run());
-    addr
-}
-
-fn dial(addr: SocketAddr) -> TcpStream {
-    let s = TcpStream::connect(addr).unwrap();
-    s.set_read_timeout(Some(PATIENCE)).unwrap();
-    s
-}
-
-fn peer(addr: SocketAddr) -> Peer {
-    Peer::new(Box::new(StreamTransport::new(dial(addr), 1 << 24)))
-}
-
-/// The server ends the connection; `false` if it does not within [`PATIENCE`].
-fn closes(mut s: &TcpStream) -> bool {
-    let mut sink = Vec::new();
-    match s.read_to_end(&mut sink) {
-        Ok(_) => true,
-        Err(e) => e.kind() == std::io::ErrorKind::ConnectionReset,
-    }
-}
 
 #[test]
 fn quiet_subscribers_are_told_and_can_fetch() {
@@ -64,6 +36,25 @@ fn quiet_subscribers_are_told_and_can_fetch() {
     roots.sort_by_key(OpaqueBlock::id);
     let ids: Vec<_> = roots.iter().map(OpaqueBlock::id).collect();
     assert_eq!(reader.fetch(&r, &ids), roots);
+}
+
+#[test]
+fn grants_are_checked_against_the_clock_of_the_server() {
+    let addr = serve(BrokerConfig::default(), ServerConfig::default());
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    for (not_before, not_after, valid) in [
+        (now - 600, now + 600, true),
+        (0, now - 600, false),
+        (now + 600, u64::MAX, false),
+    ] {
+        let r = Repo::new();
+        let validity = Validity {
+            not_before,
+            not_after,
+        };
+        let opened = peer(addr).open(r.grant_for(&r.publisher, validity), &r.publisher);
+        assert_eq!(opened.is_ok(), valid, "{opened:?}");
+    }
 }
 
 #[test]
@@ -118,106 +109,46 @@ fn a_client_that_does_not_read_is_disconnected() {
             ..Default::default()
         },
     );
+    check_deaf_client(|| tcp(addr));
+}
+
+/// Room for four of the largest answers is taken by one client only in part.
+#[test]
+fn a_client_that_does_not_read_leaves_room_for_others() {
+    let mut cfg = BrokerConfig::default();
+    cfg.limits.max_block_bytes = 3 << 19;
+    cfg.limits.max_message_bytes = 2 << 20;
+    let server = ServerConfig {
+        max_unsent_bytes: 4 * cfg.limits.max_message_bytes,
+        write_timeout: 2 * PATIENCE,
+        ..Default::default()
+    };
+    let addr = serve(cfg, server);
     let r = Repo::new();
     let mut p = peer(addr);
     p.open(r.grant(), &r.publisher).unwrap();
-    let big = r.block(&vec![7; 60_000]);
-    p.publish(&r, &big);
-
-    let s = dial(addr);
-    let mut slow = Peer::new(Box::new(StreamTransport::new(
-        s.try_clone().unwrap(),
-        1 << 24,
-    )));
-    slow.ok(r.open());
-    let (_, get) = slow.client.request(&r.get(&[big.id()])).unwrap();
-    s.set_write_timeout(Some(PATIENCE / 4)).unwrap();
-    // Ask again and again, never read. Once the server gives up, writing fails
-    // because the connection is gone, not because this end ran out of patience.
-    let error = loop {
-        if let Err(e) = slow.link.send(&get) {
-            break e.kind();
-        }
-    };
-    use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
-    assert!(matches!(error, BrokenPipe | ConnectionReset), "{error:?}");
-    p.ok(r.pin(true)); // others are served
-}
-
-/// A connection that asks for blocks many times and never reads an answer. An
-/// extension field of `padding` bytes makes its requests as long as uploads.
-#[cfg(target_os = "linux")]
-fn deaf(
-    addr: SocketAddr,
-    r: &Repo,
-    ids: &[sparq_e2ee_ng::ids::BlockId],
-    requests: usize,
-    padding: usize,
-) -> TcpStream {
-    let s = dial(addr);
-    let mut p = Peer::new(Box::new(StreamTransport::new(
-        s.try_clone().unwrap(),
-        1 << 24,
-    )));
-    p.open(r.grant(), &r.publisher).unwrap(); // others may not send long frames
-    s.set_write_timeout(Some(Duration::from_millis(200)))
-        .unwrap();
-    for _ in 0..requests {
-        let (_, mut get) = p.client.request(&r.get(ids)).unwrap();
-        get[0] += 1; // one more map entry, with key -1
-        get.push(0x20);
-        get.extend(sparq_e2ee_ng::cbor::enc_bytes(&vec![0; padding]));
-        if p.link.send(&get).is_err() {
-            break;
-        }
+    let block = r.block(&[7; 500_000]);
+    p.publish(&r, &block);
+    let mut deaf = peer(addr);
+    deaf.ok(r.open());
+    for _ in 0..40 {
+        let (_, get) = deaf.client.request(&r.get(&[block.id()])).unwrap();
+        deaf.link.send(&get).unwrap();
     }
-    s
+    // Meanwhile the answers fill what the system buffers.
+    let start = Instant::now();
+    for _ in 0..25 {
+        assert_eq!(p.fetch(&r, &[block.id()]).len(), 1);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(start.elapsed() < PATIENCE / 2);
 }
 
-/// Without a shared bound, each of these would cost the largest answer.
 #[cfg(target_os = "linux")]
 #[test]
 fn many_clients_that_do_not_read_share_one_bound() {
-    let (budget, ids) = ("16000000", "16");
-    let d = Daemon::start(&["--max-unsent-bytes", budget, "--max-ids-per-request", ids]);
-    let limits = WireLimits {
-        max_ids_per_request: 16,
-        ..Default::default()
-    };
-    let padding = limits.max_blockless_bytes() as usize;
-    let rss = || {
-        let status = std::fs::read_to_string(format!("/proc/{}/status", d.0.id())).unwrap();
-        let line = status.lines().find(|l| l.starts_with("VmRSS:")).unwrap();
-        let kib = line.split_whitespace().nth(1).unwrap();
-        kib.parse::<u64>().unwrap() * 1024
-    };
-    let r = Repo::new();
-    let mut p = peer(d.1);
-    p.open(r.grant(), &r.publisher).unwrap();
-    let blocks: Vec<_> = (0..7).map(|_| r.block(&vec![7; 1_000_000])).collect();
-    for b in &blocks {
-        p.call(r.put(std::slice::from_ref(b))).unwrap();
-    }
-    let ids: Vec<_> = blocks.iter().map(OpaqueBlock::id).collect();
-    assert_eq!(p.fetch(&r, &ids).len(), 7, "one answer has them all");
-    let before = rss();
-    let deaf: Vec<_> = (0..40).map(|_| deaf(d.1, &r, &ids, 8, padding)).collect();
-    let mut most = 0;
-    for _ in 0..20 {
-        most = most.max(rss());
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let grown = most.saturating_sub(before);
-    // 16 MB for the answers, once and not twice, and a little per connection.
-    assert!(grown < 30_000_000, "{grown} bytes for messages");
-
-    // Requests that need no room go on, and blocks can be fetched again once the
-    // others are gone.
-    let start = Instant::now();
-    assert_eq!(p.page(&r, None).block_ids.len(), 7);
-    drop(deaf);
-    assert_eq!(p.fetch(&r, &ids).len(), 7);
-    assert!(start.elapsed() < PATIENCE);
+    let d = Daemon::start(DEAF_ARGS);
+    check_deaf_clients(&d, || tcp(d.addr));
 }
 
 #[test]
@@ -258,37 +189,6 @@ fn closes_quickly(addr: SocketAddr) -> bool {
     !matches!(s.read(&mut [0]), Err(e) if e.kind() != std::io::ErrorKind::ConnectionReset)
 }
 
-struct Daemon(Child, SocketAddr);
-
-impl Daemon {
-    fn start(args: &[&str]) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_sparq-e2ee-ng-brokerd"))
-            .args(["--listen", "127.0.0.1:0", "--quiet"])
-            .args(args)
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        let addr = line
-            .trim()
-            .strip_prefix("listening ")
-            .expect(&line)
-            .parse()
-            .unwrap();
-        Daemon(child, addr)
-    }
-}
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 #[test]
 fn a_killed_daemon_with_a_journal_keeps_what_it_acknowledged() {
     let dir = tempfile::tempdir().unwrap();
@@ -297,14 +197,14 @@ fn a_killed_daemon_with_a_journal_keeps_what_it_acknowledged() {
     let r = Repo::new();
     let root = r.block(b"x");
     let d = Daemon::start(&args);
-    let mut p = peer(d.1);
+    let mut p = peer(d.addr);
     p.open(r.grant(), &r.publisher).unwrap();
     p.publish(&r, &root);
     p.ok(r.pin(true));
     drop(d); // SIGKILL
 
     let d = Daemon::start(&args);
-    let mut q = peer(d.1);
+    let mut q = peer(d.addr);
     q.ok(r.open());
     assert_eq!(q.page(&r, None).events, [r.announce(&root)]);
     assert_eq!(q.fetch(&r, &[root.id()]), [root]);
@@ -316,6 +216,52 @@ fn a_killed_daemon_with_a_journal_keeps_what_it_acknowledged() {
 }
 
 #[test]
+fn a_daemon_that_is_not_quiet_logs_every_request() {
+    let r = Repo::new();
+    let ask = |d: &Daemon| {
+        assert_eq!(peer(d.addr).call(r.open()), Err(ErrorCode::NotFound));
+    };
+    assert_eq!(said_during(&["--quiet"], ask), "");
+    let log = said_during(&[], ask);
+    assert_eq!(log.lines().count(), 2, "Hello and OpenRepo: {log}");
+}
+
+#[test]
+fn the_daemon_says_what_it_drops_from_a_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("journal");
+    let args = ["--quiet", "--journal", journal.to_str().unwrap()];
+    assert_eq!(said_during(&args, |_| ()), "");
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&journal)
+        .unwrap();
+    file.write_all(b"abc").unwrap();
+    let dropped = "journal: dropped an unusable last record of 3 bytes\n";
+    assert_eq!(said_during(&args, |_| ()), dropped);
+    assert_eq!(said_during(&args, |_| ()), "");
+}
+
+/// Its directory is the current one.
+#[test]
+fn a_journal_needs_no_directory_in_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = env!("CARGO_BIN_EXE_sparq-e2ee-ng-brokerd");
+    let mut child = std::process::Command::new(daemon)
+        .args(["--listen", "127.0.0.1:0", "--quiet", "--journal", "journal"])
+        .current_dir(dir.path())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = [0; 9];
+    let listens = child.stdout.take().unwrap().read_exact(&mut said);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(listens.is_ok() && said == *b"listening");
+    assert!(dir.path().join("journal").exists());
+}
+
+#[test]
 fn the_daemon_refuses_arguments_it_does_not_understand() {
     for args in [
         &["--lissten", "127.0.0.1:0"][..],
@@ -323,12 +269,9 @@ fn the_daemon_refuses_arguments_it_does_not_understand() {
         &["--max-topics", "many"],
         &["--admin-key", "abcd"],
         &["--max-block-bytes", "0"],
+        #[cfg(not(feature = "websocket"))]
+        &["--listen-ws", "127.0.0.1:0"],
     ] {
-        let out = Command::new(env!("CARGO_BIN_EXE_sparq-e2ee-ng-brokerd"))
-            .args(args)
-            .output();
-        let out = out.unwrap();
-        assert!(!out.status.success(), "{args:?}");
-        assert!(!out.stderr.is_empty(), "{args:?}");
+        check_refused(args);
     }
 }

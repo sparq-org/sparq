@@ -1,4 +1,4 @@
-// [OPUS-4.8] sq-xoxu — built-in examples for the live /surface/full-text playground. The
+// [OPUS-4.8] sq-xoxu — built-in examples for the live full-text playground in /capabilities. The
 // default is the classic "quick brown fox" walkthrough from skills/full-text-search/SKILL.md
 // + the sparq-text-wasm README: a tiny N-Triples corpus of comment literals, queried with
 // `text:matches` (AND of tokens) + `text:score` (BM25), ranked. Each example pins the corpus

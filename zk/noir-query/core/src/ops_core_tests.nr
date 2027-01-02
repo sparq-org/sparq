@@ -65,21 +65,6 @@ fn scan_reordered() { ops_core::scan([[iri(1),iri(9),iri(10)],[iri(2),iri(9),iri
 fn scan_padding() { ops_core::scan([[iri(1),iri(9),iri(10)],[iri(2),iri(9),iri(10)],[iri(1),iri(9),iri(10)]],[true,true,true],[0,1,1],[unbound(),iri(9),iri(10)],Table {rows:[[iri(1)],[iri(2)],[iri(3)],[unbound()]],len:2}, [0,1,0], [0,1,0,0]); }
 
 #[test]
-fn join_honest() { ops_core::join(two(),Table {rows:[[]],len:1},[0],[0],two()); }
-
-#[test(should_fail_with = "join completeness or capacity")]
-fn join_missing() { ops_core::join(two(),Table {rows:[[]],len:1},[0],[0],one()); }
-
-#[test(should_fail_with = "join extra binding")]
-fn join_extra() { ops_core::join(two(),Table {rows:[[]],len:1},[0],[0],Table {rows:[[iri(1)],[iri(2)],[iri(3)],[unbound()]],len:3}); }
-
-#[test(should_fail_with = "table order")]
-fn join_reordered() { ops_core::join(two(),Table {rows:[[]],len:1},[0],[0],Table {rows:[[iri(2)],[iri(1)],[unbound()],[unbound()]],len:2}); }
-
-#[test(should_fail_with = "table padding")]
-fn join_padding() { ops_core::join(two(),Table {rows:[[]],len:1},[0],[0],Table {rows:[[iri(1)],[iri(2)],[iri(3)],[unbound()]],len:2}); }
-
-#[test]
 fn filter_honest() { ops_core::filter(two(),[ops_core::Boolean {value:true,is_error:false};4],two()); }
 
 #[test(should_fail_with = "operator length")]
@@ -140,25 +125,22 @@ fn slice_reordered() { ops_core::slice(two(),0,true,2,Table {rows:[[iri(2)],[iri
 fn slice_padding() { ops_core::slice(two(),0,true,2,Table {rows:[[iri(1)],[iri(2)],[iri(3)],[unbound()]],len:2}); }
 
 #[test]
-fn select_honest() { ops_core::select(two(),two()); }
+fn select_honest() { ops_core::select(two(),LABELS,two()); }
 
 #[test(should_fail_with = "operator length")]
-fn select_missing() { ops_core::select(two(),one()); }
+fn select_missing() { ops_core::select(two(),LABELS,one()); }
 
 #[test(should_fail_with = "operator length")]
-fn select_extra() { ops_core::select(two(),Table {rows:[[iri(1)],[iri(2)],[iri(3)],[unbound()]],len:3}); }
+fn select_extra() { ops_core::select(two(),LABELS,Table {rows:[[iri(1)],[iri(2)],[iri(3)],[unbound()]],len:3}); }
 
 #[test(should_fail_with = "table order")]
-fn select_reordered() { ops_core::select(two(),Table {rows:[[iri(2)],[iri(1)],[unbound()],[unbound()]],len:2}); }
+fn select_reordered() { ops_core::select(two(),LABELS,Table {rows:[[iri(2)],[iri(1)],[unbound()],[unbound()]],len:2}); }
 
 #[test(should_fail_with = "table padding")]
-fn select_padding() { ops_core::select(two(),Table {rows:[[iri(1)],[iri(2)],[iri(3)],[unbound()]],len:2}); }
+fn select_padding() { ops_core::select(two(),LABELS,Table {rows:[[iri(1)],[iri(2)],[iri(3)],[unbound()]],len:2}); }
 
 #[test(should_fail_with = "scan completeness or capacity")]
 fn scan_overflow() { ops_core::scan([[iri(1),iri(9),iri(10)],[iri(2),iri(9),iri(10)],[iri(3),iri(9),iri(10)]],[true;3],[0,1,1],[unbound(),iri(9),iri(10)],empty::<2,1>(), [0;3], [0;2]); }
-
-#[test(should_fail_with = "join completeness or capacity")]
-fn join_overflow() { ops_core::join(two(),two(),[0,1],[1,0],empty::<2,2>()); }
 
 #[test(should_fail_with = "operator capacity")]
 fn filter_overflow() { ops_core::filter(two(),[ops_core::Boolean {value:true,is_error:false};4],empty::<1,1>()); }
@@ -173,7 +155,7 @@ fn distinct_overflow() { ops_core::distinct(two(),empty::<1,1>()); }
 fn slice_overflow() { ops_core::slice(two(),0,false,0,empty::<1,1>()); }
 
 #[test(should_fail_with = "table capacity")]
-fn select_overflow() { ops_core::select(two(),Table {rows:[[iri(1)],[iri(2)],[unbound()],[unbound()]],len:5}); }
+fn select_overflow() { ops_core::select(two(),LABELS,Table {rows:[[iri(1)],[iri(2)],[unbound()],[unbound()]],len:5}); }
 
 #[test]
 fn ask_honest() { ops_core::ask(two(), true); ops_core::ask(empty::<4,1>(), false); }
@@ -188,28 +170,66 @@ fn ask_padding() { ops_core::ask(Table {rows:[[iri(1)],[iri(2)]],len:1},true); }
 #[test(should_fail_with = "table capacity")]
 fn ask_overflow() { ops_core::ask(Table {rows:[[iri(1)],[iri(2)]],len:3},true); }
 #[test]
-fn repeated_pattern_variable_and_blank_scope() {
+fn repeated_pattern_variable() {
     ops_core::scan([[iri(1),iri(9),iri(2)]],[true],[0,1,0],[unbound(),iri(9),unbound()],empty::<2,1>(), [0], [0;2]);
-    let mut a = iri(1); a.kind = 2; a.scope = 1;
-    let mut b = a; b.scope = 2;
-    ops_core::join(Table{rows:[[a]],len:1},Table{rows:[[b]],len:1},[0],[0],empty::<2,1>());
-}
-#[test]
-fn values_unbound_join_compatibility_preserves_multiplicity() {
-    ops_core::join(Table{rows:[[unbound()],[iri(1)]],len:2},Table{rows:[[iri(1)]],len:1},[0],[0],Table{rows:[[iri(1)],[iri(1)]],len:2});
 }
 
 #[test]
 fn select_blank_nodes_are_result_local() {
     let mut private = iri(42); private.kind = 2; private.scope = 1;
     let mut public = iri(1); public.kind = 2;
-    ops_core::select(Table{rows:[[private]],len:1},Table{rows:[[public]],len:1});
+    ops_core::select(Table{rows:[[private]],len:1},[[1]],Table{rows:[[public]],len:1});
 }
+
+fn blank(enc: Field) -> TermCell {
+    let mut cell = iri(enc);
+    cell.kind = 2;
+    cell
+}
+
+// Two blank nodes a < b in the rows (a, b) and (b, b).
+fn relabelled(labels: [[u32; 2]; 2], result: [[TermCell; 2]; 2]) {
+    let (mut a, mut b) = (blank(42), blank(43));
+    a.scope = 1;
+    b.scope = 1;
+    ops_core::select(Table { rows: [[a, b], [b, b]], len: 2 }, labels, Table { rows: result, len: 2 });
+}
+
+#[test]
+fn select_takes_the_labels_of_the_presented_order() {
+    let (one, two) = (blank(1), blank(2));
+    relabelled([[1, 2], [2, 2]], [[one, two], [two, two]]);
+    relabelled([[2, 1], [1, 1]], [[one, one], [two, one]]);
+}
+
+#[test(should_fail_with = "released blank label")]
+fn select_rejects_one_label_for_two_blank_nodes() {
+    relabelled([[1, 1], [1, 1]], [[blank(1); 2]; 2]);
+}
+
+#[test(should_fail_with = "released blank label")]
+fn select_rejects_two_labels_for_one_blank_node() {
+    relabelled([[1, 2], [2, 3]], [[blank(1), blank(2)], [blank(2), blank(3)]]);
+}
+
+fn sequenced(first: Field, second: Field) {
+    // The table is a proved sequence, so b precedes a here.
+    ops_core::select_sequence(
+        Table { rows: [[blank(43)], [blank(42)], [blank(43)]], len: 3 },
+        Table { rows: [[blank(first)], [blank(second)], [blank(first)]], len: 3 },
+    );
+}
+
+#[test]
+fn a_sequence_numbers_blank_nodes_in_its_own_order() { sequenced(1, 2); }
+
+#[test(should_fail_with = "canonical permutation")]
+fn a_sequence_rejects_other_labels() { sequenced(2, 1); }
 
 #[test(should_fail_with = "canonical permutation")]
 fn select_rejects_credential_scoped_result_cells() {
     let mut private = iri(42); private.kind = 2; private.scope = 1;
-    ops_core::select(Table{rows:[[private]],len:1},Table{rows:[[private]],len:1});
+    ops_core::select(Table{rows:[[private]],len:1},[[1]],Table{rows:[[private]],len:1});
 }
 
 #[test(should_fail_with = "operator length")]
@@ -351,7 +371,14 @@ fn expression_cell(class: u8, key: Field, enc: Field) -> TermCell {
     } else if (class == 3) | (class == 4) | (class == 8) {
         key * 0x100000000000000000000000000000000000000000000
     } else { key };
-    TermCell {bound:true, kind:3, enc, key_class:class, key: payload + class as Field * 0x1000000000000000000000000000000000000000000000000000000000000, dt:0, lang:0, scope:0}
+    let dt = if class == 1 { crate::suite_constants::DT_INTEGER }
+        else if class == 2 { crate::suite_constants::DT_DOUBLE }
+        else if (class == 3) | (class == 4) { crate::suite_constants::DT_DATETIME }
+        else if class == 5 { crate::suite_constants::DT_BOOLEAN }
+        else if (class == 6) | (class == 7) { crate::suite_constants::DT_STRING }
+        else if class == 8 { crate::suite_constants::DT_DATE }
+        else { crate::suite_constants::DT_DECIMAL };
+    TermCell {bound:true, kind:3, enc, key_class:class, key: payload + class as Field * 0x1000000000000000000000000000000000000000000000000000000000000, dt, lang:0, scope:0}
 }
 fn expr_step(op: u8, a: u32, b: u32, parameter: u32, comparison: u8) -> crate::ops_core_expr::Step {
     crate::ops_core_expr::Step {op, a, b, parameter, comparison}
@@ -399,12 +426,62 @@ fn expression_compare_case(a: TermCell, b: TermCell, comparison: u8) {
     let _result=crate::ops_core_expr::evaluate(Table {rows:[[a]],len:1},[b],
         [expr_step(0,0,0,0,0),expr_step(1,0,0,0,0),expr_step(2,0,1,0,comparison)]);
 }
-#[test(should_fail_with = "literal comparison range")]
-fn expression_comparison_refuses_unrepresentable_keys() { expression_compare_case(expression_cell(0x7f,0,1),expression_cell(1,2,2),0); }
-#[test(should_fail_with = "floating-point comparison not yet supported")]
-fn expression_comparison_refuses_the_pending_float_lane() { expression_compare_case(expression_cell(2,0,1),expression_cell(1,2,2),0); }
-#[test(should_fail_with = "mixed timezone comparison not yet supported")]
-fn expression_comparison_refuses_mixed_timezone_classes() { expression_compare_case(expression_cell(3,0,1),expression_cell(4,2,2),1); }
+fn checked_float(bits: u64, single: bool) -> TermCell {
+    let nan = (bits & 0x7fffffffffffffff) > 0x7ff0000000000000;
+    let (class, key) = crate::term_key::float_key(true, nan, bits);
+    let mut cell = expression_cell(class, 0, 1);
+    cell.dt = if single { crate::suite_constants::DT_FLOAT } else { crate::suite_constants::DT_DOUBLE };
+    cell.key = key;
+    cell
+}
+
+fn compare_result(a: TermCell, b: TermCell, op: u8) -> crate::ops_core::Boolean {
+    crate::ops_core_expr::evaluate(Table { rows: [[a]], len: 1 }, [b],
+        [expr_step(0,0,0,0,0), expr_step(1,0,0,0,0), expr_step(2,0,1,0,op)])[0]
+}
+
+#[test]
+fn expression_comparison_promotes_once_at_ieee_midpoints() {
+    let relation = |a: TermCell, b: TermCell, op: u8| crate::ops_key_number::compare(a, b, op).0.value;
+    let signed = |n: Field| expression_cell(1, n, 2);
+    for negative in [false, true] {
+        let delta: Field = if negative { -1 } else { 1 };
+        let mask: u64 = if negative { 0x8000000000000000 } else { 0 };
+        for single in [false, true] {
+            let power: Field = if single { 16777216 } else { 9007199254740992 };
+            let bits: u64 = if single { 0x4170000000000000 } else { 0x4340000000000000 };
+            let first = checked_float(bits | mask, single);
+            let midway = signed((power + 1) * delta);
+            assert(relation(first, midway, 0));
+            assert(relation(midway, first, 0));
+            assert(!relation(first, signed((power - 1) * delta), 0));
+            let next = checked_float((bits + (if single { 1 << 29 } else { 1 })) | mask, single);
+            assert(!relation(next, midway, 0));
+            assert(relation(midway, next, if negative { 3 } else { 1 }));
+        }
+    }
+    let nan = checked_float(0x7ff8000000000000, false);
+    let compared = compare_result(nan, nan, 0);
+    assert(!compared.value & !compared.is_error);
+    assert(relation(signed(2), checked_float(0x4000000000000000, false), 0));
+    assert(relation(signed(0), checked_float(1, false), 1));
+    assert(relation(signed(1), checked_float(0x7ff0000000000000, false), 1));
+}
+
+#[test]
+fn expression_comparison_reads_a_missing_timezone_as_utc() {
+    let a = expression_cell(3, 1, 1);
+    let same = expression_cell(4, 1, 2);
+    let later = expression_cell(4, 2, 3);
+    for op in 0..5 {
+        let compared = compare_result(a, same, op as u8);
+        assert(!compared.is_error);
+        assert_eq(compared.value, (op != 1) & (op != 3));
+    }
+    assert(compare_result(a, later, 1).value);
+    assert(compare_result(later, a, 3).value);
+}
+
 #[test]
 fn expression_opaque_literal_equality_requires_identity() {
     let a = expression_cell(0,0,1);
@@ -417,18 +494,30 @@ fn expression_opaque_literal_equality_requires_identity() {
 #[test(should_fail_with = "string comparison capacity")]
 fn expression_comparison_refuses_prefix_only_ordering() { expression_compare_case(expression_cell(7,1,1),expression_cell(7,2,2),1); }
 #[test]
+fn expression_prefix_and_complete_string_order_handles_nul_ties() {
+    let short = expression_cell(6, 65, 1);
+    let mut prefix = short;
+    prefix.key_class = 7;
+    prefix.key = short.key + crate::ops_closed_numeric::PREFIX;
+    assert(compare_result(short, prefix, 1).value);
+    assert(compare_result(prefix, short, 3).value);
+    assert(compare_result(prefix, expression_cell(6, 66, 3), 1).value);
+}
+
+#[test]
 fn expression_string_prefix_class_has_exact_identity_equality() {
     expression_compare_case(expression_cell(7,1,1),expression_cell(7,1,1),0);
     let result=crate::ops_core_expr::evaluate(Table {rows:[[expression_cell(7,0,1)]],len:1},[unbound()],[expr_step(0,0,0,0,0)]);
     assert(result[0].value & !result[0].is_error);
 }
-#[test(should_fail_with = "literal value range")]
-fn expression_ebv_refuses_unrepresentable_values() {
-    let _result=crate::ops_core_expr::evaluate(Table {rows:[[expression_cell(0x7f,0,1)]],len:1},[unbound()],[expr_step(0,0,0,0,0)]);
-}
-#[test(should_fail_with = "floating-point EBV not yet supported")]
-fn expression_ebv_refuses_the_pending_float_lane() {
-    let _result=crate::ops_core_expr::evaluate(Table {rows:[[expression_cell(2,0,1)]],len:1},[unbound()],[expr_step(0,0,0,0,0)]);
+#[test]
+fn expression_ebv_checks_signed_zero_and_nan() {
+    for bits in [0, 0x8000000000000000, 0x7ff8000000000000, 1, 0x7ff0000000000000] {
+        let c = checked_float(bits, false);
+        let result = crate::ops_core_expr::evaluate(Table {rows:[[c]],len:1},[unbound()],[expr_step(0,0,0,0,0)]);
+        assert(result[0].value == ((bits == 1) | (bits == 0x7ff0000000000000)));
+        assert(!result[0].is_error);
+    }
 }
 #[test(should_fail_with = "expression parameter")]
 fn expression_parameter_reference_is_bounded() {
@@ -441,7 +530,7 @@ fn expression_cannot_reference_a_future_step() {
 #[test(should_fail_with = "expression opcode")]
 fn expression_refuses_unknown_instructions() {
     let _result=crate::ops_core_expr::evaluate(Table {rows:[[unbound()]],len:1},[unbound()],
-        [expr_step(7,0,0,0,0),expr_step(9,0,0,0,0)]);
+        [expr_step(7,0,0,0,0),expr_step(18,0,0,0,0)]);
 }
 
 #[test(should_fail_with = "operator length")]
@@ -457,14 +546,6 @@ fn numeric_value_equality_is_independent_of_lexical_identity() {
 #[test(should_fail_with = "comparison instruction")]
 fn expression_refuses_unknown_comparison_instructions() { expression_compare_case(expression_cell(1,1,1),expression_cell(1,1,2),5); }
 
-#[test(should_fail)]
-fn statement_select_cannot_omit_the_binding() {
-    crate::ops_core_statement::bind_select([7;32],[0;32],0,[1,4,2],[unbound()],[0],empty::<2,1>(),0);
-}
-#[test(should_fail)]
-fn statement_ask_cannot_omit_the_binding() {
-    crate::ops_core_statement::bind_ask([7;32],[0;32],0,[1,4,2],[unbound()],[0],true,0);
-}
 #[test(should_fail)]
 fn statement_dataset_commitment_cannot_be_changed() {
     crate::ops_core_statement::check_dataset([[[unbound();4];4];1],[0],0,[3;32],[0;32],0);
@@ -482,10 +563,6 @@ fn statement_supplied_cells_cannot_claim_a_signature_mode() {
 #[test(should_fail)]
 fn scan_column_must_belong_to_the_schema() {
     ops_core::scan([[unbound();3]],[false],[2,1,1],[unbound();3],empty::<2,1>(), [0], [0;2]);
-}
-#[test(should_fail)]
-fn join_column_must_belong_to_the_schema() {
-    ops_core::join(empty::<2,1>(),empty::<2,1>(),[2],[0],empty::<2,1>());
 }
 #[test(should_fail)]
 fn projection_column_must_belong_to_the_schema() {
@@ -516,11 +593,17 @@ fn expression_mixed_temporal_ordering_preserves_error_under_negation() {
         [expr_step(0,0,0,0,0),expr_step(1,0,0,0,0),expr_step(2,0,1,0,1),expr_step(5,2,2,0,0)])[0];
     assert(!result.value & result.is_error);
 }
-#[test(should_fail)]
-fn expression_refuses_language_tagged_string_ordering() {
-    let a=expression_cell(6,1,1);
-    let b=TermCell{bound:true,kind:3,enc:2,key_class:6,key:2,dt:0,lang:1,scope:0};
-    expression_compare_case(a,b,1);
+#[test]
+fn expression_language_tagged_string_ordering_is_an_error() {
+    let plain=expression_cell(6,1,1);
+    let mut a=expression_cell(0,0,2);a.dt=crate::suite_constants::DT_LANGSTRING;a.lang=1;
+    let mut b=a;b.enc=3;
+    for pair in [[plain,a],[a,plain],[a,b],[a,a]] {
+        for op in 1..5 {
+            let result=compare_result(pair[0],pair[1],op as u8);
+            assert(!result.value & result.is_error);
+        }
+    }
 }
 
 #[test(should_fail)]
@@ -554,10 +637,11 @@ fn expression_effective_boolean_value_uses_the_suite_key_prefix() {
     }
 }
 
-#[test(should_fail_with = "language-tagged effective boolean value not yet supported")]
-fn expression_refuses_pending_language_tagged_ebv() {
+#[test]
+fn expression_language_tagged_ebv_is_an_error() {
     let mut cell=expression_cell(0,0,11);cell.dt=crate::suite_constants::DT_LANGSTRING;
-    let _result=crate::ops_core_expr::evaluate(Table{rows:[[cell]],len:1},[unbound()],[expr_step(0,0,0,0,0)]);
+    let result=crate::ops_core_expr::evaluate(Table{rows:[[cell]],len:1},[unbound()],[expr_step(0,0,0,0,0)]);
+    assert(!result[0].value & result[0].is_error);
 }
 
 #[test(should_fail_with = "membership comparison instruction")]
@@ -653,25 +737,16 @@ fn expression_plain_and_language_string_equality_uses_its_type_class() {
     }
 }
 #[test]
-fn expression_string_numeric_equality_is_false() {
-    for plain in [plain_string_cell(6),plain_string_cell(7)] {
-        for pair in [[plain,expression_cell(1,1,12)],[expression_cell(1,1,12),plain]] {
-            let result=mixed_string_equality(pair[0],pair[1]);
-            assert(!result.value & !result.is_error);
+fn expression_string_differs_from_another_kind_of_value() {
+    for plain in [plain_string_cell(6), plain_string_cell(7)] {
+        for class in [1, 3, 4, 5, 8] {
+            let other = expression_cell(class, 1, 12);
+            for pair in [[plain, other], [other, plain]] {
+                let result = mixed_string_equality(pair[0], pair[1]);
+                assert(!result.value & !result.is_error);
+            }
         }
     }
-}
-#[test]
-fn expression_string_date_equality_is_false() {
-    for plain in [plain_string_cell(6),plain_string_cell(7)] {
-        let result=mixed_string_equality(plain,expression_cell(8,1,12));
-        assert(!result.value & !result.is_error);
-    }
-}
-#[test]
-fn expression_string_boolean_equality_is_false() {
-    let result=mixed_string_equality(plain_string_cell(7),expression_cell(5,1,12));
-    assert(!result.value & !result.is_error);
 }
 #[test]
 fn expression_string_iri_equality_is_false_without_error() {
@@ -693,26 +768,37 @@ fn expression_padding_does_not_evaluate_values() {
     assert(!result[0].value & result[0].is_error);
     assert(!result[1].value & result[1].is_error);
 }
-#[test(should_fail_with="expression capacity")]
-fn expression_active_rows_keep_their_value_capacity() {
-    let huge=expression_cell(1,1000000000000000000,11);
-    let _result=crate::ops_core_expr::evaluate(Table {rows:[[unbound()]],len:1},[huge],[expr_step(1,0,0,0,0)]);
+#[test]
+fn expression_signed_integer_boundary_keeps_ebv_and_order() {
+    let high = expression_cell(1, 9223372036854775807, 11);
+    let low = expression_cell(1, -9223372036854775808, 12);
+    let zero = expression_cell(1, 0, 13);
+    let table = Table { rows: [[high], [low], [zero]], len: 3 };
+    let load = expr_step(0, 0, 0, 0, 0);
+    let truth = crate::ops_core_expr::evaluate(table, [high], [load]);
+    let compare = crate::ops_core_expr::evaluate(
+        table, [high], [load, expr_step(1, 0, 0, 0, 0), expr_step(2, 0, 1, 0, 1)],
+    );
+    for i in 0..3 {
+        assert(!truth[i].is_error & (truth[i].value == (i != 2)));
+        assert(!compare[i].is_error & (compare[i].value == (i != 0)));
+    }
 }
 #[test(should_fail_with="expression opcode")]
 fn expression_empty_input_still_checks_its_instruction_structure() {
     let _result=crate::ops_core_expr::evaluate(empty::<2,1>(),[unbound()],
-        [expr_step(7,0,0,0,0),expr_step(9,0,0,0,0)]);
+        [expr_step(7,0,0,0,0),expr_step(18,0,0,0,0)]);
 }
 
 
 #[test]
-fn expression_invalid_numeric_and_boolean_ebv_is_false_without_error() {
+fn expression_invalid_numeric_and_boolean_ebv_is_an_error() {
     for dt in [crate::suite_constants::DT_INTEGER,crate::suite_constants::DT_DECIMAL,
         crate::suite_constants::DT_BOOLEAN,crate::suite_constants::DT_DOUBLE,crate::suite_constants::DT_FLOAT] {
         let mut invalid=expression_cell(0,0,11);invalid.dt=dt;
         let result=crate::ops_core_expr::evaluate(Table {rows:[[invalid]],len:1},[unbound()],
             [expr_step(0,0,0,0,0),expr_step(5,0,0,0,0)])[0];
-        assert(result.value & !result.is_error);
+        assert(!result.value & result.is_error);
     }
 }
 
@@ -728,7 +814,8 @@ fn expression_temporal_key_normalizes_the_suite_payload() {
 #[test(should_fail_with="call to assert_max_bit_size")]
 fn expression_temporal_key_tail_is_exact() {
     let mut a=expression_cell(8,100,11);a.key=a.key+1;
-    let _result=mixed_string_equality(a,a);
+    let mut b=a;b.enc=12;
+    let _result=mixed_string_equality(a,b);
 }
 
 #[test]
@@ -742,12 +829,12 @@ fn expression_string_prefix_with_zero_payload_is_nonempty() {
 fn select_releases_literal_identity_without_value_metadata() {
     let mut source=iri(7);source.kind=3;source.dt=11;source.lang=13;source.key_class=1;source.key=17;
     let mut released=source;released.key_class=0;released.key=0;
-    ops_core::select(Table{rows:[[source]],len:1},Table{rows:[[released]],len:1});
+    ops_core::select(Table{rows:[[source]],len:1},[[0]],Table{rows:[[released]],len:1});
 }
 #[test(should_fail_with = "canonical payload")]
 fn select_rejects_unreleased_value_metadata() {
     let mut source=iri(7);source.kind=3;source.key_class=1;source.key=17;
-    ops_core::select(Table{rows:[[source]],len:1},Table{rows:[[source]],len:1});
+    ops_core::select(Table{rows:[[source]],len:1},[[0]],Table{rows:[[source]],len:1});
 }
 
 #[test]
@@ -968,82 +1055,6 @@ fn rows_permutation_refuses_output_capacity() {crate::table::assert_canonicalize
 #[test(should_fail_with="operator capacity")]
 fn rows_ordered_projection_refuses_output_capacity() {crate::table::assert_ordered(two(),empty::<1,1>());}
 
-
-fn rows_join_payload(out:TermCell) {
-    ops_core::join(Table{rows:[[rows_literal(9,11)]],len:1},Table{rows:[[]],len:1},
-        [0],[0],Table{rows:[[out]],len:1});
-}
-#[test]
-fn rows_join_preserves_bag_multiplicity() {
-    let left=Table{rows:[[iri(1)],[iri(1)]],len:2};
-    ops_core::join(left,Table{rows:[[]],len:1},[0],[0],left);
-}
-#[test(should_fail_with="join completeness or capacity")]
-fn rows_join_cannot_reuse_an_output_occurrence() {
-    ops_core::join(Table{rows:[[iri(1)],[iri(1)]],len:2},Table{rows:[[]],len:1},[0],[0],
-        Table{rows:[[iri(1)]],len:1});
-}
-#[test(should_fail_with="join extra binding")]
-fn rows_join_cannot_emit_a_pair_twice() {
-    ops_core::join(Table{rows:[[iri(1)]],len:1},Table{rows:[[]],len:1},[0],[0],
-        Table{rows:[[iri(1)],[iri(1)]],len:2});
-}
-#[test]
-fn rows_join_preserves_duplicate_payload_order() {
-    let left=Table{rows:[[rows_literal(9,11)],[rows_literal(9,22)]],len:2};
-    ops_core::join(left,Table{rows:[[]],len:1},[0],[0],left);
-}
-#[test(should_fail_with="join source payload")]
-fn rows_join_refuses_swapped_duplicate_payloads() {
-    ops_core::join(Table{rows:[[rows_literal(9,11)],[rows_literal(9,22)]],len:2},
-        Table{rows:[[]],len:1},[0],[0],Table{rows:[[rows_literal(9,22)],[rows_literal(9,11)]],len:2});
-}
-#[test]
-fn rows_join_shared_bindings_keep_the_left_payload() {
-    let left=Table{rows:[[rows_literal(9,11)]],len:1};
-    ops_core::join(left,Table{rows:[[rows_literal(9,22)]],len:1},[0],[0],left);
-}
-#[test]
-fn rows_join_unbound_compatibility_retains_the_bound_cell() {
-    ops_core::join(Table{rows:[[unbound()]],len:1},Table{rows:[[iri(2)]],len:1},
-        [0],[0],Table{rows:[[iri(2)]],len:1});
-}
-#[test]
-fn rows_join_skips_an_incompatible_pair_before_a_match() {
-    ops_core::join(Table{rows:[[iri(1)]],len:1},Table{rows:[[iri(0)],[iri(1)]],len:2},
-        [0],[0],Table{rows:[[iri(1)]],len:1});
-}
-#[test(should_fail_with="join extra binding")]
-fn rows_join_incompatible_pairs_cannot_contribute() {
-    ops_core::join(Table{rows:[[iri(1)]],len:1},Table{rows:[[iri(2)]],len:1},
-        [0],[0],Table{rows:[[iri(1)]],len:1});
-}
-#[test(should_fail_with="join completeness or capacity")]
-fn rows_join_authenticates_the_output_identity() {
-    ops_core::join(Table{rows:[[iri(1)]],len:1},Table{rows:[[]],len:1},
-        [0],[0],Table{rows:[[iri(2)]],len:1});
-}
-#[test(should_fail_with="join source payload")]
-fn rows_join_authenticates_the_key_class() {let mut out=rows_literal(9,11);out.key_class=2;rows_join_payload(out);}
-#[test(should_fail_with="join source payload")]
-fn rows_join_authenticates_the_key() {let mut out=rows_literal(9,11);out.key=12;rows_join_payload(out);}
-#[test(should_fail_with="join source payload")]
-fn rows_join_authenticates_the_datatype() {let mut out=rows_literal(9,11);out.dt=8;rows_join_payload(out);}
-#[test(should_fail_with="join source payload")]
-fn rows_join_authenticates_the_language() {let mut out=rows_literal(9,11);out.lang=8;rows_join_payload(out);}
-#[test]
-fn rows_join_covers_a_full_left_input_bucket() {
-    let mut left=crate::table::empty::<32,1>();left.len=32;
-    for i in 0..32 {left.rows[i]=[iri(i as Field+1)];}
-    ops_core::join(left,Table{rows:[[]],len:1},[0],[0],left);
-}
-
-#[test]
-fn rows_join_excludes_inactive_source_pairs() {
-    let input=Table{rows:[[iri(1)],[unbound()]],len:1};
-    ops_core::join(input,input,[0],[0],Table{rows:[[iri(1)]],len:1});
-}
-
 #[test]
 fn rows_plain_string_identity_ignores_unused_key_classes() {
     for class in [2,5] {
@@ -1077,7 +1088,7 @@ fn rows_plain_string_numeric_class_is_not_a_numeric_value() {
     let number=expression_cell(1,1,12);let mut string=number;
     string.dt=crate::suite_constants::DT_STRING;string.enc=11;
     let result=mixed_string_equality(string,number);
-    assert(!result.value&!result.is_error);
+    assert(!result.value & !result.is_error);
 }
 #[test]
 fn rows_plain_string_range_class_still_compares_identity() {
@@ -1086,25 +1097,27 @@ fn rows_plain_string_range_class_still_compares_identity() {
     assert(result.value&!result.is_error);
 }
 
+global LABELS: [[u32; 1]; 4] = [[0]; 4];
+
 #[test]
 fn released_set_allows_repetitions_for_the_verifier_to_check() {
     let repeated = Table { rows: [[iri(1)], [iri(1)], [iri(2)]], len: 3 };
-    ops_core::released_set(repeated, two());
-    ops_core::released_set(two(), repeated);
+    ops_core::released_set(repeated, [[0]; 3], two());
+    ops_core::released_set(two(), LABELS, repeated);
 }
 
 #[test(should_fail_with = "released set missing binding")]
-fn released_set_missing_binding() { ops_core::released_set(two(), one()); }
+fn released_set_missing_binding() { ops_core::released_set(two(), LABELS, one()); }
 
 #[test(should_fail_with = "released set extra binding")]
-fn released_set_extra_binding() { ops_core::released_set(one(), two()); }
+fn released_set_extra_binding() { ops_core::released_set(one(), LABELS, two()); }
 
 #[test(should_fail_with = "released set extra binding")]
 fn released_set_padding_is_not_a_witness() {
-    ops_core::released_set(empty::<2, 1>(), Table { rows: [[unbound()]], len: 1 });
+    ops_core::released_set(empty::<2, 1>(), [[0]; 2], Table { rows: [[unbound()]], len: 1 });
 }
 
 #[test(should_fail_with = "released set missing binding")]
 fn released_set_padding_is_not_coverage() {
-    ops_core::released_set(Table { rows: [[unbound()]], len: 1 }, empty::<2, 1>());
+    ops_core::released_set(Table { rows: [[unbound()]], len: 1 }, [[0]], empty::<2, 1>());
 }

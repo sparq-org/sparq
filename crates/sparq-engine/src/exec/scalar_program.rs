@@ -16,6 +16,14 @@ pub(super) enum Scalar<'a> {
     Flat(Program<'a>),
 }
 
+#[cfg(test)]
+impl Scalar<'_> {
+    /// Whether it is a program that loads no column, which would build a term.
+    pub(super) fn reads_no_column(&self) -> bool {
+        matches!(self, Self::Flat(p) if !p.code.iter().any(|(_, op)| matches!(op, Op::Column(_))))
+    }
+}
+
 pub(super) struct Program<'a> {
     code: Vec<(usize, Op<'a>)>,
 }
@@ -30,12 +38,15 @@ enum Op<'a> {
     Iri(&'a oxrdf::NamedNode),
     Literal(&'a Literal),
     Exists(&'a GraphPattern),
-    Call(&'a Function, usize),
+    /// The flag: the second argument, the pattern of REGEX and REPLACE, is a constant.
+    Call(&'a Function, usize, bool),
     SameTerm,
     Compare(CmpOp),
     // Only two leaves. Reuse the numeric cache, exact decimal tie check
     // and temporal comparison without walking any operand subtree.
     CachedCompare(CmpOp, &'a C, &'a C),
+    /// Two leaves too, which often need no terms.
+    LeafSameTerm(&'a C, &'a C),
     #[cfg(feature = "id-filter-fastpath")]
     IdEq(&'a IdOperand, &'a IdOperand),
     Binary(ArithOp),
@@ -88,6 +99,10 @@ pub(super) fn compile<'a>(graph: &Graph, expr: &'a C, rows: usize) -> Scalar<'a>
     }
 }
 
+fn leaf(e: &C) -> bool {
+    matches!(e, C::Var(_) | C::Literal(..) | C::NamedNode(_) | C::Captured(_))
+}
+
 impl<'a> Program<'a> {
     fn push(&mut self, dst: usize, op: Op<'a>) -> usize {
         let pos = self.code.len();
@@ -120,6 +135,7 @@ impl<'a> Program<'a> {
                     _ => Op::Minus,
                 }
             }
+            SameTerm(a, b) if leaf(a) && leaf(b) => Op::LeafSameTerm(a, b),
             SameTerm(a, b) | Add(a, b) | Subtract(a, b) | Multiply(a, b) | Divide(a, b) => {
                 self.emit(graph, a, dst)?;
                 self.emit(graph, b, dst + 1)?;
@@ -139,7 +155,10 @@ impl<'a> Program<'a> {
                     Less(..) => CmpOp::Lt,
                     _ => CmpOp::Le,
                 };
-                let cached = |e: &C| matches!(e, Var(_) | Literal(..));
+                let cached = |e: &C| match cmp {
+                    CmpOp::Eq => leaf(e),
+                    _ => matches!(e, Var(_) | Literal(..) | Captured(_)),
+                };
                 // Arithmetic comparisons have an additional pre-evaluation
                 // decimal path (also through unary signs). Keep that path intact.
                 let arithmetic =
@@ -253,7 +272,7 @@ impl<'a> Program<'a> {
         for (i, arg) in args.iter().enumerate() {
             self.emit(graph, arg, dst + i)?;
         }
-        self.push(dst, Op::Call(f, args.len()));
+        self.push(dst, Op::Call(f, args.len(), matches!(args.get(1), Some(C::Literal(..)))));
         if let Some((jump, col, pattern)) = probe {
             self.code[jump].1 = Op::PlainTest {
                 col,
@@ -301,6 +320,12 @@ fn eager_args_safe(f: &Function, args: &[C]) -> bool {
     })
 }
 
+/// A stored or constant term, whose text counts as rows if it is long.
+fn term_value(term: Term) -> Result<Value, String> {
+    budget::check_text(computed_strings::term_bytes(&term))?;
+    Ok(Value::Term(term))
+}
+
 pub(super) fn eval_scalar(
     graph: &Graph,
     local: &LocalVocab,
@@ -321,20 +346,23 @@ pub(super) fn eval_scalar(
     while let Some(&(dst, ref op)) = program.code.get(pc) {
         pc += 1;
         values[dst] = match *op {
-            Op::Column(col) => term_of(graph, local, row[col]).map_or(Value::Unbound, Value::Term),
+            Op::Column(col) => match term_of(graph, local, row[col]) {
+                Some(term) => term_value(term)?,
+                None => Value::Unbound,
+            },
             Op::Bound(col) => Value::Bool(row[col] != NO_ID),
             Op::Unbound => Value::Unbound,
             Op::Error => Value::Error,
             Op::Bool(b) => Value::Bool(b),
-            Op::Captured(t) => Value::Term(t.clone()),
+            Op::Captured(t) => term_value(t.clone())?,
             Op::Iri(n) => Value::Term(Term::NamedNode(n.clone())),
-            Op::Literal(l) => Value::Term(Term::Literal(l.clone())),
+            Op::Literal(l) => term_value(Term::Literal(l.clone()))?,
             Op::Exists(pattern) => Value::Bool(eval_exists(graph, local, b, row, pattern)?),
-            Op::Call(f, n) => {
+            Op::Call(f, n, written) => {
                 // Builtins request each argument at most once. Move it out
                 // through the existing shared evaluator's Fn callback.
                 let args = std::cell::Cell::from_mut(&mut values[dst..dst + n]).as_slice_of_cells();
-                eval_function_inner(graph, local, b, f, n, |i| Ok(args[i].replace(Value::Unbound)))?
+                eval_function_inner(graph, local, b, f, n, written, |i| Ok(args[i].replace(Value::Unbound)))?
             }
             Op::SameTerm => same_term_value(&values[dst], &values[dst + 1]),
             Op::Compare(CmpOp::Eq) => {
@@ -343,16 +371,14 @@ pub(super) fn eval_scalar(
             Op::Compare(cmp) => {
                 relational_value(&values[dst], &values[dst + 1], false, |o| cmp.eval(o))
             }
+            Op::LeafSameTerm(a, c) => same_term_compiled(graph, local, b, row, a, c)?,
             Op::CachedCompare(CmpOp::Eq, a, c) => equal_compiled(graph, local, b, row, a, c)?,
             Op::CachedCompare(cmp, a, c) => {
                 cmp_compiled(graph, local, b, row, a, c, |o| cmp.eval(o))?
             }
             #[cfg(feature = "id-filter-fastpath")]
             Op::IdEq(a, c) => equal_idfast(graph, row, a, c),
-            Op::Binary(op) => as_numeric(&values[dst])
-                .zip(as_numeric(&values[dst + 1]))
-                .and_then(|(a, b)| numeric_capacity::binop(a, b, op))
-                .map_or(Value::Error, Value::Num),
+            Op::Binary(op) => binary(&values[dst], &values[dst + 1], op)?,
             Op::Plus => unary_plus(std::mem::replace(&mut values[dst], Value::Unbound)),
             Op::Minus => as_numeric(&values[dst])
                 .and_then(|n| numeric_capacity::unary(n, Num::neg))
@@ -396,14 +422,17 @@ pub(super) fn eval_scalar(
             }
             // Remember errors until a match overrides them. Evaluate the
             // needle only once, even if it's a volatile expression.
-            Op::InItem(end) => match values_equal(&values[dst + 1], &values[dst + 2]) {
-                Some(true) => {
-                    pc = end;
-                    Value::Bool(true)
+            Op::InItem(end) => {
+                budget::check_text(computed_strings::value_bytes(&values[dst + 1]))?;
+                match values_equal(&values[dst + 1], &values[dst + 2]) {
+                    Some(true) => {
+                        pc = end;
+                        Value::Bool(true)
+                    }
+                    Some(false) => continue,
+                    None => Value::Error,
                 }
-                Some(false) => continue,
-                None => Value::Error,
-            },
+            }
             Op::IriIn { col, ref iris } => {
                 let id = row[col];
                 if id == NO_ID {
@@ -431,6 +460,10 @@ pub(super) fn eval_scalar(
                 let Some(text) = graph.dict().plain_string_value(id) else {
                     continue;
                 };
+                // Once the query must stop, the operations that follow fail.
+                if budget::stop_after_text(text.len()) {
+                    continue;
+                }
                 #[cfg(test)]
                 tests::record_dictionary_probe();
                 pc = end;
@@ -439,7 +472,7 @@ pub(super) fn eval_scalar(
                     Function::StrStarts => Value::Bool(text.starts_with(pattern)),
                     Function::StrEnds => Value::Bool(text.ends_with(pattern)),
                     #[cfg(feature = "regex")]
-                    Function::Regex => regex_cache::get(pattern, "")
+                    Function::Regex => regex_cache::get(pattern, "", true)
                         .map_or(Value::Error, |re| Value::Bool(re.is_match(text))),
                     _ => unreachable!(),
                 }

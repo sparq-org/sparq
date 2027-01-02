@@ -1,11 +1,12 @@
 mod closed_native;
-mod support;
 #[path = "support/fixture.rs"]
 mod fixtures;
+mod support;
 use closed_native::Workspace;
 use fixtures::FixtureEncoder;
 use sparq_zk_compose::driver::ProgramProver;
 use sparq_zk_query::{
+    answer::Answer,
     capacity::Bounds,
     codegen::generate_operator_fixture as generate,
     interp::{Cell, CredentialCells, ResultValue},
@@ -32,7 +33,7 @@ const QUERIES: &[&str] = &[
     "SELECT ?s WHERE {?s <urn:p> ?x MINUS {VALUES ?z {1}}}",
     "SELECT ?s WHERE {?s <urn:p> ?x FILTER EXISTS {FILTER(?x = 1)}}",
     "SELECT ?s WHERE {?s <urn:p> ?x FILTER NOT EXISTS {?s <urn:p> ?y FILTER(?y > 1)}}",
-    "SELECT ?s WHERE {?s <urn:p> ?x FILTER EXISTS {?s <urn:p> ?m MINUS {?s <urn:p> ?z}}}",
+    "SELECT ?s WHERE {?s <urn:p> ?x FILTER EXISTS {?s <urn:p> ?m MINUS {?s <urn:q> ?m}}}",
     "SELECT ?s WHERE {{SELECT DISTINCT ?s WHERE {?s <urn:p> ?x}} ?s <urn:p> ?y}",
     "SELECT ?x ?y WHERE {{VALUES ?x {1 UNDEF}} UNION {VALUES ?x {2}} BIND(?x AS ?y)}",
     "SELECT ?x WHERE {VALUES ?x {1 2} FILTER(EXISTS {FILTER(?x = 1)} || ?x = 2)}",
@@ -352,17 +353,25 @@ fn subqueries_project_scope_distinct_and_canonical_slice() {
     } else {
         panic!("SELECT");
     }
-    assert!(lower(
-        "SELECT * WHERE {{SELECT * WHERE {?s ?p ?o} ORDER BY ?s}}",
-        B
-    )
-    .unwrap_err()
-    .to_string()
-    .contains("ORDER BY"));
-    assert!(lower("SELECT ?x WHERE {BIND(ABS(1) AS ?x)}", B)
-        .unwrap_err()
-        .to_string()
-        .contains("ABS"));
+    let rdf = "<urn:c> <urn:p> <urn:z> .\n<urn:a> <urn:p> <urn:x> .\n<urn:b> <urn:p> <urn:y> .";
+    let (cells, _) = fixtures::dataset(rdf);
+    for suffix in ["", " LIMIT 1 OFFSET 1"] {
+        let query =
+            format!("SELECT * WHERE {{{{SELECT * WHERE {{?s ?p ?o}} ORDER BY ?s{suffix}}}}}");
+        let plan = lower(&query, B).unwrap();
+        let nested = evaluate(&plan, &cells, &FixtureEncoder).unwrap();
+        fixtures::assert_engine(&query, rdf, &nested.result);
+    }
+}
+
+#[test]
+fn scalar_bind_preserves_mapping_on_type_error() {
+    for operand in ["1", "-1", r#""bad""#] {
+        let query = format!("SELECT ?x WHERE {{BIND(ABS({operand}) AS ?x)}}");
+        let plan = lower(&query, B).unwrap();
+        let trace = evaluate(&plan, &[], &FixtureEncoder).unwrap();
+        fixtures::assert_engine(&query, "", &trace.result);
+    }
 }
 
 #[test]
@@ -525,11 +534,11 @@ fn optional_condition_and_later_bind_need_different_captures() {
 }
 
 #[test]
-fn reduced_subqueries_preserve_duplicates_for_offset_and_count() {
+fn reduced_subqueries_remove_duplicates_before_offset_and_count() {
     let rdf = "<urn:a> <urn:p> <urn:issuer> .";
     let (data, _) = fixtures::dataset(rdf);
     let graph = sparq_core::Graph::load_str(rdf, "ntriples").unwrap();
-    for (modifier, duplicates) in [("REDUCED", true), ("DISTINCT", false), ("", true)] {
+    for (modifier, duplicates) in [("REDUCED", false), ("DISTINCT", false), ("", true)] {
         let projected =
             format!("SELECT {modifier} ?g WHERE {{ ?g <urn:p> ?i VALUES ?x {{ 1 2 }} }}");
         for (test, expected) in [("EXISTS", duplicates), ("NOT EXISTS", !duplicates)] {
@@ -548,39 +557,39 @@ fn reduced_subqueries_preserve_duplicates_for_offset_and_count() {
                 let plan = lower(&query, B).unwrap();
                 let trace = evaluate(&plan, &data, &FixtureEncoder).unwrap();
                 assert_eq!(trace.result, ResultValue::Ask(expected), "{query}");
-                assert_eq!(sparq_engine::ask(&graph, &query), Ok(expected), "{query}");
-                fixtures::assert_engine(&query, rdf, &trace.result);
+                // The engine keeps the duplicates of REDUCED.
+                let engine = query.replace("REDUCED", "DISTINCT");
+                assert_eq!(sparq_engine::ask(&graph, &engine), Ok(expected), "{query}");
+                fixtures::assert_engine(&engine, rdf, &trace.result);
             }
         }
     }
 }
 
 #[test]
-fn reduced_select_keeps_set_equality_only_at_release() {
+fn reduced_select_is_distinct_at_every_scope() {
     let body = "?g WHERE { VALUES (?g ?x) { (1 1) (1 2) } }";
-    for (scope, count, terminal) in [
-        (format!("SELECT REDUCED {body}"), 1, true),
+    for (scope, count) in [
+        (format!("SELECT REDUCED {body}"), 1),
         (
             format!("SELECT ?g WHERE {{ {{ SELECT REDUCED {body} }} }}"),
-            2,
-            false,
+            1,
         ),
-        (format!("SELECT REDUCED {body} OFFSET 1"), 1, false),
+        (format!("SELECT REDUCED {body} OFFSET 1"), 0),
     ] {
         let plan = lower(&scope, B).unwrap();
-        let plain = lower(&scope.replace("REDUCED", ""), B).unwrap();
+        let distinct = lower(&scope.replace("REDUCED", "DISTINCT"), B).unwrap();
         let trace = evaluate(&plan, &[], &FixtureEncoder).unwrap();
         let ResultValue::Select { rows, .. } = trace.result else {
             panic!("expected SELECT");
         };
         assert_eq!(rows.len(), count, "{scope}");
-        assert_eq!(plan.released_set(), terminal, "{scope}");
-        if terminal {
-            assert_ne!(plan.hash(), plain.hash());
-        } else {
-            assert_eq!(plan.canonical_bytes(), plain.canonical_bytes(), "{scope}");
-            assert_eq!(generate(&plan).unwrap(), generate(&plain).unwrap());
-        }
+        assert_eq!(
+            plan.canonical_bytes(),
+            distinct.canonical_bytes(),
+            "{scope}"
+        );
+        assert_eq!(generate(&plan).unwrap(), generate(&distinct).unwrap());
     }
 }
 
@@ -819,7 +828,8 @@ fn credential_graphs_are_separate_and_default_merge_deduplicates() {
 fn closed_corpus_admission_inventory() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let corpus: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(root.join("../../zk/sparql-evaluator/fixtures/conformance/cases.json")).unwrap(),
+        &std::fs::read(root.join("../../zk/sparql-evaluator/fixtures/conformance/cases.json"))
+            .unwrap(),
     )
     .unwrap();
     let bounds = Bounds {
@@ -926,12 +936,14 @@ fn closed_positive_corpus_executes_with_expected_engine_result_and_controls() {
     };
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let corpus: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(root.join("../../zk/sparql-evaluator/fixtures/conformance/cases.json")).unwrap(),
+        &std::fs::read(root.join("../../zk/sparql-evaluator/fixtures/conformance/cases.json"))
+            .unwrap(),
     )
     .unwrap();
-    let rdf =
-        std::fs::read_to_string(root.join("../../zk/sparql-evaluator/fixtures/conformance/core.nt"))
-            .unwrap();
+    let rdf = std::fs::read_to_string(
+        root.join("../../zk/sparql-evaluator/fixtures/conformance/core.nt"),
+    )
+    .unwrap();
     let admitted = [
         "union-keeps-duplicates",
         "optional-unbound-versus-empty",
@@ -940,7 +952,6 @@ fn closed_positive_corpus_executes_with_expected_engine_result_and_controls() {
         "not-exists-correlated",
         "not-exists-fixed-pattern-removes-all",
         "exists-filter-only-outer-variable",
-        "exists-minus-disjoint-domain-after-substitution",
         "subquery-project-scope",
     ];
     let bounds = Bounds {
@@ -1035,15 +1046,6 @@ fn closed_positive_corpus_executes_with_expected_engine_result_and_controls() {
             prover_toml(&plan, &data, &FixtureEncoder, &changed, [7; 32], [3; 32]).unwrap();
         assert!(
             driver.execute(&changed, "corpus_closed_result").is_err(),
-            "{id}"
-        );
-        assert!(
-            driver
-                .execute(
-                    &input.replace("request_digest = [7,", "request_digest = [8,"),
-                    "corpus_closed_public"
-                )
-                .is_err(),
             "{id}"
         );
         executed.push(id);
@@ -1215,7 +1217,73 @@ fn check_literal_types() {
 #[test]
 fn graph_evaluation_refuses_a_lost_credential_boundary() {
     let p = lower("SELECT ?g {?s <urn:p> ?x GRAPH ?g {?s <urn:p> ?x}}", B).unwrap();
-    let error = sparq_zk_query::interp::evaluate(&p, &fixtures::fixture(), &FixtureEncoder)
-        .unwrap_err();
+    let error =
+        sparq_zk_query::interp::evaluate(&p, &fixtures::fixture(), &FixtureEncoder).unwrap_err();
     assert!(error.to_string().contains("complete credential graph view"));
+}
+
+/// In SPARQL 1.2 every group beneath EXISTS starts from the outer solution, so
+/// both operands of MINUS bind its variables. The engine substitutes them away
+/// and compares the remaining domains.
+#[test]
+fn minus_beneath_exists_shares_the_outer_solution() {
+    let rdf = "<urn:a> <urn:p> <urn:x> .\n<urn:b> <urn:p> <urn:x> .\n\
+               <urn:a> <urn:q> <urn:y> .\n<urn:b> <urn:q> <urn:y> .\n\
+               <urn:b> <urn:r> <urn:z> .\n<urn:x> <urn:q> <urn:x> .\n";
+    let bounds = Bounds {
+        credentials: 1,
+        quads_per_credential: 8,
+        rows_per_table: 8,
+    };
+    let subjects = |query: &str| {
+        let (data, vocabulary) = fixtures::dataset(rdf);
+        let plan = lower(query, bounds).map_err(|e| format!("{e:?}"))?;
+        let trace = evaluate(&plan, &data, &FixtureEncoder).unwrap();
+        let answer = Answer::release(&trace.result, &plan, &vocabulary, &FixtureEncoder).unwrap();
+        let Answer::Select { rows, .. } = answer else {
+            unreachable!()
+        };
+        let terms = rows.into_iter().map(|row| row[0].clone().unwrap());
+        Ok::<_, String>(terms.map(|t| t.to_string()).collect::<Vec<_>>())
+    };
+    let (a, b) = ("<urn:a>", "<urn:b>");
+    for (body, expected) in [
+        // The outer subject is a term of both patterns.
+        ("?s <urn:q> ?y MINUS { ?s <urn:r> ?z }", vec![a]),
+        // It also belongs to a group that does not name it.
+        ("?s <urn:q> ?y MINUS { ?t <urn:r> ?z }", vec![]),
+        ("?s <urn:q> ?y MINUS { ?t <urn:r> ?y }", vec![a, b]),
+        ("?s <urn:q> ?y MINUS { VALUES ?s { <urn:b> } }", vec![a]),
+        (
+            "{ SELECT ?y { ?s <urn:q> ?y MINUS { ?s <urn:r> ?z } } }",
+            vec![a],
+        ),
+        (
+            "GRAPH ?g { ?s <urn:q> ?y MINUS { ?s <urn:r> ?z } }",
+            vec![a],
+        ),
+    ] {
+        let query = format!("SELECT ?s {{ ?s <urn:p> ?x FILTER EXISTS {{ {body} }} }}");
+        assert_eq!(subjects(&query).unwrap(), expected, "{query}");
+        let query = query.replace("FILTER EXISTS", "FILTER NOT EXISTS");
+        let rest: Vec<_> = [a, b]
+            .into_iter()
+            .filter(|s| !expected.contains(s))
+            .collect();
+        assert_eq!(subjects(&query).unwrap(), rest, "{query}");
+    }
+    // An outer solution without variables leaves the ordinary domains.
+    assert_eq!(
+        subjects("SELECT ?s { ?s <urn:q> ?y MINUS { ?t <urn:r> ?z } }")
+            .unwrap()
+            .len(),
+        3
+    );
+    // A GRAPH name is no outer binding, unless both operands use it.
+    let graph = "SELECT ?s { GRAPH ?g { ?s <urn:p> ?y MINUS { ?t <urn:r> ?z } } }";
+    assert_eq!(subjects(graph).unwrap(), [a, b]);
+    // Whether the domains overlap would depend on the hidden outer row.
+    let query = "SELECT ?u { OPTIONAL { ?u <urn:absent> ?v } \
+                 FILTER EXISTS { ?s <urn:q> ?y MINUS { ?t <urn:r> ?z } } }";
+    assert!(subjects(query).unwrap_err().contains("MINUS"));
 }

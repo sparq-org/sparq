@@ -6,13 +6,12 @@
 
 import { ALL_SURFACES, FLAGSHIPS, GROUPS, type Tier } from "@/data/surfaces";
 
-/** Tiers that actually EXECUTE the engine in the visitor's tab (wasm or 3rd-party wasm/JS),
+/** Tiers that actually EXECUTE the engine in the visitor's tab (wasm or JS),
  *  as opposed to a captured-output walkthrough / hosted / not-yet-built surface. This is the
  *  honest "runs in your tab" set — derived from the Tier union, not a magic number. */
 const IN_TAB_TIERS: ReadonlySet<Tier> = new Set<Tier>([
   "live",
   "live-new-wasm",
-  "live-bbjs",
   "live-sim",
 ]);
 
@@ -49,7 +48,7 @@ export const HERO_STATS: HeroStat[] = [
   {
     value: String(FLAGSHIP_COUNT),
     unit: "flagships",
-    caption: "ZK · MPC · Solid, end-to-end",
+    caption: "MPC · Solid, end-to-end",
   },
   {
     value: "1.1 / 1.2",

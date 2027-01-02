@@ -33,7 +33,7 @@ assert_eq!(count, 1);
 `numeric_literal_f64` gives a possibly rounded image within arithmetic capacity. `numeric_cache_value`
 also excludes NaN and decimals flagged by `decimal_needs_exact_comparison`. Check `Graph::has_decimal_needing_exact_comparison` before a cache-only scan to avoid dropping valid exact values.
 
-`temporal::ExactTimeline` / `Graph::exact_temporal_value` borrow exact fractional keys with checked calendar/timezone parsing; `ExactTimeline::whole_micros` abbreviates one to an integer sort key; initialized keys survive dictionary appends, which parse only new temporal IDs. Legacy epoch caches remain approximate.
+`temporal::ExactTimeline` / `Graph::exact_temporal_value` borrow exact fractional keys with checked calendar/timezone parsing; `ExactTimeline::whole_micros` abbreviates one to an integer sort key, and `ExactTimeline::fraction` gives its digits; initialized keys survive dictionary appends, which parse only new temporal IDs. Legacy epoch caches remain approximate.
 Raw lexicals preserve whitespace; dateTimeStamp requires a timezone. Malformed input returns `None`; [API details](../../skills/data-formats/SKILL.md) cover range and cost.
 Pair `ExactTimeline::equality_key()` with `ExactTemporal::kind` for exact equality.
 
@@ -45,16 +45,16 @@ Legacy opens cost a dictionary scan and cache allocation until migrated with
 `Graph::open(old)?.save(new)?`. Current compatible caches remain memory-mapped.
 Versions mark semantic compatibility, not integrity; the trusted-storage contract
 still applies. A directory has one writable holder (`dir_lock`); read-only opens share it among
-readers. A second conflicting holder gets `WouldBlock`. Journal checkpoints append named-slot changes, fold manifest history as it grows, and store new slots with an empty-base marker and a WAL. Compaction packs eligible small child bases while preserving dictionary IDs. With the outside lock held, compaction also migrates eligible full bases in a clean image and preserves the index encoding of bases that stay full. Removing a child from memory keeps its persisted entry. Writable opens check write access to existing logs, check that missing logs can be created, and validate the layout before cleaning undeclared slots. Read-only opens leave undeclared slots alone. Full saves and builds sync their index files and caches. Compaction, vacuum and restore write the new base beside the store and make it durable once, before the swap: with a single `syncfs` on ext4 or xfs (Linux 5.8 or later), and file by file elsewhere. That `syncfs` also flushes other pending writes on the filesystem, so it takes longer beside a busy writer, and a write error there that has nothing to do with the store can refuse one compaction: the store is left as it was, and the call can be repeated. Compaction and restore then return while a background thread removes the replaced base (Windows removes it first), so its disk space is freed a little later. The next swap, `vacuum`, `close` and dropping the graph wait for that thread.
+readers. A second conflicting holder gets `WouldBlock`. Journal checkpoints append named-slot changes, fold manifest history as it grows, and store new slots with an empty-base marker and a WAL. Compaction packs eligible small child bases while preserving dictionary IDs. With the outside lock held, compaction also migrates eligible full bases in a clean image and preserves the index encoding of bases that stay full. Removing a child from memory keeps its persisted entry. Writable opens check write access to existing logs, check that missing logs can be created, and validate the layout before cleaning undeclared slots. Read-only opens leave undeclared slots alone. Full saves and builds sync their index files and caches. `Graph::compact_named_slot` compacts one named graph and leaves the others alone; it syncs the new files one by one. Whole compaction, vacuum and restore write the new base beside the store and make it durable once, before the swap: with a single `syncfs` on ext4 or xfs (Linux 5.8 or later), and file by file elsewhere. That `syncfs` also flushes other pending writes on the filesystem, so it takes longer beside a busy writer, and a write error there that has nothing to do with the store can refuse one compaction: the store is left as it was, and the call can be repeated. Compaction and restore then return while a background thread removes the replaced base (Windows removes it first), so its disk space is freed a little later. The next swap, `vacuum`, `close` and dropping the graph wait for that thread.
 Ownership checks are advisory; concurrently creating nested stores or racing filesystem changes is unsupported. See the [data-formats guide](../../skills/data-formats/SKILL.md).
 
 ## ✨ Features
 
-- **RDF parsing & ingest** — load Turtle, N-Triples, N-Quads and TriG from a `&str` or any
-  `Read`. Opt into `jsonld` or `rdfxml` for JSON-LD or RDF/XML. With `mmap`,
-  `Graph::load_file(path, format)` buffers a UTF-8 file and folds named graphs into the
-  default graph. For compressed input, pass a gzip, bzip2 or zstd decoder to `load_reader*`.
-  There is no automatic detection or decompression ([guide](../../skills/data-formats/SKILL.md)).
+- **RDF parsing & ingest** — load Turtle, N-Triples, N-Quads and TriG from `&str` or `Read`. Opt into `jsonld` or `rdfxml` for JSON-LD or RDF/XML.
+  With `mmap`, `Graph::load_file` folds named graphs into the default graph. On Unix with `parallel`, chunks require a regular file of at least 8 MiB at offset zero.
+  N-Triples works on any thread count. Turtle needs one thread, `native-ttl` off, one statement per line after any directives and the first statement within 2 MiB.
+  A line can fill a whole chunk or file. Two batches of dictionaries and rows can coexist with the graph. A failed row reservation is skipped.
+  On failure `load_file` buffers the file. `Graph::load_file_in_chunks` returns `None` instead. Supply your own decoder to [stream compressed input](../../skills/data-formats/SKILL.md).
 - **Opt-in validated fast ingest** — the `iri-fast` feature (OFF by default) has the byte-level
   N-Triples/N-Quads loader validate every IRI against RFC-3987 through a prefix-memoized fast
   path in front of `oxiri` — accepting *exactly* what `oxiri` accepts (a mandatory

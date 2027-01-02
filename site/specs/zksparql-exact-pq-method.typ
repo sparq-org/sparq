@@ -82,7 +82,7 @@ Notation follows #exact("EXACT-4") and #cite("ZKSPARQL-ANSWERS") (Answers). In a
   [#exact("EXACT-21")],[Import],[Replaced],[#rref("PQX-8")],
   [#exact("EXACT-24"), #exact("EXACT-25"), #exact("EXACT-50")],[Signature, times, scopes],[Amended],[#rref("PQX-24")],
   [#exact("EXACT-26")],[Holder secret],[Replaced],[#rref("PQX-24")],
-  [#exact("EXACT-53")–#exact("EXACT-55")],[Data conditions, signed status, pseudonyms],[Not applicable],[#rref("PQX-11")],
+  [#exact("EXACT-54"), #exact("EXACT-55")],[Signed status, pseudonyms],[Amended],[#rref("PQX-31")],
   [#exact("EXACT-28")],[Hash commitment],[Replaced],[#rref("PQX-25")],
   [#exact("EXACT-40")–#exact("EXACT-42")],[Statement, public inputs],[Amended],[#rref("PQX-26")],
   [#exact("EXACT-43")],[Prove],[Replaced],[#rref("PQX-27")],
@@ -202,7 +202,7 @@ Under this suite #col("COL-13") step 2 and #col("COL-39") admit only this encodi
 
 == Proof method entry <sec-pqx-entry>
 
-#rid("PQX-11") The entry MUST carry the method IRI, the `parameters` of #exact("EXACT-3") with the profile `algebra-bn254-v15` and as `verificationKey` the 32-byte key digest of #rref("PQX-17") for the shape of the request. It MUST omit `pseudonym`, `signedStatus` and `dataConditions`. The method IRI distinguishes the relations.
+#rid("PQX-11") The entry MUST carry the method IRI, the `parameters` of #exact("EXACT-3") with the profile `algebra-bn254-v16` and as `verificationKey` the 32-byte key digest of #rref("PQX-17") for the shape of the request. The method IRI distinguishes the relations. Q can need `few-rows` (#exact("EXACT-53")) under one of the two methods alone, because their artifacts differ in size.
 
 == Issuer keys in requests <sec-pqx-keys>
 
@@ -239,7 +239,7 @@ Both parties MUST resolve 1–16 rows in stored order and check for each the can
   [QR],[131,072 bytes overall. Canonicalization of QR accepts 524,288 bytes each way and 320 quads. #exact("EXACT-4") otherwise applies.],
   [Constraint system (#rref("PQX-15"))],[The artifact of #exact("EXACT-18") for these matrices with ℓ inputs is at most 128 MiB: `479+queryBytes+160v+64·2^k≤2²⁷`, with queryBytes from the header of the shape and 2^k the least power of two not below n+ℓ+1.],
   [Proof (#rref("PQX-22"))],[327,680 bytes],
-  [`maxPresentationBytes`],[The preflight counts a `proofValue` that encodes 327,680 bytes (436,908 characters with the prefix `u`) and a 32-byte commitment.],
+  [`maxPresentationBytes`],[The preflight counts a `proofValue` that encodes 327,680 bytes (436,908 characters with the prefix `u`), or 327,712 bytes (436,951 characters) with `pseudonym`, and a 32-byte commitment.],
 )
 
 = Proof system <sec-pqx-proof>
@@ -407,7 +407,7 @@ H computes σ as the sum of G over `{0,1}^m₀`, γ as `G(α)` and `z_A` to `z_E
 
 == Proof bytes <sec-pqx-bytes>
 
-#rid("PQX-22") The proof MUST be the byte string below. `proof.proofValue` MUST be its multibase `u` form (#mreq("VCQ-DOC-8")).
+#rid("PQX-22") The proof MUST be the byte string below. `proof.proofValue` MUST be its multibase `u` form (#mreq("VCQ-DOC-8")), or with `pseudonym` that of `word(n)` (#rref("PQX-31")) followed by the proof.
 
 ```
 u32(N) ‖ narg ‖ u32(L) ‖ hints ‖ zero bytes
@@ -447,7 +447,7 @@ H MUST choose a lowest acceptable registry size of at least 1 and refuse, before
 
 #table(columns: (24%,1fr),
   table.header([Part],[Constraint]),
-  [Authorization],[Private bits summing to one choose an issuer row (#rref("PQX-26")), whose key word, `sel`, class if S>1 and scope with holder binding the slot uses. Duplicates are found by class and graph word.],
+  [Authorization],[Private bits summing to one choose an issuer row (#rref("PQX-26")), whose key word, `sel`, class if S>1, scope with holder binding and lists with `signedStatus` the slot uses. Duplicates are found by class and graph word.],
   [Issuer signature],[m follows by #rref("PQX-3") from the leaves read and their tree paths. From m, each of the 10 levels takes four private children that include the running value and whose node is the next one. The last is the row's `root`.],
   [Pages],[A row is used exactly when its kinds are odd, and its cells have the families that the kinds encode.],
   [Time checks],[In place of #exact("EXACT-25"), with public narrow codes t and e: `start≤t≤end` if t≠0, `c≥e` if e≠0.],
@@ -458,6 +458,22 @@ H MUST choose a lowest acceptable registry size of at least 1 and refuse, before
 )
 
 #exact("EXACT-23") uses the IRI of #rref("PQX-10").
+
+== Signed status and pseudonyms <sec-pqx-checks>
+
+#rid("PQX-31") #exact("EXACT-54") and #exact("EXACT-55") apply with these values.
+
+#table(columns: (24%,1fr),
+  table.header([Item],[Value]),
+  [`signature` of a list],[`u(…)` of an ML-DSA-44 signature by the `rawKey` of the row (`ML-DSA.Sign`, hedged or deterministic) with the context string `sparq/registry/status/v1` over the digest below. One signature serves all registry states of the issuer.],
+  [Scope],[`SHA("sparq/exact-whir/pseudonym/scope/v1"‖frame(domain)‖frame(label))`],
+  [Pseudonym],[`n=P(REGPSNY1,s,split(scope),j)`. The relation MUST enforce this equation for private s and j with `0≤j<uses`, and that every live slot carries the holder word `P(REGHOLD1,s)`.],
+)
+
+```
+SHA("REGSTAT1" ‖ frame(suite) ‖ frame(issuer) ‖ frame(method) ‖ u64(schema)
+    ‖ word(digest) ‖ u64(l) ‖ u64(asOf) ‖ u64(expires))
+```
 
 == Commit <sec-pqx-commit>
 
@@ -474,7 +490,7 @@ H stores `word(b)` and the order as the opening. Agreement MUST refuse repeated 
 
 == Encode the statement <sec-pqx-statement>
 
-#rid("PQX-26") Both parties MUST compute the context digest Ctx by #exact("EXACT-40") with this method's IRI, suite and `verificationKey`, the tuples `authᵢ` by #exact("EXACT-41") with `K_x=kw` and `K_y=root` of row i, and the binding word `b=P(PQSTMT01, words of rows 1 to 3 of EXACT-42 after the label, release words, answer bit, K)`. The public inputs `u₁,…,u_ℓ` are the inputs of #exact("EXACT-42") without rows 2 and 7 and are never folded into one word. Row 1 is b, row 3 holds the narrow codes (#rref("PQX-3")) of `validityTime` and `earliestCreated`, row 6 holds `kw, root, sel, class, scope` for each of the 16 rows, with rows from ρ on repeating row 0, and row 8 ends with K.
+#rid("PQX-26") Both parties MUST compute the context digest Ctx by #exact("EXACT-40") with this method's IRI, suite and `verificationKey`, the tuples `authᵢ` by #exact("EXACT-41") with `K_x=kw` and `K_y=root` of row i, and the binding word `b=P(PQSTMT01, words of rows 1 to 4 of EXACT-42 after the label, release words, answer bit, K)`. The public inputs `u₁,…,u_ℓ` are the inputs of #exact("EXACT-42") without row 7 and the `holderBinding` word of row 2 and are never folded into one word. Row 1 is b, row 3 holds the narrow codes (#rref("PQX-3")) of `validityTime` and `earliestCreated`, row 6 holds `kw, root, sel, class, scope` for each of the 16 rows, with rows from ρ on repeating row 0, and row 8 ends with K.
 
 == Prove <sec-pqx-prove>
 
@@ -575,13 +591,27 @@ Inputs: COL A.2 with the birth date `"2009-05-23"^^xsd:date` and the added tripl
   [#rref("PQX-7") digest],[`717aebeb4c5e62eef70995508c607d333c16edb255689525f8fa1b7c85e74aa8`],
   [SHA of the state signature],[`19a61b6c1b6f0f05c1f684c62384f3bf68bf461e1edcc6e7f6e334c3dd82efd7`],
   [K],[`1697c21cdeb3f6e6554b480115f0476e5b519fbe2e9eb67c7f8d8b0fb29cca04`],
-  [Ctx],[`d61911f0330e811756b0445b388ab5c2e8f2d27cb0cde77bf8aa35c4590ea448`],
+  [Ctx],[`3a9948df92ba1e779f43484ede7a99d299823e3ad716d62d079b89838bff2d4d`],
   [auth₀ (class 1, scope 0, `sel=1`)],[`1622686d3ea4d2d1eea45f4c58b815bd11eb4d4783d8fb799be1d64762cd980a`],
-  [Binding word b],[`033582ff9a26efbf3f9e128a94f0dd21df700fa5338775be6bb07f02f6edfe5c`],
-  [SHA of the `le` encodings of the 88 inputs `b,0,0,1,20090523,0,(kw,root,1,1,0)×16,1,K`],[`aac5526b2118eb2ddccc063a7393e9eb14ea2513ba17b3b4322b21a46b07dbdd`],
+  [Binding word b],[`1fbd97ff287eb684698025c78561d893bbb39ab18235e13555c5556057c9e96a`],
+  [SHA of the `le` encodings of the 88 inputs `b,0,0,1,20090523,0,(kw,root,1,1,0)×16,1,K`],[`947773d26bb61a718afd60b11b298d111a769654fab581c4b3e1574c1c93ccdc`],
   [s (from the holder seed)],[`02f3365948b901d2f76c0900a86bf401531f0dfd2c0c1f1158f9330610a885e3`],
   [Holder key],[`f8580c001183d560e1b1faa9fe616d7ad16821fac2dac2c9621ffff6f6f6babba835bf0de`],
   [List SHA (5,103 bytes)],[`24d452d4c8a742745ef17d47c0e60bd58150221515a6c2e14914b07d588f6806`],
+)
+]
+
+For #rref("PQX-31") the list is the revocation list of EXACT Appendix A with its digest, `asOf=1` and `expires=91`, signed deterministically by the key above. `pseudonym` is {`label`: `vote-2027-03`, `uses`: 2} at the domain of the request, with the s above.
+
+#block[
+#set text(size: 8pt)
+#table(columns: (25%,1fr),
+  table.header([Value],[Expected hexadecimal encoding]),
+  [List digest to sign],[`694fd1de2992c8a4bafc50f97ad504e30d88e855c1e0b3a464a67345b5433deb`],
+  [SHA of the list signature],[`df8bcd65b7c89bd265251d4b34584bd06c9e78476a76e3031e58ef1ab03e7771`],
+  [Scope],[`8e0c5122d7b9c3c86b5adbabb81b6a94f412ee7c4f6ad7f78ef7552d89415223`],
+  [n for j=0],[`09d5d4ccc80084d45aca872ae9e3bd09a814001374827f7ebaf0f545c7e84414`],
+  [n for j=1],[`281e4074ae9877f09f294069cf7b9e53aa3df282d45b68bc4dcea28c1373804f`],
 )
 ]
 
@@ -594,11 +624,11 @@ This shape gives these values at the revision of #cite("ENGINE").
   [n, v, ℓ, n′, v′],[7,077, 7,152, 88, 3,733, 3,808],
   [Compilation],[Candidate PF. Pass P removes nothing, pass F matches 1,672 times. `η_D=1`, `η_E=0`, δ=6, f=4, g=5],
   [`m₀`, M, coefficient table length],[12, 12, 1,723],
-  [Circuit hash],[`ae8027584f3f6d34e6dba500d24f975f6607c123eef26b031fe109a8860c37ea`],
+  [Circuit hash],[`bc76eba8e91a4eb96d1da7c37b58e9c61254eb931b0180669cb7636d5694de97`],
   [`params`],[`04000000030000000000000002000000000000009a9999999999a93f02`],
   [cfg (6,101 bytes), SHA of cfg],[`d23efba57c53346bd110de8d206c469b6f6a421618f86e42385ab28fc61b7d96`],
-  [Key digest],[`e3c10b3f395b3e1bf023f76115c7c3638e2d9221e55a4b636f906a44e2bf7805`],
-  [Protocol identifier],[`908ca7680750aa49efc021b315320c07731c2912494eaa55d2c213be9b64ce3b` `6e9a980977f854e736b1d3992f971d9d2bc2dec2aa8562d6b51af06a574bf0f4`],
+  [Key digest],[`ce60097c8347e15ad96658631e53e5b3e1b6e40d88161947b084f00e0d319f3a`],
+  [Protocol identifier],[`29212f20853e1a69a857b86a599bae827a81400df0e708d36bc19b8d09702b32` `6eb698578ff2f1bdc0bd75dc51a215cafcc5ee4e0a98c4201093c54f1be97bec`],
   [q, c, W, t per commitment],[Witness (67, 8, 8192, 1), round 1 (45, 4, 8192, 1), final (45, 1, 8192, 2), masks (63, 2, 16384, 1)],
   [R, Σsⱼ, Σoⱼ, F, K, B],[2, 26, 2, 128, 847, 1,889],
   [N, Hmax, total],[34,912, 90,304, 125,224 bytes],
@@ -643,6 +673,7 @@ This section is non-normative.
   [#rref("PQX-22")],[@sec-pqx-bytes],[H, V],
   [#rref("PQX-23")],[@sec-pqx-supports],[H, V],
   [#rref("PQX-24")],[@sec-pqx-relation],[H, V],
+  [#rref("PQX-31")],[@sec-pqx-checks],[I, H, V],
   [#rref("PQX-25")],[@sec-pqx-commit],[H, V],
   [#rref("PQX-26")],[@sec-pqx-statement],[H, V],
   [#rref("PQX-27")],[@sec-pqx-prove],[H],
@@ -654,7 +685,7 @@ This section is non-normative.
 
 This section is non-normative.
 
-The initial draft dates from 24 December 2026. On 28 December 2026 the method moved to version 2 of the exact method. On 29 December 2026 it took the profile `algebra-bn254-v14` with the sort keys and selections of EXACT, and then `algebra-bn254-v15` with its comparisons.
+The initial draft dates from 24 December 2026. On 28 December 2026 the method moved to version 2 of the exact method. On 29 December 2026 it took the profile `algebra-bn254-v14` with the sort keys and selections of EXACT, and then `algebra-bn254-v15` with its comparisons. Profile `algebra-bn254-v16` replaced it and admits data conditions, signed status and pseudonyms (#rref("PQX-31")).
 
 = References <sec-pqx-refs>
 
@@ -671,7 +702,7 @@ The initial draft dates from 24 December 2026. On 28 December 2026 the method mo
   ("FIPS204", [NIST. FIPS 204, Module-Lattice-Based Digital Signature Standard. 2024.]),
   ("BLAKE3", [J. O'Connor et al. BLAKE3, one function, fast everywhere. 2020.]),
   ("PROVEKIT-WHIR", [World Foundation. `provekit-whir` 0.3.0, revision `c6512dc0643973f8baa87e6509ef9d74013e4343` of https://github.com/worldfnd/whir. Package SHA-256 `aa307557f74f40d83a3bf638f83a1a779ba6a5384eb6d3dad4220f3509f21e80` on crates.io.]),
-  ("ENGINE", [The sparq project. #link("https://github.com/sparq-org/sparq")[sparq repository], crates `sparq-zk-exact`, `sparq-merkle-suite` and `sparq-whir`, revision `bbd22bfb0681443e8d117c57768e21e370634075`.]),
+  ("ENGINE", [The sparq project. #link("https://github.com/sparq-org/sparq")[sparq repository], crates `sparq-zk-exact`, `sparq-merkle-suite` and `sparq-whir`, revision `1affdd309b0e1baaea96950674db22978c134197`.]),
 ))
 
 == Informative references <sec-pqx-refs-informative>

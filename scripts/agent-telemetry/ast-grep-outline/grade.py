@@ -46,7 +46,7 @@ REPO_ROOT = HERE.parents[2]
 # "path:line: signature" to a comparable (path, line) key. We key on (path, line)
 # because that is the resolvable anchor both arms agree on; the content/signature
 # text differs in formatting between the tools and is not the unit of correctness.
-_GREP_RE = re.compile(r"^(?P<path>[^:]+):(?P<line>\d+):")
+_GREP_RE = re.compile(r"^(?P<path>.+?):(?P<line>\d+):")
 _AST_RE = re.compile(r"^(?P<path>.+?):(?P<line>\d+):")
 
 
@@ -73,7 +73,8 @@ def _resolves(path: str, line: int) -> bool:
     if not p.is_file():
         return False
     try:
-        n = sum(1 for _ in p.open(encoding="utf-8", errors="replace"))
+        with p.open(encoding="utf-8", errors="replace") as source:
+            n = sum(1 for _ in source)
     except OSError:
         return False
     return 1 <= line <= n
@@ -112,7 +113,8 @@ def grade_list_task(baseline_text: str, astgrep_text: str, precise_baseline: boo
     if precise_baseline:
         # NEGATIVE-stratum invariant: both arms must be empty. A non-empty result on
         # either is a deterministic regression (over-reporting / hallucinated hit).
-        violation = len(base) + len(ast)
+        violation = max(len(base), int(bool(baseline_text.strip()))) + max(
+            len(ast), int(bool(astgrep_text.strip())))
         out.update(
             {
                 "completeness_gradeable": True,
@@ -145,7 +147,7 @@ def build_quality_delta(per_task: list[dict]) -> dict:
     # hits) lowers it; the lower CI is set conservatively to -1 if ANY hit is missed
     # so KILL 3 trips, else 0 (no regression). This is a deterministic floor, not a
     # model estimate.
-    acc_lo = 0.0 if total_missed == 0 else -1.0
+    acc_lo = (0.0 if total_missed == 0 else -1.0) if gradeable else None
     return {
         "exec_acc": {
             "delta_ci_lo": acc_lo,
@@ -159,7 +161,7 @@ def build_quality_delta(per_task: list[dict]) -> dict:
             "all_astgrep_hits_resolve": total_fab == 0,
         },
         "hallucination_rate": {
-            "delta": 0.0 if total_fab == 0 else 1.0,
+            "delta": (0.0 if total_fab == 0 else 1.0) if list_grades else None,
             "fabricated_hits": total_fab,
         },
         "_locate_shape": "model_graded_pending — needs the full-session end-to-end A/B",

@@ -180,3 +180,31 @@ mod gated {
         );
     }
 }
+
+#[cfg(feature = "service")]
+#[test]
+fn service_entries_require_actions_and_respect_order() {
+    let root = std::env::temp_dir().join(format!("sparq-service-order-{}", std::process::id()));
+    let dir = root.join("sparql/sparql11/service");
+    std::fs::create_dir_all(&dir).unwrap();
+    let prefix = "@prefix mf: <http://www.w3.org/2001/sw/DataAccess/tests/test-manifest#>.
+        @prefix qt: <http://www.w3.org/2001/sw/DataAccess/tests/test-query#>.
+        <> a mf:Manifest; mf:entries (<#q>). <#q> a mf:QueryEvaluationTest; mf:result <answer.tsv>.";
+    std::fs::write(dir.join("manifest.ttl"), prefix).unwrap();
+    let missing = sparq_conformance::service_eval::run_service_suite(&root);
+    std::fs::write(
+        dir.join("manifest.ttl"),
+        format!("{prefix} <#q> mf:action [qt:query <q.rq>]."),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("q.rq"),
+        "SELECT ?v WHERE { VALUES ?v { 1 2 } } ORDER BY ?v",
+    )
+    .unwrap();
+    std::fs::write(dir.join("answer.tsv"), "?v\n2\n1\n").unwrap();
+    let ordered = sparq_conformance::service_eval::run_service_suite(&root).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(ordered.fail, 1, "{ordered:?}");
+    assert!(missing.is_err());
+}

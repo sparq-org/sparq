@@ -49,7 +49,7 @@ impl Oracle for Oxigraph {
     fn eval(&mut self, data: &str, query: &str) -> Evaluation {
         let store = Store::new().map_err(OracleError::failed)?;
         store
-            .load_from_reader(oxigraph::io::RdfFormat::Turtle, data.as_bytes())
+            .load_from_reader(oxigraph::io::RdfFormat::TriG, data.as_bytes())
             .map_err(OracleError::failed)?;
         Self::query(&store, query)
     }
@@ -61,7 +61,9 @@ impl Oxigraph {
         store: &'a Store,
         query: &str,
     ) -> Result<QueryResults<'a>, OracleError> {
+        // The optimizer of Oxigraph 0.5 gives wrong answers for some nested patterns.
         let prepared = SparqlEvaluator::new()
+            .without_optimizations()
             .parse_query(query)
             .map_err(|e| OracleError::Unsupported(e.to_string()))?;
         Ok(prepared.on_store(store).execute()?)
@@ -96,6 +98,29 @@ impl Oxigraph {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Its optimizer moves the first test into the subquery and gives no row for the second query.
+    /// The third reads a named graph.
+    #[test]
+    fn oxigraph_runs_queries_as_they_are_written() {
+        let data = "@prefix ex: <http://ex/> . ex:n1 ex:age 1 . GRAPH ex:g { ex:n1 ex:age 2 }";
+        for (query, rows) in [
+            (
+                "SELECT * { { SELECT ?x { ?x <http://ex/age> ?a } } FILTER(?a > 0) }",
+                0,
+            ),
+            (
+                "SELECT (COUNT(*) AS ?n) { ?x <http://ex/age> ?a FILTER(!bound(?a)) }",
+                1,
+            ),
+            ("SELECT * { GRAPH ?g { ?x <http://ex/age> 2 } }", 1),
+        ] {
+            let Ok(Answer::Solutions(table)) = Oxigraph.eval(data, query) else {
+                panic!("{query}");
+            };
+            assert_eq!(table.rows.len(), rows, "{query}");
+        }
+    }
 
     #[test]
     fn oxigraph_distinguishes_query_rejection_from_load_failure() {

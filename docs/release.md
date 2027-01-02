@@ -6,27 +6,35 @@
 require a review. People and agents must never approve or merge this PR by hand.
 The maintainer can [hold a release](#controls) by requesting changes.
 
-1. Every hour at minute 43 UTC, [release-train.yml](../.github/workflows/release-train.yml)
-   checks out `main`. If main moves during the decision, the job reloads the
+1. About once an hour, [release-train.yml](../.github/workflows/release-train.yml)
+   checks out `main`. GitHub can start its schedule hours late, so
+   [post-merge.yml](../.github/workflows/post-merge.yml) also starts it after a merge
+   when the last run is 50 minutes old. While a release is due or on its way, the train
+   starts itself again after ten minutes, for up to twelve
+   hours per version PR and per version commit. If main moves during the decision, the job reloads the
    code and tags. After three attempts it reports `WAIT` in the summary.
-   If shipped content changed since the last final tag, the App opens or
-   updates one PR from `release-plz-main`. Changes can accumulate for up to
-   a day between refreshes.
-2. A release is due once 24 hours have passed since the last tag. The train
-   checks the App's commit and build artifact at the exact PR head. It
+2. A release is due once 24 hours have passed since the last tag and shipped content
+   changed. **No version PR is open before that.** When main is green, the App opens one
+   from `release-plz-main`. On a busy main some suite is nearly always running. So after
+   six hours the train also accepts suites that run again after a pass. Later steps
+   accept that too, because every suite must pass on the version commit in any case.
+   The train checks the App's commit and build artifact at the exact PR head. It
    regenerates the release and compares the files with the branch.
-3. Only a due release with no pause or maintainer veto can get the
-   `release:landing` label. The PR must propose the target version.
-   The merge queue stands back for **at most three hours** while the train
-   refreshes the PR or waits for checks. Even on a busy `WAIT` run, the writer
+3. Other PRs keep merging while the version PR is built and checked. Only if one of them
+   makes the version PR stale does the train refresh it once more with the
+   `release:landing` label on. The merge queue then stands back until the PR has landed,
+   for **at most 90 minutes in any 24 hours**. A label that is taken off and put on again
+   does not restart that time. Even on a busy `WAIT` run, the writer
    can recheck these conditions and apply just the label. The time limit
-   never waives a check. While main is red the label is removed, so a fix can land.
-4. The train requires green main, a passing `ci-fast` on the exact PR head,
+   never waives a check. The label comes off while main is red or after `ci-fast` failed on
+   the version PR, so a fix can land. The train reports such a failure in an issue.
+4. The train requires a main without a red suite, a passing `ci-fast` on the exact PR head,
    a conflict-free merge and a passing
    [release interval guard](#8d-publish-rate-protections-issues-1135-2552--what-stops-a-runaway-release).
    It rechecks the maintainer's veto, main and the control file just before
-   squash-merging that head. An untagged version on main then signals the
-   queue to stand back while suites run on the version commit.
+   squash-merging that head. The queue then stands back until every suite has started on the
+   version commit, because GitHub starts a suite only on the newest commit of a branch. That
+   takes a few minutes. Merges go on while the suites run.
 5. [post-merge.yml](../.github/workflows/post-merge.yml) starts the full suites.
    [release-plz.yml](../.github/workflows/release-plz.yml) targets the commit
    that last changed the workspace version line. If its first attempt has to wait,
@@ -54,6 +62,10 @@ byte for byte. This preserves unrelated edits, including prose in a file updated
 the release. A conflict or mismatch makes the PR stale. When the release is due and
 there is no hold, the train refreshes a stale PR immediately.
 
+The first PR for a version opens even if main moved while it was built, because only an open
+PR can carry the label. If it is stale, its one refresh happens with the label on, so a busy
+main cannot overtake it again.
+
 Writers recheck main before writing. If it moves during verification, the job
 waits for the next run. The [GitHub merge API](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request)
 pins the PR head SHA. It has no base SHA condition, so the last main check and
@@ -70,7 +82,7 @@ read the reviews, it stops.
 **To pause scheduled releases**, set `state = "paused"` in
 [`ci/release-train.toml`](../ci/release-train.toml) on main or set the
 repository variable `RELEASE_TRAIN` to `paused`. Either control prevents
-the landing label and merge. Proposal refreshes may continue. The writer
+a new version PR, the landing label and the merge. The writer
 reads the file from live main before landing. Only `state = "on"` enables
 releases. A missing, unreadable or unrecognized file holds them.
 
@@ -85,7 +97,7 @@ A change counts from the next run.
 
 For a preview, run the **release-train** workflow on `main` with the default
 `dry_run=true`. It can build the patch, with no PR, label, issue, dispatch or merge.
-Set `dry_run=false` for a live decision. `now=true` brings a refresh forward and
+Set `dry_run=false` for a live decision. `now=true` opens or refreshes the PR early and
 keeps the minimum interval. An optional `version=X.Y.Z` must exceed the current
 workspace version. Leave it empty for normal version selection. See §8e for the
 App installation and job permissions.
@@ -110,6 +122,8 @@ notes give the usable image tag.
 
 The committed changelog records the offline package plan and links to the
 release. The registry decisions and reasons appear in the workflow summaries.
+Entries that a pull request adds under a version after its tag move to the next
+version when that one is prepared.
 The package changelog in the GitHub Release records the verified published and
 retained versions, including corrections from a partial retry. That is the
 installation reference if a registry missed an earlier publication. The tagged
@@ -193,7 +207,7 @@ here for the runbook:
 
 The old 2026-06-14 availability snapshot covered only part of the current workspace and
 must not be used to authorize a publish. [GPT-5.6] The authoritative Rust set is derived
-from the manifests by `scripts/release-interval-guard.py`: **13 crates** (§4 "crates.io
+from the manifests by `scripts/release-interval-guard.py`: **14 crates** (§4 "crates.io
 publish set"), plus the `sparq-spargebra` parser fork. Re-run the registry checks
 immediately before the bootstrap because names can be claimed at any time.
 
@@ -212,7 +226,7 @@ taken name itself.
 
 | Name | Registry | Required preflight |
 |---|---|---|
-| the 13 names printed by `python3 scripts/release-interval-guard.py --dry-run`, plus `sparq-spargebra` | crates.io | 12 checked on 2026-08-31 (in the old 37-name set), `sparq-codec` not yet; re-check all 14 before bootstrap |
+| the 14 names printed by `python3 scripts/release-interval-guard.py --dry-run`, plus `sparq-spargebra` | crates.io | 12 checked on 2026-08-31 (in the old 37-name set), `sparq-codec` not yet, `sparq-shaclc` free on 2026-12-30; re-check all 15 before bootstrap |
 | `@sparq-org/sparq` | npm | 0.1.1 exists without provenance; check new-version availability and Trusted Publisher |
 | `@sparq-org/solid-server` | npm | 0.1.1 exists without provenance; check new-version availability and Trusted Publisher |
 | `@sparq-org/eyereasoner-compat` | npm | already published at 0.1.0; no bootstrap needed |
@@ -295,6 +309,22 @@ Keep hand-written notes under `## [Unreleased]`. Preparation moves them intact
 under the dated version heading, appends merged changes with breaking entries
 first and updates compare links. Manual PRs should preserve the same structure.
 The version entries below are historical records.
+
+### v0.2.2
+
+See the [changelog](../CHANGELOG.md) and [changes since v0.2.1](https://github.com/sparq-org/sparq/compare/v0.2.1...v0.2.2).
+
+### v0.2.1
+
+See the [changelog](../CHANGELOG.md) and [changes since v0.2.0](https://github.com/sparq-org/sparq/compare/v0.2.0...v0.2.1).
+It replaces v0.2.0, whose tag stays as it is (§3b).
+
+### v0.2.0
+
+See the [changelog](../CHANGELOG.md) and [changes since v0.1.10](https://github.com/sparq-org/sparq/compare/v0.1.10...v0.2.0).
+Only its container images were published. The native Solid server did not compile on Windows, so
+there is no GitHub Release and nothing on npm or PyPI. The `release packages compile (Windows)`
+job in `windows-store.yml` now checks this before a tag.
 
 ### v0.1.10
 
@@ -520,8 +550,11 @@ stanza and the crate is `publish = false`). A **second** workflow fires on a `v*
 (`crates/sparq-lws-core/tests/container-smoke.sh`) and Trivy-scans a native amd64 image, then
 pushes a multi-arch `linux/amd64,linux/arm64` index to
 `ghcr.io/sparq-org/sparq-lws-core:{X.Y.Z, X.Y, latest}` with SBOM and max-mode build
-provenance. It is also `workflow_dispatch`-able, which tags only `:latest` — that is the form
-the demo and the `deploy/` templates reference. Nothing else about the LWS binary is published.
+provenance. To publish `main` between two releases, run
+`gh workflow run lws-container.yml --ref main -f publish=true`. That moves only `:latest`, the
+form the demo and the `deploy/` templates reference. Every other run of the workflow (after a
+merge that changes the image, or by hand without `publish`) builds, starts and scans the image and
+publishes nothing. Nothing else about the LWS binary is published.
 
 Why not a `dist`/`release` archive:
 
@@ -625,10 +658,10 @@ after normal review and preflight. The v0.1.3-only cadence exception does not ap
 
 ### crates.io publish set
 
-**13 crates plus the parser fork publish.** The set is the focused core: `sparq-core`,
+**14 crates plus the parser fork publish.** The set is the focused core: `sparq-core`,
 `sparq-codec`, `sparq-substrate`, `sparq-jsonld`, `sparq-engine-serialize`, `sparq-engine-service`,
-`sparq-engine`, `sparq-reason`, `sparq-shacl`, `sparq-hdt`, `sparq-serve`, `sparq-server`
-and `sparq-cli`. Every other workspace crate is `publish = false`. Adding a crate later is
+`sparq-engine`, `sparq-reason`, `sparq-shacl`, `sparq-shaclc`, `sparq-hdt`, `sparq-serve`,
+`sparq-server` and `sparq-cli`. Every other workspace crate is `publish = false`. Adding a crate later is
 one new name plus one release, so the set grows deliberately rather than by dependency
 drift.
 
@@ -662,11 +695,12 @@ merged and the tag's release workflow is green:
 ```sh
 python3 -m pip install --require-hashes -r .github/requirements/publish-strip.txt
 python3 scripts/publish-strip.py --with-vendored   # strip + make the fork a member
-cargo publish --workspace --dry-run --allow-dirty  # all 14 must package + verify
+cargo publish --workspace --dry-run --allow-dirty  # all 15 must package + verify
 
 cargo publish --allow-dirty -p sparq-spargebra
 cargo publish --allow-dirty -p sparq-codec
 cargo publish --allow-dirty -p sparq-jsonld
+cargo publish --allow-dirty -p sparq-shaclc
 cargo publish --allow-dirty -p sparq-core
 cargo publish --allow-dirty -p sparq-engine-serialize
 cargo publish --allow-dirty -p sparq-engine-service
@@ -685,11 +719,11 @@ git checkout -- .   # never commit the stripped manifests
 - `--allow-dirty` is required because the stripped tree is dirty. The order is the guard's
   derived order; `scripts/tests/test_release_publish_guard.py` checks this list against it.
 - crates.io rate-limits **new** crate names: a short burst, then roughly one new crate every
-  10 minutes ([rate limits](https://crates.io/docs/rate-limits)). Fourteen new names take
-  about an hour and a half. On a 429, wait and re-run the same line; cargo prints the
+  10 minutes ([rate limits](https://crates.io/docs/rate-limits)). Fifteen new names take
+  about an hour and three quarters. On a 429, wait and re-run the same line; cargo prints the
   retry time.
 - Modern cargo waits for index propagation after each publish, so lines run back-to-back.
-- After bootstrap, register the Trusted Publisher on each of the 13 version-group crates
+- After bootstrap, register the Trusted Publisher on each of the 14 version-group crates
   (§8c). `sparq-spargebra` does not need one while it is published by hand.
 - Crates still marked `publish = false` are outside the registry closure. In particular,
   `sparq-py` ships through PyPI and `sparq-wasm` ships through npm.
@@ -859,7 +893,7 @@ for a **pending** publisher) → **Add a new publisher** → *GitHub*:
 
 Because PyPI allows a *pending* publisher, no manual bootstrap upload is required.
 
-### 8c. crates.io (13 crates) — CI side PRE-WIRED, flip follows the bootstrap
+### 8c. crates.io (14 crates) — CI side PRE-WIRED, flip follows the bootstrap
 
 crates.io Trusted Publishing (GA 2025-07, RFC 3691) supplies a short-lived OIDC token via
 `rust-lang/crates-io-auth-action` — no `CARGO_REGISTRY_TOKEN`. The CI side is pre-wired as a
@@ -867,7 +901,7 @@ commented block on `release-plz.yml`'s `release-plz-release` job; `release-plz.t
 `publish = false` until the trust config exists (so a `publish=true` with no credential can't break
 tag-cutting). This is the "config-flip" the design record (§6 item 4) calls "the point of adoption".
 
-**needs:user (crates.io), per the 13 publishable crates (`docs/release.md` §4), leaf-first:**
+**needs:user (crates.io), per the 14 publishable crates (`docs/release.md` §4), leaf-first:**
 1. ONE bootstrap `cargo publish` per crate (crates.io requires each crate to already exist; §4 "Bootstrap").
 2. For **each** crate: crates.io → crate → **Settings → Trusted Publishing → Add** → *GitHub*:
    - Repository owner: **`sparq-org`**, Repository name: **`sparq`**
@@ -976,7 +1010,7 @@ you flip.
    `scripts/tests/test_release_publish_guard.py` pins the step's `run:`, that it carries
    no `if:` and no `continue-on-error`, the `fetch-depth: 0` checkout it depends on, and
    that no job in `release.yml` escapes `setup`.
-4. **Version-group and registry-closure coverage.** The same guard validates all 13 crates,
+4. **Version-group and registry-closure coverage.** The same guard validates all 14 crates,
    refuses a public crate with a non-optional edge to an unpublished workspace member (optional
    and dev edges are stripped by `scripts/publish-strip.py`) or one lacking a registry
    version requirement, and reports any publishable crate absent from the locked
@@ -994,7 +1028,7 @@ the cadence verdict it *would* return. It only ever runs `git`, never `cargo`.
 
 > **Closure reconciliation:** the publish set was cut from 37 crates to 12 (plus the
 > `sparq-spargebra` fork) before the first crates.io publish (§4 "crates.io publish set").
-> Re-run the guard on the release commit: it must report those 12, and its printed
+> Re-run the guard on the release commit: it must report the crates of §4, and its printed
 > dependency-first order is the exact bootstrap order in §4; any mismatch blocks the
 > crates.io flip.
 

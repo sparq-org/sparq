@@ -534,7 +534,7 @@ checksum = "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90"
 
 [[package]]
 name = "sparq-core"
-version = "0.1.10"
+version = "0.2.2"
 dependencies = [
  "hashbrown",
  "memchr",
@@ -543,12 +543,13 @@ dependencies = [
  "oxttl",
  "rayon",
  "rustc-hash",
+ "sparq-jsonld",
  "sparq-spargebra",
 ]
 
 [[package]]
 name = "sparq-engine"
-version = "0.1.10"
+version = "0.2.2"
 dependencies = [
  "md-5",
  "oxiri",
@@ -567,7 +568,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-introspect"
-version = "0.1.10"
+version = "0.2.2"
 dependencies = [
  "getrandom 0.3.4",
  "oxrdf",
@@ -578,9 +579,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparq-jsonld"
+version = "0.2.2"
+
+[[package]]
 name = "sparq-nlq"
-version = "0.1.10"
+version = "0.2.2"
 dependencies = [
+ "aho-corasick",
  "oxrdf",
  "serde",
  "serde_json",
@@ -593,7 +599,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-sim"
-version = "0.1.10"
+version = "0.2.2"
 dependencies = [
  "oxrdf",
  "rustc-hash",
@@ -614,7 +620,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-substrate"
-version = "0.1.10"
+version = "0.2.2"
 dependencies = [
  "hashbrown",
  "oxrdf",
@@ -625,7 +631,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-vectors"
-version = "0.1.10"
+version = "0.2.2"
 dependencies = [
  "getrandom 0.3.4",
  "memmap2",

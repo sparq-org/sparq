@@ -1,5 +1,9 @@
 # ZK verification and costs
 
+> **Partly archived code.** The manifest verifier and its circuits, which this document builds on,
+> left sparq on 2 January 2027. They are not sound and must not be used for real proofs. The code is in
+> [sparq-zk-compose-archive](https://github.com/sparq-org/sparq-zk-compose-archive).
+
 What the sparq ZK circuit family actually verifies, and where the proving time and
 gates go. This is a plain-language companion to the circuit relations in
 `zk/compose/compose_core/src/*.nr`, the orchestration crate
@@ -44,13 +48,13 @@ six-member car-hire flagship has **never been assembled and verified as one unit
 | `holder_set` (`d4`) | hidden-holder set-membership PoK (B2 tier) | `challenge, holder_set_root` | `hsk`, `hpk_x`, `hpk_y`, `index`, `siblings` | WIRED/DESIGNED (compiled; the holder-key digest is **not** public here — hides *which* holder; verifier binds only the set root) |
 | `revoke_unset` (`d10`) | non-membership / hidden-index status | `challenge, root, index_commitment` | `index`, `bit(=0)`, blinding, Merkle siblings | WIRED/DESIGNED (compiled; clear-index path still leaks the index unless the committed-index path is used) |
 
-All 28 members compile and have gate-count baselines; the family-completeness gate
+The table above describes the per-property operators this record was written for. It is
+not the list of members: the snapshot is (see [Per-member gate counts](#per-member-gate-counts)).
+Every compiled member has a gate-count baseline there. The family-completeness gate
 (`every_derivable_id_has_a_compiled_member`) enforces no silent unprovability, and
 `snapshot_covers_every_member` (tests/gate_count.rs) enforces a baseline for every
 compiled `zk/compose/` member, so a new member cannot ship without a gate-count
-row. (The four members added since the prior revision of this report —
-`filter_signed_int_d2/d4`, `filter_decimal_i3_f2` from `sq-7lrq`/`sq-1q9h`, and
-`holder_set_d4` from `sq-3c00` — are all manifest-composable and covered below.)
+row.
 
 ### What the live demo proves today (exactly one statement)
 
@@ -83,14 +87,9 @@ wiring them into the browser as a follow-up.
 
 ## Where the time and gates go
 
-Gate counts below are the **deterministic** committed snapshot
-(`bb gates -s ultra_honk` `circuit_size`; bb `5.0.0-nightly.20260324`; nargo
-`1.0.0-beta.21`; 3% regression tolerance absorbs ~0.5–0.75% cross-platform variance).
-Members independently re-run on this box matched the snapshot to the gate:
-`filter_int_d2 = 17416`, `revoke_unset_d10 = 899`, `scan_k1_n16_r4 = 5991`,
-`hidden_issuer_d4 = 24452`, and — for this revision — the four newly-added members
-`filter_signed_int_d2 = 17416`, `filter_signed_int_d4 = 17416`,
-`filter_decimal_i3_f2 = 17416`, and `holder_set_d4 = 10650`. The bench mirror
+Gate counts are the **deterministic** `circuit_size` of `bb gates -s ultra_honk`. The
+snapshot file names the `bb` and `nargo` versions and the regression tolerance, which
+absorbs the small difference between platforms. The bench mirror
 `bench/zk-compose/gate_counts_latest.json` is regenerated from the same snapshot
 member list and a CI test (tests/gate_count.rs) fails if the two ever disagree, so
 the catalog and the regression gate cannot drift **once the gate runs**.
@@ -105,8 +104,8 @@ the catalog and the regression gate cannot drift **once the gate runs**.
 > saturating-exponent fix for `filter_f64` (3113 → 3634) and `filter_value_dl_f64`
 > (4157 → 4502). The zk-toolchain lane now runs the non-ignored `gate_count` +
 > `sparql_catalog` binaries with the toolchain present, so an intentional circuit
-> change must re-baseline in the same PR. Numbers in this record are the
-> post-re-baseline snapshot.
+> change must re-baseline in the same PR. The counts in this caveat are history, not
+> the current ones.
 >
 > **All timings below are INDICATIVE / NON-CANONICAL** (native `bb prove` or Node
 > `generateProof` on a shared EC2 work box), not a benchmark of record. Per project
@@ -115,73 +114,79 @@ the catalog and the regression gate cannot drift **once the gate runs**.
 
 ### Per-member gate counts
 
-| Member | Gates (`circuit_size`) | Note |
-| --- | ---: | --- |
-| `scan_k2_n64_r8` | 34821 | **Heaviest.** K=2 × N=64 × R=8; commitment-recompute sweep + completeness double-loop dominate |
-| `scan_k2_n64_r4` | 27054 | 2nd heaviest |
-| `hidden_issuer_d4` | 24452 | In-circuit signature verification — heaviest non-scan operator (incl. the sq-ru0yx M-1 challenge-reduction no-wrap bound, +14, and the sq-l15mi prime-order-subgroup guards on `pk` and `R`, +7506) |
-| `scan_k1_n64_r8` | 18850 | |
-| `join_eq_na64_nb64` | 18681 | Largest hidden cross-credential join (64×64) |
-| `filter_int_d1..d4` | 17416 | Flat in D — blake3 over the canonical token fits one 64-byte block |
-| `filter_f64_d1..d4` | 17416 | Same token-binding cost as `filter_int` (tie) |
-| `filter_signed_int_d2` / `_d4` | 17416 | Signed `xsd:integer`; same canonical-token blake3 binding — tie, flat in magnitude-digit count |
-| `filter_decimal_i3_f2` | 17416 | `xsd:decimal` (3 int + 2 frac digits); same token binding — tie |
-| `scan_k1_n64_r4` | 14923 | |
-| `join_eq_na16_nb64` / `na64_nb16` | 12885 | Equal by bucket-size symmetry |
-| `scan_k2_n16_r8` | 11261 | |
-| `holder_set_d4` | 10650 | Hidden-holder set-membership: `holder_pok`'s scalar-mul + a depth-4 Merkle fold |
-| `holder_pok` | 10334 | One ~251-bit scalar-mul |
-| `scan_k2_n16_r4` | 9254 | |
-| `scan_k1_n16_r8` | 7038 | |
-| `join_eq_na16_nb16` | 7025 | Smallest join |
-| `scan_k1_n16_r4` | 5991 | Smallest scan |
-| `filter_f64` (raw) | 3634 | Raw-bits building block — no string hashing; cheapest non-revoke member listed here |
-| `revoke_unset_d10` | 899 | **Cheapest.** Depth-10 Merkle bit-unset |
+The counts are not copied here. The checked-in snapshot
+[`gate_count_snapshot.json`](../crates/sparq-zk-compose/tests/gate_count_snapshot.json)
+holds the current count of every compiled member, and `cargo test -p sparq-zk-compose
+--test gate_count` fails when a member is missing from it or its circuit has grown past
+the tolerance. To list the members, largest first:
 
-Scaling: scan members scale ~linearly in `k*n`, with `r` adding a row-soundness pass.
-Every token-bound filter member ties at **17416** — `filter_int`, `filter_f64`
-(composable `d1..d4`), the signed-integer `filter_signed_int_d2/d4`, and the decimal
-`filter_decimal_i3_f2` — because the cost driver is the single-block blake3 over the
-canonical N-Triples token, which is identical regardless of the operand's sign,
-fractional part, or digit count. Filter is therefore **flat in `D`** (the digit
-count only changes what leaks, not the gate count) and flat across the integer →
-signed → decimal extension. The signature member is dominated by elliptic-curve
-scalar multiplication, not hashing; `holder_set_d4` (10650) is `holder_pok`'s
-scalar-mul plus the depth-4 set-membership fold (≈ +316 gates over `holder_pok`).
+```sh
+jq -r '.members | to_entries | sort_by(-.value)[] | "\(.value)\t\(.key)"' \
+  crates/sparq-zk-compose/tests/gate_count_snapshot.json
+```
+
+What drives the count of the operators this record covers:
+
+| Member | What drives the count |
+| --- | --- |
+| `scan_k*_n*_r*` | Commitment recomputation: one hash for each triple the graph has room for. Completeness is one check for each triple, which names the row that holds it, so rows are cheap. `scan_k2_n64_r8` is the largest V1 scan |
+| `hidden_issuer_d*` | In-circuit signature verification: one run of doublings that `s*G` and `e*pk` share, with a small table for each. The prime order of `pk` is shown by naming an eighth of it, which costs three doublings |
+| `join_eq_na*_nb*` | Recomputing both commitments, so `na16_nb64` and `na64_nb16` are equal. A row of the join is found among the leaves by its hash |
+| `filter_int_d*`, `filter_f64_d*`, `filter_signed_int_d*`, `filter_decimal_i3_f2` | The BLAKE3 hash of the canonical token, which fits one 64-byte block. A digit or a sign adds a few gates |
+| `filter_f64` (raw) | No string hash and no binding to a committed term. A building block, not composable |
+| `filter_value_dl_*` | Two Poseidon2 permutations instead of the token hash, and one range check for the comparison. The smallest members with `filter_f64`, which binds nothing. The price is trust: the issuer must commit to a value that matches the literal's text |
+| `holder_pok`, `holder_set_d*` | One multiplication of the base point, from constant tables without a doubling; the set members add a Merkle fold |
+| `path_reach_d*_k*_n*` | One commitment recomputation for each committed graph, plus one hash for each step, which is looked for among the leaves |
+| `revoke_unset_d10` | A depth-10 Merkle path only |
+
+The `result_v*` members prove a whole query result in one circuit and are the largest in
+the snapshot. This record does not analyze them.
+
+Scaling: scan members scale ~linearly in `k*n`, and `r` hardly matters. Before 2026-12-31
+completeness compared every triple with every row, which made it a product of `k*n` and `r`.
+The token-bound filter members differ by a few gates only, because the cost driver is the
+single-block BLAKE3 hash of the canonical N-Triples token, whatever the operand's sign,
+fractional part, or digit count. These filters are therefore **nearly flat in `D`** (the
+digit count mostly changes what leaks) and across the integer → signed → decimal
+extension. Until 2026-12-31 they used the `blake3` blackbox of `bb`, whose tables cost more
+than the hash; `compose_core/src/short_literal.nr` writes the compression as constraints.
+The signature member is dominated by elliptic-curve scalar
+multiplication, not hashing.
 
 ### Hotspots
 
-1. **Scan is the heavy end** (`scan_k2_n64_r8 = 34821`): the per-graph Poseidon2
-   commitment recompute plus the completeness double-loop dominate.
-2. **In-circuit signature verification is expensive** (`hidden_issuer_d4 = 24452`):
-   **four** ~251-bit twisted-Edwards scalar muls implemented in explicit Field
-   constraints (the `embedded_curve_*` blackboxes are Grumpkin — the wrong curve) —
-   `s*G` and `e*pk` for the Schnorr verification equation, plus the two `[L]*P`
-   prime-order-subgroup checks on `pk` and `R` that the `sq-l15mi` torsion-key
-   soundness fix (#1962) added to close a no-secret forgery via a cofactor-8 torsion
-   key. Those two guards are the whole +7506 over the pre-fix 16946 — an
-   *intentional, correctness-motivated* cost, not drift. This is the single heaviest
-   non-scan operator: only the two largest scan buckets (34821 / 27054) exceed it,
-   and it is now **~1.4× a composable filter member** (17416) rather than comparable
-   to one. The brief's expectation that signature verification is expensive is
-   therefore **borne out**, and only depth-4 / 16-issuer membership is compiled — a
-   larger trusted-issuer set would push it higher still.
-3. **Filter token-binding** (`17416`): the blake3 blackbox over the canonical
-   `"<digits>"^^xsd:integer` token is the cost driver and fits one 64-byte block — so
-   `D` does not move gates (it only leaks `ceil(log10(value))`).
+These are the hotspots among the per-property operators in the table above.
+
+1. **Hashing decides**: a scan, a join and a path compute the Poseidon2 commitment of each
+   graph again, and the filters below hash the text of a number with BLAKE3.
+2. **In-circuit signature verification is no longer a hotspot** (`hidden_issuer_d*`).
+   The curve arithmetic is still written in explicit Field constraints (the
+   `embedded_curve_*` blackboxes are Grumpkin — the wrong curve). It used to take four
+   ~251-bit twisted-Edwards scalar multiplications, one after the other: `s*G` and `e*pk`
+   for the Schnorr verification equation, and `[L]*P` for `pk` and for `R`, which the
+   `sq-l15mi` torsion-key soundness fix (#1962) added to close a no-secret forgery via a
+   cofactor-8 torsion key. `compose_core/src/signature.nr` refuses the same keys and
+   signatures with one run of doublings. The guard on `pk` is a point whose eightfold is
+   `pk`, and `R` needs none of its own, because the equation makes it a sum of two points
+   of prime order. `result_v*` members keep the older form (`issuer.nr::schnorr_verify`),
+   because their programs are pinned byte for byte.
+3. **Filter token-binding**: one BLAKE3 compression over the canonical
+   `"<digits>"^^xsd:integer` token is the cost driver — so `D` hardly moves gates (it
+   leaks `ceil(log10(value))`).
 
 ### Proving time (indicative, Node / native, non-canonical)
 
-Prove time tracks gate count: scan members slowest, filter members fastest. From the
-full-family cost curve (`bench/zk-compose/family_cost_curve.json`, darwin/aarch64,
+Prove time tracks gate count. These times are older than the smaller scan, join, path and
+signature circuits of 2026-12-31. From the full-family cost curve (`bench/zk-compose/family_cost_curve.json`, darwin/aarch64,
 t8): `scan_k2_n64_r8 ~1.828 s`, `scan_k2_n16_r8 ~1.061 s`,
 `filter_int_d{1,2,4} ~1.05–1.07 s`, `filter_f64 (raw) ~0.777 s` (fastest),
 `scan_k1_n16_r4 ~0.902 s`.
 
 **Proof size, vk size, and verify time are CONSTANT across the whole family**
-(UltraHonk succinctness): **14656 B** proof (noir-recursive / poseidon2 flavour) or
-**8384 B** (evm / keccak flavour, still zero-knowledge), **3680 B** vk, **~12 ms**
-verify on aarch64. (An older 2-member timing file reported a ~0.95 s scan verify on
+(UltraHonk succinctness): **14656 B** proof (noir-recursive / poseidon2 flavour),
+**3680 B** vk, **~12 ms** verify on aarch64. The evm / keccak flavour, which the browser
+uses and which is still zero-knowledge, is not padded to a fixed size: it takes 384 bytes
+more each time the circuit gets twice as large (**7616 B** for `filter_int_d2`). (An older 2-member timing file reported a ~0.95 s scan verify on
 darwin/8-thread; that looks like a cold-vk artefact and is superseded by the ~12 ms
 uniform verify in the cost curve.)
 
@@ -230,4 +235,4 @@ does not change what is proven or the zero-knowledge (age-hiding) property.**
 - Gate snapshot (authoritative, `sq-pzet`/`sq-mj2z` baseline): `crates/sparq-zk-compose/tests/gate_count_snapshot.json` (mirror: `bench/zk-compose/gate_counts_latest.json`)
 - Cost curve (indicative): `bench/zk-compose/family_cost_curve.json`; browser perf: `research/zk-browser-perf-assessment.md`
 - Per-member machine-readable cost + semantics table: `site/src/data/zk-circuit-costs.json`
-- Soundness status: `research/zk-soundness-audit.md` (`sq-qhy4`/`sq-9hrn`/`sq-1s2`); `zk/compose/STATUS.md` (its hard-coded gate-count block has been replaced by a pointer to the authoritative catalog above, so the gate counts here are the single source of truth)
+- Soundness status: `research/zk-soundness-audit.md` (`sq-qhy4`/`sq-9hrn`/`sq-1s2`); `zk/compose/STATUS.md` (its hard-coded gate-count block has been replaced by a pointer to the snapshot)

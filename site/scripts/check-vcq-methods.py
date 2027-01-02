@@ -646,7 +646,6 @@ def exact_pq(specs):
     checks = next(iter(base["suites"].values()))[0]
     yield IRI.search(entry).group(), base | {
         "suites": {k: (checks, m) for k, (_, m) in compatibility(src, "Columns").items()},
-        "members": required(base),
         "agreed": "For an agreed k" in commit,
         "salt": "fresh uniform field element b" in commit,
         "unmet": unmet(src),
@@ -927,7 +926,7 @@ def samples():
         yield name, ([good], [change(good, mode=other), change(good, resultKind="exact"),
                               change(good, suite="bbs-2023"), change(good, inProofHash=SHA256)])
     kind_iri = "https://licensing.example/vocab#DrivingLicence"
-    columns = {"profile": "algebra-bn254-v15", "schema": kind_iri, "columnSchema": list(b"LICENCE3"),
+    columns = {"profile": "algebra-bn254-v16", "schema": kind_iri, "columnSchema": list(b"LICENCE3"),
                "allowedTypes": [kind_iri], "maxCredentials": 2, "minCredentials": 1}
     common = [
         change(columns, maxCredentials=5),
@@ -939,28 +938,36 @@ def samples():
         change(columns, profile="algebra-bn254-v12"),
         change(columns, profile="algebra-bn254-v13"),
         change(columns, profile="algebra-bn254-v14"),
+        change(columns, profile="algebra-bn254-v15"),
         change(columns, inProofHash=SHA256),
         change(columns, pseudonym={"label": "", "uses": 1}),
         change(columns, signedStatus={"maxAgeSeconds": 60, "lists": []}),
         change(columns, dataConditions=[]),
         change(columns, dataConditions=["short-text", "short-iri"]),
         change(columns, dataConditions=["short-iri", "short-iri"]),
+        change(columns, dataConditions=["no-blank-key", "few-rows"]),
     ]
     status = {"issuer": 0, "url": "https://issuer.example/status/1", "purpose": "revocation", "bits": 131072,
               "asOf": 0, "expires": 1, "roots": "A" * 299, "signature": "0" * 128}
+    registry = change(status, signature="u" + "A" * 3227)
     pseudonym = {"label": "vote 2027-03", "uses": 1}
     yield "exact-g16", (
         [columns, change(columns, minCredentials=0, columnSchema=list(b"TEXTMAP1")), change(columns, maxCredentials=1),
          change(columns, pseudonym=pseudonym, signedStatus={"maxAgeSeconds": 60, "lists": [status]}),
-         change(columns, dataConditions=["short-iri", "total-range"])],
-        common + [change(columns, pseudonym=change(pseudonym, uses=256)),
+         change(columns, dataConditions=["short-iri", "total-range"]),
+         change(columns, dataConditions=["few-rows", "short-iri"])],
+        common + [change(columns, signedStatus={"maxAgeSeconds": 60, "lists": [registry]}),
+                  change(columns, pseudonym=change(pseudonym, uses=256)),
                   change(columns, signedStatus={"maxAgeSeconds": 60, "lists": [change(status, purpose="message")]}),
                   change(columns, maxCredentials=0, minCredentials=0),
                   change(columns, maxCredentials=3, minCredentials=4)],
     )
     yield "exact-whir", (
-        [columns, change(columns, minCredentials=0, columnSchema=list(b"IRIPATH2")), change(columns, maxCredentials=4)],
-        common + [change(columns, maxCredentials=0, minCredentials=0),
+        [columns, change(columns, minCredentials=0, columnSchema=list(b"IRIPATH2")), change(columns, maxCredentials=4),
+         change(columns, pseudonym=pseudonym, signedStatus={"maxAgeSeconds": 60, "lists": [registry]}),
+         change(columns, dataConditions=["few-rows", "total-range"])],
+        common + [change(columns, signedStatus={"maxAgeSeconds": 60, "lists": [status]}),
+                  change(columns, maxCredentials=0, minCredentials=0),
                   change(columns, maxCredentials=3, minCredentials=4)],
     )
     yield "exact-g16-linkable:compact", (
@@ -968,7 +975,7 @@ def samples():
         common
         + [columns, change(columns, minCredentials=0), change(columns, maxCredentials=3, minCredentials=2)]
         + [change(columns, minCredentials=2, columnSchema=list(b"LICWIDE3")),
-           change(columns, minCredentials=2, profile="algebra-bn254-v14")],
+           change(columns, minCredentials=2, profile="algebra-bn254-v15")],
     )
 
 
