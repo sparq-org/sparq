@@ -3,7 +3,7 @@
   "7797": {
    "cargo": true,
    "failed": {
-    "at": "2027-01-02T14:57:38.402396+00:00",
+    "at": "2027-01-02T15:59:04.351241+00:00",
     "note": "ci-fast ended as failure"
    },
    "message": "This updates quick-xml.\n",
