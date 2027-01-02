@@ -3,9 +3,8 @@
 //! upgrade; sq-3e5 / sq-h2v).
 //!
 //! # The problem this closes
-//! The verifier-side revocation check (audit #12, `verifier::bind_revocation`)
-//! reads the credential's status bit at a CLEAR index disclosed in
-//! `manifest.revocation`. That index deanonymises the holder: a relying party
+//! A verifier that reads the credential's status bit itself needs the CLEAR
+//! index. That index deanonymises the holder: a relying party
 //! correlates two presentations of the same credential by its list slot. This
 //! circuit proves the liveness fact IN ZERO KNOWLEDGE -- "the bit at my (hidden)
 //! index in the committed status list is 0" -- disclosing NEITHER the index NOR
@@ -15,13 +14,12 @@
 //! The status list is committed as a depth-`D` binary MERKLE TREE whose leaves
 //! are the status bits (one bit per leaf, `0` = active, `1` = revoked/suspended)
 //! and whose internal nodes are `h2(left, right) = Poseidon2::hash([l, r], 2)` --
-//! the SAME `h2` the scan-commitment layer uses (`hashes::h2`), so the root is
+//! the SAME `h2` the graph commitment uses (`hashes::h2`), so the root is
 //! recomputable bit-for-bit in Rust (`poseidon2::hash(&[l, r])`). The MERKLE
 //! ROOT is the PUBLIC commitment; the relying party derives it from its OWN
 //! authoritative snapshot (the audit-#12 re-audit trust anchor) and checks the
 //! proof's public root equals it. A list of up to `2^D` indices is supported by
-//! a depth-`D` tree; `revoke_unset_d10` (D=10) covers 1024 indices -- see the
-//! crate verifier docs for the production sparse/compressed-inclusion gap.
+//! a depth-`D` tree.
 //!
 //! # Public vs private
 //! - PUBLIC:  `challenge` (family replay-binding tag, unconstrained in-circuit,
@@ -49,8 +47,7 @@
 //! supplies) holds an unset bit" -- exactly the hidden-index guarantee.
 //!
 //! # Cost note (noir-optimisation S5)
-//! One `h2` (~74 gates) per tree level, `D` levels -- `revoke_unset_d10` is ~10
-//! permutations plus the `D`-bit decomposition. Tiny next to the scan family.
+//! One `h2` per tree level, `D` levels, plus the `D`-bit decomposition.
 
 use crate::hashes::{h2, h3, h4};
 use crate::order::{assert_64_bits, compare, OP_GE};

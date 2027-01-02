@@ -29,7 +29,7 @@ to commit messages.
 - [ ] **Public API** (`pub` item / CLI flag / HTTP route / Py/JS binding): updated the matching `skills/<surface>/SKILL.md` in **this** change, and re-ran that surface's tests. (REQUIRED — see the MAINTENANCE RULE in AGENTS.md.)
 - [ ] **Wasm** (`sparq-wasm` / the wasm graph): ran `scripts/wasm-deps-guard.sh`, `wasm-pack test --node`, and the `wasm_bundle_bytes` size gate.
 - [ ] **Cargo dependencies** (`Cargo.toml` / `Cargo.lock`): ran `cargo audit` + `cargo deny check` and regenerated the SBOM (supply-chain gate).
-- [ ] **ZK verifier / circuits** (`sparq-zk`, `sparq-zk-compose`, `zk/`): ran `forge_gates` + `differential_fuzz` and the gate-count snapshot, and re-opened the soundness audit ([`research/zk-soundness-audit.md`](../research/zk-soundness-audit.md)).
+- [ ] **ZK verifier / circuits** (`sparq-zk`, `sparq-zk-compose`, `zk/`): ran the tests of `sparq-zk` and `sparq-zk-compose` and the gate-count snapshot, and re-opened the soundness audit ([`research/zk-soundness-audit.md`](../research/zk-soundness-audit.md)).
 - [ ] **SHACL** (`sparq-shacl`): re-ran the W3C SHACL conformance ratchet (core ≥ 98, sparql ≥ 5).
 - [ ] **Storage / encoding** (`sparq-core` store/dict/compress, mmap, dict-spill): re-ran the deterministic perf-gate metrics, the byte-identity differentials, and coverage with `--features dict-spill`.
 - [ ] **Anything merged**: the per-crate coverage ratchet + test-presence gate (`scripts/coverage*.py`) still pass.

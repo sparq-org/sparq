@@ -6,18 +6,20 @@
 //! public. This remains research-stage and is not externally audited.
 
 use super::{
-    prepare_result_numeric, reject,
-    CredentialCapacity, DisclosedTerm, FieldHex, NumericProfile, PreparedResult,
-    ResultCredential, ResultError, ResultOptions, ResultPolicy, ResultWork,
+    prepare_result_numeric, reject, CredentialCapacity, DisclosedTerm, FieldHex, NumericProfile,
+    PreparedResult, ResultCredential, ResultError, ResultOptions, ResultPolicy, ResultWork,
     VerifierNonce, WitnessSelection,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use super::{
+    public_statement_for, verify_statement, CircuitProver, NumericContract, PresentationView,
+    SeenNonces, VerifiedResult,
 };
 use oxrdf::Term;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
-#[cfg(not(target_arch = "wasm32"))]
-use super::{public_statement_for, verify_statement, CircuitProver, NumericContract, PresentationView, SeenNonces, VerifiedResult};
 
 // The public version and independently derived key separate this relation from
 // both unsigned contracts, including the predicate-free members.
@@ -240,9 +242,9 @@ pub(super) fn package(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nonce::InMemorySeenNonces;
     use crate::planner::signed::biased;
     use crate::result::{tests::numeric_fixture, PrivateIntegerCapacity, ResultPresentation};
-    use crate::verifier::InMemorySeenNonces;
     use oxrdf::{Literal, NamedNode};
     use serde_json::{json, Value};
 
@@ -563,7 +565,7 @@ mod tests {
     #[test]
     fn signed_depth_derives_from_the_complete_policy_and_padding_is_explicit() {
         let (c, mut policy, nonce, rows) = numeric_fixture(integer("-1"), 3, 128);
-        policy.snapshots.push(crate::manifest::StatusListSnapshot {
+        policy.snapshots.push(crate::types::StatusListSnapshot {
             status_list: "urn:status:unselected".into(),
             version: 7,
             bits: vec![0; (1 << 20) / 8],

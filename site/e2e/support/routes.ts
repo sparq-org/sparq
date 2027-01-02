@@ -68,7 +68,6 @@ export const SHOWCASE_SLUGS = [
   "mpc-100k",
   "solid-pairs",
   "verifiable-credentials",
-  "zk-car-hire",
 ] as const;
 
 // ── Route table ───────────────────────────────────────────────────────────────────────
@@ -170,7 +169,7 @@ const STATIC_ROUTES: RouteEntry[] = [
 ];
 
 /** Old addresses that only forward to another page. */
-export const REDIRECTS = ["about/", "gui/", "try/"];
+export const REDIRECTS = ["about/", "gui/", "showcase/zk-car-hire/", "try/"];
 
 // ── Papers index + per-paper routes ───────────────────────────────────────────────────
 

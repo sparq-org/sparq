@@ -23,7 +23,7 @@ public doc-comment that links to a private item inside a default-OFF feature mod
 | a public config key / CLI flag / env var | document it (value, default, effect) in the matching `SKILL.md` / crate README (`scripts/check-config-documented.py`) |
 | `sparq-wasm` / the wasm graph | `scripts/wasm-deps-guard.sh`; `wasm-pack test --node`; the `wasm_bundle_bytes` size gate |
 | Cargo dependencies (`Cargo.toml`/`Cargo.lock`) | `cargo deny check` + `cargo vet` + the SBOM (`supply-chain.yml`) |
-| the ZK verifier / circuits (`sparq-zk`, `sparq-zk-compose`) | `forge_gates` + `differential_fuzz`; the gate-count snapshot (`crates/sparq-zk-compose/tests/gate_count.rs`, see the circuit-member checklist below); the `zk-toolchain.yml` forge suite; re-open the soundness audit. If you change the public-input serialization (`verifier.rs::reconstruct_public_inputs`) re-capture the bb anchors via the `probe_*_public_inputs_hex` e2e probes. |
+| the ZK verifier / circuits (`sparq-zk`, `sparq-zk-compose`) | the tests of `sparq-zk` and `sparq-zk-compose` (with `--features successful-results`); the gate-count snapshot (`crates/sparq-zk-compose/tests/gate_count.rs`, see the circuit-member checklist below); the live suites of `zk-toolchain.yml`; re-open the soundness audit. |
 | SHACL (`sparq-shacl`) | the W3C SHACL conformance ratchet; `shacl-diff-fuzz.yml` (sparq-shacl vs pySHACL) |
 | an outward ZK/MPC claim (README / `SKILL.md` / site copy / compliance text about `sparq-zk*` / `sparq-mpc` privacy or soundness) | keep every assertion hedged: the v1 ZK verifier is pending external cryptographer sign-off and `sparq-mpc` is honest-majority semi-honest only. `bash scripts/check-privacy-claims.sh` must pass; a legitimate line carries `privacy-claims-allow: <why>`. Weakening the regex or excluding a live doc surface is itself an honesty defect. |
 | storage/encoding (`sparq-core` store/dict/compress, mmap, dict-spill) | the deterministic perf-gate metrics; byte-identity differentials; coverage with `--features dict-spill`; the `graph_open` fuzz target (corrupt store files must give `Err`, never a panic/OOM/UB) |
@@ -35,11 +35,16 @@ public doc-comment that links to a private item inside a default-OFF feature mod
 | coverage | the per-crate coverage ratchet + test-presence gate (`scripts/coverage-gate.py`, `scripts/coverage-presence.py`). Floors only rise: `coverage-gate.py --check-monotonic` fails on a lowered floor without an explicit, reviewed `--allow-lower`. |
 | test quality (a test that runs a line but never asserts on it) | the mutation ratchet (`bench/mutants-baseline.json`, `scripts/mutants-gate.py`; every four weeks at most in `mutants.yml`, advisory while seeding) — and mutate your headline guard by hand |
 
+Older knowledge graph citations name `forge_gates` and `differential_fuzz`.
+Those tests and the public-input probes for the former manifest verifier left
+this repository with the archive move (#8504). For current changes, use the
+verifier and circuits row above.
+
 ## Circuit membership
 
 A `zk/compose/` **member** is a `bin`-type Noir package directory under `zk/compose/`
-that uses the shared `compose_core` library (e.g. `join_eq_na16_nb16`, `filter_int_d4`,
-`scan_k1_n16_r4`). It is NOT `compose_core` itself (the shared lib) and NOT `target`.
+that uses the shared `compose_core` library (e.g. `derivation_k1_n16_m4`,
+`holder_set_once_d10`). It is NOT `compose_core` itself (the shared lib) and NOT `target`.
 The membership-and-count gate lives in the **Rust** test suite (`crates/sparq-zk-compose/tests/gate_count.rs`),
 not in `nargo`, so `nargo test` passing is not evidence the gate passes. When you **add
 or remove** a member:

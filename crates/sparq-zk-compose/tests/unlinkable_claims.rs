@@ -11,8 +11,8 @@ use sparq_zk::field::{field_to_be_bytes_32, field_to_hex, Fr};
 use sparq_zk::nullifier::epoch;
 use sparq_zk::sig::{PublicKey, SecretKey};
 use sparq_zk_compose::driver::{DriverError, ProgramProver};
-use sparq_zk_compose::manifest::StatusListSnapshot;
-use sparq_zk_compose::verifier::InMemorySeenNonces;
+use sparq_zk_compose::types::StatusListSnapshot;
+use sparq_zk_compose::nonce::InMemorySeenNonces;
 use sparq_zk_unlinkable::{
     admit, inputs, Credential, Place, Policy, Presentation, Refusal, Request, PROGRAM,
 };

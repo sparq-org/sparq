@@ -91,13 +91,13 @@ test("clicking a result row navigates to its surface", async ({ page }) => {
   await expect(dialog).toBeVisible();
 
   // Search a flagship by name and click its row — the mouse path, not the keyboard path.
-  await dialog.getByPlaceholder("Search surfaces, pages, actions…").fill("car-hire");
-  const flagship = dialog.getByRole("option", { name: /car-hire/i });
+  await dialog.getByPlaceholder("Search surfaces, pages, actions…").fill("threshold");
+  const flagship = dialog.getByRole("option", { name: /secure threshold/i });
   await expect(flagship).toBeVisible();
   await flagship.click();
 
-  await page.waitForURL("**/showcase/zk-car-hire/**", { timeout: 15_000 });
-  expect(new URL(page.url()).pathname).toContain("/showcase/zk-car-hire");
+  await page.waitForURL("**/showcase/mpc-100k/**", { timeout: 15_000 });
+  expect(new URL(page.url()).pathname).toContain("/showcase/mpc-100k");
 });
 
 test("finds every built native capability", async ({ page }) => {

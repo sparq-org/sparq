@@ -11,7 +11,7 @@ use sparq_zk::commit::commit_triples;
 use sparq_zk::field::Fr;
 use sparq_zk::nullifier::epoch;
 use sparq_zk::sig::SecretKey;
-use sparq_zk_compose::manifest::StatusListSnapshot;
+use sparq_zk_compose::types::StatusListSnapshot;
 use sparq_zk_unlinkable::{delegated, inputs, Credential, Place, Policy, Presentation, Request};
 
 /// The lines of a `Prover.toml`, by table. The first table has no name.

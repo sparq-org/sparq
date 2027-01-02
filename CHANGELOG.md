@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **sparq-engine:** a streamed SELECT with `ORDER BY` skips the sort if the last join already
+  gives the solutions in that order. The first solutions leave earlier, and `LIMIT` ends the
+  join early (#2811).
+
 ## [0.2.2] - 2027-01-01
 
 ### Added
