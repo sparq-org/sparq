@@ -32,8 +32,8 @@
 #
 # Honesty is load-bearing (§6.1): the benchmark is a coverage map, not a
 # cherry-picked win list. The `gap` rows are the larger story; surfacing them is
-# the point. The high-gate covered members (the blake3-bound `filter_*` family at
-# 17,416) are auto-flagged HIGH_GATE_* as the value-hook reduction target (§2.6).
+# the point. The covered members that bind a number by the blake3 hash of its text (the
+# `filter_*` family) are auto-flagged HIGH_GATE_* as the value-hook reduction target (§2.6).
 #
 # sq-3kd2g.11 refresh — status now reflects ACCEPTED SYNTAX at the verifier
 # fragment gate (crates/sparq-zk/src/verify.rs::fragment_query), not merely
@@ -91,10 +91,9 @@ SNAPSHOT_JSON = os.path.normpath(
 # The committed artefact `--check` compares against.
 CATALOG_JSON = os.path.normpath(os.path.join(HERE, "..", "sparql_feature_catalog.json"))
 
-# The blake3-bound numeric-FILTER members all land on this gate count; any covered
-# query whose joined circuit_size meets or exceeds it is the value-hook reduction
-# target (research/zk-field-native-encoding.md §2.6). Sourced as a member's joined
-# value, not asserted: see HIGH_GATE_THRESHOLD use below.
+# A scan or a join of this size or more is a large corner of its lattice. The number is what
+# every blake3-bound FILTER member took until 2026-12-31. Those keep their flag whatever
+# their size: see the use below.
 HIGH_GATE_THRESHOLD = 17416
 
 # Status strings. EVERY gap label MUST contain this marker so the Rust test and any
@@ -590,8 +589,7 @@ CATALOG: list[dict] = [
         "sparql": "ASK { ?cred :issuer ?iss FILTER(?iss IN (:tierA, :tierB)) }",
         "zk_members": ["hidden_issuer_d4"],
         "status": STATUS_COVERED,
-        "reduction_target": "scalar-mul projective coords (research/zk-age-gatecount-reduction.md §3.3; bead sq-hb75)",
-        "note": "Hidden-issuer Schnorr verification; the scalar-mul is the dominant cost (reduction target).",
+        "note": "Hidden-issuer Schnorr verification and the place of the issuer in the verifier's set.",
     },
     {
         "id": "Q26_holder_possession_hidden",
@@ -668,7 +666,7 @@ def build_catalog(snapshot: dict) -> dict:
         # high-gate causes, kept apart so the value-hook target is not conflated
         # with a merely-large lattice corner:
         #   * HIGH_GATE_blake3_binding — the numeric-FILTER family (filter_*) whose
-        #     17,416 cost is the blake3 token-binding the value-hook removes (§2.6).
+        #     cost is the blake3 token-binding the value-hook removes (§2.6).
         #     Identified by the presence of the value-hook reduction_target, NOT by
         #     size alone.
         #   * HIGH_GATE_lattice — a scan/join member whose JOINED size exceeds the

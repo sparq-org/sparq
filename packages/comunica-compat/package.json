@@ -51,7 +51,7 @@
   ],
   "dependencies": {
     "@rdfjs/types": "^2.0.1",
-    "@sparq-org/sparq": "0.2.1",
+    "@sparq-org/sparq": "0.2.2",
     "@traqula/algebra-sparql-1-2": "^1.8.0",
     "@traqula/algebra-transformations-1-2": "^1.8.0",
     "@traqula/core": "^1.8.0",

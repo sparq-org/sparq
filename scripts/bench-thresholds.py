@@ -39,6 +39,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -80,6 +81,7 @@ def parse_data_js(text: str) -> dict:
 
 
 def categorize(name: str) -> str:
+    name = name.rsplit("::", 1)[-1]
     if _BYTE_PAT.search(name):
         return "byte"
     if _TIMING_PAT.search(name):
@@ -98,22 +100,35 @@ def adjacent_rel_changes(entries: list) -> dict:
     approximates the run-to-run noise; genuine perf-changing commits inflate it (conservative).
     """
     ordered = sorted(entries, key=lambda e: e.get("date", 0))
-    per_metric_series: dict[str, list[tuple[str, float]]] = {}
+    per_metric_series: dict[str, list[tuple[str, float | None, str]]] = {}
     for e in ordered:
         commit_id = (e.get("commit") or {}).get("id") or str(e.get("date", ""))
+        seen = set()
         for b in e.get("benches", []):
             name = b.get("name")
             val = b.get("value")
-            if name is None or not isinstance(val, (int, float)):
+            if not isinstance(name, str):
                 continue
-            per_metric_series.setdefault(name, []).append((commit_id, float(val)))
+            if name in seen:
+                per_metric_series[name][-1] = (commit_id, None, "")
+                continue
+            seen.add(name)
+            try:
+                valid = type(val) in (int, float) and val >= 0 and math.isfinite(val)
+            except OverflowError:
+                valid = False
+            # Keep gaps so the two runs around a bad reading never form a pair.
+            per_metric_series.setdefault(name, []).append(
+                (commit_id, float(val) if valid else None, b.get("unit", "")))
     changes: dict[str, list[float]] = {}
     for name, series in per_metric_series.items():
         out = []
-        for (c1, v1), (c2, v2) in zip(series, series[1:]):
-            if c1 == c2 or v1 == 0:
+        for (c1, v1, u1), (c2, v2, u2) in zip(series, series[1:]):
+            if c1 == c2 or u1 != u2 or v1 is None or v1 == 0 or v2 is None:
                 continue
-            out.append(abs(v2 - v1) / abs(v1))
+            change = abs(v2 - v1) / v1
+            if math.isfinite(change * 100):
+                out.append(change)
         if out:
             changes[name] = out
     return changes
@@ -241,7 +256,7 @@ def report(datasets: dict) -> dict:
                 pooled_changes.setdefault(f"{suite}::{name}", []).extend(vals)
         cats = {c: summarize(pooled_changes, c) for c in ("byte", "count", "timing", "other")}
         result["dashboards"][path] = {"runs": n_runs, "categories": cats}
-        if path == _GATING_DASHBOARD:
+        if Path(path).match(_GATING_DASHBOARD):
             result["gating"] = {
                 "dashboard": path,
                 "runs": n_runs,
@@ -357,6 +372,28 @@ def self_test() -> int:
     assert "soft" in rep["gating"]["thresholds"] and "hard" in rep["gating"]["thresholds"]
     txt = render_human(rep)
     assert "GATING dashboard" in txt and "soft alert-threshold" in txt
+
+    assert derive_thresholds(timing_sum, 5)["soft"] == 180
+    assert _quantile([2], 0.95) == 2
+    assert _quantile([0, 10, 20], 0.95) == 19
+    path = "/tmp/example run/dev/bench/data.js"
+    local = report({path: datasets[_GATING_DASHBOARD]})
+    assert local["gating"]["runs"] == 3, local["gating"]
+    noisy = {"entries": {"size_bytes": entries}}
+    summary = report({_GATING_DASHBOARD: noisy})["gating"]["timing"]
+    assert summary["pairs"] == 2, summary
+
+    def series(values):
+        return [{"date": i, "benches": [{"name": "q_us", "value": v, "unit": unit}]}
+                for i, (v, unit) in enumerate(values)]
+
+    repeated = series([(1, "us"), (2, "us"), (3, "us")])
+    repeated[1]["benches"] *= 2
+    assert not adjacent_rel_changes(repeated)
+    assert not adjacent_rel_changes(series([(1, "s"), (1000000, "us")]))
+    for bad in (True, -1, float("nan"), float("inf"), 10**400):
+        assert not adjacent_rel_changes(series([(1, "us"), (bad, "us"), (3, "us")])), bad
+    assert not adjacent_rel_changes(series([(1e-308, "us"), (1e308, "us")]))
 
     log("self-test OK")
     return 0

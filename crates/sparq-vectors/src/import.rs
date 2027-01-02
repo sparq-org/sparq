@@ -482,9 +482,8 @@ impl VectorStore {
     /// flat little-endian `f32` dump into a finalized `.spqv` store keyed by dictionary id.
     ///
     /// The file must be exactly `spec.ids.len() · spec.dim · 4` bytes of contiguous row-major
-    /// (C-order) `f32`: row `i` (bytes `i·dim·4 .. (i+1)·dim·4`) is stored for `spec.ids[i]`. A
-    /// length that is not an exact multiple of the expected size — extra or missing bytes — is a
-    /// fail-closed `Err` (so a truncated or padded file cannot be silently mis-sliced). This is the
+    /// (C-order) `f32`. Row `i` is stored for `spec.ids[i]`. Any extra or missing bytes
+    /// cause an error. This is the
     /// format `numpy.ndarray.astype('<f4').tofile(path)` writes, or raw `Vec<f32>` bytes from any
     /// language.
     ///

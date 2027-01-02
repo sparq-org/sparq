@@ -122,9 +122,7 @@ impl ConnSlots {
 
 impl Drop for ConnSlots {
     fn drop(&mut self) {
-        if self.held > 0 {
-            self.counters.active.fetch_sub(self.held, Ordering::AcqRel);
-        }
+        self.counters.active.fetch_sub(self.held, Ordering::AcqRel);
     }
 }
 
@@ -731,6 +729,9 @@ pub mod sse {
         };
         let alias = params.get("alias").cloned();
 
+        // Taken before the first evaluation: an update that commits while that runs is not in the
+        // initial frame, so the stream has to evaluate again for it.
+        let commits = state.subscribe_commits();
         let mut slots = ConnSlots::new(state.subs.clone());
         // One subscription per SSE stream, so the per-connection count starts at 0.
         let new = match subscribe_init(&state, &mut slots, 0, query, alias).await {
@@ -743,11 +744,6 @@ pub mod sse {
                 return crate::http::json_error(refusal.status, &msg);
             }
         };
-
-        // Drop generations committed before this stream existed: the initial frame already
-        // reflects the current graph (same `mark_unchanged` discipline as the WS task).
-        let mut commits = state.subscribe_commits();
-        commits.mark_unchanged();
 
         let mut pending = std::collections::VecDeque::with_capacity(2);
         pending.push_back(json_event("subscribed", &new.subscribed));
@@ -1068,6 +1064,67 @@ mod tests {
         };
         std::mem::forget(slots); // hold the acquired slot for the test's lifetime
         new.subscription
+    }
+
+    /// The wait for the worker ends after the query's own limit, however short that is.
+    #[tokio::test]
+    async fn a_short_query_timeout_leaves_time_for_the_answer() {
+        let config = ServerConfig {
+            query_timeout: Some(TIMEOUT_GRACE / 2),
+            ..ServerConfig::default()
+        };
+        let state = AppState::with_config(graph("<http://ex/a> <http://ex/p> 1 ."), config);
+        let answer = evaluate(&state, "SELECT ?o WHERE { ?s ?p ?o }".to_owned()).await;
+        assert_eq!(answer.ok().map(|(_, rows)| rows.len()), Some(1));
+    }
+
+    #[test]
+    fn a_connection_gives_back_exactly_the_slots_it_holds() {
+        let counters = Arc::<SubscriptionCounters>::default();
+        let mut first = ConnSlots::new(Arc::clone(&counters));
+        let mut second = ConnSlots::new(Arc::clone(&counters));
+        assert!((0..3).all(|_| first.try_acquire(4)) && second.try_acquire(4));
+        assert!(!second.try_acquire(4), "the server is full");
+        assert_eq!(counters.active_count(), 4);
+        first.release_one();
+        assert_eq!(counters.active_count(), 3);
+        drop(first);
+        assert_eq!(counters.active_count(), 1);
+        drop(second);
+        assert_eq!(counters.active_count(), 0);
+    }
+
+    /// An update that commits while an event stream opens is not in the initial result, so it has
+    /// to follow as a notification.
+    #[tokio::test]
+    async fn an_update_during_the_first_evaluation_is_reported_on_the_event_stream() {
+        use futures_util::{FutureExt, StreamExt};
+        let state = AppState::new(graph("@prefix ex: <http://ex/> . ex:a ex:p ex:b ."));
+        let query = "SELECT ?s WHERE { ?s <http://ex/p> ?o }".to_owned();
+        let params = HashMap::from([("query".to_owned(), query)]);
+        let mut open = Box::pin(sse::sse_endpoint(
+            State(state.clone()),
+            HeaderMap::new(),
+            axum::extract::Query(params),
+        ));
+        // The first poll pins the store as it is now and starts the evaluation.
+        let ready = (&mut open).now_or_never();
+        state
+            .apply_update("INSERT DATA { <http://ex/c> <http://ex/p> <http://ex/d> }")
+            .unwrap();
+        let response = match ready {
+            Some(response) => response,
+            None => open.await,
+        };
+        let mut body = response.into_body().into_data_stream();
+        let mut text = String::new();
+        while !text.contains("http://ex/c") {
+            let piece = tokio::time::timeout(std::time::Duration::from_secs(10), body.next()).await;
+            let piece = piece.unwrap_or_else(|_| panic!("the update is not reported: {text}"));
+            text.push_str(std::str::from_utf8(&piece.unwrap().unwrap()).unwrap());
+        }
+        assert!(text.contains(r#"{"subscribed":{"id":1}}"#), "{text}");
+        assert!(text.contains(r#""sequence":1"#), "{text}");
     }
 
     #[tokio::test]

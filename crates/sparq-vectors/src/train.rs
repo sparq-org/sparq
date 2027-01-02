@@ -1,4 +1,4 @@
-//! Thin in-tree shallow-KGE **trainer** (DistMult) — the embedding producer the
+//! Shallow-KGE **trainer** for DistMult and ComplEx — the embedding producer the
 //! structure-aware-vectorisation eval harness measures.
 //!
 //! sq-0wo9e.8 (epic sq-0wo9e; design `research/structure-aware-vectorisation.md`
@@ -24,21 +24,17 @@
 //! Knowledge Bases*) scores a triple `(h, r, t)` as the trilinear product
 //! `score = Σ_i e_h[i] · w_r[i] · e_t[i]` — one entity matrix and one (diagonal) relation vector,
 //! the fewest parameters of any standard bilinear KGE. **It is symmetric in `h`/`t`** (its score is
-//! identical for `(h, r, t)` and `(t, r, h)`), so on a relation whose true edges are **directional**
-//! it is structurally near-random *by construction* — it cannot place the head above the tail.
+//! identical for `(h, r, t)` and `(t, r, h)`), so it cannot distinguish an edge from its reverse.
 //!
 //! ComplEx (Trouillon et al. 2016, *Complex Embeddings for Simple Link Prediction*) is the minimal
 //! asymmetric extension: embeddings are complex, and the score is the real part of the Hermitian
 //! trilinear product `Re(⟨e_h, w_r, conj(e_t)⟩)`. Splitting each complex vector into a real and an
 //! imaginary half (`e = e_re + i·e_im`), the score is
-//! `Σ_i [ h_re·r_re·t_re + h_re·r_im·t_im + h_im·r_re·t_im − h_im·r_im·t_re ]`. The final term
-//! flips sign when `h` and `t` are swapped, so **ComplEx breaks the DistMult symmetry** and can
-//! model directional relations. Picking the model is the [`ModelKind`] axis on [`TrainConfig`].
+//! `Σ_i [ h_re·r_re·t_re + h_re·r_im·t_im + h_im·r_re·t_im − h_im·r_im·t_re ]`. The two
+//! terms involving `r_im` together change sign when `h` and `t` are swapped, so ComplEx
+//! can model directional relations. Select the [`ModelKind`] in [`TrainConfig`].
 //!
-//! **Why this matters for the ablation (adversarial-review finding):** both synthetic eval slices
-//! are ~100 % directional (no `(a,r,b)` ever has a reverse `(b,r,a)`), so a DistMult ablation runs
-//! entirely in a near-random regime where the inter-cell deltas are noise. The ablation **must** be
-//! re-run with [`ModelKind::ComplEx`] before any prior is adopted; the example runs both models.
+//! The ablation example compares both models on directional data.
 //!
 //! # Training objective
 //!
@@ -117,15 +113,14 @@ fn score_complex(h: &[f32], r: &[f32], t: &[f32], dim: usize) -> f32 {
 ///
 /// [`ModelKind::DistMult`] is symmetric in head/tail (cannot model directional relations);
 /// [`ModelKind::ComplEx`] is the minimal asymmetric extension (complex embeddings, Hermitian
-/// product). On directional data the symmetric model is structurally near-random, so the ablation
-/// must be re-run with `ComplEx` before any prior is adopted — see the module docs.
+/// product). Only ComplEx can assign different scores to a triple and its reverse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ModelKind {
     /// Yang et al. 2015 trilinear product `Σ e_h·w_r·e_t` — **symmetric** in `h`/`t`.
     DistMult,
     /// Trouillon et al. 2016 Hermitian product `Re(⟨e_h, w_r, conj(e_t)⟩)` — **asymmetric**. The
     /// `dim` floats are interpreted as `dim/2` complex components (real half then imaginary half);
-    /// `dim` must be even (the trainer rounds an odd `dim` down to the nearest even value).
+    /// The trainer rounds `dim` down to an even value, with a minimum of two.
     #[default]
     ComplEx,
 }
@@ -140,16 +135,16 @@ pub struct TrainConfig {
     pub model: ModelKind,
     /// Embedding dimensionality (entity vectors and the diagonal relation vector share it). For
     /// [`ModelKind::ComplEx`] it is the number of `f32`s, i.e. `dim/2` complex components, and must
-    /// be even (an odd value is rounded down).
+    /// be even. Training rounds it down to an even value, with a minimum of two.
+    /// DistMult uses at least one dimension.
     pub dim: usize,
     /// Number of full passes over the positive triples.
     pub epochs: usize,
     /// SGD step size.
     pub lr: f32,
-    /// L2 weight-decay coefficient applied to the parameters touched each step (keeps embeddings
-    /// bounded; the DistMult objective is otherwise unbounded below for collinear vectors).
+    /// L2 weight-decay coefficient applied to the parameters touched each step.
     pub l2: f32,
-    /// Negatives sampled per positive, split evenly between head- and tail-corruption.
+    /// Maximum negatives per positive. Head corruption gets the extra attempt for odd counts.
     pub negatives_per_positive: usize,
     /// The P0 ablation switch: [`SamplingMode::TypeConstrained`] (type-valid negatives) vs
     /// [`SamplingMode::Unconstrained`] (uniform-random negatives).
@@ -175,10 +170,8 @@ pub struct TrainConfig {
 }
 
 impl TrainConfig {
-    /// A small, work-box-sized preset: the asymmetric [`ModelKind::ComplEx`] model, 32-dim, a
-    /// handful of epochs, modest LR. Sized to train a few-thousand-triple graph in seconds on a CPU
-    /// — **not** a tuned production configuration. ComplEx is the default because both eval slices
-    /// are directional, where the symmetric DistMult is near-random (see the module docs).
+    /// A small [`ModelKind::ComplEx`] preset with 32 dimensions, 50 epochs, learning
+    /// rate 0.1, L2 coefficient 0.0001 and up to eight negatives per positive.
     pub fn small(sampling: SamplingMode, seed: u64) -> TrainConfig {
         Self::small_with_model(ModelKind::ComplEx, sampling, seed)
     }
@@ -253,12 +246,20 @@ impl TrainedModel {
     }
 
     /// A view of an entity row's embedding slice.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a requested row falls outside its parameter buffer.
     #[inline]
     pub fn entity_vec(&self, row: usize) -> &[f32] {
         &self.entity_emb[row * self.dim..row * self.dim + self.dim]
     }
 
     /// A view of a relation row's diagonal vector.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a requested row falls outside its parameter buffer.
     #[inline]
     pub fn rel_vec(&self, row: usize) -> &[f32] {
         &self.rel_emb[row * self.dim..row * self.dim + self.dim]
@@ -267,6 +268,10 @@ impl TrainedModel {
     /// The model score for parameter rows `(h_row, r_row, t_row)`. Dispatches on [`TrainedModel::model`]:
     /// DistMult `Σ_i e_h[i]·w_r[i]·e_t[i]` (symmetric) or ComplEx `Re(⟨e_h, w_r, conj(e_t)⟩)`
     /// (asymmetric, computed by the private `score_complex` helper). sq-0wo9e.8
+    ///
+    /// # Panics
+    ///
+    /// Panics if a requested row falls outside its parameter buffer.
     #[inline]
     pub fn score_rows(&self, h_row: usize, r_row: usize, t_row: usize) -> f32 {
         let h = self.entity_vec(h_row);
@@ -284,7 +289,7 @@ impl TrainedModel {
         }
     }
 
-    /// DistMult score for a triple of dict-ids, or `None` if any element is unknown to the model
+    /// Model score for a triple of dictionary ids, or `None` if any id is unknown
     /// (e.g. an entity that only appeared as a literal object, which has no entity row).
     pub fn score(&self, h: Id, r: Id, t: Id) -> Option<f32> {
         let hr = *self.entity_row.get(&h)?;
@@ -312,6 +317,10 @@ impl TrainedModel {
     /// one index) — its only meaningful comparisons are with other statement encodings from the
     /// same model. **No accuracy claim is made**: whether this representation helps any downstream
     /// task is empirical, and adoption stays measurement-gated like every other axis here.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a requested row falls outside its parameter buffer.
     pub fn encode_statement_rows(&self, h_row: usize, r_row: usize, t_row: usize) -> Vec<f32> {
         let h = self.entity_vec(h_row);
         let r = self.rel_vec(r_row);

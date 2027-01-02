@@ -178,6 +178,35 @@ fn read_only_server_lists_read_tools_only() {
     }
 }
 
+/// The tools that `server` lists, each with whether it says that it only reads.
+fn read_only_hints(server: &mut McpServer) -> Vec<(String, bool)> {
+    let list = call(server, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#);
+    let hint = |tool: &Value| {
+        let hint = tool["annotations"]["readOnlyHint"].as_bool();
+        (tool["name"].as_str().unwrap().to_string(), hint.unwrap())
+    };
+    let tools = list["result"]["tools"].as_array().unwrap();
+    tools.iter().map(hint).collect()
+}
+
+/// A client takes a tool without this hint for one that may delete data.
+#[test]
+fn the_tools_of_a_read_only_server_say_that_they_only_read() {
+    let reading = read_only_hints(&mut McpServer::new(graph()));
+    assert!(reading.iter().all(|(_, reads)| *reads), "{reading:?}");
+
+    let config = ServerConfig {
+        allow_update: true,
+        ..ServerConfig::default()
+    };
+    let all = read_only_hints(&mut McpServer::with_config(graph(), config));
+    assert!(all.len() > reading.len());
+    for (name, reads) in all {
+        let expected = reading.contains(&(name.clone(), true));
+        assert_eq!(reads, expected, "{name}");
+    }
+}
+
 #[test]
 fn shapes_tool_returns_data_grounded_constraints_for_a_class() {
     // sq-zak4f: the structured shape tool, exercised through the REAL MCP
