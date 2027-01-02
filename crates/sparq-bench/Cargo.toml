@@ -17,7 +17,8 @@ sparq-core = { path = "../sparq-core", features = ["mmap", "dict-spill"] }
 # (which also carries a no-shared-variable shape the pass must DECLINE), so BOTH halves of
 # the pass are oracle-checked rather than only tests/rewrite_pass.rs's fixed fixtures on the
 # feature-matrix leg. Harness crate, `publish = false`; the engine LIBRARY default stays OFF.
-sparq-engine = { path = "../sparq-engine", features = ["algebra-rewrite"] }
+# `dp-planner` is on for the same reason: both binaries plan their joins with it.
+sparq-engine = { path = "../sparq-engine", features = ["algebra-rewrite", "dp-planner"] }
 # Reference engine to compare against (in-memory; no RocksDB).
 oxigraph = { version = "0.5", default-features = false, features = ["rdf-12"] }
 # (sq-hodke) RDFC-1.0, for the UPDATE differential's blank-node-ISOMORPHISM
@@ -48,6 +49,12 @@ sparq-difftest = { path = "../sparq-difftest" }
 oxrdf = { workspace = true }
 libc = "0.2"
 serde_json = "1"
+
+[features]
+# The value join, which only `sparq-server` has by default. The fuzz workflows turn it on. It is
+# off here because the benchmarks build this crate together with `sparq-cli`, which would then
+# be measured with a feature that it doesn't have.
+value-join = ["sparq-engine/value-join"]
 
 [[bin]]
 name = "sparq-bench"

@@ -215,7 +215,8 @@ fn non_conjunctive_fallback() {
     let g = load(
         "ex:a ex:p ex:x . ex:a ex:q ex:y . ex:x ex:extra ex:z .",
     );
-    let q = "SELECT DISTINCT ?p WHERE { ex:a ?p ?o OPTIONAL { ?o ex:extra ?e } }";
+    // It binds the column, so the rewrite pass can't leave it out.
+    let q = "SELECT DISTINCT ?p WHERE { ex:a ex:p ?o OPTIONAL { ?o ?p ?e } }";
     let (off, on) = on_off(&g, q);
     assert_eq!(off, on, "OPTIONAL fallback answer differs");
 

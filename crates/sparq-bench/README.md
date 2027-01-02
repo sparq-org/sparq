@@ -11,8 +11,8 @@ in-process Oxigraph. Add `--jena` for a second reference. Put Java 21 on
 Missing Java or an unusable distribution fails startup.
 
 ```sh
-cargo run -p sparq-bench --profile release-fast -- fuzz 0 1000 typed
-cargo run -p sparq-bench --profile release-fast -- fuzz 650 1 typed --jena
+cargo run -p sparq-bench --features value-join --profile release-fast -- fuzz 0 1000 typed
+cargo run -p sparq-bench --features value-join --profile release-fast -- fuzz 650 1 typed --jena
 ```
 
 [`sparq-difftest`](../sparq-difftest/README.md) compares each pair by value.

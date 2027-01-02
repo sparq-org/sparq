@@ -1240,7 +1240,7 @@ method-independent message does not verify.
 > INV-VL downgrade, no numeric promotion, the public decimal scale, V1 value members
 > refused, every value member refused by the extended verifier, and no external audit
 > (sq-qhy4). Current contract:
-> [`value-obligations.md`](../skills/zk-query-proofs/references/value-obligations.md).
+> [`value-obligations.md`](https://github.com/sparq-org/sparq/blob/5b17ccc9bee6ae74343fe5654d85957f0c8ba202/skills/zk-query-proofs/references/value-obligations.md).
 
 **PRECONDITION on (a)–(d), as it now stands.** All of (a)–(d) is HOST-side. Two of the four
 things the precondition named have since been built verifier-side, and two have not; the gates

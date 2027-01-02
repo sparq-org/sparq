@@ -8,7 +8,7 @@
 //! a prover bug cannot leak into the oracle through shared code.
 
 use rustc_hash::FxHashSet;
-use sparq_reason::ProofTree;
+use sparq_reason::{ExplainOpts, ProofTree};
 
 pub const TY: &str = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>";
 pub const SC: &str = "<http://www.w3.org/2000/01/rdf-schema#subClassOf>";
@@ -331,4 +331,54 @@ pub fn proof_leaves(tree: &ProofTree) -> Vec<[String; 3]> {
         .filter(|n| n.rule == "asserted")
         .map(|n| n.conclusion.clone())
         .collect()
+}
+
+/// How deep the prover had to go for `tree`, at least: the deepest node, each node counted
+/// along its shortest path from the root, because a step is expanded once and then reused.
+/// The prover unrolls a chain, a re-oriented edge and a typing decomposition in a loop, so
+/// these steps share the depth of the step they continue. An asserted leaf is always one
+/// below the step that uses it.
+fn depth(tree: &ProofTree) -> usize {
+    let continues = |rule: &str, premise: usize| match rule {
+        "rdfs5" | "rdfs11" | "scm-spo" | "scm-sco" => true,
+        "scm-dom1" | "scm-dom2" | "scm-rng1" | "scm-rng2" => premise == 0,
+        "rdfs2" | "rdfs3" | "rdfs9" | "prp-dom" | "prp-rng" => premise == 1,
+        "prp-spo1" | "prp-eqp1" | "prp-eqp2" | "prp-inv1" | "prp-inv2" | "prp-symp" => premise == 1,
+        _ => false,
+    };
+    let nodes = tree.nodes();
+    // A node of an abandoned attempt is used by no step and keeps `UNUSED`.
+    const UNUSED: usize = usize::MAX;
+    let mut depths = vec![UNUSED; nodes.len()];
+    depths[tree.root() as usize] = 0;
+    // Premises precede their conclusion, so walking back meets every user of a node first.
+    for (at, n) in nodes.iter().enumerate().rev() {
+        if depths[at] == UNUSED {
+            continue;
+        }
+        for (i, &p) in n.premises.iter().enumerate() {
+            let same = nodes[p as usize].rule != "asserted" && continues(&n.rule, i);
+            let below = depths[at] + usize::from(!same);
+            depths[p as usize] = depths[p as usize].min(below);
+        }
+    }
+    depths.into_iter().filter(|&d| d != UNUSED).max().unwrap_or(0)
+}
+
+/// `ExplainOpts::max_depth` bounds the proof `why` returns: every expansion of a premise
+/// has to count one level, whichever rule asks for it. Returns how many proofs the caps cut.
+pub fn check_depth_cap(why: impl Fn(ExplainOpts) -> Option<ProofTree>) -> usize {
+    let mut cut = 0;
+    for max_depth in 0..8 {
+        match why(ExplainOpts { max_depth, ..Default::default() }) {
+            Some(tree) => assert!(
+                depth(&tree) <= max_depth,
+                "a proof of depth {} under max_depth {max_depth}:\n{}",
+                depth(&tree),
+                tree.to_text()
+            ),
+            None => cut += 1,
+        }
+    }
+    cut
 }

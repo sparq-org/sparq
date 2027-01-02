@@ -29,6 +29,11 @@ pub struct Presentation<S = RevealedSignature> {
 }
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 
+/// Multibase base64url without padding.
+fn multibase(bytes: impl AsRef<[u8]>) -> String {
+    format!("u{}", URL_SAFE_NO_PAD.encode(bytes))
+}
+
 /// Record members shared by every credential family, then its own evidence.
 fn record<const N: usize>(
     identifiers: &crate::statement::RecordIdentifiers,
@@ -44,7 +49,7 @@ impl From<&RevealedSignature> for serde_json::Value {
         record(
             &s.identifiers,
             [
-                ("message", URL_SAFE_NO_PAD.encode(s.message)),
+                ("message", multibase(s.message)),
                 ("publicKey", sparq_zk::sig::public_key_to_hex(&s.key)),
                 (
                     "signatureHex",
@@ -60,9 +65,9 @@ impl From<&crate::credential_pq::ReleasedSignature> for serde_json::Value {
         record(
             &s.identifiers,
             [
-                ("message", URL_SAFE_NO_PAD.encode(s.message)),
-                ("publicKey", URL_SAFE_NO_PAD.encode(s.key.as_slice())),
-                ("signature", URL_SAFE_NO_PAD.encode(&s.signature)),
+                ("message", multibase(s.message)),
+                ("publicKey", multibase(s.key.as_slice())),
+                ("signature", multibase(&s.signature)),
             ],
         )
     }
@@ -74,9 +79,9 @@ impl From<&crate::ecdsa::RevealedSignature> for serde_json::Value {
         record(
             &s.identifiers,
             [
-                ("hashData", URL_SAFE_NO_PAD.encode(s.hash_data)),
-                ("publicKey", URL_SAFE_NO_PAD.encode(s.key)),
-                ("signature", URL_SAFE_NO_PAD.encode(s.signature)),
+                ("hashData", multibase(s.hash_data)),
+                ("publicKey", multibase(s.key)),
+                ("signature", multibase(s.signature)),
             ],
         )
     }
@@ -100,9 +105,9 @@ where
         } else {
             "result"
         };
-        let mut presentation = serde_json::json!({"requestDigest":URL_SAFE_NO_PAD.encode(self.request_digest),
-            "inputCommitment":URL_SAFE_NO_PAD.encode(self.input_commitment),"signatureMode":self.signature_mode,
-            (field):result,"proof":URL_SAFE_NO_PAD.encode(&self.proof)});
+        let mut presentation = serde_json::json!({"requestDigest":multibase(self.request_digest),
+            "inputCommitment":multibase(self.input_commitment),"signatureMode":self.signature_mode,
+            (field):result,"proof":multibase(&self.proof)});
         if self.signature_mode == SignatureMode::Revealed.word()
             || !self.revealed_signatures.is_empty()
         {

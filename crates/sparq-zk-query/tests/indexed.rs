@@ -6,7 +6,7 @@ mod fixture;
 #[path = "../../sparq-zk-compose/tests/support/mod.rs"]
 mod support;
 
-use fixture::{assert_digest_refused, assert_execution_refused, assert_result_refused, Workspace};
+use fixture::{assert_execution_refused, assert_result_refused, Workspace};
 use sparq_merkle_suite::{indexed, poseidon, Fr};
 use sparq_zk::{
     field::{field_from_hex_str_strict, field_to_hex},
@@ -182,45 +182,27 @@ fn leaf_witness(rendered: &str) -> (usize, Vec<Fr>) {
     (position, siblings)
 }
 
-// Decode the rendered digest openings and byte arrays independently of the
-// document. Fold the actual keyed term encodings into the authenticated leaf.
+// Fold the rendered term digests into the authenticated leaf, independently of
+// the document.
 fn rendered_quad_hash(rendered: &str) -> Fr {
     let raw = member(rendered, "raw");
-    let kind = |record: &str| member(record, "kind").parse::<u8>().unwrap();
-    let resource = |name| {
+    let cell = |name| {
         let record = member(&raw, name);
-        let framed =
-            field_from_hex_str_strict(member(&record, "framed").trim_matches('"')).unwrap();
-        poseidon2::hash(&[kind(&record).into(), framed, 0u64.into()])
-    };
-    let object = member(&raw, "object");
-    let bytes = |name| serde_json::from_str::<Vec<u8>>(&member(&object, name)).unwrap();
-    let tag = kind(&object);
-    let mut encoding = vec![tag];
-    for name in ["lexical", "datatype", "language"] {
-        let backing = bytes(name);
-        let len = member(&object, &format!("{name}_len"))
-            .parse::<u32>()
-            .unwrap();
-        assert!(backing[len as usize..].iter().all(|&b| b == 0));
-        if tag == 3 || name == "lexical" {
-            encoding.extend(len.to_be_bytes());
-            encoding.extend(&backing[..len as usize]);
+        let field = |part: &str| {
+            field_from_hex_str_strict(member(&record, part).trim_matches('"')).unwrap()
+        };
+        let kind: u8 = member(&record, "kind").parse().unwrap();
+        let key = if name == "object" {
+            field("key")
         } else {
-            assert_eq!(len, 0);
-        }
-    }
-    let key = bytes("key");
-    assert_eq!(key.len(), 31);
-    let packed = key
-        .into_iter()
-        .fold(Fr::from(0u64), |n, b| n * Fr::from(256u64) + Fr::from(b));
-    let framed = poseidon::hash_bytes(poseidon::TERM_DOMAIN, &encoding);
-    let cell = poseidon2::hash(&[tag.into(), framed, packed]);
+            0u64.into()
+        };
+        poseidon2::hash(&[kind.into(), field("framed"), key])
+    };
     poseidon::hash_quad([
-        resource("subject"),
-        resource("predicate"),
-        cell,
+        cell("subject"),
+        cell("predicate"),
+        cell("object"),
         poseidon::default_graph().enc,
     ])
 }
@@ -479,8 +461,7 @@ fn indexed_execution_and_controls() {
         eprintln!("executing {query}");
         prover.execute(&honest, "honest").unwrap();
 
-        // Both signature modes bind the whole canonical result. Check each
-        // revealed block on the path, range and full-opening programs.
+        // Check each revealed block on the path, range and full-opening programs.
         let public = sparq_zk_query::envelope_policy::derive_for(&policy, profile(run, presence))
             .unwrap()
             .into();
@@ -494,15 +475,6 @@ fn indexed_execution_and_controls() {
         )
         .unwrap();
         prover.execute(&revealed, "revealed").unwrap();
-        for input in [&honest, &revealed] {
-            let changed = input.replacen(
-                assignment(input, "result_digest"),
-                &format!("result_digest = {:?}", [0; 32]),
-                1,
-            );
-            assert_ne!(&changed, input);
-            assert_execution_refused(&prover, &changed, "result_digest", "statement binding");
-        }
         for (name, reason) in [
             ("revealed_messages", "revealed credential message"),
             ("revealed_keys", "revealed credential key"),
@@ -529,7 +501,6 @@ fn indexed_execution_and_controls() {
         } else {
             assert_result_refused(&prover, &trace, |t| render(t, 7));
         }
-        assert_digest_refused(&prover, &honest, &render(&trace, 8));
         // The index root and the signed count are both inside the signed message,
         // so changing either leaves no proof. The refusal names the first
         // assertion a tampered witness reaches. For an index-opened program that
@@ -664,6 +635,14 @@ fn indexed_execution_and_controls() {
                 &format!("after_0_0 = {}", entries[length - 1]),
                 1,
             );
+        let mut objects = elements(value(&honest, "objects_0_0"));
+        assert_eq!(objects.len(), run as usize + 2);
+        *objects.last_mut().unwrap() = objects[length - 1].clone();
+        let changed = changed.replacen(
+            assignment(&honest, "objects_0_0"),
+            &format!("objects_0_0 = [{}]", objects.join(",")),
+            1,
+        );
         assert_ne!(changed, honest);
         assert_execution_refused(&prover, &changed, "inside", "indexed range side");
         // A leaf added to the run must itself be a real leaf of the signed index
@@ -1153,11 +1132,7 @@ fn indexed_fallback_admits_two_credentials_only_when_issuer_or_content_differs()
 #[test]
 #[ignore = "live two-slot indexed fallback with the pinned nargo"]
 fn indexed_fallback_executes_content_comparison() {
-    use sparq_zk_query::{
-        credential::dataset_commitment,
-        envelope_policy,
-        statement::{hex, Layout, Statement},
-    };
+    use sparq_zk_query::{credential::dataset_commitment, statement::Statement};
     let Some(gate) = support::gate(
         "indexed_fallback_executes_content_comparison",
         &["nargo", "bb"],
@@ -1204,20 +1179,9 @@ fn indexed_fallback_executes_content_comparison() {
         &sparq_zk_query::answer::Answer::Ask(true),
     )
     .unwrap();
-    let envelope = envelope_policy::derive_for(&policy, plan.opening_profile())
-        .unwrap()
-        .into();
-    let words = Layout::new(&plan)
-        .reconstruct_authenticated_with_envelope(&plan, &statement, &envelope)
-        .unwrap();
     repeated = repeated.replacen(
         assignment(&valid, "input_commitment"),
         &format!("input_commitment = {:?}", statement.input_commitment),
-        1,
-    );
-    repeated = repeated.replacen(
-        assignment(&valid, "statement_binding"),
-        &format!("statement_binding = \"{}\"", hex(*words.last().unwrap())),
         1,
     );
 
@@ -1324,15 +1288,11 @@ fn the_declared_method_identifier_follows_the_opening_profile() {
     );
 }
 
-/// A filter read through a private opening admits the `xsd:string` literals and
-/// the literals whose comparison key has the class `0x01`, `0x03`, `0x05` or
-/// `0x08`, each over the object capacity. A zone-free `xsd:dateTime` carries
-/// the class `0x04`, so it is a named refusal at rendering; two zoned ones
-/// render; and a zoned value against a zone-free one is the interpreter's own
-/// refusal before any rendering. Removing the check in
-/// `witness::indexed_read_opening` makes the local-value refusal below fail.
+/// A filter read over an opened run is the ordinary value read, so it admits
+/// every comparison class. A zoned value and an equal zone-free one have no order,
+/// so that filter keeps no row.
 #[test]
-fn an_indexed_filter_read_admits_the_circuit_s_value_classes() {
+fn an_indexed_filter_read_admits_every_comparison_class() {
     let dt = |lexical: &str| format!("\"{lexical}\"^^<http://www.w3.org/2001/XMLSchema#dateTime>");
     let policy = authenticated::canonical_policy();
     let render = |object: &str, constant: &str| {
@@ -1345,7 +1305,6 @@ fn an_indexed_filter_read_admits_the_circuit_s_value_classes() {
             .cells_with_profile(0, plan.opening_profile())
             .unwrap()];
         let trace = evaluate(&plan, &data, &SuiteEncoder)?;
-        assert_eq!(trace.result, ResultValue::Ask(true));
         prover_toml_enveloped(
             &plan,
             &[credential],
@@ -1358,32 +1317,21 @@ fn an_indexed_filter_read_admits_the_circuit_s_value_classes() {
                 revealed: None,
             },
         )
-        .map(|_| ())
+        .map(|_| trace.result)
     };
     let zoned = dt("2026-01-01T00:00:00Z");
     let local = dt("2026-01-01T00:00:00");
-    assert!(render(&zoned, &dt("2025-01-01T00:00:00Z")).is_ok());
-    assert_eq!(
-        render(&local, &dt("2025-01-01T00:00:00")).err(),
-        Some(Error::Unsupported("indexed read datatype".into()))
-    );
-    // Across the two readings the comparison itself is refused, so no witness
-    // is reached in either direction.
+    let answer = |holds| Ok(ResultValue::Ask(holds));
+    assert_eq!(render(&zoned, &dt("2025-01-01T00:00:00Z")), answer(true));
+    assert_eq!(render(&local, &dt("2025-01-01T00:00:00")), answer(true));
     for (object, constant) in [(&zoned, &local), (&local, &zoned)] {
-        assert_eq!(
-            render(object, constant).err(),
-            Some(Error::Unsupported("mixed timezone comparison".into()))
-        );
+        assert_eq!(render(object, constant), answer(false));
     }
 }
 
-/// Ordinary and closed value reads under one profile select the same read
-/// checker and the same rendered opening, so a credential an ordinary filter
-/// reads is one a closed read reads as well. Both sites take the checker from
-/// `codegen::read_checker` and the renderer from `witness::read_opening`;
-/// making either select the non-indexed form, or restoring the separate
-/// selection in `codegen_closed::emit_reads` or `witness_closed`, makes the
-/// generated-source assertions below fail.
+/// Ordinary and closed value reads under the indexed profile use the read checker
+/// and the rendered opening of every other profile, so a credential an ordinary
+/// filter reads is one a closed read reads as well.
 #[test]
 fn ordinary_and_closed_value_reads_share_the_profile_s_selection() {
     let xsd = |t: &str| format!("http://www.w3.org/2001/XMLSchema#{t}");
@@ -1422,13 +1370,13 @@ fn ordinary_and_closed_value_reads_share_the_profile_s_selection() {
     // An ordinary filter read over an opened run.
     let ordinary = render("ASK { ?s <urn:p> ?o FILTER(?o > 1) }");
     assert!(ordinary.0);
-    assert!(ordinary.1.contains("ops_core_reads::check_indexed"));
+    assert!(ordinary.1.contains("ops_core_reads::check_profiled"));
     assert!(ordinary.2.is_ok(), "{:?}", ordinary.2.err());
     // A computed column is a closed node, so the same profile opens every
     // credential whole and reads the same literal through a closed read site.
     let closed = render("SELECT ?s (?o > 1 AS ?a) WHERE { ?s <urn:p> ?o }");
     assert!(!closed.0);
-    assert!(closed.1.contains("ops_core_reads::check_indexed"));
+    assert!(closed.1.contains("ops_core_reads::check_profiled"));
     assert!(closed.2.is_ok(), "{:?}", closed.2.err());
 }
 
@@ -1436,8 +1384,8 @@ fn ordinary_and_closed_value_reads_share_the_profile_s_selection() {
 /// its run and of both bracketing neighbours, so each of those object literals
 /// is opened over the opening profile's object capacity and the suite's
 /// 41-byte datatype capacity. Each refusal names the capacity it is about.
-/// Removing the datatype name from `witness::term_opening_with_capacity` makes
-/// the last refusal below fail.
+/// Removing the datatype name from `witness::opening_fields` makes the last
+/// refusal below fail.
 #[test]
 fn a_selector_run_and_its_neighbours_open_within_their_backings() {
     let xsd = |t: &str| format!("http://www.w3.org/2001/XMLSchema#{t}");

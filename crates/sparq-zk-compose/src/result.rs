@@ -19,7 +19,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::driver::{CircuitProver, DriverError};
-use crate::manifest::{DisclosedTerm, FieldHex, StatusListSnapshot};
+use crate::types::{DisclosedTerm, FieldHex, StatusListSnapshot};
 use crate::planner::signed::{NumericProfile, SignedDisclosureQuery};
 use crate::planner::{
     optimize_disclosure_admitted, plan_disclosure_admitted, AdmittedIssuerQuery, DisclosureQuery,
@@ -28,9 +28,9 @@ use crate::planner::{
 use crate::revocation::{
     accepted_set_root, accepted_set_witness, merkle_root, merkle_witness, AcceptedStatusEntry,
 };
-use crate::verifier::VerifierNonce;
+use crate::nonce::VerifierNonce;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::verifier::SeenNonces;
+use crate::nonce::SeenNonces;
 use oxrdf::{NamedOrBlankNode, Term, Triple};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -375,8 +375,7 @@ pub struct ResultPolicy {
     /// message the `result_v5_*` members authenticate over). A method-unbound
     /// `ZKSIG_C3` attestation is refused with a named error.
     ///
-    /// `true` is the written-down downgrade, the same shape as
-    /// [`crate::method_auth::MethodPolicy::admit_unbound`]. It exists because
+    /// `true` is the written-down downgrade. It exists because
     /// the unbound members are a RETAINED contract: 30 are shipped and the four
     /// `result_v1_*` ones are pinned to an immutable verification-key baseline,
     /// so proofs already issued against them must keep verifying. Taking it
@@ -2070,7 +2069,7 @@ mod method_predicates;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::verifier::InMemorySeenNonces;
+    use crate::nonce::InMemorySeenNonces;
     use oxrdf::{Literal, NamedNode};
     use sparq_zk::commit::commit_triples;
     use sparq_zk::sig::SecretKey;

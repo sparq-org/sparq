@@ -6,9 +6,8 @@
 //! which").
 //!
 //! # The problem this closes
-//! Today `sparq_zk_compose::verifier::bind_issuer_attestations` verifies each
-//! commitment's issuer signature IN THE CLEAR against a disclosed key set K -- so
-//! the verifier learns WHICH issuer (which authority) vouched for the holder, a
+//! A verifier that checks a commitment's issuer signature IN THE CLEAR against a
+//! disclosed key set K learns WHICH issuer (which authority) vouched for the holder, a
 //! deanonymising linkability channel. This gadget proves, in zero knowledge:
 //!
 //!   "there exists an issuer public key `pk` that (1) is a member of the set K
@@ -29,7 +28,7 @@
 //! point coordinates live in Noir's `Field` (= Baby-JubJub's BASE field = BN254's
 //! SCALAR field). That coordinate coincidence is WHY this curve was chosen: the
 //! challenge hash is a Poseidon2 sponge over field coordinates, so the in-circuit
-//! recomputation of `e` is the SAME `Poseidon2::hash` the scan-commitment layer
+//! recomputation of `e` is the SAME `Poseidon2::hash` the graph commitment
 //! uses -- no foreign-field emulation for the hash.
 //!
 //! # Why NOT the `embedded_curve_*` black boxes (load-bearing correctness note)
@@ -73,7 +72,7 @@ use poseidon::poseidon2::Poseidon2;
 pub(crate) global BJJ_D: Field =
     9706598848417545097372247223557719406784115219466060233080913168975159366771;
 // Generator G = (GENERATOR_X, GENERATOR_Y) (ark-ed-on-bn254 curves/mod.rs).
-// `pub` so the holder-PoK member (`holder.nr`) reuses the SAME generator verbatim
+// `pub` so `holder.nr` reuses the SAME generator verbatim
 // (design S3.4: holder_pok reuses issuer.nr's gadgets, no reimplementation).
 pub global BJJ_GX: Field =
     19698561148652590122159747500897617769866003486955115824547446575314762165298;

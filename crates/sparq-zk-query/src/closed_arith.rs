@@ -1,7 +1,7 @@
 //! Host mirror of the shared exact expression bucket over checked suite keys.
 //! Values use signed scaled magnitudes; errors and capacity refusals remain distinct.
 use crate::{
-    interp::{Cell, Word, DECIMAL_DATATYPE, INTEGER_DATATYPES, LANGUAGE_STRING_DATATYPE},
+    interp::{Cell, Word, DECIMAL_DATATYPE, INTEGER_DATATYPES},
     plan::{Compare, Slot, Var},
     Error,
 };
@@ -30,7 +30,8 @@ fn offset() -> Fr {
         .unwrap()
 }
 const SCALE: i128 = 1_000_000_000_000_000_000;
-const LIMIT: i128 = 1i128 << 112;
+pub(crate) const EXACT_BITS: u32 = 125;
+const LIMIT: i128 = 1i128 << EXACT_BITS;
 fn checked(n: i128) -> Result<i128, Error> {
     if n.unsigned_abs() >= LIMIT as u128 {
         Err(Error::Capacity("numeric capacity".into()))
@@ -40,7 +41,7 @@ fn checked(n: i128) -> Result<i128, Error> {
 }
 fn signed(n: Fr, negative: bool) -> Result<i128, Error> {
     let bytes = field_to_be_bytes_32(&n);
-    if bytes[..18] != [0; 18] {
+    if bytes[..16] != [0; 16] || bytes[16] >= 128 {
         return Err(Error::Capacity(
             "numeric capacity or exact precision".into(),
         ));
@@ -87,7 +88,7 @@ impl Integer {
         else {
             return;
         };
-        let Ok(Operand::Number(n)) = self.evaluate(&[], &[], &params) else {
+        let Ok(Operand::Number(n)) = self.evaluate(&[], &[], &params, None) else {
             return;
         };
         let magnitude = Fr::from(n.unsigned_abs());
@@ -121,6 +122,7 @@ impl Integer {
         vars: &[Var],
         row: &[Cell],
         params: &[Option<Cell>],
+        terms: Option<&crate::lexical::Terms>,
     ) -> Result<Operand, Error> {
         Ok(match self {
             Self::Term(s) => {
@@ -138,17 +140,19 @@ impl Integer {
                     return Err(Error::Capacity("numeric capacity".into()));
                 }
                 if c.key_class == key_class::DOUBLE {
-                    return Err(Error::Unsupported("floating-point arithmetic".into()));
-                }
-                if matches!(c.kind, 1 | 2)
-                    || c.dt == *LANGUAGE_STRING_DATATYPE
-                    || matches!(c.key_class, 3..=8)
-                {
-                    return Ok(Operand::NonNumeric);
+                    return Err(Error::Capacity("floating-point arithmetic".into()));
                 }
                 let integer = INTEGER_DATATYPES.contains(&c.dt);
-                if c.key_class != key_class::DECIMAL || !(integer || c.dt == *DECIMAL_DATATYPE) {
-                    return Ok(Operand::Error);
+                let number = integer || c.dt == *DECIMAL_DATATYPE;
+                if c.kind != 3 || c.key_class != key_class::DECIMAL || !number {
+                    // The key does not always show whether a literal has a value.
+                    let distinct = c.kind != 3
+                        || crate::value::distinct_from_numbers(&*crate::interp::spelled(c, terms)?);
+                    return Ok(if distinct {
+                        Operand::NonNumeric
+                    } else {
+                        Operand::Error
+                    });
                 }
                 let mut key = c.key;
                 if key[0] != 0 || key[1] != 1 {
@@ -164,8 +168,8 @@ impl Integer {
                 Operand::Number(n)
             }
             Self::Add(a, b) | Self::Subtract(a, b) | Self::Multiply(a, b) => {
-                let a = a.evaluate(vars, row, params)?;
-                let b = b.evaluate(vars, row, params)?;
+                let a = a.evaluate(vars, row, params, terms)?;
+                let b = b.evaluate(vars, row, params, terms)?;
                 let (Operand::Number(a), Operand::Number(b)) = (a, b) else {
                     return Ok(Operand::Error);
                 };
@@ -220,9 +224,10 @@ impl Comparison {
         vars: &[Var],
         row: &[Cell],
         params: &[Option<Cell>],
+        terms: Option<&crate::lexical::Terms>,
     ) -> Result<(bool, bool), Error> {
-        let a = self.left.evaluate(vars, row, params)?;
-        let b = self.right.evaluate(vars, row, params)?;
+        let a = self.left.evaluate(vars, row, params, terms)?;
+        let b = self.right.evaluate(vars, row, params, terms)?;
         let (a, b) = match (a, b) {
             (Operand::Number(a), Operand::Number(b)) => (a, b),
             (Operand::NonNumeric, Operand::Number(_))

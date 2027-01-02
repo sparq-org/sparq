@@ -18,14 +18,13 @@
 // UNCHANGED — it is the load-bearing #1 risk (research/website-redesign.md §3 COLLAPSE):
 // `mounted` flips true on first expand and the demo chunk is fetched only then (see
 // lazy-demo.tsx). Collapsing keeps `mounted` true so a re-expand never re-fetches; the body is
-// hidden with CSS rather than unmounted. The heavy bb.js / noir_js graph stays isolated to the
-// ZK chunk alone.
+// hidden with CSS rather than unmounted.
 
 import * as React from "react";
 import { ArrowRight, ChevronRight, ExternalLink } from "lucide-react";
 
 import { cn } from "@/lib/utils";
-import { Link } from "@/components/link";
+import Link from "next/link";
 import { Badge } from "@/components/ui/badge";
 import { TIER_LABEL, TIER_VARIANT, type Surface } from "@/data/surfaces";
 import { surfaceBySlug, type CapabilityKind } from "@/data/capabilities";
@@ -101,12 +100,6 @@ const META: Record<LazyDemoSlug, RowMeta> = {
       "Recorded output of the native Python module (install sparq-rdf, import sparq), re-run and compared by the package's tests. Nothing runs in your tab.",
     readme: `${REPO_URL}/tree/main/crates/sparq-py`,
     skill: `${REPO_URL}/blob/main/skills/python/SKILL.md`,
-  },
-  zk: {
-    caveat:
-      "Research-grade: the v1 ZK verifier is NOT externally audited — sound as landed under its stated threat model, pending re-review. Indicative engineering, not an audited cryptographic guarantee. Proving runs in-tab via 3rd-party bb.js UltraHonk (the ~MB prover chunk loads only on expand).",
-    readme: `${REPO_URL}/tree/main/crates/sparq-zk`,
-    skill: `${REPO_URL}/blob/main/skills/zk-query-proofs/SKILL.md`,
   },
   mpc: {
     caveat:
@@ -260,9 +253,8 @@ function DeepTile({ surface, accent }: { surface: Surface; accent: string }) {
 /** Internal /showcase route for the flagship demos that have a full end-to-end showcase page.
  *  Surfaced as an "Open the full showcase" link in the expanded demo, so the maintainer's
  *  "send me to the showcase" intent (issue #1675) is honoured without leaving the gallery or
- *  fabricating a showcase page for the six demos that have none. */
+ *  fabricating a showcase page for the demos that have none. */
 const SHOWCASE_HREF: Partial<Record<LazyDemoSlug, string>> = {
-  zk: "/showcase/zk-car-hire",
   mpc: "/showcase/mpc-100k",
 };
 

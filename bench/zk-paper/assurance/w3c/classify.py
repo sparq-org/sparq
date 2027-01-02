@@ -142,7 +142,7 @@ def inventory(root):
             assert not r["named"] and r["kind"] == "QueryEval" and len(r["data"]) <= 1
             c = cases[n]
             nq = len(c["nt"].splitlines())
-            b = [1, next(k for k in (4, 8, 16, 64) if nq <= k), bounds[n]]
+            b = [1, next(k for k in (4, 8, 16, 32, 64) if nq <= k), bounds[n]]
             r.update(
                 scope="admitted",
                 stage="profile",

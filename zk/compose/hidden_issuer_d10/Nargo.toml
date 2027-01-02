@@ -1,7 +1,0 @@
-[package]
-name = "hidden_issuer_d10"
-type = "bin"
-authors = ["sparq"]
-
-[dependencies]
-sparq_zk_compose_core = { path = "../compose_core" }

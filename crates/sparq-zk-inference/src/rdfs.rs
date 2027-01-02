@@ -8,7 +8,7 @@ use sparq_zk::commit::GraphCommitment;
 use sparq_zk::encode::encode_term;
 use sparq_zk::field::Fr;
 use sparq_zk_compose::derivation::{DerivationStep, EntailmentRule};
-use sparq_zk_compose::manifest::FieldHex;
+use sparq_zk_compose::types::FieldHex;
 
 use crate::{at_most, filled, graph_inputs, hex, no_row, row, steps, zero, Error, ProgramInputs};
 

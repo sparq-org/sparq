@@ -72,7 +72,7 @@ reason = "a job that publishes, signs or can change something uses this pin"
 ".github/workflows/release-plz.yml" = ["release-plz-release"]
 ".github/workflows/release-train.yml" = ["again", "build", "decide", "merge", "propose"]
 ".github/workflows/lws-container.yml" = ["publish"]
-".github/workflows/bench-ec2.yml" = ["ec2-bench", "nightly-full-bench"]
+".github/workflows/bench-ec2.yml" = ["ec2-bench", "ec2-dbpsb", "nightly-full-bench"]
 ".github/workflows/bench.yml" = ["bench"]
 ".github/workflows/build-matrix.yml" = ["binary-hashes", "build", "hashes"]
 ".github/workflows/kb-dump.yml" = ["dump"]
@@ -104,6 +104,10 @@ names = [
   "p384", "rand", "rand_chacha", "rand_core", "rfc6979", "signature", "subtle",
 ]
 reason = "signatures, encryption, and the random numbers that keys and proofs start from"
+
+[[always]]
+names = ["num-bigint", "regex-automata"]
+reason = "the query package uses these for integer arithmetic and regular expression matching"
 
 [[always]]
 names = ["provekit-whir"]

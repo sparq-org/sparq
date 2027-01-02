@@ -1,0 +1,8 @@
+[package]
+name = "query_3fb3172b07e42c2e56ce03dfe484695692042c653883165f479611b7620eaa94"
+type = "bin"
+authors = ["sparq"]
+compiler_version = ">=1.0.0"
+
+[dependencies]
+core = { path = "../zk/noir-query/core" }

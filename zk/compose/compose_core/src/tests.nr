@@ -14,24 +14,19 @@ use crate::derivation::{
     derivation_check, RULE_LEAF, RULE_RDFS11, RULE_RDFS2, RULE_RDFS3, RULE_RDFS5, RULE_RDFS7,
     RULE_RDFS9, row_present_in, rule_shape_ok,
 };
-use crate::filter_float::{filter_f64_check, filter_f64_composable_check};
-use crate::order;
-use crate::filter_int::{filter_int_check, filter_int_check_blackbox, OP_EQ, OP_GE, OP_GT, OP_LE, OP_LT, OP_NE};
-use crate::filter_signed::{filter_decimal_check, filter_signed_int_check, signed_int_encoding};
+use crate::filter_int::{filter_int_check, OP_EQ, OP_GE, OP_GT, OP_LE, OP_LT, OP_NE};
+use crate::filter_signed::signed_verdict;
 use crate::n3::{
     BUILTIN_DIFFERENCE, BUILTIN_EQUAL_TO, BUILTIN_GREATER_THAN, BUILTIN_LESS_THAN, BUILTIN_MAX,
     BUILTIN_NONE, BUILTIN_NOT_GREATER_THAN, BUILTIN_NOT_LESS_THAN, BUILTIN_PRODUCT, BUILTIN_SUM,
     n3_derivation_check, rule_leaf, SLOT_CONST, SLOT_VAR,
 };
 use crate::hashes::{commit_fold, h2, h3, h4, TYPE_CODE_LITERAL};
-use crate::join::{JOIN_DOMAIN, join_eq_check, join_value_commitment};
-use crate::path::path_reach_check;
 use crate::revoke::{
     revoke_hidden_ref_check, revoke_unset_check, revoke_unset_check_committed,
     SIG_DOMAIN_ACCEPTED_STATUS_LEAF, SIG_DOMAIN_STATUS_IDX_COMMIT, SIG_DOMAIN_STATUS_REF_COMMITMENT,
 };
 use crate::sameas::{canon_of, sameas_entails_row};
-use crate::scan::{PatternSpec, scan_check};
 
 // ---------------------------------------------------------------------------
 // Cross-vectors (sparq-zk fixture outputs, nargo 1.0.0-beta.21).
@@ -77,282 +72,6 @@ fn commit_fold_padding_slots_do_not_enter_the_commitment() {
     assert_eq(commit_fold([1, 2, 3, 4, 99, 77, 55, 33], 4), exact);
     // ...and the count is domain-separating (length-bearing IV).
     assert(commit_fold([1, 2, 3, 4, 0, 0, 0, 0], 5) != exact);
-}
-
-// ---------------------------------------------------------------------------
-// scan_check -- accept + adversarial. Tiny (K=2, N=4, R=2) monomorphisation.
-// ---------------------------------------------------------------------------
-
-// Test universe: term encodings are arbitrary nonzero field elements; what
-// matters to the relation is equality structure, not provenance.
-global S1: Field = 101;
-global P: Field = 7;
-global O1: Field = 201;
-global S2: Field = 102;
-global O2: Field = 202;
-global P_OTHER: Field = 8;
-
-fn test_graphs() -> ([[[Field; 3]; 4]; 2], [Field; 2], [Field; 2]) {
-    // [OPUS-4.8] sq-7p9c: the fixture's per-graph witnesses are laid out in
-    // CANONICAL ascending-commitment order, the same canonicalisation a real host
-    // builder performs (scan.nr step 1b / plan S2.5): `scan_check` now requires the
-    // PUBLIC `commitments` array STRICTLY INCREASING (`commitments[0] < ...`, the
-    // distinct-graph guard added by #95 that closes the duplicate-inclusion / COUNT
-    // forgery class). `commit_fold` is hash-like, so a graph's commitment value is
-    // unrelated to its content "size" -- the single-triple graph { (S2,P,O2) }
-    // happens to commit to the SMALLER field element than the two-triple graph
-    // { (S1,P,O1), (S1,P_OTHER,O2) }, so the single-triple graph is graph 0 and the
-    // two-triple graph is graph 1. Graphs are an unordered set keyed by commitment,
-    // so reordering them (with the matching `counts` and disclosed `rows`) does NOT
-    // change the proved statement -- only the now-canonical index assignment, which
-    // every per-test attribution array below tracks. The trailing assert pins the
-    // ordering invariant so this fixture fails LOUDLY (not the circuit's strict-order
-    // assert silently) if an encoding edit ever flips the natural order again.
-    //
-    // Graph 0: { (S2, P, O2) }                    -- 1 active slot.
-    // Graph 1: { (S1, P, O1), (S1, P_OTHER, O2) } -- 2 active slots.
-    let enc: [[[Field; 3]; 4]; 2] = [
-        [[S2, P, O2], [0, 0, 0], [0, 0, 0], [0, 0, 0]],
-        [[S1, P, O1], [S1, P_OTHER, O2], [0, 0, 0], [0, 0, 0]],
-    ];
-    let counts: [Field; 2] = [1, 2];
-    let mut commitments: [Field; 2] = [0, 0];
-    for g in 0..2 {
-        let mut leaves: [Field; 4] = [0; 4];
-        for i in 0..4 {
-            leaves[i] = h3(enc[g][i][0], enc[g][i][1], enc[g][i][2]);
-        }
-        commitments[g] = commit_fold(leaves, counts[g] as u32);
-    }
-    // [OPUS-4.8] Canonical-order invariant: the public commitments this fixture
-    // hands to `scan_check` MUST already be strictly increasing (the circuit's
-    // step-1b contract). If a future encoding change flips the natural order, this
-    // asserts HERE -- a clear fixture bug -- rather than tripping the circuit's
-    // "per-graph commitments not strictly increasing" guard inside an unrelated test.
-    assert(
-        commitments[0].lt(commitments[1]),
-        "test_graphs fixture not in canonical ascending-commitment order",
-    );
-    (enc, counts, commitments)
-}
-
-fn p_pattern() -> PatternSpec {
-    // ?s <P> ?o -- predicate constant, subject/object variables.
-    PatternSpec { is_const: [false, true, false], const_enc: [0, P, 0] }
-}
-
-// Pattern ?s P ?o matches in BOTH graph 0 and graph 1 (test_graphs): the true
-// attribution for the accept paths is therefore [true, true].
-global ATTR_BOTH: [bool; 2] = [true, true];
-
-#[test]
-fn scan_accepts_complete_match_set() {
-    let (enc, counts, commitments) = test_graphs();
-    // Pattern ?s P ?o matches (S2,P,O2) in graph 0 and (S1,P,O1) in graph 1
-    // (canonical ascending-commitment order, see test_graphs). Disclosed rows are
-    // listed in that same graph order: graph-0 row first, then graph-1.
-    let rows: [[Field; 3]; 2] = [[S2, P, O2], [S1, P, O1]];
-    scan_check::<2, 4, 2>(commitments, p_pattern(), rows, 2, ATTR_BOTH, counts, enc);
-}
-
-#[test]
-fn scan_accepts_constant_only_pattern_with_padding_rows() {
-    let (enc, counts, commitments) = test_graphs();
-    // Fully-constant pattern (an ASK-shaped membership): one matching row,
-    // second row slot padded. (S2,P,O2) lives only in graph 0 (canonical
-    // ascending-commitment order, see test_graphs), so the bound attribution is
-    // [true, false].
-    let pattern = PatternSpec { is_const: [true, true, true], const_enc: [S2, P, O2] };
-    let rows: [[Field; 3]; 2] = [[S2, P, O2], [0, 0, 0]];
-    scan_check::<2, 4, 2>(commitments, pattern, rows, 1, [true, false], counts, enc);
-}
-
-// [OPUS-4.8] audit #8: the per-graph attribution is constrained to the true
-// matched-graph set. Lying in EITHER direction is rejected.
-#[test(should_fail_with = "attribution does not match the proved source graphs")]
-fn scan_rejects_attribution_understated() {
-    // The [[0],[0]] collapse-two-graphs lie at the circuit level: the pattern
-    // matches in graph 1 too (it holds (S1,P,O1)), but the prover claims
-    // attribution[1] = false to hide the cross-graph source. The true attribution
-    // is [true, true]; [true, false] understates the genuinely-matching graph 1.
-    let (enc, counts, commitments) = test_graphs();
-    let rows: [[Field; 3]; 2] = [[S1, P, O1], [S2, P, O2]];
-    scan_check::<2, 4, 2>(
-        commitments,
-        p_pattern(),
-        rows,
-        2,
-        [true, false],
-        counts,
-        enc,
-    );
-}
-
-#[test(should_fail_with = "attribution does not match the proved source graphs")]
-fn scan_rejects_attribution_overstated() {
-    // Claiming a graph contributes when it does not is also rejected (exact
-    // matched set, not a superset). (S2,P,O2) lives only in graph 0, so the true
-    // attribution is [true, false]; [true, true] overstates the non-matching
-    // graph 1.
-    let (enc, counts, commitments) = test_graphs();
-    let pattern = PatternSpec { is_const: [true, true, true], const_enc: [S2, P, O2] };
-    let rows: [[Field; 3]; 2] = [[S2, P, O2], [0, 0, 0]];
-    scan_check::<2, 4, 2>(commitments, pattern, rows, 1, [true, true], counts, enc);
-}
-
-#[test(should_fail_with = "graph commitment mismatch")]
-fn scan_rejects_tampered_commitment() {
-    let (enc, counts, mut commitments) = test_graphs();
-    commitments[0] += 1;
-    let rows: [[Field; 3]; 2] = [[S1, P, O1], [S2, P, O2]];
-    scan_check::<2, 4, 2>(commitments, p_pattern(), rows, 2, ATTR_BOTH, counts, enc);
-}
-
-#[test(should_fail_with = "graph commitment mismatch")]
-fn scan_rejects_tampered_graph_content() {
-    let (mut enc, counts, commitments) = test_graphs();
-    // Suppress a committed triple by overwriting an active slot ("license:
-    // suspended" hiding, plan S1.1) -- the fold no longer reproduces C. Here we
-    // overwrite graph 1's first active slot (S1,P,O1); the step-1 recompute of
-    // graph 1's commitment then mismatches BEFORE any row/attribution check.
-    enc[1][0] = [S1, P_OTHER, O1];
-    let rows: [[Field; 3]; 2] = [[S2, P, O2], [0, 0, 0]];
-    scan_check::<2, 4, 2>(
-        commitments,
-        p_pattern(),
-        rows,
-        1,
-        [true, false],
-        counts,
-        enc,
-    );
-}
-
-#[test(should_fail_with = "matching triple missing from disclosed rows")]
-fn scan_rejects_suppressed_row() {
-    let (enc, counts, commitments) = test_graphs();
-    // Graph 0's match (S2,P,O2) is suppressed (only (S1,P,O1) disclosed):
-    // completeness sweep must catch the undisclosed matching slot.
-    let rows: [[Field; 3]; 2] = [[S1, P, O1], [0, 0, 0]];
-    scan_check::<2, 4, 2>(commitments, p_pattern(), rows, 1, ATTR_BOTH, counts, enc);
-}
-
-#[test(should_fail_with = "disclosed row not in any committed graph")]
-fn scan_rejects_fabricated_row() {
-    let (enc, counts, commitments) = test_graphs();
-    // The whole answer for `S1 P ?o`, and a row that matches the pattern but is in NO
-    // committed graph.
-    let rows: [[Field; 3]; 2] = [[S1, P, O1], [S1, P, 998]];
-    let of_s1 = PatternSpec { is_const: [true, true, false], const_enc: [S1, P, 0] };
-    scan_check::<2, 4, 2>(commitments, of_s1, rows, 2, [false, true], counts, enc);
-}
-
-#[test(should_fail_with = "disclosed row does not match the pattern")]
-fn scan_rejects_off_pattern_row() {
-    let (enc, counts, commitments) = test_graphs();
-    // A committed triple that does NOT match the pattern's constant slot.
-    let rows: [[Field; 3]; 2] = [[S1, P, O1], [S1, P_OTHER, O2]];
-    scan_check::<2, 4, 2>(commitments, p_pattern(), rows, 2, ATTR_BOTH, counts, enc);
-}
-
-#[test(should_fail_with = "matching triple missing from disclosed rows")]
-fn scan_rejects_inactive_row_padding_as_disclosure() {
-    let (enc, counts, commitments) = test_graphs();
-    // The matching triples are in the row array but row_count hides one:
-    // padding rows must NOT satisfy completeness.
-    let rows: [[Field; 3]; 2] = [[S1, P, O1], [S2, P, O2]];
-    scan_check::<2, 4, 2>(commitments, p_pattern(), rows, 1, ATTR_BOTH, counts, enc);
-}
-
-#[test(should_fail_with = "count exceeds circuit bucket")]
-fn scan_rejects_oversized_count() {
-    let (enc, _, commitments) = test_graphs();
-    let rows: [[Field; 3]; 2] = [[S1, P, O1], [S2, P, O2]];
-    scan_check::<2, 4, 2>(commitments, p_pattern(), rows, 2, ATTR_BOTH, [5, 1], enc);
-}
-
-#[test(should_fail_with = "count exceeds circuit bucket")]
-fn scan_rejects_oversized_row_count() {
-    let (enc, counts, commitments) = test_graphs();
-    let rows: [[Field; 3]; 2] = [[S1, P, O1], [S2, P, O2]];
-    scan_check::<2, 4, 2>(commitments, p_pattern(), rows, 3, ATTR_BOTH, counts, enc);
-}
-
-// One graph with `count` of two facts, and up to two disclosed rows, for the pattern
-// `?s ?p ?o` that every fact matches.
-fn scan_one_graph(enc: [[Field; 3]; 2], count: Field, rows: [[Field; 3]; 2], row_count: Field) {
-    let leaves = enc.map(|t: [Field; 3]| h3(t[0], t[1], t[2]));
-    let everything = PatternSpec { is_const: [false; 3], const_enc: [0; 3] };
-    scan_check::<1, 2, 2>(
-        [commit_fold(leaves, count as u32)], everything, rows, row_count, [true], [count], [enc],
-    );
-}
-
-// Every slot is in use, for facts and for rows.
-#[test]
-fn scan_accepts_a_full_graph() {
-    let enc = [[S1, P, O1], [S2, P, O2]];
-    scan_one_graph(enc, 2, [enc[1], enc[0]], 2);
-}
-
-// The slots behind the facts and behind the rows are no facts and no rows, whatever they
-// hold.
-#[test]
-fn scan_ignores_padding_that_matches() {
-    scan_one_graph([[S1, P, O1], [S2, P, O2]], 1, [[S1, P, O1], [9, 9, 9]], 1);
-}
-
-// FORGE: a fact in the first slot behind the committed ones.
-#[test(should_fail_with = "disclosed row not in any committed graph")]
-fn scan_rejects_a_row_from_padding() {
-    scan_one_graph([[S1, P, O1], [S2, P, O2]], 1, [[S1, P, O1], [S2, P, O2]], 2);
-}
-
-// FORGE: a row that differs from the only fact in one term.
-#[test(should_fail_with = "disclosed row not in any committed graph")]
-fn scan_rejects_a_row_with_another_subject() {
-    scan_one_graph([[S1, P, O1], [0; 3]], 1, [[S1, P, O1], [S2, P, O1]], 2);
-}
-
-#[test(should_fail_with = "disclosed row not in any committed graph")]
-fn scan_rejects_a_row_with_another_predicate() {
-    scan_one_graph([[S1, P, O1], [0; 3]], 1, [[S1, P, O1], [S1, P_OTHER, O1]], 2);
-}
-
-#[test(should_fail_with = "disclosed row not in any committed graph")]
-fn scan_rejects_a_row_with_another_object() {
-    scan_one_graph([[S1, P, O1], [0; 3]], 1, [[S1, P, O1], [S1, P, O2]], 2);
-}
-
-// FORGE: two facts match and differ in one term. The prover discloses one of them.
-#[test(should_fail_with = "matching triple missing from disclosed rows")]
-fn scan_rejects_a_suppressed_subject() {
-    scan_one_graph([[S1, P, O1], [S2, P, O1]], 2, [[S1, P, O1], [0; 3]], 1);
-}
-
-#[test(should_fail_with = "matching triple missing from disclosed rows")]
-fn scan_rejects_a_suppressed_predicate() {
-    scan_one_graph([[S1, P, O1], [S1, P_OTHER, O1]], 2, [[S1, P, O1], [0; 3]], 1);
-}
-
-#[test(should_fail_with = "matching triple missing from disclosed rows")]
-fn scan_rejects_a_suppressed_object() {
-    scan_one_graph([[S1, P, O1], [S1, P, O2]], 2, [[S1, P, O1], [0; 3]], 1);
-}
-
-// FORGE: one graph counted twice.
-#[test(should_fail_with = "number out of range, or digits of another number")]
-fn scan_rejects_the_same_graph_twice() {
-    let (enc, counts, commitments) = test_graphs();
-    scan_check::<2, 4, 2>(
-        [commitments[1]; 2],
-        p_pattern(),
-        [[S1, P, O1], [0; 3]],
-        1,
-        ATTR_BOTH,
-        [counts[1]; 2],
-        [enc[1]; 2],
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -456,7 +175,7 @@ fn filter_int_rejects_the_byte_before_zero() {
 #[test]
 fn filter_int_holds_the_largest_u64() {
     let digits = "18446744073709551615".as_bytes();
-    filter_int_check_blackbox::<20>(
+    filter_int_check::<20>(
         enc_int_literal(digits),
         OP_EQ,
         18446744073709551615,
@@ -469,14 +188,9 @@ fn filter_int_holds_the_largest_u64() {
 #[test(should_fail_with = "attempt to add with overflow")]
 fn filter_int_rejects_a_number_beyond_u64() {
     let digits = "18446744073709551616".as_bytes();
-    filter_int_check_blackbox::<20>(enc_int_literal(digits), OP_EQ, 0, true, digits);
+    filter_int_check::<20>(enc_int_literal(digits), OP_EQ, 0, true, digits);
 }
 
-// The pinned result programs compute the encoding in another way.
-#[test(should_fail_with = "operand encoding mismatch")]
-fn filter_int_in_a_result_rejects_the_digits_of_another_number() {
-    filter_int_check_blackbox::<2>(enc_int_literal([50, 52]), OP_EQ, 25, true, [50, 53]);
-}
 
 #[test(should_fail_with = "non-canonical leading zero")]
 fn filter_int_rejects_leading_zero() {
@@ -493,249 +207,8 @@ fn filter_int_rejects_unknown_op() {
 }
 
 // ---------------------------------------------------------------------------
-// filter_f64 -- IEEE semantics via sparq_ieee754.
+// signed_verdict -- the order of numbers with a sign.
 // ---------------------------------------------------------------------------
-
-global F64_ONE_POINT_FIVE: Field = 0x3FF8000000000000;
-global F64_TWO_POINT_FIVE: Field = 0x4004000000000000;
-global F64_NAN: Field = 0x7FF8000000000000;
-global F64_POS_ZERO: Field = 0x0000000000000000;
-global F64_NEG_ZERO: Field = 0x8000000000000000;
-
-#[test]
-fn filter_f64_ordered_comparisons() {
-    filter_f64_check(F64_ONE_POINT_FIVE, F64_TWO_POINT_FIVE, order::OP_LT, true);
-    filter_f64_check(F64_ONE_POINT_FIVE, F64_TWO_POINT_FIVE, order::OP_GE, false);
-    filter_f64_check(F64_TWO_POINT_FIVE, F64_ONE_POINT_FIVE, order::OP_GT, true);
-    filter_f64_check(F64_ONE_POINT_FIVE, F64_ONE_POINT_FIVE, order::OP_LE, true);
-    filter_f64_check(F64_ONE_POINT_FIVE, F64_ONE_POINT_FIVE, order::OP_EQ, true);
-}
-
-#[test]
-fn filter_f64_ieee_edge_cases() {
-    // NaN is unordered against everything, including itself; ne(NaN) = true.
-    filter_f64_check(F64_NAN, F64_ONE_POINT_FIVE, order::OP_LT, false);
-    filter_f64_check(F64_NAN, F64_ONE_POINT_FIVE, order::OP_GE, false);
-    filter_f64_check(F64_NAN, F64_NAN, order::OP_EQ, false);
-    filter_f64_check(F64_NAN, F64_NAN, order::OP_NE, true);
-    // -0 == +0 despite distinct bit patterns.
-    filter_f64_check(F64_NEG_ZERO, F64_POS_ZERO, order::OP_EQ, true);
-    filter_f64_check(F64_NEG_ZERO, F64_POS_ZERO, order::OP_LT, false);
-}
-
-#[test(should_fail_with = "float filter verdict mismatch")]
-fn filter_f64_rejects_lying_verdict() {
-    filter_f64_check(F64_TWO_POINT_FIVE, F64_ONE_POINT_FIVE, order::OP_LT, true);
-}
-
-#[test(should_fail_with = "unknown comparison operator")]
-fn filter_f64_rejects_unknown_op() {
-    filter_f64_check(F64_TWO_POINT_FIVE, F64_ONE_POINT_FIVE, 6, true);
-}
-
-/// Test-side replica of the operand binding for a whole-number `xsd:double`.
-fn enc_double_literal<let D: u32>(digits: [u8; D]) -> Field {
-    let suffix: [u8; 43] = "^^<http://www.w3.org/2001/XMLSchema#double>".as_bytes();
-    let mut token: [u8; D + 45] = [0; D + 45];
-    token[0] = 34;
-    for i in 0..D {
-        token[i + 1] = digits[i];
-    }
-    token[D + 1] = 34;
-    for i in 0..43 {
-        token[D + 2 + i] = suffix[i];
-    }
-    let digest: [u8; 32] = std::hash::blake3(token);
-    let mut hs: Field = 0;
-    for i in 1..32 {
-        hs = hs * 256 + (digest[i] as Field);
-    }
-    h2(TYPE_CODE_LITERAL, hs)
-}
-
-global F64_24: u64 = 0x4038000000000000;
-global F64_25: u64 = 0x4039000000000000;
-global F64_25_AND_A_HALF: u64 = 0x4039800000000000;
-global F64_999999999999999: u64 = 0x430C6BF52633FFF8;
-
-unconstrained fn double_verdicts<let D: u32>(digits: [u8; D], bound: u64, verdicts: [bool; 6]) {
-    let enc = enc_double_literal(digits);
-    for op in 0..6 {
-        filter_f64_composable_check::<D>(enc, op, bound, verdicts[op], digits);
-    }
-}
-
-#[test]
-fn filter_f64_bound_to_its_literal_every_verdict() {
-    // Safety: a test, no proof depends on it.
-    unsafe {
-        double_verdicts("25".as_bytes(), F64_25_AND_A_HALF, BELOW);
-        double_verdicts("25".as_bytes(), F64_25, EQUAL);
-        double_verdicts("25".as_bytes(), F64_24, ABOVE);
-        // Nothing is ordered against NaN.
-        double_verdicts("25".as_bytes(), F64_NAN as u64, [false, false, false, false, false, true]);
-        double_verdicts("0".as_bytes(), F64_NEG_ZERO as u64, EQUAL);
-        // The longest number, which is still exact.
-        double_verdicts("999999999999999".as_bytes(), F64_999999999999999, EQUAL);
-    }
-}
-
-fn double_with_digits(digits: [u8; 2], op: u32, expected: bool) {
-    filter_f64_composable_check::<2>(enc_double_literal(digits), op, F64_POS_ZERO as u64, expected, digits);
-}
-
-#[test(should_fail_with = "not a decimal digit")]
-fn filter_f64_rejects_the_byte_before_zero() {
-    double_with_digits("1/".as_bytes(), OP_GT, true);
-}
-
-#[test(should_fail_with = "not a decimal digit")]
-fn filter_f64_rejects_the_byte_after_nine() {
-    double_with_digits("1:".as_bytes(), OP_GT, true);
-}
-
-#[test(should_fail_with = "non-canonical leading zero")]
-fn filter_f64_rejects_leading_zero() {
-    double_with_digits("05".as_bytes(), OP_GT, true);
-}
-
-#[test(should_fail_with = "unknown comparison operator")]
-fn filter_f64_bound_to_its_literal_rejects_unknown_op() {
-    double_with_digits("25".as_bytes(), 6, true);
-}
-
-#[test(should_fail_with = "float filter verdict mismatch")]
-fn filter_f64_bound_to_its_literal_rejects_lying_verdict() {
-    double_with_digits("25".as_bytes(), OP_GT, false);
-}
-
-#[test(should_fail_with = "operand encoding mismatch")]
-fn filter_f64_rejects_the_digits_of_another_number() {
-    let committed = enc_double_literal("24".as_bytes());
-    filter_f64_composable_check::<2>(committed, OP_EQ, F64_25, true, "25".as_bytes());
-}
-
-// The number 25 as an integer is another term than 25 as a double.
-#[test(should_fail_with = "operand encoding mismatch")]
-fn filter_f64_rejects_an_integer_literal() {
-    let committed = enc_int_literal("25".as_bytes());
-    filter_f64_composable_check::<2>(committed, OP_EQ, F64_25, true, "25".as_bytes());
-}
-
-// ---------------------------------------------------------------------------
-// [OPUS-4.8] sq-1q9h: filter_signed_int + filter_decimal -- accept + adversarial.
-// ---------------------------------------------------------------------------
-
-/// Test-side replica of the SIGNED-integer operand binding (sign + digits ->
-/// Enc). The lexical form is '[-]?<digits>'; the token folds in the xsd:integer
-/// datatype. The NON-circular anchor is the Rust e2e (the crate computes
-/// `operand_enc` via `sparq_zk::encode` and proves against this circuit).
-fn enc_signed_int_literal<let MD: u32>(neg: bool, mag_digits: [u8; MD]) -> Field {
-    let suffix: [u8; 44] = "^^<http://www.w3.org/2001/XMLSchema#integer>".as_bytes();
-    // Two-branch token layout, mirroring the circuit's `assert_literal_binding`
-    // (the negative token carries a leading '-', so its length differs by one).
-    if neg {
-        let mut t: [u8; MD + 47] = [0; MD + 47]; // 1('"') + 1('-') + MD + 1('"') + 44
-        t[0] = 34;
-        t[1] = 45;
-        for i in 0..MD {
-            t[i + 2] = mag_digits[i];
-        }
-        t[MD + 2] = 34;
-        for i in 0..44 {
-            t[MD + 3 + i] = suffix[i];
-        }
-        let digest: [u8; 32] = std::hash::blake3(t);
-        let mut hs: Field = 0;
-        for i in 1..32 {
-            hs = hs * 256 + (digest[i] as Field);
-        }
-        h2(TYPE_CODE_LITERAL, hs)
-    } else {
-        let mut t: [u8; MD + 46] = [0; MD + 46]; // 1 + MD + 1 + 44
-        t[0] = 34;
-        for i in 0..MD {
-            t[i + 1] = mag_digits[i];
-        }
-        t[MD + 1] = 34;
-        for i in 0..44 {
-            t[MD + 2 + i] = suffix[i];
-        }
-        let digest: [u8; 32] = std::hash::blake3(t);
-        let mut hs: Field = 0;
-        for i in 1..32 {
-            hs = hs * 256 + (digest[i] as Field);
-        }
-        h2(TYPE_CODE_LITERAL, hs)
-    }
-}
-
-#[test]
-fn filter_signed_int_negative_vs_positive_bound() {
-    // value = -42, bound = +1: -42 < 1 so lt true, gt false, eq false, ne true.
-    let digits: [u8; 2] = [52, 50]; // "42"
-    let enc = enc_signed_int_literal(true, digits);
-    filter_signed_int_check::<2>(enc, OP_LT, false, 1, true, true, digits);
-    filter_signed_int_check::<2>(enc, OP_GT, false, 1, false, true, digits);
-    filter_signed_int_check::<2>(enc, OP_EQ, false, 1, false, true, digits);
-    filter_signed_int_check::<2>(enc, OP_NE, false, 1, true, true, digits);
-    filter_signed_int_check::<2>(enc, OP_LE, false, 1, true, true, digits);
-    filter_signed_int_check::<2>(enc, OP_GE, false, 1, false, true, digits);
-}
-
-#[test]
-fn filter_signed_int_both_negative_order() {
-    // value = -42, bound = -100: among negatives larger magnitude is smaller,
-    // so -42 > -100. gt true, lt false, ge true.
-    let digits: [u8; 2] = [52, 50]; // "42"
-    let enc = enc_signed_int_literal(true, digits);
-    filter_signed_int_check::<2>(enc, OP_GT, true, 100, true, true, digits);
-    filter_signed_int_check::<2>(enc, OP_LT, true, 100, false, true, digits);
-    filter_signed_int_check::<2>(enc, OP_GE, true, 100, true, true, digits);
-    // boundary: -42 vs -42 eq.
-    filter_signed_int_check::<2>(enc, OP_EQ, true, 42, true, true, digits);
-    filter_signed_int_check::<2>(enc, OP_GE, true, 42, true, true, digits);
-    filter_signed_int_check::<2>(enc, OP_GT, true, 42, false, true, digits);
-}
-
-#[test]
-fn filter_signed_int_non_negative_matches_filter_int() {
-    // value = +25, bound = +18, gt true -- same semantics as filter_int's path.
-    let digits: [u8; 2] = [50, 53]; // "25"
-    let enc = enc_signed_int_literal(false, digits);
-    filter_signed_int_check::<2>(enc, OP_GT, false, 18, true, false, digits);
-    filter_signed_int_check::<2>(enc, OP_LT, false, 18, false, false, digits);
-}
-
-#[test(should_fail_with = "filter verdict mismatch")]
-fn filter_signed_int_rejects_lying_verdict() {
-    // -17 < -18 is FALSE (among negatives -17 > -18); claiming true is the lie.
-    let digits: [u8; 2] = [49, 55]; // "17"
-    let enc = enc_signed_int_literal(true, digits);
-    filter_signed_int_check::<2>(enc, OP_LT, true, 18, true, true, digits);
-}
-
-#[test(should_fail_with = "operand encoding mismatch")]
-fn filter_signed_int_rejects_sign_swap() {
-    // Anchor encoding is for -42; prover tries to pass it off as +42.
-    let digits: [u8; 2] = [52, 50]; // "42"
-    let enc_neg = enc_signed_int_literal(true, digits);
-    filter_signed_int_check::<2>(enc_neg, OP_GT, false, 0, true, false, digits);
-}
-
-#[test(should_fail_with = "negative zero is not canonical")]
-fn filter_signed_int_rejects_negative_zero() {
-    let digits: [u8; 1] = [48]; // "0"
-    let enc = enc_signed_int_literal(true, digits);
-    filter_signed_int_check::<1>(enc, OP_EQ, false, 0, true, true, digits);
-}
-
-#[test(should_fail_with = "non-canonical leading zero")]
-fn filter_signed_int_rejects_leading_zero() {
-    let digits: [u8; 2] = [48, 53]; // "05"
-    let enc = enc_signed_int_literal(true, digits);
-    filter_signed_int_check::<2>(enc, OP_LT, false, 0, true, true, digits);
-}
 
 /// The six verdicts for a value that is below, equal to or above its bound, in the order
 /// of the operator numbers.
@@ -743,267 +216,25 @@ global BELOW: [bool; 6] = [true, true, false, false, false, true];
 global EQUAL: [bool; 6] = [false, true, false, true, true, false];
 global ABOVE: [bool; 6] = [false, false, true, true, false, true];
 
-unconstrained fn signed_int_verdicts<let MD: u32>(
-    neg: bool,
-    digits: [u8; MD],
-    bound_neg: bool,
-    bound: u64,
-    verdicts: [bool; 6],
-) {
-    let enc = enc_signed_int_literal(neg, digits);
-    for op in 0..6 {
-        filter_signed_int_check::<MD>(enc, op, bound_neg, bound, verdicts[op], neg, digits);
-    }
+fn signed_verdicts(neg: bool, value: u64, bound_neg: bool, bound: u64) -> [bool; 6] {
+    [0, 1, 2, 3, 4, 5].map(|op: u32| signed_verdict(neg, value, bound_neg, bound, op))
 }
 
 #[test]
-fn filter_signed_int_every_verdict() {
-    // Safety: a test, no proof depends on it.
-    unsafe {
-        let two = "42".as_bytes();
-        signed_int_verdicts(false, two, false, 43, BELOW);
-        signed_int_verdicts(false, two, false, 42, EQUAL);
-        signed_int_verdicts(false, two, false, 41, ABOVE);
-        signed_int_verdicts(true, two, true, 41, BELOW);
-        signed_int_verdicts(true, two, true, 42, EQUAL);
-        signed_int_verdicts(true, two, true, 43, ABOVE);
-        // The same digits with another sign.
-        signed_int_verdicts(true, two, false, 42, BELOW);
-        signed_int_verdicts(false, two, true, 42, ABOVE);
-        // A bound of minus zero is zero.
-        signed_int_verdicts(false, "0".as_bytes(), true, 0, EQUAL);
-        signed_int_verdicts(false, "0".as_bytes(), false, 0, EQUAL);
-        // The smallest and the largest digit, and the longest number.
-        signed_int_verdicts(false, "90".as_bytes(), false, 90, EQUAL);
-        signed_int_verdicts(true, "99999999999999999".as_bytes(), true, 99999999999999998, BELOW);
-    }
-}
-
-#[test(should_fail_with = "not a decimal digit")]
-fn filter_signed_int_rejects_the_byte_before_zero() {
-    let digits = "4/".as_bytes();
-    let enc = enc_signed_int_literal(false, digits);
-    filter_signed_int_check::<2>(enc, OP_GT, false, 0, true, false, digits);
-}
-
-#[test(should_fail_with = "not a decimal digit")]
-fn filter_signed_int_rejects_the_byte_after_nine() {
-    let digits = "4:".as_bytes();
-    let enc = enc_signed_int_literal(false, digits);
-    filter_signed_int_check::<2>(enc, OP_GT, false, 0, true, false, digits);
-}
-
-#[test(should_fail_with = "unknown comparison operator")]
-fn filter_signed_int_rejects_unknown_op() {
-    let digits = "42".as_bytes();
-    let enc = enc_signed_int_literal(false, digits);
-    filter_signed_int_check::<2>(enc, 6, false, 1, true, false, digits);
-}
-
-/// Test-side replica of the DECIMAL operand binding (sign + int + '.' + frac).
-fn enc_decimal_literal<let ID: u32, let FD: u32>(
-    neg: bool,
-    int_digits: [u8; ID],
-    frac_digits: [u8; FD],
-) -> Field {
-    let suffix: [u8; 44] = "^^<http://www.w3.org/2001/XMLSchema#decimal>".as_bytes();
-    if neg {
-        // token = '"' + '-' + int + '.' + frac + '"' + suffix
-        let mut t: [u8; ID + FD + 48] = [0; ID + FD + 48]; // 1+1+ID+1+FD+1+44
-        t[0] = 34;
-        t[1] = 45;
-        for i in 0..ID {
-            t[i + 2] = int_digits[i];
-        }
-        t[ID + 2] = 46; // '.'
-        for i in 0..FD {
-            t[ID + 3 + i] = frac_digits[i];
-        }
-        t[ID + FD + 3] = 34;
-        for i in 0..44 {
-            t[ID + FD + 4 + i] = suffix[i];
-        }
-        let digest: [u8; 32] = std::hash::blake3(t);
-        let mut hs: Field = 0;
-        for i in 1..32 {
-            hs = hs * 256 + (digest[i] as Field);
-        }
-        h2(TYPE_CODE_LITERAL, hs)
-    } else {
-        // token = '"' + int + '.' + frac + '"' + suffix
-        let mut t: [u8; ID + FD + 47] = [0; ID + FD + 47]; // 1+ID+1+FD+1+44
-        t[0] = 34;
-        for i in 0..ID {
-            t[i + 1] = int_digits[i];
-        }
-        t[ID + 1] = 46; // '.'
-        for i in 0..FD {
-            t[ID + 2 + i] = frac_digits[i];
-        }
-        t[ID + FD + 2] = 34;
-        for i in 0..44 {
-            t[ID + FD + 3 + i] = suffix[i];
-        }
-        let digest: [u8; 32] = std::hash::blake3(t);
-        let mut hs: Field = 0;
-        for i in 1..32 {
-            hs = hs * 256 + (digest[i] as Field);
-        }
-        h2(TYPE_CODE_LITERAL, hs)
-    }
-}
-
-#[test]
-fn filter_decimal_positive_fraction_compare() {
-    // value = 123.45 (scaled 12345 at FD=2). bound = 123.40 (scaled 12340).
-    // 123.45 > 123.40: gt true, lt false, eq false.
-    let int_d: [u8; 3] = [49, 50, 51]; // "123"
-    let frac_d: [u8; 2] = [52, 53]; // "45"
-    let enc = enc_decimal_literal(false, int_d, frac_d);
-    filter_decimal_check::<3, 2>(enc, OP_GT, false, 12340, true, false, int_d, frac_d);
-    filter_decimal_check::<3, 2>(enc, OP_LT, false, 12340, false, false, int_d, frac_d);
-    filter_decimal_check::<3, 2>(enc, OP_EQ, false, 12345, true, false, int_d, frac_d);
-    filter_decimal_check::<3, 2>(enc, OP_GE, false, 12345, true, false, int_d, frac_d);
-}
-
-#[test]
-fn filter_decimal_negative_fraction_order() {
-    // value = -0.50 (scaled 50, neg). bound = -0.10 (scaled 10, neg).
-    // among negatives larger magnitude is smaller, so -0.50 < -0.10: lt true.
-    let int_d: [u8; 1] = [48]; // "0"
-    let frac_d: [u8; 2] = [53, 48]; // "50"
-    let enc = enc_decimal_literal(true, int_d, frac_d);
-    filter_decimal_check::<1, 2>(enc, OP_LT, true, 10, true, true, int_d, frac_d);
-    filter_decimal_check::<1, 2>(enc, OP_GT, true, 10, false, true, int_d, frac_d);
-    // -0.50 vs +0.10: negative < non-negative.
-    filter_decimal_check::<1, 2>(enc, OP_LT, false, 10, true, true, int_d, frac_d);
-}
-
-#[test]
-fn filter_decimal_trailing_zero_is_canonical() {
-    // "3.0" is a canonical xsd:decimal (trailing fraction zero allowed).
-    let int_d: [u8; 1] = [51]; // "3"
-    let frac_d: [u8; 1] = [48]; // "0"
-    let enc = enc_decimal_literal(false, int_d, frac_d);
-    // 3.0 == 3.0 (scaled 30 at FD=1).
-    filter_decimal_check::<1, 1>(enc, OP_EQ, false, 30, true, false, int_d, frac_d);
-}
-
-#[test(should_fail_with = "filter verdict mismatch")]
-fn filter_decimal_rejects_lying_verdict() {
-    // 1.50 < 1.40 is FALSE; claiming true is the per-row pruning lie.
-    let int_d: [u8; 1] = [49]; // "1"
-    let frac_d: [u8; 2] = [53, 48]; // "50"
-    let enc = enc_decimal_literal(false, int_d, frac_d);
-    filter_decimal_check::<1, 2>(enc, OP_LT, false, 140, true, false, int_d, frac_d);
-}
-
-#[test(should_fail_with = "operand encoding mismatch")]
-fn filter_decimal_rejects_swapped_fraction() {
-    // Anchor encoding is for 1.50; prover witnesses 1.59 digits.
-    let enc_150 = enc_decimal_literal(false, [49], [53, 48]); // "1.50"
-    filter_decimal_check::<1, 2>(enc_150, OP_GT, false, 0, true, false, [49], [53, 57]);
-}
-
-// The same with a minus sign, whose token is one byte longer.
-#[test(should_fail_with = "operand encoding mismatch")]
-fn filter_decimal_rejects_swapped_negative_fraction() {
-    let enc = enc_decimal_literal(true, [49], [53, 48]); // "-1.50"
-    filter_decimal_check::<1, 2>(enc, OP_LT, false, 0, true, true, [49], [53, 57]);
-}
-
-#[test(should_fail_with = "negative zero is not canonical")]
-fn filter_decimal_rejects_negative_zero() {
-    // "-0.00" has zero magnitude -- not canonical.
-    let int_d: [u8; 1] = [48]; // "0"
-    let frac_d: [u8; 2] = [48, 48]; // "00"
-    let enc = enc_decimal_literal(true, int_d, frac_d);
-    filter_decimal_check::<1, 2>(enc, OP_EQ, false, 0, true, true, int_d, frac_d);
-}
-
-unconstrained fn decimal_verdicts<let ID: u32, let FD: u32>(
-    neg: bool,
-    int_digits: [u8; ID],
-    frac_digits: [u8; FD],
-    bound_neg: bool,
-    bound_scaled: u64,
-    verdicts: [bool; 6],
-) {
-    let enc = enc_decimal_literal(neg, int_digits, frac_digits);
-    for op in 0..6 {
-        filter_decimal_check::<ID, FD>(
-            enc,
-            op,
-            bound_neg,
-            bound_scaled,
-            verdicts[op],
-            neg,
-            int_digits,
-            frac_digits,
-        );
-    }
-}
-
-#[test]
-fn filter_decimal_every_verdict() {
-    // Safety: a test, no proof depends on it.
-    unsafe {
-        let (int, frac) = ("19".as_bytes(), "90".as_bytes());
-        decimal_verdicts(false, int, frac, false, 1991, BELOW);
-        decimal_verdicts(false, int, frac, false, 1990, EQUAL);
-        decimal_verdicts(false, int, frac, false, 1989, ABOVE);
-        decimal_verdicts(true, int, frac, true, 1989, BELOW);
-        decimal_verdicts(true, int, frac, true, 1990, EQUAL);
-        decimal_verdicts(true, int, frac, true, 1991, ABOVE);
-        decimal_verdicts(true, int, frac, false, 1990, BELOW);
-        decimal_verdicts(false, int, frac, true, 1990, ABOVE);
-        // A bound of minus zero is zero.
-        decimal_verdicts(false, "0".as_bytes(), "00".as_bytes(), true, 0, EQUAL);
-        // The longest number.
-        decimal_verdicts(
-            false,
-            "99999999".as_bytes(),
-            "99999999".as_bytes(),
-            false,
-            9999999999999998,
-            ABOVE,
-        );
-    }
-}
-
-fn decimal_with_digits(int_digits: [u8; 2], frac_digits: [u8; 2], op: u32) {
-    let enc = enc_decimal_literal(false, int_digits, frac_digits);
-    filter_decimal_check::<2, 2>(enc, op, false, 1, true, false, int_digits, frac_digits);
-}
-
-#[test(should_fail_with = "not a decimal digit")]
-fn filter_decimal_rejects_the_byte_before_zero_in_the_integer_part() {
-    decimal_with_digits("1/".as_bytes(), "50".as_bytes(), OP_GT);
-}
-
-#[test(should_fail_with = "not a decimal digit")]
-fn filter_decimal_rejects_the_byte_after_nine_in_the_integer_part() {
-    decimal_with_digits("1:".as_bytes(), "50".as_bytes(), OP_GT);
-}
-
-#[test(should_fail_with = "not a decimal digit")]
-fn filter_decimal_rejects_the_byte_before_zero_in_the_fraction() {
-    decimal_with_digits("15".as_bytes(), "5/".as_bytes(), OP_GT);
-}
-
-#[test(should_fail_with = "not a decimal digit")]
-fn filter_decimal_rejects_the_byte_after_nine_in_the_fraction() {
-    decimal_with_digits("15".as_bytes(), "5:".as_bytes(), OP_GT);
-}
-
-#[test(should_fail_with = "non-canonical leading zero")]
-fn filter_decimal_rejects_leading_zero() {
-    decimal_with_digits("05".as_bytes(), "50".as_bytes(), OP_GT);
-}
-
-#[test(should_fail_with = "unknown comparison operator")]
-fn filter_decimal_rejects_unknown_op() {
-    decimal_with_digits("15".as_bytes(), "50".as_bytes(), 6);
+fn signed_verdict_every_verdict() {
+    assert_eq(signed_verdicts(false, 42, false, 43), BELOW);
+    assert_eq(signed_verdicts(false, 42, false, 42), EQUAL);
+    assert_eq(signed_verdicts(false, 42, false, 41), ABOVE);
+    assert_eq(signed_verdicts(true, 42, true, 41), BELOW);
+    assert_eq(signed_verdicts(true, 42, true, 42), EQUAL);
+    assert_eq(signed_verdicts(true, 42, true, 43), ABOVE);
+    // The same digits with another sign.
+    assert_eq(signed_verdicts(true, 42, false, 42), BELOW);
+    assert_eq(signed_verdicts(false, 42, true, 42), ABOVE);
+    // The largest numbers.
+    let largest = 18446744073709551615;
+    assert_eq(signed_verdicts(false, largest, false, largest - 1), ABOVE);
+    assert_eq(signed_verdicts(true, largest, true, largest - 1), BELOW);
 }
 
 // ---------------------------------------------------------------------------
@@ -1866,880 +1097,6 @@ fn holder_set_once_rejects_a_holder_outside_the_set() {
 }
 
 // ---------------------------------------------------------------------------
-// [OPUS-4.8] sq-bwwl / sq-8mwz: join_eq -- hidden cross-credential JOIN.
-// accept + each adversarial reject + the public-input-hiding pin. Tiny (N_A=4,
-// N_B=4) monomorphisations; the equality structure is what matters.
-// ---------------------------------------------------------------------------
-//
-// Universe: two credentials sharing the join key JK (a global IRI encoding) at
-// graph-A object slot 2 and graph-B subject slot 0 (the `?p` join column).
-//   Graph A: { (S1, P, JK) }                  -- ?p in slot 2 (object)
-//   Graph B: { (JK, P_OTHER, O2) }            -- ?p in slot 0 (subject)
-// So a true join is row_a[2] == row_b[0] == JK, slot_a = 2, slot_b = 0.
-global JK: Field = 0xabc123; // the (hidden) shared join-key encoding
-global JB: Field = 0xb11d; // the per-presentation blinder
-
-// Build a single-triple graph's commitment over an N=4 bucket (the same
-// commit_fold the join relation re-derives from witnessed contents).
-fn commit_one(triple: [Field; 3]) -> Field {
-    let leaves: [Field; 4] = [h3(triple[0], triple[1], triple[2]), 0, 0, 0];
-    commit_fold(leaves, 1)
-}
-
-// (J0) Cross-vector: the in-circuit join-value commitment matches the host
-// `sparq_zk::sig::join_value_commitment` (single source of truth). The host
-// half is pinned in `crates/sparq-zk/src/sig.rs::join_value_commitment_is_*`;
-// JOIN_DOMAIN here == SIG_DOMAIN_JOIN there ("ZKSIG_JN" = 0x5a4b5349475f4a4e).
-#[test]
-fn join_value_commitment_matches_host() {
-    assert_eq(JOIN_DOMAIN, 0x5a4b5349475f4a4e);
-    // h3(JOIN_DOMAIN, value, blinding) -- the exact preimage the host computes.
-    assert_eq(join_value_commitment(JK, JB), h3(JOIN_DOMAIN, JK, JB));
-}
-
-// (J1) ACCEPT: two credentials genuinely share JK at the bound slots; the
-// equality proves and the hiding commitment binds the join value.
-#[test]
-fn join_eq_genuine_join_accepts() {
-    let row_a = [101, 7, JK]; // (S1, P, JK)
-    let row_b = [JK, 8, 202]; // (JK, P_OTHER, O2)
-    let enc_a = [row_a, [0, 0, 0], [0, 0, 0], [0, 0, 0]];
-    let enc_b = [row_b, [0, 0, 0], [0, 0, 0], [0, 0, 0]];
-    let commit_a = commit_one(row_a);
-    let commit_b = commit_one(row_b);
-    let jc = join_value_commitment(JK, JB);
-    join_eq_check::<4, 4>(
-        commit_a,
-        commit_b,
-        jc,
-        2,
-        0,
-        enc_a,
-        1,
-        enc_b,
-        1,
-        row_a,
-        row_b,
-        JB,
-    );
-}
-
-// (J2 / A1) REJECT forged equality: the two slots hold DIFFERENT terms. A prover
-// claiming a join of unequal terms has no satisfying witness -- the in-circuit
-// equality fails. (Graph B's subject is a DIFFERENT key JK2 != JK.)
-#[test(should_fail_with = "join slots are not equal")]
-fn join_eq_unequal_slots_rejected() {
-    let jk2: Field = 0xdead; // a DIFFERENT join key
-    let row_a = [101, 7, JK];
-    let row_b = [jk2, 8, 202];
-    let enc_a = [row_a, [0, 0, 0], [0, 0, 0], [0, 0, 0]];
-    let enc_b = [row_b, [0, 0, 0], [0, 0, 0], [0, 0, 0]];
-    let commit_a = commit_one(row_a);
-    let commit_b = commit_one(row_b);
-    // Prover claims equality (and commits to JK), but row_b[0] = jk2 != JK.
-    let jc = join_value_commitment(JK, JB);
-    join_eq_check::<4, 4>(
-        commit_a,
-        commit_b,
-        jc,
-        2,
-        0,
-        enc_a,
-        1,
-        enc_b,
-        1,
-        row_a,
-        row_b,
-        JB,
-    );
-}
-
-// (J3 / A2) REJECT row-swap / forged graph: the prover supplies graph-A contents
-// that do NOT recommit to the PUBLIC commit_a (it tries to pass a fabricated
-// graph the scan proof never attested). The commitment recompute (step 1)
-// catches it before any equality is even reached.
-#[test(should_fail_with = "graph-A commitment mismatch")]
-fn join_eq_forged_graph_a_rejected() {
-    let row_a = [101, 7, JK];
-    let row_b = [JK, 8, 202];
-    let enc_a = [row_a, [0, 0, 0], [0, 0, 0], [0, 0, 0]];
-    let enc_b = [row_b, [0, 0, 0], [0, 0, 0], [0, 0, 0]];
-    let commit_b = commit_one(row_b);
-    let jc = join_value_commitment(JK, JB);
-    // commit_a is for a DIFFERENT graph (a row the prover does not actually
-    // hold) -- it cannot match the re-commit of enc_a.
-    let bogus_commit_a = commit_one([999, 999, 999]);
-    join_eq_check::<4, 4>(
-        bogus_commit_a,
-        commit_b,
-        jc,
-        2,
-        0,
-        enc_a,
-        1,
-        enc_b,
-        1,
-        row_a,
-        row_b,
-        JB,
-    );
-}
-
-// (J4 / A2) REJECT join over a row NOT present in the (correctly committed)
-// graph: enc_a/commit_a are consistent, but row_a is a triple the graph does not
-// contain (it shares JK in slot 2, so the equality WOULD pass, but the
-// present-in-graph check fails -- the join must attach to a real credential row).
-#[test(should_fail_with = "join row A not present in committed graph A")]
-fn join_eq_row_not_in_graph_rejected() {
-    let real_a = [101, 7, JK]; // the row actually in graph A
-    let row_b = [JK, 8, 202];
-    let enc_a = [real_a, [0, 0, 0], [0, 0, 0], [0, 0, 0]];
-    let enc_b = [row_b, [0, 0, 0], [0, 0, 0], [0, 0, 0]];
-    let commit_a = commit_one(real_a);
-    let commit_b = commit_one(row_b);
-    let jc = join_value_commitment(JK, JB);
-    // A fabricated row_a that shares JK in slot 2 but is NOT a row of graph A.
-    let phantom_a = [555, 555, JK];
-    join_eq_check::<4, 4>(
-        commit_a,
-        commit_b,
-        jc,
-        2,
-        0,
-        enc_a,
-        1,
-        enc_b,
-        1,
-        phantom_a,
-        row_b,
-        JB,
-    );
-}
-
-// (J5) REJECT a join commitment that does NOT bind the proven join value (the
-// prover proves equality on JK but commits to a DIFFERENT value -- equivocation
-// guard, design S4.3).
-#[test(should_fail_with = "join commitment does not bind the proven join value")]
-fn join_eq_wrong_commitment_rejected() {
-    let row_a = [101, 7, JK];
-    let row_b = [JK, 8, 202];
-    let enc_a = [row_a, [0, 0, 0], [0, 0, 0], [0, 0, 0]];
-    let enc_b = [row_b, [0, 0, 0], [0, 0, 0], [0, 0, 0]];
-    let commit_a = commit_one(row_a);
-    let commit_b = commit_one(row_b);
-    // Commitment to a DIFFERENT value than the join value JK that was proven.
-    let wrong_jc = join_value_commitment(0xfeed, JB);
-    join_eq_check::<4, 4>(
-        commit_a,
-        commit_b,
-        wrong_jc,
-        2,
-        0,
-        enc_a,
-        1,
-        enc_b,
-        1,
-        row_a,
-        row_b,
-        JB,
-    );
-}
-
-// (J6) REJECT an out-of-range join slot (must be subject/predicate/object).
-#[test(should_fail_with = "join slot out of range (must be subject/predicate/object)")]
-fn join_eq_out_of_range_slot_rejected() {
-    let row_a = [101, 7, JK];
-    let row_b = [JK, 8, 202];
-    let enc_a = [row_a, [0, 0, 0], [0, 0, 0], [0, 0, 0]];
-    let enc_b = [row_b, [0, 0, 0], [0, 0, 0], [0, 0, 0]];
-    let commit_a = commit_one(row_a);
-    let commit_b = commit_one(row_b);
-    let jc = join_value_commitment(JK, JB);
-    join_eq_check::<4, 4>(
-        commit_a,
-        commit_b,
-        jc,
-        3,
-        0,
-        enc_a,
-        1,
-        enc_b,
-        1,
-        row_a,
-        row_b,
-        JB,
-    );
-}
-
-// (J7) PUBLIC-INPUT HIDING PIN (the headline privacy property). The relation's
-// PUBLIC interface is exactly [challenge, commit_a, commit_b, join_commitment,
-// slot_a, slot_b] (see `join_eq_na16_nb16/src/main.nr`). This test pins that the
-// joined term encoding JK is ABSENT from every one of those public artefacts:
-//   - commit_a / commit_b are commitments over the WHOLE graph (JK is one of
-//     many absorbed leaves -- not recoverable without the full preimage);
-//   - join_commitment is HIDING (Poseidon2 over JK *and a secret blinder*), so
-//     it differs under a different blinder and is not a bare Enc(JK);
-//   - slot_a / slot_b are positions, not values.
-// A verifier reading the public inputs never sees JK. (The accept path J1 proves
-// the same witnesses verify; here we assert the join VALUE does not equal any
-// public field, and that the hiding commitment is blinder-dependent.)
-#[test]
-fn join_eq_value_absent_from_public_inputs() {
-    let row_a = [101, 7, JK];
-    let row_b = [JK, 8, 202];
-    let commit_a = commit_one(row_a);
-    let commit_b = commit_one(row_b);
-    let jc = join_value_commitment(JK, JB);
-    let slot_a: Field = 2;
-    let slot_b: Field = 0;
-    // The hidden join value is not literally any public input.
-    assert(JK != commit_a);
-    assert(JK != commit_b);
-    assert(JK != jc);
-    assert(JK != slot_a);
-    assert(JK != slot_b);
-    // The public join artefact is HIDING: the SAME join value under a DIFFERENT
-    // blinder yields a different commitment, so the verifier cannot dictionary
-    // -attack JK by recomputing a bare encoding (design S1.4 R4).
-    let jc_other_blinder = join_value_commitment(JK, JB + 1);
-    assert(jc != jc_other_blinder);
-    // And the commitment is NOT the bare encoding of the value (which a verifier
-    // *could* recompute from a guessed JK) -- the blinder is load-bearing.
-    assert(jc != JK);
-}
-
-// (J8) ACCEPT a join where the shared key sits at DIFFERENT slots in each
-// credential and one graph has MORE than one triple (the join row is selected
-// from among several present rows). Exercises select_slot at slot 1 and the
-// multi-row present-in-graph sweep.
-#[test]
-fn join_eq_mixed_slots_multi_row_accepts() {
-    // Graph A holds two triples; the join key JK is in slot 1 (predicate-position
-    // join, e.g. a reified statement) of the SECOND triple.
-    let a0 = [11, 22, 33];
-    let a1 = [44, JK, 66];
-    let enc_a = [a0, a1, [0, 0, 0], [0, 0, 0]];
-    // Graph B holds JK in slot 2 (object).
-    let row_b = [77, 88, JK];
-    let enc_b = [row_b, [0, 0, 0], [0, 0, 0], [0, 0, 0]];
-    let commit_a = commit_fold([h3(a0[0], a0[1], a0[2]), h3(a1[0], a1[1], a1[2]), 0, 0], 2);
-    let commit_b = commit_one(row_b);
-    let jc = join_value_commitment(JK, JB);
-    // slot_a = 1 (predicate of a1), slot_b = 2 (object of row_b); join on a1.
-    join_eq_check::<4, 4>(
-        commit_a,
-        commit_b,
-        jc,
-        1,
-        2,
-        enc_a,
-        2,
-        enc_b,
-        1,
-        a1,
-        row_b,
-        JB,
-    );
-}
-
-// Two graphs with `count` of two facts each, committed as they are. The rows join on their
-// slots `slot_a` and `slot_b`.
-struct JoinCase {
-    enc_a: [[Field; 3]; 2],
-    count_a: Field,
-    enc_b: [[Field; 3]; 2],
-    count_b: Field,
-    slot_a: Field,
-    slot_b: Field,
-    row_a: [Field; 3],
-    row_b: [Field; 3],
-}
-
-impl JoinCase {
-    // { (S1 P JK) . (S2 P JK) } and { (JK P_OTHER O1) . (JK P_OTHER O2) }
-    fn new() -> Self {
-        let enc_a = [[S1, P, JK], [S2, P, JK]];
-        let enc_b = [[JK, P_OTHER, O1], [JK, P_OTHER, O2]];
-        JoinCase {
-            enc_a,
-            count_a: 2,
-            enc_b,
-            count_b: 2,
-            slot_a: 2,
-            slot_b: 0,
-            row_a: enc_a[1],
-            row_b: enc_b[1],
-        }
-    }
-
-    fn check(self) {
-        let commit = |enc: [[Field; 3]; 2], count: Field| {
-            let leaves = enc.map(|t: [Field; 3]| h3(t[0], t[1], t[2]));
-            commit_fold(leaves, if count as u32 <= 2 { count as u32 } else { 2 })
-        };
-        join_eq_check::<2, 2>(
-            commit(self.enc_a, self.count_a),
-            commit(self.enc_b, self.count_b),
-            join_value_commitment(JK, JB),
-            self.slot_a,
-            self.slot_b,
-            self.enc_a,
-            self.count_a,
-            self.enc_b,
-            self.count_b,
-            self.row_a,
-            self.row_b,
-            JB,
-        );
-    }
-}
-
-#[test]
-fn join_eq_accepts_full_graphs() {
-    JoinCase::new().check();
-}
-
-// FORGE: a row that differs from a fact in one term. The joined value is right.
-#[test(should_fail_with = "join row A not present in committed graph A")]
-fn join_eq_rejects_a_row_with_another_subject() {
-    let mut case = JoinCase::new();
-    case.row_a = [999, P, JK];
-    case.check();
-}
-
-#[test(should_fail_with = "join row A not present in committed graph A")]
-fn join_eq_rejects_a_row_with_another_predicate() {
-    let mut case = JoinCase::new();
-    case.row_a = [S1, 999, JK];
-    case.check();
-}
-
-#[test(should_fail_with = "join row B not present in committed graph B")]
-fn join_eq_rejects_a_row_with_another_object() {
-    let mut case = JoinCase::new();
-    case.row_b = [JK, P_OTHER, 999];
-    case.check();
-}
-
-// FORGE: a fact in the first slot behind the committed ones.
-#[test(should_fail_with = "join row A not present in committed graph A")]
-fn join_eq_rejects_a_row_from_padding() {
-    let mut case = JoinCase::new();
-    case.count_a = 1;
-    case.check();
-}
-
-// FORGE: graph B with a fact that the commitment doesn't have.
-#[test(should_fail_with = "graph-B commitment mismatch")]
-fn join_eq_rejects_a_forged_graph_b() {
-    let row_a = [S1, P, JK];
-    let row_b = [JK, P_OTHER, O2];
-    join_eq_check::<1, 1>(
-        commit_fold([h3(row_a[0], row_a[1], row_a[2])], 1),
-        commit_fold([h3(JK, P_OTHER, O1)], 1),
-        join_value_commitment(JK, JB),
-        2,
-        0,
-        [row_a],
-        1,
-        [row_b],
-        1,
-        row_a,
-        row_b,
-        JB,
-    );
-}
-
-#[test(should_fail_with = "count exceeds circuit bucket")]
-fn join_eq_rejects_too_many_facts_in_graph_a() {
-    let mut case = JoinCase::new();
-    case.count_a = 3;
-    case.check();
-}
-
-#[test(should_fail_with = "count exceeds circuit bucket")]
-fn join_eq_rejects_too_many_facts_in_graph_b() {
-    let mut case = JoinCase::new();
-    case.count_b = 3;
-    case.check();
-}
-
-// ---------------------------------------------------------------------------
-// path_reach_check -- accept + adversarial (sq-3kd2g.2 / #1591, record sec 4).
-// Tiny (D=3, K=1, N=8) monomorphisation for the single-graph cases; a (D=2,
-// K=2, N=4) one for cross-graph chaining, attribution and the strict-ordering
-// guard. The padding-forgery negatives are NORMATIVE (record sec 4 req 4).
-// ---------------------------------------------------------------------------
-
-// [FABLE-5] Path-test universe: node term encodings (arbitrary nonzero field
-// elements; the relation only sees equality structure). The single committed
-// graph holds a P-chain NA -> NB -> NC -> ND, a P_OTHER distractor edge
-// NB -> ND (so a P-proof cannot shortcut through it), and a P back-edge
-// NB -> NA (so a chain may legally revisit nodes -- record sec 4 req 6).
-global NA: Field = 401;
-global NB: Field = 402;
-global NC: Field = 403;
-global ND: Field = 404;
-global GARBAGE: Field = 0xdead;
-
-fn path_graph() -> ([[[Field; 3]; 8]; 1], [Field; 1], [Field; 1]) {
-    let enc: [[[Field; 3]; 8]; 1] = [
-        [
-            [NA, P, NB],
-            [NB, P, NC],
-            [NC, P, ND],
-            [NB, P_OTHER, ND],
-            [NB, P, NA],
-            [0, 0, 0],
-            [0, 0, 0],
-            [0, 0, 0],
-        ],
-    ];
-    let counts: [Field; 1] = [5];
-    let mut leaves: [Field; 8] = [0; 8];
-    for i in 0..8 {
-        leaves[i] = h3(enc[0][i][0], enc[0][i][1], enc[0][i][2]);
-    }
-    let commitments: [Field; 1] = [commit_fold(leaves, counts[0] as u32)];
-    (enc, counts, commitments)
-}
-
-global PATH_ATTR: [bool; 1] = [true];
-
-#[test]
-fn path_accepts_single_step() {
-    let (enc, counts, commitments) = path_graph();
-    // NA -P-> NB, one active step; padding nodes unconstrained garbage.
-    path_reach_check::<3, 1, 8>(
-        commitments, P, NA, NB, false, 3, PATH_ATTR, 1, [NB, GARBAGE, GARBAGE], counts, enc,
-    );
-}
-
-#[test]
-fn path_accepts_full_depth_chain() {
-    let (enc, counts, commitments) = path_graph();
-    // NA -P-> NB -P-> NC -P-> ND: all D steps active.
-    path_reach_check::<3, 1, 8>(
-        commitments, P, NA, ND, false, 3, PATH_ATTR, 3, [NB, NC, ND], counts, enc,
-    );
-}
-
-#[test]
-fn path_accepts_shorter_chain_with_garbage_padding() {
-    let (enc, counts, commitments) = path_graph();
-    // l = 2 < D = 3: the inactive third row carries garbage and must be inert
-    // on the ACCEPT side too (an honest shorter chain proves fine).
-    path_reach_check::<3, 1, 8>(
-        commitments, P, NA, NC, false, 3, PATH_ATTR, 2, [NB, NC, GARBAGE], counts, enc,
-    );
-}
-
-// Record sec 4 req 6: cycles are harmless for membership -- the chain may revisit
-// nodes (NA -P-> NB -P-> NA -P-> NB uses the committed back-edge).
-#[test]
-fn path_accepts_chain_revisiting_nodes() {
-    let (enc, counts, commitments) = path_graph();
-    path_reach_check::<3, 1, 8>(
-        commitments, P, NA, NB, false, 3, PATH_ATTR, 3, [NB, NA, NB], counts, enc,
-    );
-}
-
-// Record sec 4 req 5 accept side: zero-length path (`p*`) with the endpoint term
-// occurring as a NODE (subject and object) of the committed union.
-#[test]
-fn path_accepts_zero_length_when_allowed() {
-    let (enc, counts, commitments) = path_graph();
-    path_reach_check::<3, 1, 8>(
-        commitments, P, NC, NC, true, 3, PATH_ATTR, 0, [GARBAGE, GARBAGE, GARBAGE], counts, enc,
-    );
-}
-
-// The chain cannot jump: (NA, P, NC) is not a committed triple.
-#[test(should_fail_with = "chain step not in any committed graph")]
-fn path_rejects_uncommitted_step() {
-    let (enc, counts, commitments) = path_graph();
-    path_reach_check::<3, 1, 8>(
-        commitments, P, NA, NC, false, 3, PATH_ATTR, 1, [NC, GARBAGE, GARBAGE], counts, enc,
-    );
-}
-
-// Predicate soundness: NB -> ND exists ONLY under P_OTHER; a P-path proof
-// cannot use it (the membership probe carries pred_enc structurally).
-#[test(should_fail_with = "chain step not in any committed graph")]
-fn path_rejects_wrong_predicate_edge() {
-    let (enc, counts, commitments) = path_graph();
-    path_reach_check::<3, 1, 8>(
-        commitments, P, NB, ND, false, 3, PATH_ATTR, 1, [ND, GARBAGE, GARBAGE], counts, enc,
-    );
-}
-
-// Endpoint forgery: an honest single step NA -> NB cannot claim destination ND.
-#[test(should_fail_with = "chain does not reach the destination")]
-fn path_rejects_wrong_destination() {
-    let (enc, counts, commitments) = path_graph();
-    path_reach_check::<3, 1, 8>(
-        commitments, P, NA, ND, false, 3, PATH_ATTR, 1, [NB, GARBAGE, GARBAGE], counts, enc,
-    );
-}
-
-// NORMATIVE padding forge-negative (record sec 4 req 4, direction 1): a SHORTER
-// real chain cannot forge a LONGER claim -- the prover holds only NA -P-> NB
-// (l = 1) and crafts the INACTIVE second row to "reach" ND; the pass-through
-// padding never advances the endpoint, so the destination check trips.
-#[test(should_fail_with = "chain does not reach the destination")]
-fn path_rejects_padding_row_extending_the_chain() {
-    let (enc, counts, commitments) = path_graph();
-    path_reach_check::<3, 1, 8>(
-        commitments, P, NA, ND, false, 3, PATH_ATTR, 1, [NB, ND, GARBAGE], counts, enc,
-    );
-}
-
-// NORMATIVE padding forge-negative (record sec 4 req 4, direction 2): declaring
-// the crafted row ACTIVE instead (l = 2) walks it into the membership check --
-// (NB, P, ND) is not a committed triple.
-#[test(should_fail_with = "chain step not in any committed graph")]
-fn path_rejects_activating_a_fabricated_step() {
-    let (enc, counts, commitments) = path_graph();
-    path_reach_check::<3, 1, 8>(
-        commitments, P, NA, ND, false, 3, PATH_ATTR, 2, [NB, ND, GARBAGE], counts, enc,
-    );
-}
-
-// `p+` (allow_zero = false) requires at least one step.
-#[test(should_fail_with = "zero-length path not allowed for this operator")]
-fn path_rejects_zero_length_when_disallowed() {
-    let (enc, counts, commitments) = path_graph();
-    path_reach_check::<3, 1, 8>(
-        commitments, P, NC, NC, false, 3, PATH_ATTR, 0, [GARBAGE, GARBAGE, GARBAGE], counts, enc,
-    );
-}
-
-// Record sec 4 req 5: bare src == dst equality is NOT enough for a zero-length
-// path -- the term must occur in the committed union.
-#[test(should_fail_with = "zero-length endpoint not a node of any committed graph")]
-fn path_rejects_zero_length_endpoint_not_committed() {
-    let (enc, counts, commitments) = path_graph();
-    path_reach_check::<3, 1, 8>(
-        commitments, P, GARBAGE, GARBAGE, true, 3, [true], 0,
-        [GARBAGE, GARBAGE, GARBAGE], counts, enc,
-    );
-}
-
-// SPARQL's zero-length term universe is the graph's NODES (subjects/objects):
-// P occurs only in predicate position, so it is not a zero-length endpoint.
-#[test(should_fail_with = "zero-length endpoint not a node of any committed graph")]
-fn path_rejects_zero_length_predicate_only_occurrence() {
-    let (enc, counts, commitments) = path_graph();
-    path_reach_check::<3, 1, 8>(
-        commitments, P, P, P, true, 3, [true], 0, [GARBAGE, GARBAGE, GARBAGE], counts, enc,
-    );
-}
-
-// A zero-length claim between DIFFERENT endpoints fails the endpoint check
-// (the never-advanced running endpoint is still src).
-#[test(should_fail_with = "chain does not reach the destination")]
-fn path_rejects_zero_length_unequal_endpoints() {
-    let (enc, counts, commitments) = path_graph();
-    path_reach_check::<3, 1, 8>(
-        commitments, P, NA, NB, true, 3, PATH_ATTR, 0, [GARBAGE, GARBAGE, GARBAGE], counts, enc,
-    );
-}
-
-#[test(should_fail_with = "count exceeds circuit bucket")]
-fn path_rejects_length_over_the_bound() {
-    let (enc, counts, commitments) = path_graph();
-    path_reach_check::<3, 1, 8>(
-        commitments, P, NA, ND, false, 3, PATH_ATTR, 4, [NB, NC, ND], counts, enc,
-    );
-}
-
-// Mechanism (a) belt-and-braces: the public depth_bound input must equal the
-// member's compile-time D (the VK identity already discloses it; a manifest
-// cannot surface a different number).
-#[test(should_fail_with = "depth bound does not match the circuit member")]
-fn path_rejects_depth_bound_mismatch() {
-    let (enc, counts, commitments) = path_graph();
-    path_reach_check::<3, 1, 8>(
-        commitments, P, NA, NB, false, 4, PATH_ATTR, 1, [NB, GARBAGE, GARBAGE], counts, enc,
-    );
-}
-
-#[test(should_fail_with = "graph commitment mismatch")]
-fn path_rejects_tampered_commitment() {
-    let (enc, counts, mut commitments) = path_graph();
-    commitments[0] += 1;
-    path_reach_check::<3, 1, 8>(
-        commitments, P, NA, NB, false, 3, PATH_ATTR, 1, [NB, GARBAGE, GARBAGE], counts, enc,
-    );
-}
-
-// --- cross-graph fixture (D=2, K=2, N=4) ----------------------------------
-//
-// Graph A holds the chain edges { (NA, P, NB), (NB, P, NC) }; graph B holds
-// one unrelated P_OTHER triple. The fixture canonicalises the pair into
-// ascending-commitment order (the relation's step-1b contract, exactly like
-// `test_graphs`) and returns graph A's canonical index so the attribution
-// tests can name the truly-contributing graph regardless of hash order.
-fn path_cross_graphs() -> ([[[Field; 3]; 4]; 2], [Field; 2], [Field; 2], u32) {
-    let ga: [[Field; 3]; 4] = [[NA, P, NB], [NB, P, NC], [0, 0, 0], [0, 0, 0]];
-    let gb: [[Field; 3]; 4] = [[S2, P_OTHER, O2], [0, 0, 0], [0, 0, 0], [0, 0, 0]];
-    let mut la: [Field; 4] = [0; 4];
-    let mut lb: [Field; 4] = [0; 4];
-    for i in 0..4 {
-        la[i] = h3(ga[i][0], ga[i][1], ga[i][2]);
-        lb[i] = h3(gb[i][0], gb[i][1], gb[i][2]);
-    }
-    let ca = commit_fold(la, 2);
-    let cb = commit_fold(lb, 1);
-    if ca.lt(cb) {
-        ([ga, gb], [2, 1], [ca, cb], 0)
-    } else {
-        ([gb, ga], [1, 2], [cb, ca], 1)
-    }
-}
-
-// Accept: the whole chain lives in graph A; graph B contributes nothing --
-// and the true attribution says exactly that. The inactive-row corner is
-// covered by the D=2 bucket being full here (both steps active).
-#[test]
-fn path_accepts_with_exact_cross_graph_attribution() {
-    let (enc, counts, commitments, idx_a) = path_cross_graphs();
-    let mut attr: [bool; 2] = [false, false];
-    attr[idx_a] = true;
-    path_reach_check::<2, 2, 4>(commitments, P, NA, NC, false, 2, attr, 2, [NB, NC], counts, enc);
-}
-
-// Overstating: claiming the non-contributing graph B as a source is rejected
-// (the attested set is exact w.r.t. the witnessed chain, both directions).
-#[test(should_fail_with = "attribution does not match the witnessed chain's source graphs")]
-fn path_rejects_attribution_overstated() {
-    let (enc, counts, commitments, _idx_a) = path_cross_graphs();
-    path_reach_check::<2, 2, 4>(
-        commitments, P, NA, NC, false, 2, [true, true], 2, [NB, NC], counts, enc,
-    );
-}
-
-// Understating: hiding the contributing graph A is rejected too.
-#[test(should_fail_with = "attribution does not match the witnessed chain's source graphs")]
-fn path_rejects_attribution_understated() {
-    let (enc, counts, commitments, idx_a) = path_cross_graphs();
-    let mut attr: [bool; 2] = [false, false];
-    attr[1 - idx_a] = true;
-    path_reach_check::<2, 2, 4>(commitments, P, NA, NC, false, 2, attr, 2, [NB, NC], counts, enc);
-}
-
-// A chain may SPAN graphs: put the two edges in two separate committed graphs
-// (canonicalised ascending, like every fixture) -- both source bits are true.
-#[test]
-fn path_accepts_chain_spanning_two_graphs() {
-    let g1: [[Field; 3]; 4] = [[NA, P, NB], [0, 0, 0], [0, 0, 0], [0, 0, 0]];
-    let g2: [[Field; 3]; 4] = [[NB, P, NC], [0, 0, 0], [0, 0, 0], [0, 0, 0]];
-    let mut l1: [Field; 4] = [0; 4];
-    let mut l2: [Field; 4] = [0; 4];
-    for i in 0..4 {
-        l1[i] = h3(g1[i][0], g1[i][1], g1[i][2]);
-        l2[i] = h3(g2[i][0], g2[i][1], g2[i][2]);
-    }
-    let c1 = commit_fold(l1, 1);
-    let c2 = commit_fold(l2, 1);
-    let (enc, commitments) = if c1.lt(c2) {
-        ([g1, g2], [c1, c2])
-    } else {
-        ([g2, g1], [c2, c1])
-    };
-    path_reach_check::<2, 2, 4>(
-        commitments, P, NA, NC, false, 2, ATTR_BOTH, 2, [NB, NC], [1, 1], enc,
-    );
-}
-
-// ---- path: the last slot, and paths of length zero -------------------------
-
-// A graph that fills its bucket: the edge in the last slot counts.
-#[test]
-fn path_accepts_a_full_graph() {
-    let enc: [[[Field; 3]; 4]; 1] = [[[NA, P, NB], [NB, P, NC], [NC, P, ND], [ND, P, NA]]];
-    let commitments = [commit_fold(enc[0].map(|t: [Field; 3]| h3(t[0], t[1], t[2])), 4)];
-    path_reach_check::<2, 1, 4>(
-        commitments, P, NC, NA, false, 2, PATH_ATTR, 2, [ND, NA], [4], enc,
-    );
-}
-
-#[test(should_fail_with = "count exceeds circuit bucket")]
-fn path_rejects_more_facts_than_the_bucket_holds() {
-    let (enc, _counts, commitments) = path_graph();
-    path_reach_check::<3, 1, 8>(
-        commitments, P, NA, NB, false, 3, PATH_ATTR, 1, [NB, GARBAGE, GARBAGE], [9], enc,
-    );
-}
-
-/// `term` as the endpoint of a zero-length path over `path_cross_graphs`: NA is only a
-/// subject there and NC only an object, both in graph A. S2 is only in graph B.
-fn zero_length_path(term: Field, attributed_to_a: bool, attributed_to_b: bool) {
-    let (enc, counts, commitments, idx_a) = path_cross_graphs();
-    let mut attribution: [bool; 2] = [attributed_to_b; 2];
-    attribution[idx_a] = attributed_to_a;
-    path_reach_check::<2, 2, 4>(
-        commitments, P, term, term, true, 2, attribution, 0, [GARBAGE; 2], counts, enc,
-    );
-}
-
-#[test]
-fn path_accepts_zero_length_at_a_term_of_one_graph() {
-    zero_length_path(NA, true, false);
-    zero_length_path(NC, true, false);
-    zero_length_path(S2, false, true);
-    zero_length_path(O2, false, true);
-}
-
-#[test(should_fail_with = "attribution does not match the witnessed chain's source graphs")]
-fn path_rejects_zero_length_attributed_to_a_graph_without_the_term() {
-    zero_length_path(NA, true, true);
-}
-
-// The start of a longer path may be a term of a graph that gives no step. That graph
-// is no source of the answer.
-#[test]
-fn path_attributes_steps_not_the_start_of_a_longer_path() {
-    let g1: [[Field; 3]; 4] = [[NA, P, NB], [0; 3], [0; 3], [0; 3]];
-    let g2: [[Field; 3]; 4] = [[NA, P_OTHER, NC], [0; 3], [0; 3], [0; 3]];
-    let root = |g: [[Field; 3]; 4]| commit_fold(g.map(|t: [Field; 3]| h3(t[0], t[1], t[2])), 1);
-    let (c1, c2) = (root(g1), root(g2));
-    let (enc, commitments, attribution) = if c1.lt(c2) {
-        ([g1, g2], [c1, c2], [true, false])
-    } else {
-        ([g2, g1], [c2, c1], [false, true])
-    };
-    path_reach_check::<2, 2, 4>(
-        commitments, P, NA, NB, true, 2, attribution, 1, [NB, GARBAGE], [1, 1], enc,
-    );
-}
-
-// Family guard 1b carries over: duplicate (non-increasing) commitments are
-// rejected before any chain logic.
-#[test(should_fail_with = "number out of range, or digits of another number")]
-fn path_rejects_duplicate_commitments() {
-    let (enc, counts, commitments) = path_graph();
-    let enc2: [[[Field; 3]; 8]; 2] = [enc[0], enc[0]];
-    let counts2: [Field; 2] = [counts[0], counts[0]];
-    let commitments2: [Field; 2] = [commitments[0], commitments[0]];
-    path_reach_check::<3, 2, 8>(
-        commitments2, P, NA, NB, false, 3, ATTR_BOTH, 1, [NB, GARBAGE, GARBAGE], counts2, enc2,
-    );
-}
-
-// [FABLE-5] SLOT-padding forgery (the scan relation's other padding surface,
-// orthogonal to the CHAIN-padding negatives above): a fabricated row parked in
-// an INACTIVE slot (index >= counts[g]). The commitment recompute still passes
-// (commit_fold only folds the first counts[g] leaves), so the membership probe
-// is the only thing standing between this row and a forged chain step -- it
-// must not see slot indices beyond the committed count.
-#[test(should_fail_with = "chain step not in any committed graph")]
-fn path_rejects_fabricated_row_in_inactive_slot() {
-    let (mut enc, counts, commitments) = path_graph();
-    // Slot 5 is beyond counts[0] = 5: plant the missing shortcut (NA, P, ND).
-    enc[0][5] = [NA, P, ND];
-    path_reach_check::<3, 1, 8>(
-        commitments, P, NA, ND, false, 3, PATH_ATTR, 1, [ND, GARBAGE, GARBAGE], counts, enc,
-    );
-}
-
-// Same slot-padding surface for the zero-length occurrence witness (record
-// sec 4 req 5): an endpoint term occurring ONLY in an inactive slot is NOT a
-// node of the committed union.
-#[test(should_fail_with = "zero-length endpoint not a node of any committed graph")]
-fn path_rejects_zero_length_occurrence_in_inactive_slot() {
-    let (mut enc, counts, commitments) = path_graph();
-    enc[0][5] = [GARBAGE, P, GARBAGE];
-    path_reach_check::<3, 1, 8>(
-        commitments, P, GARBAGE, GARBAGE, true, 3, PATH_ATTR, 0,
-        [GARBAGE, GARBAGE, GARBAGE], counts, enc,
-    );
-}
-
-// ---------------------------------------------------------------------------
-// [FABLE-5] sq-apwxw: Mutation-pinning tests for the reviewer-identified
-// surviving mutants (escalated review comment, 2026-07-06).
-// ---------------------------------------------------------------------------
-
-// --- Item 1: padding-row attribution gate (`active &` in contrib) -----------
-//
-// Fixture (D=2, K=2, N=4): graph A holds the single chain edge (NA, P, NB);
-// graph B holds (NB, P, ND) -- the chain's endpoint NB appears as the SUBJECT of
-// graph B's committed triple. The prover witnesses: src=NA, dst=NB, path_len=1,
-// nodes=[NB, ND]. Step 0 is ACTIVE (NA-P->NB, attributed to A). Step 1 is
-// INACTIVE: nodes[1]=ND, but `cur` stays at NB (pass-through) and the inactive
-// step must NOT attribute graph B even though graph B contains (NB, P, ND) and
-// `present_g` would be true for that step.
-//
-// Without `active &` in `contrib[g] |= active & present_g`, graph B would be
-// spuriously attributed at the inactive step (provenance forgery). The accept
-// test pins that the correct circuit accepts [A only]; the reject test pins that
-// claiming [A,B] is rejected -- both mutations kill the surviving `contrib` mutant.
-fn path_graph_k2_attr_inactive() -> ([[[Field; 3]; 4]; 2], [Field; 2], [Field; 2], u32) {
-    // Graph A: the chain edge only. Graph B: (NB, P, ND) -- NB is the chain
-    // endpoint; an inactive padding row nodes[1]=ND walks into this triple's
-    // "present" check but the step is inactive and must not attribute.
-    let ga: [[Field; 3]; 4] = [[NA, P, NB], [0, 0, 0], [0, 0, 0], [0, 0, 0]];
-    let gb: [[Field; 3]; 4] = [[NB, P, ND], [0, 0, 0], [0, 0, 0], [0, 0, 0]];
-    let mut la: [Field; 4] = [0; 4];
-    let mut lb: [Field; 4] = [0; 4];
-    for i in 0..4 {
-        la[i] = h3(ga[i][0], ga[i][1], ga[i][2]);
-        lb[i] = h3(gb[i][0], gb[i][1], gb[i][2]);
-    }
-    let ca = commit_fold(la, 1);
-    let cb = commit_fold(lb, 1);
-    // Canonicalise into ascending-commitment order (step-1b contract).
-    if ca.lt(cb) {
-        ([ga, gb], [1, 1], [ca, cb], 0)
-    } else {
-        ([gb, ga], [1, 1], [cb, ca], 1)
-    }
-}
-
-// ACCEPT: chain NA-P->NB lives in graph A only; graph B's committed triple
-// (NB,P,ND) is not visited by any ACTIVE step, so the true attribution is
-// [A only]. The real circuit accepts; the mutant (missing `active &`) would
-// compute [A,B] and fail the attribution assertion here.
-#[test]
-fn path_accepts_inactive_row_does_not_attribute_graph_b() {
-    let (enc, counts, commitments, idx_a) = path_graph_k2_attr_inactive();
-    let mut attr: [bool; 2] = [false, false];
-    attr[idx_a] = true;
-    // nodes[1] = ND (inactive): cur stays NB; graph B's (NB,P,ND) is not attributed.
-    path_reach_check::<2, 2, 4>(commitments, P, NA, NB, false, 2, attr, 1, [NB, ND], counts, enc);
-}
-
-// REJECT: claiming that graph B (which contributes only via the INACTIVE step)
-// is also a source -- the correct circuit's exact attribution check catches the
-// overstatement. (The mutant would accept [A,B] and pass this through, revealing it.)
-#[test(should_fail_with = "attribution does not match the witnessed chain's source graphs")]
-fn path_rejects_inactive_row_attribution_overstatement() {
-    let (enc, counts, commitments, _idx_a) = path_graph_k2_attr_inactive();
-    // Claim both graphs contributed, but only graph A's chain edge was active.
-    path_reach_check::<2, 2, 4>(
-        commitments, P, NA, NB, false, 2, [true, true], 1, [NB, ND], counts, enc,
-    );
-}
-
-// --- Item 2: padding-advance direction -- forged dst in the LAST padding row --
-//
-// Sibling to `path_rejects_padding_row_extending_the_chain`: the forged destination
-// ND is planted in the LAST (index 2) padding row instead of index 1. The pass-
-// through guard applies to ALL inactive rows regardless of position; the endpoint
-// check must still fail. This shape is exactly the "strongest witness" the escalated
-// reviewer verified manually on the PR head -- now pinned as a permanent test.
-#[test(should_fail_with = "chain does not reach the destination")]
-fn path_rejects_padding_row_forged_dst_in_last_slot() {
-    let (enc, counts, commitments) = path_graph();
-    // l=1 (only NA-P->NB active); nodes=[NB, GARBAGE, ND]: the forged destination
-    // ND is in the last (index 2) padding row. Inactive steps cannot advance cur.
-    path_reach_check::<3, 1, 8>(
-        commitments, P, NA, ND, false, 3, PATH_ATTR, 1, [NB, GARBAGE, ND], counts, enc,
-    );
-}
-
-// ---------------------------------------------------------------------------
 // derivation_check -- accept + forge-and-verify (sq-rsd3v.2, #2614). Tiny
 // (K=1, N=4, M=4) monomorphisation. Schema encodings are arbitrary distinct
 // nonzero constants (the relation only cares about equality structure).
@@ -3393,8 +1750,8 @@ fn sameas_rejects_too_many_entries() {
 // monomorphisation, with O=0 where no number is calculated with. IRI encodings
 // are arbitrary distinct nonzero constants (the relation only cares about equality
 // structure), exactly as the derivation_check / sameas tests above; LITERAL operand
-// encodings are DERIVED through `signed_int_encoding`, digit by digit, because the
-// builtin gadgets bind them to their canonical xsd:integer token.
+// encodings are DERIVED through `n3_int`, because the builtin gadgets bind them to
+// their canonical xsd:integer token.
 // ---------------------------------------------------------------------------
 
 global N3_WORKS_AT: Field = 71;
@@ -3499,9 +1856,9 @@ fn n3_rules_root(
 // the rule-set root and `root` are public.
 #[test]
 fn n3_accepts_a_committed_join_rule() {
-    let (l50, _, _) = signed_int_encoding(false, [53, 48]); // "50"
-    let (l10, _, _) = signed_int_encoding(false, [49, 48]); // "10"
-    let (l20, _, _) = signed_int_encoding(false, [50, 48]); // "20"
+    let l50 = n3_int(false, 50); // "50"
+    let l10 = n3_int(false, 10); // "10"
+    let l20 = n3_int(false, 20); // "20"
     let (enc, counts, commitments) = n3_graph(l50, l10);
     let (pl, cl, pb, pk, pko, pv, ck, cko, cv) = n3_rules(l20);
     let rules_root = n3_rules_root(pl, cl, pb, pk, pko, pv, ck, cko, cv);
@@ -3550,9 +1907,9 @@ fn n3_accepts_a_committed_join_rule() {
 // `signed_verdict` reused verbatim.
 #[test]
 fn n3_accepts_a_whitelisted_math_comparison() {
-    let (l50, _, _) = signed_int_encoding(false, [53, 48]);
-    let (l10, _, _) = signed_int_encoding(false, [49, 48]);
-    let (l20, _, _) = signed_int_encoding(false, [50, 48]);
+    let l50 = n3_int(false, 50);
+    let l10 = n3_int(false, 10);
+    let l20 = n3_int(false, 20);
     let (enc, counts, commitments) = n3_graph(l50, l10);
     let (pl, cl, pb, pk, pko, pv, ck, cko, cv) = n3_rules(l20);
     let rules_root = n3_rules_root(pl, cl, pb, pk, pko, pv, ck, cko, cv);
@@ -3602,9 +1959,9 @@ fn n3_accepts_a_whitelisted_math_comparison() {
 // is what "the proof says WHOSE rules" buys (design sec 4.1 move 1).
 #[test(should_fail_with = "rule-set commitment mismatch")]
 fn n3_rejects_an_uncommitted_rule_shape() {
-    let (l50, _, _) = signed_int_encoding(false, [53, 48]);
-    let (l10, _, _) = signed_int_encoding(false, [49, 48]);
-    let (l20, _, _) = signed_int_encoding(false, [50, 48]);
+    let l50 = n3_int(false, 50);
+    let l10 = n3_int(false, 10);
+    let l20 = n3_int(false, 20);
     let (enc, counts, commitments) = n3_graph(l50, l10);
     let (pl, cl, pb, pk, pko, pv, ck, cko, cv) = n3_rules(l20);
     // The root the rule AUTHOR published, over the honest shapes.
@@ -3664,9 +2021,9 @@ fn n3_rejects_an_uncommitted_rule_shape() {
 // safety condition doing real soundness work, not style.
 #[test(should_fail_with = "rule is unsafe: a conclusion variable is not bound in the premise")]
 fn n3_rejects_unsafe_rule_with_unbound_conclusion_variable() {
-    let (l50, _, _) = signed_int_encoding(false, [53, 48]);
-    let (l10, _, _) = signed_int_encoding(false, [49, 48]);
-    let (l20, _, _) = signed_int_encoding(false, [50, 48]);
+    let l50 = n3_int(false, 50);
+    let l10 = n3_int(false, 10);
+    let l20 = n3_int(false, 20);
     let (enc, counts, commitments) = n3_graph(l50, l10);
     let (pl_honest, cl, pb, pk, pko, pv, ck, cko, cv) = n3_rules(l20);
     let mut pl = pl_honest;
@@ -3719,9 +2076,9 @@ fn n3_rejects_unsafe_rule_with_unbound_conclusion_variable() {
 // asserted, so neither premise is an earlier conclusion nor an anchored leaf.
 #[test(should_fail_with = "n3 premise not grounded")]
 fn n3_rejects_ungrounded_premise() {
-    let (l50, _, _) = signed_int_encoding(false, [53, 48]);
-    let (l10, _, _) = signed_int_encoding(false, [49, 48]);
-    let (l20, _, _) = signed_int_encoding(false, [50, 48]);
+    let l50 = n3_int(false, 50);
+    let l10 = n3_int(false, 10);
+    let l20 = n3_int(false, 20);
     let (enc, counts, commitments) = n3_graph(l50, l10);
     let (pl, cl, pb, pk, pko, pv, ck, cko, cv) = n3_rules(l20);
     let rules_root = n3_rules_root(pl, cl, pb, pk, pko, pv, ck, cko, cv);
@@ -3770,9 +2127,9 @@ fn n3_rejects_ungrounded_premise() {
 // C(G) is the only thing standing behind them.
 #[test(should_fail_with = "n3 derivation leaf not present in committed graph")]
 fn n3_rejects_leaf_absent_from_graph() {
-    let (l50, _, _) = signed_int_encoding(false, [53, 48]);
-    let (l10, _, _) = signed_int_encoding(false, [49, 48]);
-    let (l20, _, _) = signed_int_encoding(false, [50, 48]);
+    let l50 = n3_int(false, 50);
+    let l10 = n3_int(false, 10);
+    let l20 = n3_int(false, 20);
     let (enc, counts, commitments) = n3_graph(l50, l10);
     let (pl, cl, pb, pk, pko, pv, ck, cko, cv) = n3_rules(l20);
     let rules_root = n3_rules_root(pl, cl, pb, pk, pko, pv, ck, cko, cv);
@@ -3820,9 +2177,9 @@ fn n3_rejects_leaf_absent_from_graph() {
 // cannot fire for Y even though every operand binding is honest.
 #[test(should_fail_with = "math: comparison builtin does not hold")]
 fn n3_rejects_a_false_math_comparison() {
-    let (l50, _, _) = signed_int_encoding(false, [53, 48]);
-    let (l10, _, _) = signed_int_encoding(false, [49, 48]);
-    let (l20, _, _) = signed_int_encoding(false, [50, 48]);
+    let l50 = n3_int(false, 50);
+    let l10 = n3_int(false, 10);
+    let l20 = n3_int(false, 20);
     let (enc, counts, commitments) = n3_graph(l50, l10);
     let (pl, cl, pb, pk, pko, pv, ck, cko, cv) = n3_rules(l20);
     let rules_root = n3_rules_root(pl, cl, pb, pk, pko, pv, ck, cko, cv);
@@ -3870,9 +2227,9 @@ fn n3_rejects_a_false_math_comparison() {
 // one, so the operand is none of the numbers.
 #[test(should_fail_with = "builtin operand is not one of the witnessed numbers")]
 fn n3_rejects_a_relabelled_builtin_operand() {
-    let (l50, _, _) = signed_int_encoding(false, [53, 48]);
-    let (l10, _, _) = signed_int_encoding(false, [49, 48]);
-    let (l20, _, _) = signed_int_encoding(false, [50, 48]);
+    let l50 = n3_int(false, 50);
+    let l10 = n3_int(false, 10);
+    let l20 = n3_int(false, 20);
     let (enc, counts, commitments) = n3_graph(l50, l10);
     let (pl, cl, pb, pk, pko, pv, ck, cko, cv) = n3_rules(l20);
     let rules_root = n3_rules_root(pl, cl, pb, pk, pko, pv, ck, cko, cv);
@@ -3919,9 +2276,9 @@ fn n3_rejects_a_relabelled_builtin_operand() {
 // rule.
 #[test(should_fail_with = "node cites a rule outside the committed rule set")]
 fn n3_rejects_a_rule_index_outside_the_committed_set() {
-    let (l50, _, _) = signed_int_encoding(false, [53, 48]);
-    let (l10, _, _) = signed_int_encoding(false, [49, 48]);
-    let (l20, _, _) = signed_int_encoding(false, [50, 48]);
+    let l50 = n3_int(false, 50);
+    let l10 = n3_int(false, 10);
+    let l20 = n3_int(false, 20);
     let (enc, counts, commitments) = n3_graph(l50, l10);
     let (pl, cl, pb, pk, pko, pv, ck, cko, cv) = n3_rules(l20);
     let rules_root = n3_rules_root(pl, cl, pb, pk, pko, pv, ck, cko, cv);
@@ -3969,9 +2326,9 @@ fn n3_rejects_a_rule_index_outside_the_committed_set() {
 // a proof of a DIFFERENT row.
 #[test(should_fail_with = "n3 derivation root not bound to the disclosed derived row")]
 fn n3_rejects_root_mismatch() {
-    let (l50, _, _) = signed_int_encoding(false, [53, 48]);
-    let (l10, _, _) = signed_int_encoding(false, [49, 48]);
-    let (l20, _, _) = signed_int_encoding(false, [50, 48]);
+    let l50 = n3_int(false, 50);
+    let l10 = n3_int(false, 10);
+    let l20 = n3_int(false, 20);
     let (enc, counts, commitments) = n3_graph(l50, l10);
     let (pl, cl, pb, pk, pko, pv, ck, cko, cv) = n3_rules(l20);
     let rules_root = n3_rules_root(pl, cl, pb, pk, pko, pv, ck, cko, cv);

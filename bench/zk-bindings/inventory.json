@@ -4,17 +4,11 @@
   "backends": [
     {
       "id": "noir_legacy",
-      "contract": "existing scan/filter/join and fragment profiles; each existing member retains its own admitted relation",
-      "adapter": "existing_suite_required",
-      "sources": [
-        "crates/sparq-zk-compose/tests/differential_fuzz.rs",
-        "crates/sparq-zk-compose/tests/join_forge.rs"
-      ],
-      "required_actual_suites": [
-        "differential_fuzz_full_prove",
-        "join_forge"
-      ],
-      "counts_from": "actual suite outcomes, never a tool-availability early return"
+      "contract": "archived: the scan/filter/join and fragment profiles are in https://github.com/sparq-org/sparq-zk-compose-archive",
+      "adapter": "archived",
+      "sources": [],
+      "required_actual_suites": [],
+      "counts_from": "none: this profile no longer runs here"
     },
     {
       "id": "noir_unsigned",

@@ -41,7 +41,7 @@
   },
   "dependencies": {
     "@types/n3": "^1.26.0",
-    "readable-stream": "^4.0.0"
+    "readable-stream": "^4.8.0"
   },
   "devDependencies": {
     "esbuild": "^0.28.2",

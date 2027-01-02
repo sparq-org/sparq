@@ -584,6 +584,9 @@ jobs:
         run: cargo build -p sparq-lws-core --no-default-features
       - name: Test core tier — route absence plus LDP CRUD and WAC
         run: cargo test -p sparq-lws-core --no-default-features
+      - name: Build the embedded store without the query endpoint
+        # A build, not a test: dev-dependencies hide a dependency that the feature lacks.
+        run: cargo build -p sparq-lws-core --no-default-features --features embedded-sparq
       - name: Test storage selection with the embedded store but no blob backend
         # The tests under cfg(all(embedded-sparq, not(blob-fs))) are in these two targets. Both
         # features are default-on.

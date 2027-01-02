@@ -112,7 +112,7 @@ impl Graph {
             if graph
                 .named_index
                 .positions(&graph.named, &position::graph_name())
-                .is_some_and(|slot| !slot.duplicates.is_empty())
+                .is_some_and(|slot| slot.duplicates().next().is_some())
             {
                 return Err(invalid("multiple graphs with the reserved name"));
             }

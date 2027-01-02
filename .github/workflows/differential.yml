@@ -155,7 +155,7 @@ jobs:
       # Build once, distinctly, so a compile error is reported separately from a
       # differential mismatch.
       - name: Build the differential fuzzer
-        run: cargo build -p sparq-bench --profile release-fast
+        run: cargo build -p sparq-bench --features value-join --profile release-fast
       - name: Compute the advancing seed window
         id: window
         env:
@@ -214,7 +214,7 @@ jobs:
         run: |
           python3 scripts/ci_report_finding.py --log "$RUNNER_TEMP/fuzz-log.txt" \
             --title "sparq vs Oxigraph, shard $SHARD" \
-            --replay "${MODE:+$MODE=1 }cargo run -p sparq-bench --release -- fuzz {seed} {count} $CATEGORY" \
+            --replay "${MODE:+$MODE=1 }cargo run -p sparq-bench --features value-join --release -- fuzz {seed} {count} $CATEGORY" \
             --seed-start "$START" --count "$COUNT"
       - name: Upload the repro artifact (log + parsed seed/query/graph)
         if: failure()
@@ -275,7 +275,7 @@ jobs:
           test -f "$dest/lib/jena-arq-$JENA_VERSION.jar"
           echo "JENA_HOME=$dest" >> "$GITHUB_ENV"
       - name: Build the differential fuzzer
-        run: cargo build --locked -p sparq-bench --profile release-fast
+        run: cargo build --locked -p sparq-bench --features value-join --profile release-fast
       - name: Compute the advancing seed window
         id: window
         env:
@@ -319,7 +319,7 @@ jobs:
           for category in $FAILED; do
             python3 scripts/ci_report_finding.py --log "$RUNNER_TEMP/fuzz-jena-$category.log" \
               --title "sparq vs Oxigraph and Jena, shard $category" \
-              --replay "cargo run -p sparq-bench --release -- fuzz {seed} {count} $category --jena" \
+              --replay "cargo run -p sparq-bench --features value-join --release -- fuzz {seed} {count} $category --jena" \
               --seed-start "$START" --count "$COUNT"
           done
       - name: Upload the two-oracle logs
