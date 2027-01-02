@@ -3,6 +3,8 @@
 // lists, spacing). Everything else is refused with the reason: a query is either shown whole or
 // not shown, never shown with a part missing.
 
+import { isPrefixLabel } from "@sparq/client";
+
 import {
   addNode,
   AGGREGATE_FUNCTIONS,
@@ -56,7 +58,7 @@ function unescapeString(body: string, line: number): string {
   return body.replace(/\\(u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|[\s\S])/g, (_, escape: string) => {
     if (escape.length > 1) {
       const code = parseInt(escape.slice(1), 16);
-      if (code <= 0x10ffff) return String.fromCodePoint(code);
+      if (code <= 0x10ffff && (code < 0xd800 || code > 0xdfff)) return String.fromCodePoint(code);
     } else if (escape in ESCAPES) {
       return ESCAPES[escape];
     }
@@ -74,11 +76,11 @@ function tokenize(text: string): { tokens: Token[]; comments: boolean } {
     pattern.lastIndex = i;
     return pattern.exec(text);
   };
-  const nameEnd = (from: number, extra: string): number => {
+  const nameEnd = (from: number, prefix: boolean): number => {
     let j = from;
     while (j < text.length) {
       const char = String.fromCodePoint(text.codePointAt(j)!);
-      if (!isNameChar(char) && !extra.includes(char)) break;
+      if (!isNameChar(char) && !(prefix && /[.\-\u00B7\u0300-\u036F\u203F-\u2040]/u.test(char))) break;
       j += char.length;
     }
     return j;
@@ -86,12 +88,11 @@ function tokenize(text: string): { tokens: Token[]; comments: boolean } {
   // Where the run of name characters around `i` ends. Kept, so that a long run is read once.
   let runEnd = 0;
   while (i < text.length) {
-    if (tokens.length > MAX_TOKENS) throw new Refusal(TOO_LONG);
     const start = i;
     const at = { line };
     const space = match(/[ \t\r\n]+/y);
     if (space) {
-      line += space[0].split("\n").length - 1;
+      line += space[0].split(/\r\n?|\n/).length - 1;
       i += space[0].length;
       continue;
     }
@@ -101,9 +102,10 @@ function tokenize(text: string): { tokens: Token[]; comments: boolean } {
       i += comment[0].length;
       continue;
     }
-    const iri = match(/<([^\u0000-\u0020<>"{}|^`\\]*)>/y);
+    if (tokens.length >= MAX_TOKENS) throw new Refusal(TOO_LONG);
+    const iri = match(/<((?:[^\u0000-\u0020<>"{}|^`\\]|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8})*)>/y);
     if (iri) {
-      tokens.push({ kind: "iri", text: iri[1], ...at });
+      tokens.push({ kind: "iri", text: unescapeString(iri[1], line), ...at });
       i += iri[0].length;
       continue;
     }
@@ -128,15 +130,15 @@ function tokenize(text: string): { tokens: Token[]; comments: boolean } {
       continue;
     }
     if (/[?$]/.test(text[i])) {
-      const end = nameEnd(i + 1, "");
+      const end = nameEnd(i + 1, false);
       if (end === i + 1) throw new Refusal(`“${text[i]}” on line ${line} is not supported on the canvas.`);
       tokens.push({ kind: "variable", text: text.slice(i + 1, end), ...at });
       i = end;
       continue;
     }
-    if (i >= runEnd) runEnd = nameEnd(i, ".-");
+    if (i >= runEnd) runEnd = nameEnd(i, true);
     const prefixEnd = runEnd;
-    if (text[prefixEnd] === ":") {
+    if (text[i] !== "." && text[prefixEnd] === ":") {
       if (text.slice(i, prefixEnd) === "_") {
         throw new Refusal(`The blank node on line ${line} cannot be shown on the canvas. Use a variable.`);
       }
@@ -200,9 +202,9 @@ class Parser {
   parse(): BuilderModel {
     while (this.word("PREFIX")) {
       const name = this.next();
-      if (name.kind !== "name" || name.local !== "") throw this.refuse(name);
+      if (name.kind !== "name" || name.local !== "" || !isPrefixLabel(name.prefix)) throw this.refuse(name);
       const iri = this.next();
-      if (iri.kind !== "iri") throw this.refuse(iri);
+      if (iri.kind !== "iri" || !isQueryIri(iri.text)) throw this.refuse(iri);
       if (this.prefixes.has(name.prefix)) {
         throw new Refusal(`The prefix “${name.prefix}:” is declared twice.`);
       }
@@ -290,8 +292,8 @@ class Parser {
   /** The literal starting at `token`, or null when it does not start one. */
   private literalFrom(token: Token): LiteralValue | null {
     if (token.kind === "number") return { value: token.text, datatype: token.datatype };
-    if (token.kind === "word" && /^(?:true|false)$/.test(token.text)) {
-      return { value: token.text, datatype: `${XSD}boolean` };
+    if (token.kind === "word" && /^(?:true|false)$/i.test(token.text)) {
+      return { value: token.text.toLowerCase(), datatype: `${XSD}boolean` };
     }
     if (token.kind !== "string") return null;
     if (this.peek().kind === "language") return { value: token.text, language: this.next().text };
@@ -399,7 +401,7 @@ class Parser {
       if (!isPunctuation(this.peek(), ";")) break;
       // `;` may be repeated, and may end the list.
       while (this.punctuation(";")) continue;
-      if (isPunctuation(this.peek(), ".") || isPunctuation(this.peek(), "}")) break;
+      if (isPunctuation(this.peek(), ".") || isPunctuation(this.peek(), "}") || this.startsPart(this.peek())) break;
     }
     if (!this.punctuation(".") && !isPunctuation(this.peek(), "}") && !this.startsPart(this.peek())) {
       throw this.refuse(this.peek());

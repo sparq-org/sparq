@@ -100,7 +100,7 @@ impl PatternSources {
             .sum()
     }
 
-    /// Whether any source was retained for this pattern.
+    /// Whether the pattern has no retained sources.
     pub fn is_empty(&self) -> bool {
         self.candidates.is_empty()
     }

@@ -162,7 +162,8 @@ impl Store {
     /// * `"jsonld"` / `"json-ld"` / `"application/ld+json"` — JSON-LD 1.1, **expanded**
     ///   form by default; `"jsonld-expanded"` / `"jsonld-flattened"` /
     ///   `"jsonld-compacted"` pick the form explicitly (`json-ld-…` accepted too).
-    ///   JSON-LD always emits the whole dataset.
+    ///   JSON-LD includes named graphs. RDF 1.2 triple terms become opaque `@id`
+    ///   strings and cannot round-trip through JSON-LD.
     ///
     /// When `pretty` is `true` the output is indented: Turtle/TriG use the
     /// blank-line-separated, **sorted** (emission-order-independent) `prettyTurtle`
@@ -183,9 +184,9 @@ impl Store {
     /// supplied, those prefixes drive Turtle/TriG `@prefix` compaction and the JSON-LD
     /// compacted `@context` instead, so a caller can match its OWN prefix policy (the
     /// site's `COMMON_PREFIXES` with `https://schema.org/` + `dcterms`/`prov`/`geo`/`void`/
-    /// `ex`, or a query's declared `PREFIX` lines) and get byte-parity output. A malformed
-    /// entry (not a two-string array) is rejected with a `JsError`. Only used for
-    /// compaction (Turtle/TriG with `abbreviate=true`, JSON-LD `jsonld-compacted`).
+    /// `ex`, or a query's declared `PREFIX` lines) and get byte-parity output. Each
+    /// entry must be an array starting with two strings, even when compaction is off.
+    /// Extra elements are ignored. The last mapping for each prefix wins.
     ///
     /// This is the document-export counterpart to [`query_quads`](Self::query_quads),
     /// which returns a CONSTRUCT/DESCRIBE *result graph* as flat N-Triples: `serialize`
@@ -268,23 +269,17 @@ impl Store {
     /// active context. The whole dataset is emitted (named graphs as nested `@graph` nodes).
     ///
     /// `context` is the `@context` **JSON text** — e.g. `'{"@vocab":"http://schema.org/"}'`
-    /// or `'{"name":"http://xmlns.com/foaf/0.1/name"}'`. It must be a JSON **object** (a
-    /// JSON-LD `@context` value); an empty `{}` yields an expanded-shaped document with no
-    /// abbreviation. A non-object or malformed JSON is rejected with a `JsError` (never a
-    /// silently-wrong document).
+    /// or `'{"name":"http://xmlns.com/foaf/0.1/name"}'`. Malformed JSON and
+    /// non-object values throw a `JsError`. If the processor rejects the context
+    /// object, the writer returns expanded JSON-LD instead.
     ///
     /// `pretty` selects the indented multi-line shape (whitespace-only re-indentation of the
     /// minified document); `indent` is the indent unit (`undefined`/`null` ⇒ two spaces,
     /// ignored when `pretty` is `false`).
     ///
-    /// The compaction is **lossless** — every coercion it applies is invertible against the
-    /// same `@context`, so a JSON-LD-to-RDF round-trip of the output reconstructs the original
-    /// triples. Routes through the SAME engine writer
-    /// (`sparq_engine::serialize::graph_to_jsonld_compact`) the native CLI surface uses, so
-    /// the bytes match. Still **dependency-free** (a hand-rolled `Json` AST — no `serde_json`,
-    /// no json-ld crate). Available only when the crate is built with the OPT-IN
-    /// `serialize-rdf` feature (the JSON-LD *serialise-out* path needs no `jsonld` feature —
-    /// that one is INGEST-only); on the lean default bundle this method is absent.
+    /// The `sparq-jsonld` writer represents RDF 1.2 triple terms as opaque `@id`
+    /// strings. These terms cannot round-trip through JSON-LD. Requires `serialize-rdf`
+    /// only. The `jsonld` feature controls input.
     #[wasm_bindgen(js_name = serializeCompact)]
     pub fn serialize_compact(
         &self,
@@ -325,8 +320,8 @@ impl Store {
     /// graphs merged. `pretty` and `indent` work as in
     /// [`serializeCompact`](Self::serialize_compact).
     ///
-    /// A frame or context the processor rejects throws an error that starts with the
-    /// specification's error code, such as `invalid frame`. No other form is returned instead.
+    /// Malformed JSON and non-object frames throw before processing. Processor errors
+    /// start with the specification's error code, such as `invalid frame`.
     ///
     /// **Remote contexts.** This module never fetches. A frame that names a context by URL
     /// throws unless `documentLoader` is given: a **synchronous** function that takes the URL

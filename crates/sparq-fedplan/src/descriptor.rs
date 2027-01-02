@@ -30,8 +30,8 @@ pub const CS_NS: &str = "http://sparq.dev/ns/cs#";
 /// hint. Consumed by the planner as a STATIC, advisory hint only. [FABLE-5] sq-222my.
 pub const RETRIEVAL_NS: &str = "http://sparq.dev/ns/retrieval#";
 
-/// A stable identifier for a federated source (conventionally its endpoint URL). Used
-/// as the deterministic tie-break key throughout the planner.
+/// A stable identifier for a federated source (conventionally its endpoint URL).
+/// Source selection breaks ties by position in the input slice.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SourceId(pub String);
 
@@ -109,7 +109,9 @@ pub struct CharSet {
 ///
 /// Served under the [`RETRIEVAL_NS`] vocab next to the VoID partitions:
 ///
-/// ```ntriples
+/// ```turtle
+/// @prefix sret: <http://sparq.dev/ns/retrieval#> .
+/// @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
 /// <src> sret:retrievalCapability _:r .
 /// _:r a sret:RetrievalCapability .
 /// _:r sret:vectorEndpoint "true"^^xsd:boolean .

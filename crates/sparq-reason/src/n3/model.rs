@@ -13,14 +13,12 @@ pub enum Term {
     Var(String),
     Formula(Vec<[Term; 3]>),
     List(Vec<Term>),
-    /// An RDF-star / RDF 1.2 quoted-triple TERM (`<< s p o >>` / `<<( s p o )>>`,
-    /// GH #2012): a first-class term whose value IS the `(s, p, o)` triple.
+    /// A triple term. The N3 parser accepts both `<<( s p o )>>` and `<< s p o >>`.
     ///
     /// Unlike a [`Term::Formula`] (a graph VALUE whose inner variables are
-    /// formula-scoped), a quoted triple is TRANSPARENT structure, exactly like
+    /// formula-scoped), a triple term is transparent, like
     /// [`Term::List`]: variables inside it are ordinary rule variables that
-    /// match and bind against the corresponding component of a quoted triple
-    /// in the data (SPARQL-star / RDF-star triple-pattern semantics).
+    /// match and bind against the corresponding component of a triple term in the data.
     Triple(Box<[Term; 3]>),
 }
 

@@ -95,8 +95,13 @@ impl fmt::Display for PatchError {
 
 impl std::error::Error for PatchError {}
 
-/// Parses and validates a `text/n3` patch document. Relative IRIs resolve against `base`; without
-/// one they are an error.
+/// Parses and validates a `text/n3` patch. `base` supplies the initial base IRI.
+/// The document can also declare a base for relative IRIs.
+///
+/// # Errors
+///
+/// Returns [`PatchError`] for an invalid base, syntax or text limit errors,
+/// invalid patch structure or unbound template variables.
 pub fn parse(document: &[u8], base: Option<&str>) -> Result<N3Patch, PatchError> {
     let mut parser = N3Parser::new();
     if let Some(base) = base {

@@ -903,8 +903,8 @@ fn forge_scan_duplicate_commitment_circuit_rejected() {
     assert_eq!(id, honest_id, "control and duplicate must use the same member");
     match res {
         Err(DriverError::Tool { tool, stderr }) => assert!(
-            tool == "nargo execute"
-                && stderr.contains("per-graph commitments not strictly increasing"),
+            // The function of the ordering constraint, in the call stack that nargo prints.
+            tool == "nargo execute" && stderr.contains("assert_increasing"),
             "duplicate commitments must fail their ordering constraint, got {tool}: {stderr}"
         ),
         other => panic!("expected the duplicate-commitment constraint diagnostic, got {other:?}"),

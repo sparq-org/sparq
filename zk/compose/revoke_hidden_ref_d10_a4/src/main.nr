@@ -33,10 +33,10 @@ fn main(
     ref_commitment: pub Field,     // hiding commitment to (list, version); issuer-signed
     index_commitment: pub Field,   // hiding commitment to the index; issuer-signed (sq-ayv)
     accepted_set_root: pub Field,  // the relying party's committed accepted-set root
-    min_version: pub u64,          // the relying party's PUBLIC epoch floor
+    min_version: pub Field,          // the relying party's PUBLIC epoch floor
     // -- private --
     list_id: Field,                // H(status-list IRI) -- HIDDEN
-    version: u64,                  // the status-list publication epoch -- HIDDEN
+    version: Field,                  // the status-list publication epoch -- HIDDEN
     ref_blinding: Field,           // ref-commitment blinding -- HIDDEN
     status_list_root: Field,       // the status-list Merkle root -- HIDDEN, bound by (b)
     set_index: Field,              // accepted-set slot -- HIDDEN

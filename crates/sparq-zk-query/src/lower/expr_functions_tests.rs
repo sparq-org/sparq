@@ -197,6 +197,20 @@ fn numeric_functions_generated_against_engine() {
 }
 #[test]
 fn date_functions_generated_against_engine() {
+    // These cases target SPARQL 1.1 even when another workspace member
+    // enables SEP-0002 date and time extensions on the engine.
+    let graph = sparq_core::Graph::new();
+    let budget = sparq_engine::QueryBudget {
+        canonical_answers: true,
+        ..Default::default()
+    };
+    let compare_date = |text: &str, exception: Option<&str>| {
+        super::expr_tests::compare_engine_with(text, exception, |query| {
+            sparq_engine::query_with_budget(&graph, query, &budget)
+                .unwrap()
+                .rows
+        });
+    };
     for function in [
         "YEAR", "MONTH", "DAY", "HOURS", "MINUTES", "SECONDS", "TIMEZONE", "TZ",
     ] {
@@ -213,7 +227,7 @@ fn date_functions_generated_against_engine() {
             "2024-01-01T00:00:00+14:01",
             "0000-01-01T00:00:00Z",
         ] {
-            compare_engine(
+            compare_date(
                 &format!("{function}(\"{value}\"^^xsd:dateTime)"),
                 if value.starts_with("0000-") {
                     Some("XML Schema 1.0 dateTime excludes year zero; the engine accepts it")
@@ -228,11 +242,11 @@ fn date_functions_generated_against_engine() {
             "\"2024-01-01T00:00:00Z\"",
             "\"2024-01-01\"^^xsd:date",
         ] {
-            compare_engine(&format!("{function}({arg})"), None);
+            compare_date(&format!("{function}({arg})"), None);
         }
     }
     for day in 1..=28 {
-        compare_engine(
+        compare_date(
             &format!("DAY(\"2024-02-{day:02}T01:02:03Z\"^^xsd:dateTime)"),
             None,
         );

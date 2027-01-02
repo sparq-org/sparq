@@ -1,13 +1,6 @@
-//! Physical federation operators (design §4.4) — **Phase 3 (materialised single-source
-//! interpreter)**.
-//!
-//! This module walks a [`JoinTree`](sparq_fedplan::JoinTree) and *interprets* it: for each
-//! leaf it lowers the pattern to a [`SubQuery`](crate::source::SubQuery)
-//! ([`crate::planner::lower_leaf`]), runs it through the Phase-2
-//! [`FederatedSource`](crate::FederatedSource) adapter (`execute` → an SRJ body), parses
-//! that body into a [`Relation`], and joins the leaf relations **in the plan's join order**
-//! with a materialised left-deep hash join. The output is a [`Relation`] — the federated
-//! answer.
+//! Materialised and streaming evaluation of a [`JoinTree`](sparq_fedplan::JoinTree).
+//! Each leaf fetches a complete relation from an endpoint or fragment source.
+//! Both paths join the relations in plan order.
 //!
 //! # The load-bearing correctness property
 //!
@@ -26,20 +19,13 @@
 //! interpreter, and asserts [`solutions_equal`] against `sparq_engine::query(&G, Q)`.
 //! That closes the loop the bead asks for: the materialised result EQUALS local eval.
 //!
-//! # Honest work-vs-stub split (Phase 3)
+//! # Execution paths
 //!
-//! REAL here: the SRJ parser, the index-resolved leaf lowering, the materialised left-deep
-//! join, the projection over the BGP's variables, and the result-equivalence test against
-//! the engine. The join is a **blocking** materialised hash join — every leaf relation is
-//! fetched and held in full before joining. STUBBED for Phase 5: the non-blocking
-//! `StreamJoin` feeder, concurrent leaf fan-out, the per-block bind-join operator, and
-//! multi-source UNION-per-leaf (this interpreter answers a plan whose every leaf resolves
-//! to ONE source; a leaf with two retained sources is rejected with
-//! [`InterpError::MultiSource`] rather than silently dropping a source). The interpreter
-//! also requires the plan's join algorithm to be a hash-class step — it does not yet
-//! special-case [`JoinAlgo::Bind`](sparq_fedplan::JoinAlgo::Bind); a bind join is executed
-//! with the same materialised hash join (semantically identical result, just not the
-//! pushed-down execution discipline), which is sound for the equivalence property.
+//! Single-source functions use one explicit adapter for every leaf, including leaves
+//! with no candidates. They reject multiple candidates. Multi-source functions combine
+//! all retained sources per leaf and keep duplicates. Materialised execution uses hash
+//! joins and streaming execution feeds [`StreamingJoin`] from concurrent fetches.
+//! For `VALUES` bind joins between request groups, see [`crate::select::Select::stream`].
 //
 // sq-j27p (epic sq-dnko): Phase-3 materialised single-source interpreter +
 // SRJ parser + result-equivalence invariant. Flagged for Fable re-review when available.
@@ -166,10 +152,9 @@ impl From<FedError> for InterpError {
 /// finding's resolution layer); `selection` is the planner's per-pattern source selection
 /// ([`select_sources`](sparq_fedplan::select_sources)) — the interpreter consults it to
 /// **enforce the single-source contract**: a leaf that retained more than one source is
-/// rejected with [`InterpError::MultiSource`] (Phase 5 fans those out as a UNION). `source`
-/// is the one [`FederatedSource`] every leaf is answered by. For each leaf the interpreter
-/// lowers the pattern ([`lower_leaf`]), fetches the SRJ via `source.execute`, parses it into
-/// a [`Relation`], and folds the leaves together in the plan's join order with a
+/// rejected with [`InterpError::MultiSource`]. Every other leaf uses `source`, even
+/// when no candidate was retained. The interpreter fetches a [`Relation`] from each
+/// endpoint or fragment request and joins them in plan order with a
 /// materialised left-deep natural (hash) join. The final relation is projected onto the
 /// BGP's variables (the union of every pattern's variables, in first-seen order).
 ///
@@ -206,9 +191,8 @@ pub fn materialize_single_source(
 /// through the `resolver` and answers the leaf as the **bag-union** of every retained
 /// source's relation for that pattern. That is exactly SPARQL UNION semantics over the
 /// per-source solution sequences: the multisets are concatenated, no de-duplication
-/// (SELECT bag semantics), preserving multiplicity. A leaf with a single retained source
-/// degrades to the same fetch the single-source interpreter performs, so for a plan whose
-/// every leaf resolves to one source the two entry points return the identical multiset.
+/// (SELECT bag semantics), preserving multiplicity. The single-source path gives
+/// the same result when every leaf selects only the same explicit adapter.
 ///
 /// The join order, projection, and the materialised left-deep natural join are
 /// unchanged — only the per-leaf input is now a union over sources rather than one source.
@@ -747,7 +731,10 @@ type Job = Box<dyn FnOnce() + Send + 'static>;
 
 impl ScatterPool {
     /// Spin up a pool of `workers` threads (at least one) draining a bounded job queue of
-    /// `queue_cap` (at least one) pending jobs. sq-vtba.
+    /// `queue_cap` (at least one) pending jobs.
+    ///
+    /// # Panics
+    /// Panics if a worker thread cannot be started.
     pub fn new(workers: usize, queue_cap: usize) -> ScatterPool {
         let (tx, rx) = sync_channel::<Job>(queue_cap.max(1));
         let rx = Arc::new(Mutex::new(rx));
@@ -836,11 +823,9 @@ fn join_out_vars(left: &[String], right: &[String]) -> Vec<String> {
 /// blocking hash join for ANY interleaving and any spill budget, the streamed result is the
 /// same multiset Phase-3's `natural_join` produces — the load-bearing correctness property.
 ///
-/// Interleaving is *real*: a dedicated feeder thread drains both input streams (pulling from
-/// whichever has an item ready, via two `recv` loops multiplexed by a tiny merge) and pushes
-/// each arrival into the `StreamJoin`, forwarding every emitted match to the output sink. The
-/// feeder thread is the only place the two inputs meet, so no extra synchronisation is
-/// needed. sq-vtba.
+/// A feeder checks the left input first, then the right. If neither is ready,
+/// it waits on the left while both streams are open. Rows missing a join key
+/// are discarded.
 pub struct StreamingJoin {
     out_vars: Vec<String>,
     join_vars: Vec<String>,
@@ -873,8 +858,11 @@ impl StreamingJoin {
     }
 
     /// Run the join over `left`/`right`, returning the joined [`SolutionStream`]. Spawns one
-    /// feeder thread; the thread ends (and the output stream closes) when both inputs are
-    /// drained. sq-vtba.
+    /// feeder thread. It stops when both inputs drain, the consumer disconnects
+    /// during a send, or it forwards an error.
+    ///
+    /// # Panics
+    /// Panics if the feeder thread cannot be started.
     pub fn run(self, left: SolutionStream, right: SolutionStream) -> SolutionStream {
         let (sink, out) = SolutionStream::bounded(self.out_cap);
         let StreamingJoin {
@@ -1081,16 +1069,11 @@ impl Default for StreamOptions {
 }
 
 /// **Stream** a `sparq-fedplan` [`JoinTree`] against a single source, returning a
-/// [`SolutionStream`] that emits federated solutions as the leaf fetches complete and the
-/// streaming joins fire — **before** every leaf is exhausted.
+/// [`SolutionStream`]. Each leaf uses the explicit source even when no candidate
+/// was retained. Multiple candidates cause [`InterpError::MultiSource`]. The client
 ///
-/// This is the Phase-5 streaming counterpart of [`materialize_single_source`]. It walks the
-/// SAME left-deep tree and enforces the SAME single-source guard (a multi-source leaf is
-/// rejected with [`InterpError::MultiSource`]), but instead of fetching every leaf in full
-/// and blocking-joining, it:
-///
-///  1. fans each leaf's blocking `source.execute` out across a bounded [`ScatterPool`], each
-///     leaf parsing its SRJ and feeding its rows into a per-leaf [`SolutionStream`];
+///  1. fetches and materialises each leaf on the [`ScatterPool`] and sends its rows
+///     through a bounded channel, then
 ///  2. chains the leaves through [`StreamingJoin`]s in the plan's join order, so a join emits
 ///     as soon as the later side of a matching pair arrives.
 ///
@@ -1183,7 +1166,9 @@ struct StreamNode {
 /// **Load-bearing invariant:** the streamed multiset equals [`materialize_multi_source`] for
 /// the same plan + adapters, for ANY interleaving of source arrivals — the union is a bag
 /// concatenation (order-independent) and the joins reuse the proven [`StreamJoin`].
-/// sq-7yf0.
+///
+/// # Panics
+/// Panics if a worker or feeder thread cannot be started.
 pub fn stream_multi_source(
     resolver: &SourceResolver<'_>,
     selection: &[PatternSources],

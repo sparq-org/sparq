@@ -55,7 +55,7 @@ pub enum WhyNotError {
     InvalidSubject(Term),
     /// Substitution produced a term that is not an IRI in predicate position.
     InvalidPredicate(Term),
-    /// A report was requested with a target other than the one that grounded it.
+    /// The supplied target grounds a retained pattern to a different triple.
     TargetMismatch,
 }
 
@@ -86,9 +86,9 @@ impl Error for WhyNotError {}
 /// Explains why a fully-ground target binding is absent from one BGP's answers.
 ///
 /// Each BGP triple pattern is grounded with `target`. The returned vector
-/// contains a pattern if and only if its concrete triple is absent from `graph`,
-/// preserving the BGP's order. An empty vector therefore means every conjunct
-/// is present and the target would be an answer to this BGP.
+/// contains each occurrence whose concrete triple is absent from the default graph,
+/// in BGP order. Pattern blank nodes are matched by identifier. An empty vector
+/// means all grounded triples are present, including the case of an empty BGP.
 ///
 /// This bounded API deliberately accepts only [`GraphPattern::Bgp`]. `OPTIONAL`,
 /// `UNION`, `FILTER`, property paths, named graphs, and all other algebra return
@@ -121,7 +121,7 @@ pub fn why_not(
 /// `missing` is the vector returned by [`why_not`] for `target`. Each entry
 /// becomes one `prov:Entity` whose `rdf:reifies` is the exact grounded triple as
 /// an RDF 1.2 triple term. The entity also carries
-/// `urn:sparq:prov:absent true`, its zero-based BGP position, and a canonical
+/// `urn:sparq:prov:absent true`, its zero-based position in `missing`, and a canonical
 /// target-binding literal. Entries and their metadata retain `missing` order.
 ///
 /// The target is applied to every retained original pattern again before any

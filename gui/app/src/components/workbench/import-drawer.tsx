@@ -739,11 +739,16 @@ async function readFilesWithDecompress(
 ): Promise<WebUploadResult> {
   const accepted: WebUploadFile[] = [];
   const rejected: RejectedFile[] = [...picked.rejected];
+  const names = new Set<string>();
   for (const { file, handle } of picked.files) {
+    // The list goes by name, and a dropped folder can hold many files with the same one.
+    let name = file.name;
+    for (let i = 2; names.has(name); i++) name = `${file.name} (${i})`;
+    names.add(name);
     try {
       const decoded = await trackIngest(file.name, (report) => maybeDecompressFile(file, report));
       accepted.push({
-        name: file.name,
+        name,
         text: decoded.text,
         bytes: file.size,
         effectiveName: decoded.effectiveName,
@@ -751,7 +756,7 @@ async function readFilesWithDecompress(
       });
     } catch (err) {
       rejected.push({
-        name: file.name,
+        name,
         reason: err instanceof Error ? err.message : String(err),
       });
     }

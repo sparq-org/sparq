@@ -38,9 +38,9 @@ fn main(
     // -- public --
     challenge: pub Field,        // verifier nonce (replay binding S2.5)
     operand_enc: pub Field,      // the hidden column's dual-leaf dateTime/date encoding (scan anchor)
-    op: pub u32,                 // 0=lt 1=le 2=gt 3=ge 4=eq 5=ne
+    op: pub Field,                 // 0=lt 1=le 2=gt 3=ge 4=eq 5=ne
     bound_neg: pub bool,         // sign of the FILTER's constant instant (pre-epoch)
-    bound_scaled_epoch: pub u64, // |T_bound| in milliseconds (host-converted to the lane scale)
+    bound_scaled_epoch: pub Field, // |T_bound| in milliseconds (host-converted to the lane scale)
     datatype_const: pub Field,   // blake3("<xsd:dateTime|xsd:date IRI>@epochscale=3") -- selects the lane
     expected: pub bool,          // the disclosed verdict for this operand
     // -- private --

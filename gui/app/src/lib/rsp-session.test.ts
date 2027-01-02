@@ -16,6 +16,7 @@ function harness() {
   const log: { subject: string; ts: number }[] = [];
   const handles: { frees: number }[] = [];
   let store: string | null = "";
+  let snapshotError = false;
   let clock = 0;
   let waiting: (() => void)[] = [];
   const session = new StreamSession("ws", {
@@ -48,7 +49,10 @@ function harness() {
         };
       },
     }),
-    readSnapshot: () => store,
+    readSnapshot: () => {
+      if (snapshotError) throw new Error("snapshot failed");
+      return store;
+    },
     yieldToBrowser: () => new Promise((resolve) => waiting.push(resolve)),
     now: () => clock,
   });
@@ -61,6 +65,7 @@ function harness() {
     log,
     handles,
     settle,
+    failSnapshot: () => { snapshotError = true; },
     setStore: (nquads: string | null) => {
       store = nquads;
     },
@@ -299,4 +304,57 @@ test("the store holds one session per workspace and ends the previous one", asyn
   endOtherStreams(null);
   assert.equal(currentStream(), null);
   assert.equal(b.handles[0].frees, 1);
+});
+
+test("a disposed session cannot acquire another handle", async () => {
+  const h = harness();
+  await h.settle();
+  h.session.dispose();
+  assert.equal(h.session.register(h.session.getView().applied), false);
+  assert.equal(h.handles.length, 1);
+});
+
+test("a snapshot error stops the feed and explains the missing update", async () => {
+  const h = harness();
+  await h.settle();
+  h.session.attach();
+  h.session.startFeed(1);
+  h.failSnapshot();
+  h.session.storeChanged(2);
+  assert.equal(h.session.getView().feedOn, false);
+  assert.match(h.session.getView().actionError, /snapshot failed/);
+  assert.equal(h.session.getView().feed.unsentUpdates, 1);
+});
+
+test("stopping as a batch becomes pending leaves all its triples unsent", async () => {
+  const h = harness();
+  await h.settle();
+  h.session.attach();
+  h.session.startFeed(1);
+  h.session.subscribe(() => {
+    if (h.session.getView().feed.pending) h.session.stopFeed();
+  });
+  h.setStore(reading("x"));
+  h.session.storeChanged(2);
+  await drain(h);
+  assert.deepEqual(h.log, []);
+  assert.equal(h.session.getView().feed.unsent, 1);
+});
+
+test("replacing the query mid-push starts a new baseline and clock", async () => {
+  const h = harness();
+  await h.settle();
+  h.session.attach();
+  h.session.startFeed(1);
+  const before = readings(0, 100);
+  h.setStore(before);
+  h.session.storeChanged(2);
+  assert.ok(h.yielded);
+  const sent = h.log.length;
+  assert.ok(h.session.register({ ...h.session.getView().applied, step: 10 }));
+  h.setStore(before + "\n" + reading("next"));
+  h.session.storeChanged(3);
+  await drain(h);
+  assert.deepEqual(h.log.slice(sent), [{ subject: "<http://ex/next>", ts: 0 }]);
+  assert.equal(h.session.getView().feed.pushed, 1);
 });
