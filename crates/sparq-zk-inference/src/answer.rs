@@ -10,7 +10,7 @@
 //! ```
 //! use oxrdf::{vocab::rdf, NamedNode, Triple};
 //! use sparq_zk::{commit::commit_triples, field::Fr, sig::SecretKey};
-//! use sparq_zk_compose::{manifest::StatusListSnapshot, verifier::InMemorySeenNonces};
+//! use sparq_zk_compose::{types::StatusListSnapshot, nonce::InMemorySeenNonces};
 //! use sparq_zk_inference::{answer::*, rdfs};
 //!
 //! let iri = |name: &str| NamedNode::new_unchecked(format!("https://example.org/{name}"));
@@ -69,8 +69,8 @@ use sparq_zk::sig::{
     presentation_message_with_status_and_scheme, rules_message, scheme_iri_to_field,
     signature_from_hex, status_list_id_to_field, status_ref_digest, PublicKey, SecretKey,
 };
-use sparq_zk_compose::manifest::StatusListSnapshot;
-use sparq_zk_compose::verifier::{SeenNonces, VerifierNonce};
+use sparq_zk_compose::types::StatusListSnapshot;
+use sparq_zk_compose::nonce::{SeenNonces, VerifierNonce};
 
 pub use sparq_zk::sig::challenge_for;
 
@@ -102,8 +102,8 @@ pub struct SignedGraph {
     pub holder: Option<PublicKey>,
     /// The key of the issuer.
     pub issuer: PublicKey,
-    /// The signature of the issuer over all of this, in hexadecimal digits. It is the one
-    /// that `verify_manifest` of `sparq-zk-compose` accepts too.
+    /// The signature of the issuer over all of this, in hexadecimal digits. It is the
+    /// signature over a presentation that [`sparq_zk::sig`] defines.
     pub signature: String,
 }
 

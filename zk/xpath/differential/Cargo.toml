@@ -1,7 +1,7 @@
 # [SONNET-4.6] XPath differential harness — PROOF M1 (sq-3x7dl.14.2).
 #
 # A STANDALONE cargo project (own `[workspace]`, same isolation pattern as
-# `bench/zk-compose/family_curve` and the retired `zk/ieee754/differential`) so the
+# the retired `zk/ieee754/differential`) so the
 # nargo-only `zk/xpath` domain never enters the fast `cargo build --workspace` /
 # `clippy --workspace` gate. It path-depends on the in-repo engine because the ORACLE
 # for this harness IS sparq's own trusted Rust SPARQL/XSD scalar evaluator — unlike the
@@ -10,7 +10,7 @@
 # No `Cargo.lock` is committed and the driver script does NOT pass `--locked`: the path
 # deps reach into the root workspace, whose manifests bump on lanes that never run this
 # harness, so a committed lock drifts silently on main and `--locked` then fails an
-# innocent PR (the sq-q134e lesson from `bench/zk-compose/family_curve`).
+# innocent PR (sq-q134e).
 [package]
 name = "sparq-xpath-differential"
 version = "0.1.0"

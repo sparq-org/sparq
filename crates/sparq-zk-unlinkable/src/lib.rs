@@ -11,8 +11,8 @@
 //! ```
 //! use oxrdf::{Literal, NamedNode, Triple};
 //! use sparq_zk::{commit::commit_triples, field::Fr, nullifier::epoch, sig::SecretKey};
-//! use sparq_zk_compose::manifest::StatusListSnapshot;
-//! use sparq_zk_compose::verifier::InMemorySeenNonces;
+//! use sparq_zk_compose::types::StatusListSnapshot;
+//! use sparq_zk_compose::nonce::InMemorySeenNonces;
 //! use sparq_zk_unlinkable::{admit, inputs, Credential, Place, Policy, Refusal, Request};
 //!
 //! # let iri = |name: &str| NamedNode::new_unchecked(format!("https://example.org/{name}"));
@@ -78,11 +78,11 @@ use sparq_zk::sig::{
     InCircuitSchnorrWitness, PublicKey, SecretKey,
 };
 use sparq_zk_compose::issuer::{key_membership_witness_sparse, key_set_root_sparse};
-use sparq_zk_compose::manifest::StatusListSnapshot;
+use sparq_zk_compose::types::StatusListSnapshot;
 use sparq_zk_compose::revocation::{
     accepted_set_root, hidden_ref_witness, merkle_root, AcceptedStatusEntry,
 };
-use sparq_zk_compose::verifier::{SeenNonces, VerifierNonce};
+use sparq_zk_compose::nonce::{SeenNonces, VerifierNonce};
 
 pub mod delegated;
 
@@ -436,7 +436,7 @@ impl std::error::Error for Refusal {
 /// holds, or anybody could use up the visit of a holder whose number they have seen.
 ///
 /// Use two stores that keep their numbers after a restart, such as
-/// [`FileSeenNonces`](sparq_zk_compose::verifier::FileSeenNonces). The numbers in `visits`
+/// [`FileSeenNonces`](sparq_zk_compose::nonce::FileSeenNonces). The numbers in `visits`
 /// can go when the period is over, because the next epoch gives other ones.
 pub fn admit(
     policy: &Policy,

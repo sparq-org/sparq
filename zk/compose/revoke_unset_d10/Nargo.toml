@@ -1,7 +1,0 @@
-[package]
-name = "revoke_unset_d10"
-type = "bin"
-authors = ["sparq"]
-
-[dependencies]
-sparq_zk_compose_core = { path = "../compose_core" }

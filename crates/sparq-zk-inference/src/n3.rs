@@ -11,7 +11,7 @@ use sparq_reason::{why_n3_document, ExplainOpts, ProofTree};
 use sparq_zk::commit::GraphCommitment;
 use sparq_zk::encode::encode_term;
 use sparq_zk::field::Fr;
-use sparq_zk_compose::manifest::FieldHex;
+use sparq_zk_compose::types::FieldHex;
 use sparq_zk_compose::n3::{N3Builtin, N3Premise, N3Rule, N3RuleSet, N3Slot};
 
 use crate::{

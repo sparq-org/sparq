@@ -1,7 +1,7 @@
 //! Real proofs of `holder_set_once_d4` and `holder_set_once_d10`: somebody of a set of holders
 //! comes back, and the verifier notices it without learning who it is.
 //!
-//! No manifest carries these proofs yet, so the test plays both sides. The tests of the single
+//! No verifier of this repository accepts these proofs yet, so the test plays both sides. The tests of the single
 //! constraints are beside the circuit, in `zk/compose/compose_core/src/tests.nr`. Not
 //! externally audited (sq-qhy4).
 
@@ -13,7 +13,7 @@ use sparq_zk_compose::holder::{
     holder_pok_witness, holder_set_membership_witness_sparse, holder_set_prover_toml,
     holder_set_root_sparse, HolderSetWitness,
 };
-use sparq_zk_compose::verifier::{InMemorySeenNonces, SeenNonces, VerifierNonce};
+use sparq_zk_compose::nonce::{InMemorySeenNonces, SeenNonces, VerifierNonce};
 use std::path::{Path, PathBuf};
 
 mod support;
