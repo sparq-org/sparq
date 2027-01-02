@@ -10,8 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::super::{append_dir, sha_hex, sparql, Lifecycle, APPEND_ROOT};
 use super::{
-    engine_err, graph_blob_keys, graph_children, graph_meta, graph_reclaiming, owner_only_dirs,
-    refuse_frozen, EmbeddedSparqClient, Graph, SparqError,
+    engine_err, graph_blob_keys, graph_reclaiming, owner_only_dirs, record, refuse_frozen,
+    EmbeddedSparqClient, Graph, SparqError,
 };
 
 #[derive(Debug)]
@@ -346,15 +346,10 @@ fn image_blob_keys(graph: &Graph) -> Result<HashSet<String>, SparqError> {
         if graph.named_graph_index(&name).is_none() {
             continue;
         }
-        for insert in
-            graph_children(graph, &sparql::select_children(&dir)?, usize::MAX)?.unwrap_or_default()
-        {
-            match graph_meta(graph, &sparql::select_meta(&insert)?) {
-                Ok(record) => {
-                    keys.remove(&record.blob_key);
-                }
-                Err(SparqError::NotFound) => {}
-                Err(error) => return Err(error),
+        let inserts = record::children(graph, &name, usize::MAX, usize::MAX)?;
+        for insert in inserts.unwrap_or_default() {
+            if let Some(record) = record::meta(graph, &record::name(&insert)?, "meta")? {
+                keys.remove(&record.blob_key);
             }
         }
     }

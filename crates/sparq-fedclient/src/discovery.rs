@@ -29,13 +29,9 @@
 //!
 //! ## ASK-probe fallback
 //!
-//! When an endpoint publishes **no** SD and **no** VoID (a bare SPARQL endpoint), discovery
-//! falls back to a FedX-style **`ASK { ... }` probe**: a source that answers an `ASK`
-//! affirmatively is a full SPARQL endpoint, so a conservative "full SPARQL, VALUES bind-join,
-//! no advertised stats" capability is assumed. This is the recall-safe default — it never
-//! *claims* a feature the SD would have to confirm beyond core SELECT/ASK evaluation, and it
-//! never invents statistics (the returned [`SourceDescriptor`](sparq_fedplan::SourceDescriptor)
-//! is `None`, so the planner uses its uniform fallback).
+//! If the Service Description fetch fails or the document describes no service,
+//! discovery tries ASK. Either boolean answer suffices. The fallback assumes SPARQL 1.1,
+//! VALUES and JSON results. Any usable VoID statistics are retained.
 //!
 //! The separately default-OFF `pattern_probe` feature adds `PatternProbeSession`: bounded,
 //! per-query ASK + capped-SELECT observations for source-pattern pairs whose VoID cardinality is
@@ -47,7 +43,7 @@
 //! ## SSRF caution on every fetch
 //!
 //! Discovery makes outbound HTTP GETs to a *caller-supplied* endpoint URL — a textbook SSRF
-//! sink (threat-model B4). The production [`HttpFetcher`](crate::discovery::HttpFetcher)
+//! sink. The native `HttpFetcher`
 //! therefore installs the **same default-deny egress filter the engine's SERVICE transport
 //! uses**: it resolves the host itself and refuses to dial loopback / RFC1918 / link-local
 //! (incl. the `169.254.169.254` cloud-metadata IP) / unique-local / CGNAT addresses, vetting
@@ -204,10 +200,7 @@ impl SparqlLanguageVersion {
     }
 }
 
-/// How much of a `FILTER` a source can evaluate remotely. Phase 1 reads only the *language*
-/// (SD has no per-filter vocabulary), so it is set coarsely from the SPARQL version: a full
-/// SPARQL 1.1 endpoint gets [`FilterClass::Full`]. Per-operator narrowing (e.g. a brTPF
-/// server that evaluates no FILTER) lands with the pushdown phase.
+/// Remote FILTER support. Discovery assumes [`FilterClass::Full`] for every endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterClass {
     /// No FILTER can be pushed (e.g. plain TPF) — everything is filtered locally.
@@ -384,13 +377,11 @@ impl Capability {
 ///   * `sd:feature <http://sparq.dev/ns/prov#lineage>` → [`Capability::provenance_lineage`]
 ///     (the sparq PROV-O data-lineage extension, sq-yyy3).
 ///
-/// `pushable_filters` is set [`FilterClass::Full`] for a SPARQL 1.1 endpoint (SD has no
-/// per-filter vocabulary; the pushdown phase narrows it). `bind_join` is [`BindJoin::Values`]
-/// for a SPARQL endpoint (every endpoint evaluates a `VALUES` block).
+/// Uses the first subject declared as `sd:Service`. Assumes [`FilterClass::Full`]
+/// and [`BindJoin::Values`] even without a language declaration. Aggregates, property
+/// paths and ORDER/LIMIT require an explicit `sd:SPARQL11Query` declaration.
 ///
-/// Returns `Err` only on malformed N-Triples; an SD that simply omits a feature yields the
-/// recall-safe "not advertised ⇒ not pushed" default for that field. Returns `Ok(None)` when
-/// the document contains **no `sd:Service`** (so the caller falls back to an ASK probe).
+/// Returns `Ok(None)` when no service is declared and `Err` on malformed N-Triples.
 pub fn parse_service_description(nt: &str) -> Result<Option<Capability>, String> {
     use oxrdf::{NamedOrBlankNode, Term as OxTerm};
     let sd = |local: &str| format!("{SD_NS}{local}");
@@ -529,7 +520,7 @@ fn iri_eq(t: &oxrdf::Term, iri: &str) -> bool {
 // ─── The network seam (SSRF-guarded fetch) ───────────────────────────────────────────
 
 /// One HTTP GET, behind a trait so discovery is testable without a network. Implemented by
-/// the production [`HttpFetcher`] (ureq + SSRF egress filter) and the in-memory
+/// the native `HttpFetcher` and the in-memory
 /// [`MapFetcher`] (tests / a pre-fetched document cache).
 ///
 /// `accept` is the desired `Accept` header (discovery asks for `application/n-triples` so the
@@ -834,7 +825,7 @@ const ASK_PROBE: &str = "ASK { ?s ?p ?o }";
 pub struct Discovery {
     /// What the source can do.
     pub capability: Capability,
-    /// The source's statistics (VoID + `scs:`), `None` when it publishes no VoID document.
+    /// VoID statistics, or `None` if the document could not be located, fetched or parsed.
     pub descriptor: Option<SourceDescriptor>,
     /// How the capability was determined — useful for diagnostics / logging.
     pub provenance: Provenance,
@@ -852,7 +843,8 @@ pub enum Provenance {
 /// Derives the `/.well-known/void` URL for a SPARQL endpoint URL. The well-known URI is
 /// resolved against the endpoint's **authority** (scheme + `host[:port]`), per RFC 8615 — e.g.
 /// `https://host/sparql` and `https://host/db/sparql` both map to
-/// `https://host/.well-known/void`. Returns `None` if `endpoint` has no parseable authority.
+/// `https://host/.well-known/void`. Returns `None` if `://` or the authority is missing.
+/// The authority is copied without validation.
 pub fn well_known_void_url(endpoint: &str) -> Option<String> {
     let scheme_end = endpoint.find("://")?;
     let after = scheme_end + 3;
@@ -872,18 +864,12 @@ pub fn well_known_void_url(endpoint: &str) -> Option<String> {
 /// inject canned documents).
 ///
 /// Steps (design §4.1):
-///   1. GET the **Service Description** (`endpoint` with no `query`) → [`Capability`] via
-///      [`parse_service_description`]. If the SD is absent or empty, fall through to (3).
-///   2. GET `<authority>/.well-known/void` → [`SourceDescriptor`] via the REUSED
-///      [`SourceDescriptor::from_void_nt`] seam. A missing VoID leaves the descriptor `None`.
-///   3. If no SD was parsed, **ASK-probe** the endpoint: a live SPARQL endpoint gets the
-///      conservative [`Capability::ask_fallback`]; an endpoint that answers nothing is an
-///      error.
+///   1. Fetch `endpoint` as supplied. Malformed N-Triples return an error.
+///   2. Try `/.well-known/void`. Fetch or parse failures leave the descriptor `None`.
+///   3. If the first fetch failed or yielded no service, try ASK. Either boolean
+///      selects [`Capability::ask_fallback`]. A failed probe returns an error.
 ///
-/// The `SourceId` for the descriptor is the `endpoint` URL (the planner's stable key). This
-/// function is the one-shot uncached primitive; a caller that discovers repeatedly should
-/// cache the [`Discovery`] (design §4.1 — "`discover()` is cached so the hot path pays
-/// nothing"), which the source-adapter phase wires.
+/// The descriptor uses `endpoint` as its source ID. This function does not cache results.
 pub fn discover(endpoint: &str, fetcher: &dyn Fetcher) -> Result<Discovery, String> {
     // --- (1) Service Description (GET the endpoint with no query).
     let capability = match fetcher.get(endpoint, NT_ACCEPT) {

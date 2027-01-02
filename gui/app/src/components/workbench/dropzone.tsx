@@ -2,7 +2,7 @@
 
 // [FABLE-5] sq-vnh1v (epic sq-2ucrz) — reusable drag-and-drop surface over `lib/file-ingest`.
 //
-// Three exports, one contract (`IngestResult` — accepted + rejected, no silent drops):
+// One contract (`IngestResult` — accepted + rejected, no silent drops):
 //   * `useFileDrop`   — the raw dragenter/over/leave/drop wiring as spreadable props, for
 //                       consumers that render their own affordance (e.g. a whole-workbench
 //                       overlay in sq-eydh9);
@@ -11,7 +11,8 @@
 //                       picker control (or use `<Dropzone>`);
 //   * `<Dropzone>`    — a standalone dashed panel: drop affordance + a keyboard-accessible
 //                       "Browse files" button that runs `pickTextFiles` (File System Access
-//                       where available, `input[multiple]` fallback = the browser-parity floor).
+//                       where available, `input[multiple]` fallback = the browser-parity floor);
+//   * `<RejectedFiles>` — the rejected files with their reasons, for the consumer to show.
 //
 // Consumers: RDF import (sq-eydh9), SHACL shapes (sq-txrui), N3 rules (sq-glo5r). Works in the
 // static /app export — no server, no Tauri global; SSR-safe ("use client" + no module-scope DOM).
@@ -26,6 +27,7 @@ import {
   pickTextFiles,
   readDroppedFiles,
   type IngestResult,
+  type RejectedFile,
 } from "@/lib/file-ingest";
 
 // ── useFileDrop — the shared drag/drop wiring ──────────────────────────────────────────────────
@@ -147,6 +149,20 @@ export interface DropzoneProps extends FileDropOptions {
   /** Label for the keyboard-accessible picker button (default "Browse files…"). */
   browseLabel?: string;
   className?: string;
+}
+
+/** The files that were not taken, with reasons. */
+export function RejectedFiles({ files }: { files: readonly RejectedFile[] }) {
+  if (files.length === 0) return null;
+  return (
+    <ul role="alert" data-rejected-files className="space-y-0.5 text-xs text-destructive">
+      {files.map(({ name, reason }, i) => (
+        <li key={i} className="[overflow-wrap:anywhere]">
+          {name}: {reason}
+        </li>
+      ))}
+    </ul>
+  );
 }
 
 /**

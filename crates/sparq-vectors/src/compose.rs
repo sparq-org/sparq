@@ -133,8 +133,8 @@ pub struct ComposedBinding {
 /// hidden view falls open to the raw IRI rather than inventing a label.
 #[derive(Clone, Debug)]
 pub struct ComposeConfig {
-    /// The NL rendering template + char budget for a hidden label (reused from
-    /// [`verbalize`](mod@crate::verbalize)). Default [`EntityTextConfig::default`].
+    /// Language preferences and character budget for lexical labels. Resolution uses
+    /// [`crate::label_predicates`] regardless of the configured groups.
     pub text: EntityTextConfig,
     /// The confidence floor: a hidden binding whose resolution confidence is **strictly
     /// below** this keeps the raw IRI (the fall-open). `0.5` (default) hides a real lexical
@@ -301,9 +301,8 @@ pub struct AbReport {
     /// IRI). These are the bindings hiding cannot help; a high count is the honest signal
     /// that this graph is under-labelled.
     pub fell_open: usize,
-    /// **Round-trip-distinct**: among the hidden bindings, how many shown labels are unique
-    /// (re-identifiable to exactly one IRI). When this equals `iri_bindings` the hidden view
-    /// is **fidelity-preserving** — it loses no answer identity.
+    /// Number of different strings shown for IRIs. A shared label counts once, even
+    /// when several distinct IRIs resolve to it. See [`Self::collisions`].
     pub distinct_labels: usize,
     /// How many distinct IRIs **collided** onto a shared shown label (lost identity). `0`
     /// means perfect fidelity. Any non-zero value is a hide that the agent could not undo —
@@ -328,6 +327,7 @@ impl AbReport {
     /// The fraction of IRI bindings that hiding could actually help — those resolved to a
     /// real or local-name label rather than falling open to the IRI. `1.0` over a
     /// well-labelled graph; lower over a sparse one (the honest ceiling on any hiding win).
+    /// Returns `1.0` if there are no IRI bindings.
     pub fn coverage(&self) -> f64 {
         if self.iri_bindings == 0 {
             return 1.0;
@@ -339,6 +339,7 @@ impl AbReport {
     /// longer) the labelled view is to read. `< 1.0` means hiding is more compact; this is a
     /// *cost* signal only, **not** an accuracy claim (a shorter answer is not a more correct
     /// one — that is what the unmeasured real-model A/B would decide).
+    /// Returns `1.0` if the visible text is empty.
     pub fn char_ratio(&self) -> f64 {
         if self.chars_visible == 0 {
             return 1.0;

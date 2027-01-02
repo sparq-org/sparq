@@ -58,15 +58,13 @@ impl Store {
     /// Pass the `Uint8Array` you already hold — e.g. `new Uint8Array(await
     /// response.arrayBuffer())` or `new Uint8Array(await file.arrayBuffer())`. The bytes
     /// are copied ONCE into wasm linear memory (no intermediate UTF-16 JS string), then
-    /// validated as UTF-8 and parsed through the exact same path as [`load`](Self::load),
-    /// so the resulting store is identical to `Store.load(new TextDecoder().decode(bytes),
-    /// format)`. `format` is the same set [`load`](Self::load) accepts (`"turtle"` |
+    /// validated as UTF-8 and parsed through the same path as [`load`](Self::load).
+    /// `format` is the same set [`load`](Self::load) accepts (`"turtle"` |
     /// `"ntriples"` | `"nquads"` | `"trig"` | `"jsonld"` with the opt-in `jsonld` feature).
     /// Named graphs are folded into the default graph (as [`load`](Self::load)).
     ///
-    /// Invalid UTF-8 is rejected **fail-closed** with a `JsError` (a `try { … } catch` on
-    /// the JS side), the same error surface as a malformed document to [`load`](Self::load)
-    /// — never a panic, abort, or lossy decode.
+    /// Invalid UTF-8 throws a `JsError` in wasm without replacing malformed bytes.
+    /// On native targets, constructing that error can panic.
     #[wasm_bindgen(js_name = loadBytes)]
     pub fn load_bytes(data: &[u8], format: &str) -> Result<Store, JsError> {
         let text = decode_utf8(data)?;
@@ -80,9 +78,8 @@ impl Store {
     ///
     /// Identical semantics to [`loadWithBase`](Self::load_with_base) (a document-level
     /// `@base` still overrides the supplied `base`; the line-based formats
-    /// `"ntriples"` / `"nquads"` allow only absolute IRIs so `base` has no effect on them;
-    /// an invalid `base` is rejected with a `JsError`), only reading bytes instead of a JS
-    /// string. Invalid UTF-8 is rejected fail-closed exactly as in
+    /// `"ntriples"` / `"nquads"` ignore `base`, while formats that use it reject an
+    /// invalid IRI with a `JsError`). Invalid UTF-8 is rejected exactly as in
     /// [`loadBytes`](Self::load_bytes).
     #[wasm_bindgen(js_name = loadBytesWithBase)]
     pub fn load_bytes_with_base(data: &[u8], format: &str, base: &str) -> Result<Store, JsError> {

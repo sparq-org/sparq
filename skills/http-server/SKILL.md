@@ -216,7 +216,7 @@ Library surface re-exported from `sparq_server` (behind the default `server` fea
   max_query_bytes: Option<usize>,
   max_decompress_ratio: usize, max_subscriptions: usize, max_subscriptions_per_conn: usize,
   verbose: bool, redact_logs: bool, allow_remote: bool, auth_token: Option<String>, auth_token_read: bool,
-  service_allow: ServiceAllowlist, /* + time_travel_* / facets / complete under their features, + audit_log under audit-log feature */ }` with
+  service_allow: ServiceAllowlist, /* + load_allow and load_max_bytes under load-http, + time_travel_* / facets / complete under their features, + audit_log under audit-log feature */ }` with
   `ServerConfig::default()` and `ServerConfig::from_env()`.
   (`update_where_timeout` = separate, typically-SHORTER writer-side WHERE deadline for SPARQL
   UPDATE that bounds writer-queue **head-of-line blocking** from a slow update — `None` =
@@ -337,7 +337,9 @@ CONSTRUCT/DESCRIBE). <!-- sq-406acc --> An **absent / empty / `*/*` `Accept` get
 that default**; a present `Accept` that names **only unsupported media types without `*/*` is
 `406 Not Acceptable`** (Oxigraph parity, w3c/sparql-protocol#40) — sparq no longer silently
 falls back to JSON in that case (the EXPLAIN `Accept: text/x-sparq-explain` short-circuits this
-and the Graph-Store-Protocol read path keeps its lenient default):
+and the Graph-Store-Protocol read path keeps its lenient default). A type that the header names
+keeps its own weight, also `q=0`; `text/*`, `application/*` and `*/*` speak for the types that it
+does not name:
 
 | Query form | Accept | Content-Type returned |
 | --- | --- | --- |
@@ -552,8 +554,8 @@ curl -G http://127.0.0.1:3030/sparql \
 > - **Send the query** as the raw `application/sparql-query` body (preferred), OR as the
 >   `query=` value of an `application/x-www-form-urlencoded` body. No other Content-Type is
 >   accepted (else **415**); missing Content-Type is **415**.
-> - **Dataset graphs** (`default-graph-uri` / `named-graph-uri` / `union-default-graph`) ride
->   the **URL query string**, never the body — even when the query is the raw body.
+> - **Dataset graphs** (`default-graph-uri` / `named-graph-uri`) ride the **URL query string**.
+>   A form may name more of them in its body, as with POST.
 > - **Query-only:** an `update=` form field is a **400** and an `application/sparql-update`
 >   body is a **415** (it is not a valid operation under QUERY). Use POST for an update.
 > - It enforces the SAME auth / egress gates as GET/POST (a QUERY is a read — gated by
@@ -586,7 +588,9 @@ curl -G http://127.0.0.1:3030/sparql \
 > `Accept: text/csv` falls back to a JSON boolean** (CSV/TSV have no boolean serialisation). Run
 > it with
 > `cargo test -p sparq-conformance --features http-protocol --test http_protocol_suite`; the row
-> is in the central scoreboard (`W3C SPARQL 1.1 Protocol (HTTP)`).
+> is in the central scoreboard (`W3C SPARQL 1.1 Protocol (HTTP)`). The same test target sends the
+> W3C's own protocol and Graph Store manifests, after `scripts/fetch-conformance.sh` (row
+> `W3C SPARQL 1.1 Protocol and Graph Store manifests`).
 
 <!-- sq-1uuxz: comment separates the two adjacent blockquotes (markdownlint MD028). -->
 
@@ -680,6 +684,9 @@ curl -G http://127.0.0.1:3030/sparql \
 > each input, the hash index and the cumulative pairs considered by each join, including
 > exact fallback comparisons and pairs rejected by filters. If they exceed a cap, eligible
 > queries retry once with the original plan. ANALYZE honors the cap under a deadline alone. A count marked `stopped at cap` has no q-error.
+
+The default feature `sep-0002` lets queries calculate with dates, times and durations
+([rules](../sparql-query/SKILL.md)).
 
 **2. EXPLAIN a query plan (no execution) or analyze (execute + per-operator trace).**
 `text/plain` response. Use `explain` / `explain=plan` (or `Accept: text/x-sparq-explain`)
@@ -806,7 +813,9 @@ stream with a final `event: error` frame. Both transports share one registry + c
 source, so the per-conn / server-wide subscription caps and the `sparq_active_subscriptions`
 gauge count SSE streams and WS subscriptions together.
 
-**5. Graph Store read + write + operational endpoints.**
+**5. Graph Store read + write + operational endpoints.** `graph` is one absolute IRI, else the
+answer is a `400`. Relative IRIs in the body resolve against the name of the graph, and in a
+query or an update without a `BASE` against the URL of the endpoint (`http://host/sparql`).
 
 For the admin examples, substitute your write token for `<TOKEN>`. Run `sparq-server`
 from your build directory or put it on `PATH`.
@@ -835,9 +844,13 @@ curl -X PUT 'http://127.0.0.1:3030/sparql/graph?graph=http://ex/g' \
 # JSON-LD is a 400 if it takes far more memory or time to expand than its size warrants, or has
 # `@list` or `@set` directly inside a term whose `@container` is `@graph`, or a `@context` that puts a
 # keyword together from parts, such as `"@vocab": "@"`.
-# POST = MERGE (additive); selector-less POST to /sparql/graph creates a fresh server-named graph:
+# POST = MERGE (additive); selector-less POST to /sparql/graph creates a fresh server-named graph
+# and names it in the Location header:
 curl -X POST 'http://127.0.0.1:3030/sparql/graph?graph=http://ex/g' \
      -H 'content-type: application/n-triples' --data '<http://ex/s2> <http://ex/p> <http://ex/o2> .'
+# POST of several files at once (all or nothing; blank nodes stay apart by file):
+curl 'http://127.0.0.1:3030/sparql/graph?graph=http://ex/g' \
+     -F 'a=@one.ttl;type=text/turtle' -F 'b=@two.nt;type=application/n-triples'
 # DELETE = DROP the graph (204; 404 if a named graph is absent; ?default → CLEAR DEFAULT, always 204):
 curl -X DELETE 'http://127.0.0.1:3030/sparql/graph?graph=http://ex/g'
 
@@ -1844,6 +1857,8 @@ env overrides the default.
 | `--allow-remote` | `SPARQ_ALLOW_REMOTE` | off | opt in to a non-loopback bind; without it a non-loopback `--addr` is **refused** unless the surface is fully authenticated (`--auth-token` AND `--auth-token-read`), with it it warns and proceeds |
 | `--service-allow HOST[:PORT]\|*.SUFFIX[:PORT]` (repeatable) | `SPARQ_SERVICE_ALLOW` (comma/ws-sep) | empty = **deny ALL SERVICE** | (feature `service`) allowlist a SERVICE egress host (exact or `*.suffix` wildcard); a `:PORT` makes it **port-scoped** — that host on THAT port only (else every port) (`sq-a7jw4`); CLI + file + env are all merged (combined additively) |
 | `--service-allow-file PATH` | — | — | (feature `service`) load allowlist entries, one per line (`#` comments + blanks ignored) |
+| `--load-allow HOST[:PORT]\|*.SUFFIX[:PORT]` (repeatable) | `SPARQ_LOAD_ALLOW` (comma/ws-sep) | empty = **deny every `LOAD` over HTTP** | (feature `load-http`) a host that `LOAD <http://…>` in an update may read from; the syntax of `--service-allow`, flags and env are merged, see "LOAD over HTTP" |
+| `--load-max-bytes N` | `SPARQ_LOAD_MAX_BYTES` | `67108864` | (feature `load-http`) the most bytes that the documents of one update may have together, then `413` |
 | `--jsonld-document IRI PATH` (repeatable) | — | none = **every request context or frame is a `400`** | (feature `jsonld`) a JSON-LD context or frame that requests may name in a `Link` header; read at startup, never fetched — see "Document forms" |
 | `--cors-allow-origin ORIGIN` (repeatable) | `SPARQ_CORS_ALLOW_ORIGIN` (comma/ws-sep) | empty = **no CORS headers** | allowlist a first-party browser origin (`scheme://host[:port]`); a listed `Origin` is reflected into `Access-Control-Allow-Origin` (never `*`, never credentials) + `Vary: Origin`, preflight `OPTIONS` answered; CLI + file + env merged additively — see "CORS" |
 | `--cors-allow-origin-file PATH` | — | — | load CORS origins, one per line (`#` comments + blanks ignored) |
@@ -1947,15 +1962,16 @@ quota:
    repeating external calls.
    A query cannot start over once part of its response has been sent.
 3. **Decompression-ratio cap** (`--max-decompress-ratio`, `SPARQ_MAX_DECOMPRESS_RATIO`,
-   default `20`×, `0`=refuse gzip). When a GSP write body arrives `Content-Encoding: gzip`
+   default `20`×, `0`=refuse gzip). When a request body arrives `Content-Encoding: gzip`
    the server inflates it with a hard ceiling of
    `min(ratio × compressed_len, max_body_bytes)`, checked **during** inflate (bounded
    `Read::take`), and refuses with `413` the moment the decompressed output would cross it —
    so a tiny but pathologically compressible body cannot inflate into an OOM. `0` refuses
    gzip bodies outright (fail-closed). *Bounds:* the bodies **the server itself** inflates
-   (GSP `PUT`/`POST`). An unknown `Content-Encoding` is a `415`. *Caveat:* it does **not**
-   cover a compressed payload the *engine* fetches behind a SPARQL `LOAD <url>` / `SERVICE`
-   — those use their own ingest; `SERVICE` egress is bounded separately by limit 4. The
+   (a query, an update or an RDF document). An unknown `Content-Encoding` is a `415`.
+   *Caveat:* it does **not** cover what the *engine* fetches for a `SERVICE` or a
+   `LOAD <url>`. Limit 4 controls which hosts it may contact, and `--load-max-bytes`
+   limits how much a `LOAD` reads. The
    compressed bytes pass the `--max-body-bytes` gate first, and the decompressed ceiling is
    `min(ratio × compressed_len, max_body_bytes)` — so the decompressed output is itself capped
    at `max_body_bytes`, never `max_body_bytes × ratio`.
@@ -1971,6 +1987,8 @@ quota:
    The SERVICE agent ignores `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`: it always
    connects directly to the vetted address, so a proxy can never stand in for the
    destination the allowlist checked (#7012).
+   `LOAD <http://…>` (`--load-allow` / `SPARQ_LOAD_ALLOW`, default **deny ALL**, feature
+   `load-http`) has a list of its own with the same checks, see "LOAD over HTTP" below.
 
 Library callers set these on `ServerConfig` (`query_timeout`, `max_query_rows`,
 `max_query_bytes`, `max_decompress_ratio`, `service_allow`). Embedders driving the engine
@@ -2197,6 +2215,7 @@ identities and resource IRIs by design (see the privacy-boundary note above).
   endpoint for in-process SERVICE federation without re-opening the whole host. (This TIGHTENS
   earlier behaviour: a `host:port` entry used to have its port stripped and widen to every
   port; it now means EXACTLY that port. A port-LESS entry is unchanged — still every port.)
+  An entry that is not a host or `host:port`, such as a URL, stops the start with an error.
   Unlike the engine's standalone default (which lets
   public IPs through and only blocks private ones), the server is **strict**: even a public
   host must be on the allowlist. The allowlist applies uniformly to queries, ASK,
@@ -2225,6 +2244,24 @@ identities and resource IRIs by design (see the privacy-boundary note above).
     one shared writer thread with no per-request header context (batch-mates may carry different
     tokens), so federated `INSERT … WHERE` updates continue to use the operator's static
     `service_allow`.
+- **LOAD over HTTP** (feature `load-http`, off by default). `LOAD <http://…>` and
+  `LOAD <https://…>` in an update read a document from another server. Without the feature this is
+  a `400`. With it, only hosts in `--load-allow` or `SPARQ_LOAD_ALLOW` can be reached, and none by
+  default. Syntax and checks are those of SERVICE above, also for each redirect, but permission
+  for SERVICE is none for `LOAD`, or the other way round.
+  - The server reads all documents of an update before the update takes its turn, so other updates
+    don't wait for the network. If one can't be read, nothing of the update is applied, except that
+    `LOAD SILENT` goes on without its document.
+  - Reading may take as long as a query (`--query-timeout`; 30 seconds if that is off) and
+    `--load-max-bytes` in total. Up to `--max-concurrent` updates can read at the same time, so
+    plan memory for that many. The loaded triples count for `--max-query-rows` and
+    `--max-query-bytes`.
+  - A host that is not allowed is a `403`, documents that are too long a `413`, too slow a `503`,
+    and any other failure a `400`. The body doesn't say more. The reason is in the log with
+    `--verbose --log-full-requests`.
+  - Formats: Turtle, TriG, N-Triples, N-Quads, and RDF/XML and JSON-LD in builds that have them. A
+    JSON-LD document whose context is another address is refused: contexts are not fetched.
+  - `LOAD <file://…>` stays refused.
 - **Feature flags.** `server` (default-on) pulls axum/tokio/tower — the binary needs it
   (`required-features = ["server"]`). `?generation=N` pinning + the `Sparq-Generation`
   header are in the **default build** (bounded to the ring's concurrency-retention window —
@@ -2260,8 +2297,8 @@ identities and resource IRIs by design (see the privacy-boundary note above).
   resolved IRIs and base for `IRI()` and `URI()`. Empty templates such as `DELETE WHERE {}`
   also accept a dataset override. These parameters apply to `WHERE` clauses, so together with `ADD`, `COPY` or `MOVE` the answer
   is `400`; the same holds for a graph-store `PATCH` of a named graph. Put `VERSION` only in the initial prologue.
-  A failing operation is refused with `400`, atomically (no partial effect
-  published). `apply_update` **blocks** (group-commit + O(graph) fork) — never call it on the
+  A failing operation is refused with `400` (a `LOAD` over HTTP also with `403`, `413` or `503`),
+  atomically (no partial effect published). `apply_update` **blocks** (group-commit + O(graph) fork) — never call it on the
   async runtime directly; the HTTP handler (and the GSP write verbs) already use
   `spawn_blocking`.
 - **Multi-operation update bodies are accepted and applied ATOMICALLY (one request, one

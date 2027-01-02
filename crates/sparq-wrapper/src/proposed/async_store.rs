@@ -24,11 +24,8 @@
 //! [`AsyncStoreBackend`] requires an implementation to start no I/O before the
 //! stream or future it returned is first polled, and to abandon that work when
 //! it is dropped; for a backend meeting that obligation a dropped traversal is
-//! a cancelled one, and a partially consumed remote result set is abandoned
-//! rather than drained. A backend that ignores the contract — one that spawns
-//! the request onto a runtime inside [`objects`](AsyncStoreBackend::objects),
-//! say — keeps that work running no matter what the wrapper does, because the
-//! wrapper holds no handle to it.
+//! a cancelled one. For a backend that breaks the contract, dropping the stream
+//! may leave remote work running.
 //!
 //! The wrapper has no runtime dependency and never blocks: it contains no
 //! executor, spawns nothing, and only ever forwards the caller's
@@ -193,6 +190,7 @@ impl<B: AsyncStoreBackend> AsyncStore<B> {
 
     /// Deletes one triple, returning the backend future that performs the
     /// write and resolves to whether it changed the store.
+    /// A literal subject is rejected before the backend is called.
     pub fn delete(
         &self,
         subject: impl Into<Term>,
@@ -306,8 +304,7 @@ impl<'store, B: AsyncStoreBackend> AsyncNode<'store, B> {
 
 /// A stream of nodes bound to one [`AsyncStore`].
 ///
-/// Each backend term is wrapped as it arrives, so the first node is observable
-/// long before the backend finishes producing. There is deliberately no
+/// Each backend term is wrapped as it arrives. There is deliberately no
 /// `collect`: buffering a remote result set is the caller's decision, not the
 /// wrapper's. Dropping the stream drops the backend stream and never polls it
 /// again, which cancels the traversal for any backend honouring the

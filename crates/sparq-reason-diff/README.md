@@ -27,4 +27,4 @@ cargo test -p sparq-reason-diff --features rl-oracle \
 
 ## License
 
-MIT OR Apache-2.0 (workspace).
+MIT (workspace).

@@ -9,11 +9,10 @@
 windowed **continuous SPARQL queries** over timestamped triple streams, as a
 deterministic **library** — no async runtime, no wall clock, no service.
 
-The engine never reads a clock: timestamps are application-supplied `u64`s and time
-advances only through pushed values, so the whole pipeline is a pure function of the
-pushed `(triple, ts)` sequence — replayable, unit-testable, wasm-safe. Like
-`sparq-reason` / `sparq-shacl` it is **isolated**: only its `sparq-rsp-wasm` bundle depends on
-it, so the core engine and the wasm build carry zero streaming code.
+Event time advances only through application-supplied `u64` timestamps.
+The optional native evaluation timeout uses a separate monotonic clock.
+The browser version ships in `sparq-rsp-wasm`. The core engine and lean wasm
+bundle carry no streaming code.
 
 ## 🚀 Quickstart
 
@@ -45,9 +44,9 @@ q.flush(|result| { /* end-of-stream: close everything up to max ts */ })?;
 ## ✨ Features
 
 - **Windows (S2R)** — `WindowSpec::time` half-open `[t0 + k·step, t0 + k·step + range)`
-  time windows (tumbling, or overlapping when `step < range`) and `WindowSpec::count`
-  CQL-style row windows; closure is driven by the `max_ts − max_delay` watermark, with
-  out-of-order tolerance and empty-window reporting. The default-off `session_windows`
+  time windows (tumbling, or overlapping when `step < range`) close at the `max_ts − max_delay`
+  watermark, with out-of-order tolerance and empty-window reporting. `WindowSpec::count`
+  takes rows in arrival order and reports on each slide. The default-off `session_windows`
   feature adds `WindowSpec::session(gap)`: maximal event-time runs split by an inactivity
   gap greater than or equal to `gap`, with inclusive `[first.ts, last.ts]` bounds.
 - **Continuous queries (R2R)** — `ContinuousQuery` (SELECT), `ContinuousConstruct`

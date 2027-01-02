@@ -599,7 +599,8 @@ fn replace_ws(s: &str) -> String {
         .collect()
 }
 
-/// Parses an XSD integer lexical form (after whitespace collapse) to `i128`.
+/// Parses an XSD integer after whitespace collapse. Returns `None` for invalid syntax
+/// or a magnitude above `i128::MAX`, including `i128::MIN`.
 #[must_use]
 pub fn parse_integer(lex: &str) -> Option<i128> {
     let s = collapse(lex);
