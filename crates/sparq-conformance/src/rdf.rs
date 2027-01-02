@@ -8,7 +8,16 @@ use std::path::{Path, PathBuf};
 /// relative IRI in manifests, data files and queries is resolved, so that
 /// graph names referenced from queries line up with the loaded graph data.
 pub fn file_iri(path: &Path) -> String {
-    format!("file://{}", path.display())
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut iri = String::from("file://");
+    for &b in abs.to_string_lossy().as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'.' | b'_' | b'~') {
+            iri.push(b as char);
+        } else {
+            iri.push_str(&format!("%{b:02X}"));
+        }
+    }
+    iri
 }
 
 /// Map a manifest-local test IRI to its published directory, preserving explicit IRIs.
@@ -22,7 +31,19 @@ pub(crate) fn published_iri(id: &str, directory: &Path, base: &str) -> String {
 
 /// Inverse of [`file_iri`].
 pub fn iri_to_path(iri: &str) -> Option<PathBuf> {
-    iri.strip_prefix("file://").map(PathBuf::from)
+    let p = iri.strip_prefix("file://")?;
+    let p = p.split(['#', '?']).next().unwrap_or(p).as_bytes();
+    let mut out = Vec::with_capacity(p.len());
+    let mut bytes = p.iter().copied();
+    while let Some(b) = bytes.next() {
+        if b == b'%' {
+            let hex = [bytes.next()?, bytes.next()?];
+            out.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
+        } else {
+            out.push(b);
+        }
+    }
+    String::from_utf8(out).ok().map(PathBuf::from)
 }
 
 /// Parses an RDF document (Turtle / N-Triples by default, RDF/XML for `.rdf`)
@@ -93,9 +114,10 @@ pub struct MiniGraph {
 
 impl MiniGraph {
     pub fn load(path: &Path) -> Result<Self, String> {
-        Ok(Self {
-            triples: parse_file(path)?,
-        })
+        let mut triples = parse_file(path)?;
+        let mut seen = std::collections::HashSet::new();
+        triples.retain(|t| seen.insert(t.clone()));
+        Ok(Self { triples })
     }
 
     pub fn objects<'a>(&'a self, s: &NamedOrBlankNode, p: &str) -> Vec<&'a Term> {
@@ -212,6 +234,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn local_document_paths_round_trip_without_fragments() {
+        let path = Path::new("/tmp/dir #1/100%?.ttl");
+        let iri = file_iri(path);
+        assert_eq!(iri, "file:///tmp/dir%20%231/100%25%3F.ttl");
+        assert_eq!(iri_to_path(&format!("{iri}#test")).as_deref(), Some(path));
+        assert!(file_iri(Path::new("a.ttl")).starts_with("file:///"));
+    }
+
+    #[test]
     fn checked_lists_never_return_a_partial_prefix() {
         let head = Term::NamedNode(oxrdf::NamedNode::new("https://example.test/#head").unwrap());
         for (body, valid) in [
@@ -239,5 +270,39 @@ mod tests {
                 assert_eq!(result.unwrap().len(), 1);
             }
         }
+    }
+
+    #[test]
+    fn datasets_keep_named_graphs_and_their_syntax() {
+        let f = crate::syntax_suite::tests::Fixture::new();
+        for (name, doc) in [
+            ("data.trig", "GRAPH <urn:g> { <urn:s> <urn:p> <urn:o> . }"),
+            ("data.nq", "<urn:s> <urn:p> <urn:o> <urn:g> ."),
+        ] {
+            let quads = parse_file_quads(&f.write(name, doc)).unwrap();
+            assert_eq!(quads.len(), 1);
+            assert_eq!(quads[0].graph_name.to_string(), "<urn:g>");
+        }
+        let path = f.write("data.ttl", "<s> <p> <o> .");
+        let quads = parse_file_quads(&path).unwrap();
+        assert!(quads[0].graph_name.is_default_graph());
+        assert_eq!(
+            quads[0].object.to_string(),
+            format!("<{}>", file_iri(&f.0.join("o")))
+        );
+    }
+
+    #[test]
+    fn list_walks_named_and_blank_cells_and_stops_at_nil() {
+        let f = crate::syntax_suite::tests::Fixture::new();
+        let path = f.write(
+            "list.ttl",
+            "@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>.
+            <urn:head> rdf:first <urn:a>; rdf:rest (<urn:b>).
+            rdf:nil rdf:first <urn:extra>.",
+        );
+        let graph = MiniGraph::load(&path).unwrap();
+        let iri = |s| Term::NamedNode(oxrdf::NamedNode::new(s).unwrap());
+        assert_eq!(graph.list(&iri("urn:head")), [iri("urn:a"), iri("urn:b")]);
     }
 }

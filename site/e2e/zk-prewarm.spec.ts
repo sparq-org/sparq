@@ -15,9 +15,9 @@
 // would bump it to 2. The pre-warm pill (`[data-prover="ready"]`) and the proof-result
 // card (`[data-proof-result]`) are the DOM anchors we await — no copy-scraping.
 //
-// THE COI RELOAD. The page ships the coi-serviceworker shim (public/coi-serviceworker.js,
-// registered in app/layout.tsx) so `crossOriginIsolated` becomes true on plain static
-// hosting. On a fresh visit that SW registers and reloads the tab ONCE; the cold-start
+// THE COI RELOAD. The page, alone on this site, ships the coi-serviceworker shim
+// (src/lib/prover-page.ts) so `crossOriginIsolated` becomes true on plain static hosting. Opened
+// directly, as here, that SW registers and reloads the tab ONCE; the cold-start
 // counter is per-document, so it is the POST-RELOAD load that pre-warms. We therefore
 // wait for the readiness pill to settle (which only happens after the reload) before
 // reading the counter — `gotoSettled` encapsulates that.
@@ -126,21 +126,48 @@ test("the composition reaches ELIGIBLE with only the age-gate verified live", as
   }
 });
 
-// [OPUS-4.8] sq-8dx2 — the FALLBACK: switch to "Captured + verify" and run a REAL in-tab
-// bb.js verifyProof over the captured ProofManifest's bundled age-gate sub-proof. The
-// bundled bytes are a genuine UltraHonk transcript; this asserts the live verify passes.
-test("captured-manifest fallback verifies a real proof in-tab", async ({ page }) => {
+// The other mode checks a whole presentation that the native prover made: every row gets its
+// tick from a check in this tab.
+test("every proof of the captured presentation verifies in-tab", async ({ page }) => {
   await gotoReady(page);
 
   await page.getByRole("button", { name: "Captured + verify" }).click();
-  await page.getByRole("button", { name: "Verify captured proof" }).click();
+  await page.getByRole("button", { name: "Verify captured proofs" }).click();
 
   const verifyCard = page.locator("[data-verify-result]");
   await expect(verifyCard).toBeVisible({ timeout: 90_000 });
   await expect(verifyCard).toHaveAttribute("data-verify-ok", "true");
 
-  // The composed verdict also reaches ELIGIBLE on the fallback path.
+  const rows = await page.locator("[data-zk-step]").count();
+  expect(rows).toBeGreaterThan(1);
+  await expect(page.locator('[data-zk-step-status="verified"]')).toHaveCount(rows);
   await expect(page.locator('[data-zk-verdict="eligible"]')).toBeVisible();
+  // The verifier shares the prover's one cold start.
+  expect(await coldStarts(page)).toBe(1);
+});
+
+test("a captured proof that was changed shows as failed", async ({ page }) => {
+  await gotoReady(page);
+  // In the page, because `page.route` doesn't see what the service worker fetches.
+  await page.evaluate(() => {
+    const load = window.fetch;
+    window.fetch = async (...request) => {
+      const response = await load(...request);
+      if (!String(request[0]).endsWith("/zk/car-hire-manifest.json")) return response;
+      const manifest = await response.json();
+      manifest.subProofs[0].proof[5000] ^= 1;
+      return Response.json(manifest);
+    };
+  });
+
+  await page.getByRole("button", { name: "Captured + verify" }).click();
+  await page.getByRole("button", { name: "Verify captured proofs" }).click();
+
+  await expect(page.locator("[data-verify-result]")).toHaveAttribute("data-verify-ok", "false", {
+    timeout: 90_000,
+  });
+  await expect(page.locator('[data-zk-step-status="failed"]')).toHaveCount(1);
+  await expect(page.locator('[data-zk-verdict="pending"]')).toBeVisible();
 });
 
 test("a holder under 25 gets no proof", async ({ page }) => {

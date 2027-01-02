@@ -66,6 +66,7 @@ use crate::graph_reads::{audited, ReadAudit};
 use crate::negotiate::{
     negotiate_graph, negotiate_graph_or_406, negotiate_or_406, Format, GraphFormat,
 };
+use crate::partial::{Part, Partial};
 use crate::results;
 use crate::slow_query::{Held, Queued, SlowQueries, Timer};
 use crate::stream_pin::{PinnedSender, StalePins, StreamPin};
@@ -547,6 +548,16 @@ pub struct ServerConfig {
     /// this field is still present (so the config shape is stable) but inert: no
     /// federation code is compiled and a SERVICE clause errors at execution as before.
     pub service_allow: crate::service_config::ServiceAllowlist,
+    /// The hosts that `LOAD <http://…>` in an update may read from (`--load-allow`,
+    /// `SPARQ_LOAD_ALLOW`), with the syntax and the address checks of
+    /// [`service_allow`](Self::service_allow), but a list of its own. Empty by default: every
+    /// such `LOAD` is then a `403`.
+    #[cfg(feature = "load-http")]
+    pub load_allow: crate::service_config::ServiceAllowlist,
+    /// The most bytes that the documents of one update may have together (`--load-max-bytes`,
+    /// `SPARQ_LOAD_MAX_BYTES`).
+    #[cfg(feature = "load-http")]
+    pub load_max_bytes: u64,
     /// The JSON-LD contexts and frames a request may name in a `Link` header, by IRI
     /// (`--jsonld-document`). Empty by default: a request that names one is then a `400`.
     /// The server never fetches a context.
@@ -647,7 +658,7 @@ pub struct ServerConfig {
     /// `GET /sparql` with no `query` returns the historical `400 missing 'query'`.
     ///
     /// This field exists only with the `federation-descriptors` cargo feature (like
-    /// [`time_travel_generations`](Self::time_travel_generations) under `time-travel`); a
+    /// `time_travel_generations` under `time-travel`); a
     /// build without that feature compiles no descriptor code and pays zero cost. Set by the
     /// binary's `--federation-descriptors` flag / `SPARQ_FEDERATION_DESCRIPTORS=1` env.
     #[cfg(feature = "federation-descriptors")]
@@ -665,9 +676,9 @@ pub struct ServerConfig {
     #[cfg(feature = "facets")]
     pub facets: bool,
     /// (sq-lsp7k.9.3) OPT-IN completion endpoint. When `true`, the server serves
-    /// `GET /complete?q=<text>` from a `sparq_text::CompletionIndex` of the default graph in one
-    /// pinned generation. The index is cached in [`AppState`] and rebuilt on the blocking pool
-    /// by the first request after a write. Results are capped at 100 candidates. It cannot apply
+    /// `GET /complete?q=<text>` from a `sparq_text::CompletionIndex` of the default graph, or of the
+    /// named graph `graph=<iri>`, in one pinned generation. The index is cached in [`AppState`] and
+    /// rebuilt on the blocking pool by the first request after a write. Results are capped at 100 candidates. It cannot apply
     /// per-user graph permissions, so it answers `403` when `solid_authz` is also set. `false`
     /// (the default) leaves the endpoint off: `/complete` is `404`.
     ///
@@ -685,7 +696,7 @@ pub struct ServerConfig {
     /// default) leaves it off: `/tpf` is `404`.
     ///
     /// This field exists only with the `tpf` cargo feature (like
-    /// [`federation_descriptors`](Self::federation_descriptors) under
+    /// `federation_descriptors` under
     /// `federation-descriptors`); a build without that feature compiles no TPF code and pays
     /// zero cost. Set by the binary's `--tpf` flag / `SPARQ_TPF=1` env.
     #[cfg(feature = "tpf")]
@@ -721,7 +732,7 @@ pub struct ServerConfig {
     /// default) leaves it off: `/shacl/validate` is `404`.
     ///
     /// This field exists only with the `shacl` cargo feature (like
-    /// [`tpf`](Self::tpf) under `tpf`); a build without that feature compiles no SHACL code
+    /// `tpf` under `tpf`); a build without that feature compiles no SHACL code
     /// and pays zero cost. Set by the binary's `--shacl` flag / `SPARQ_SHACL=1` env. Validation
     /// is a READ over the store, so the endpoint is gated by the read auth like any GET.
     #[cfg(feature = "shacl")]
@@ -747,7 +758,7 @@ pub struct ServerConfig {
     /// default) leaves it off: a `text/n3` `PATCH` body is `415` (the always-on
     /// `application/sparql-update` `PATCH` dialect is unaffected — it never depends on this flag).
     ///
-    /// This field exists only with the `n3-patch` cargo feature (like [`tpf`](Self::tpf) under
+    /// This field exists only with the `n3-patch` cargo feature (like `tpf` under
     /// `tpf`); a build without that feature compiles no N3-Patch code and pays zero cost. Set by
     /// the binary's `--n3-patch` flag / `SPARQ_N3_PATCH=1` env. A `PATCH` is a WRITE, so it is
     /// gated by `--auth-token` exactly like an UPDATE.
@@ -762,22 +773,29 @@ pub struct ServerConfig {
     /// (the agent runs the returned `canonical_sparql` through the normal `/sparql` path). `false`
     /// (the default) leaves it off: `/terse/transpile` is `404`.
     ///
-    /// This field exists only with the `terse` cargo feature (like [`tpf`](Self::tpf) under
+    /// This field exists only with the `terse` cargo feature (like `tpf` under
     /// `tpf`); a build without that feature compiles no terse code and pays zero cost. Set by the
-    /// binary's `--terse` flag / `SPARQ_TERSE=1` env. Transpiling neither reads nor mutates the
-    /// store, but it is a query-shaped operation, so the endpoint is gated by the read auth like a
-    /// GET. The server compiles the LEAN `sparq-terse` build (no `vectors`): a `V("phrase")`
-    /// construct loud-FAILS with a `400` rather than guessing — concept resolution is a future
-    /// `vectors`-gated extension (the `V()` ambiguity caveat is tracked by `sq-26fdp`).
+    /// binary's `--terse` flag / `SPARQ_TERSE=1` env. The endpoint requires read access like a
+    /// GET and never modifies the store. Keywords need no data. A `V("phrase")` returns `400`
+    /// without the `terse-vectors` feature. With it, phrase lookup reads labels in the default
+    /// graph and can fall back to a vector search.
     #[cfg(feature = "terse")]
     pub terse: bool,
+    /// The `.spqv` vector store for a `V("phrase")` that no label matches; the client sends the
+    /// phrase's vector. Vectors are keyed by the ids of one stored database, so this needs
+    /// [`terse`](Self::terse) and a [`persist_dir`](Self::persist_dir) that already holds the
+    /// database the store was built from. Vector lookup returns `409` if the graph fingerprint
+    /// differs. The fingerprint cannot detect reassigned term ids or every write. Rebuild the
+    /// store after writes, imports or restores. Set by `--terse-vectors` / `SPARQ_TERSE_VECTORS`.
+    #[cfg(feature = "terse-vectors")]
+    pub terse_vectors: Option<std::path::PathBuf>,
     /// (sq-lsp7k.10) OPT-IN named-parameterized-template surface. When `true`, the
     /// server serves the `/templates` REST store (list / `PUT`-`GET`-`DELETE`
     /// `/templates/{name}` / `POST`-invoke) over `sparq_engine::templates` — the GraphDB
     /// "SPARQL templates" / Stardog "stored queries" parity surface. `false` (the default)
     /// leaves it off: every `/templates` path is `404`.
     ///
-    /// This field exists only with the `templates` cargo feature (like [`tpf`](Self::tpf)
+    /// This field exists only with the `templates` cargo feature (like `tpf`
     /// under `tpf`); a build without that feature compiles no template code and pays zero
     /// cost. Set by the binary's `--templates` flag / `SPARQ_TEMPLATES=1` env. Reading /
     /// invoking a QUERY template is read-gated; storing / deleting a template and invoking
@@ -996,6 +1014,10 @@ impl Default for ServerConfig {
             auth_token_read: false,
             // sq-4w18: safe default — empty allowlist = deny ALL SERVICE.
             service_allow: crate::service_config::ServiceAllowlist::default(),
+            #[cfg(feature = "load-http")]
+            load_allow: crate::service_config::ServiceAllowlist::default(),
+            #[cfg(feature = "load-http")]
+            load_max_bytes: 64 << 20,
             #[cfg(feature = "jsonld")]
             jsonld_documents: crate::jsonld::JsonLdDocuments::default(),
             // sq-9xoh: no per-request override by default — every request uses the
@@ -1060,6 +1082,8 @@ impl Default for ServerConfig {
             // SPARQ_TERSE=1).
             #[cfg(feature = "terse")]
             terse: false,
+            #[cfg(feature = "terse-vectors")]
+            terse_vectors: None,
             // sq-lsp7k.10: safe default — the OPT-IN template surface is OFF even
             // when the feature is compiled in (the operator opts in deliberately via
             // --templates / SPARQ_TEMPLATES=1), and the store is in-memory unless a
@@ -1333,6 +1357,15 @@ impl ServerConfig {
                 .add_many(&v)
                 .map_err(|e| format!("SPARQ_SERVICE_ALLOW: {e}"))?;
         }
+        #[cfg(feature = "load-http")]
+        {
+            if let Ok(v) = std::env::var("SPARQ_LOAD_ALLOW") {
+                cfg.load_allow.add_many(&v).map_err(|e| format!("SPARQ_LOAD_ALLOW: {e}"))?;
+            }
+            if let Some(n) = env_parse::<u64>("SPARQ_LOAD_MAX_BYTES") {
+                cfg.load_max_bytes = n;
+            }
+        }
         // sq-o7o0: first-party CORS origin allowlist baseline from
         // SPARQ_CORS_ALLOW_ORIGIN (comma/whitespace-separated). The binary then ADDS any
         // `--cors-allow-origin` / `--cors-allow-origin-file` entries (the union — CLI only
@@ -1431,6 +1464,10 @@ impl ServerConfig {
         #[cfg(feature = "terse")]
         if let Ok(v) = std::env::var("SPARQ_TERSE") {
             cfg.terse = env_truthy(&v);
+        }
+        #[cfg(feature = "terse-vectors")]
+        if let Ok(v) = std::env::var("SPARQ_TERSE_VECTORS") {
+            cfg.terse_vectors = (!v.is_empty()).then(|| v.into());
         }
         // sq-lsp7k.10: SPARQ_TEMPLATES truthy ("1"/"true"/"yes"/"on") serves the
         // OPT-IN named-parameterized-template REST surface (/templates); SPARQ_TEMPLATES_FILE
@@ -2161,6 +2198,9 @@ const SHACL_GUARD_UNEVALUABLE_PREFIX: &str = "\u{1}shacl-guard-unevaluable\u{1}"
 pub(crate) enum WriteOp {
     /// SPARQL Update text.
     Sparql(String),
+    /// SPARQL Update text, and the documents that its `LOAD` operations read.
+    #[cfg(feature = "load-http")]
+    Load(String, sparq_engine::LoadedDocuments),
     /// A Solid N3 Patch, resolved against the store when the writer gets to it.
     #[cfg(feature = "n3-patch")]
     N3Patch(Box<crate::n3_patch::GraphPatch>),
@@ -2171,6 +2211,8 @@ impl WriteOp {
     fn text(&self) -> &str {
         match self {
             WriteOp::Sparql(update) => update,
+            #[cfg(feature = "load-http")]
+            WriteOp::Load(update, _) => update,
             #[cfg(feature = "n3-patch")]
             WriteOp::N3Patch(patch) => &patch.text,
         }
@@ -2333,6 +2375,32 @@ impl DurableStore {
 }
 
 impl ServerApplier {
+    /// Applies a SPARQL Update to the working copy of a batch.
+    ///
+    /// (Copilot PR#80) When mirroring durably, CAPTURE the resolved effect log of
+    /// the in-memory application so the durable graph can replay the EXACT committed delta —
+    /// never re-executing the (possibly non-deterministic / side-effecting) update text. With
+    /// no durable mirror this is `update_in_place_with_budget` exactly as before (no capture).
+    fn apply_sparql(
+        &mut self,
+        working: &mut Graph,
+        update: &str,
+        budget: &QueryBudget,
+    ) -> Result<(), String> {
+        let Some(d) = &mut self.durable else {
+            return with_engine_scope(&self.config, || {
+                sparq_engine::update_in_place_with_budget(working, update, budget)
+            });
+        };
+        let effects = with_engine_scope(&self.config, || {
+            sparq_engine::update_in_place_capturing(working, update, budget)
+        })?;
+        // Record for the durable mirror ONLY after it applied cleanly in memory — a
+        // rejected update is never persisted (it is not published either).
+        d.batch.extend(effects);
+        Ok(())
+    }
+
     fn new(config: Arc<ServerConfig>) -> Self {
         Self {
             inner: GraphApplier::default(),
@@ -2423,23 +2491,12 @@ impl ApplyUpdates for ServerApplier {
         // Records on drop: a failed update is not replayed.
         let slow = self.slow_queries.get().map(|log| log.time_update(update.text()));
         match update {
-            // (Copilot PR#80) When mirroring durably, CAPTURE the resolved effect log of
-            // the in-memory application so the durable graph can replay the EXACT committed delta —
-            // never re-executing the (possibly non-deterministic / side-effecting) update text. With
-            // no durable mirror this is `update_in_place_with_budget` exactly as before (no capture).
-            WriteOp::Sparql(update) => {
-                if let Some(d) = &mut self.durable {
-                    let effects = with_engine_scope(&self.config, || {
-                        sparq_engine::update_in_place_capturing(working, update, &budget)
-                    })?;
-                    // Record for the durable mirror ONLY after it applied cleanly in memory — a
-                    // rejected update is never persisted (it is not published either).
-                    d.batch.extend(effects);
-                } else {
-                    with_engine_scope(&self.config, || {
-                        sparq_engine::update_in_place_with_budget(working, update, &budget)
-                    })?;
-                }
+            WriteOp::Sparql(update) => self.apply_sparql(working, update, &budget)?,
+            #[cfg(feature = "load-http")]
+            WriteOp::Load(update, documents) => {
+                sparq_engine::with_loaded_documents(documents, || {
+                    self.apply_sparql(working, update, &budget)
+                })?;
             }
             #[cfg(feature = "n3-patch")]
             WriteOp::N3Patch(patch) => {
@@ -2797,9 +2854,11 @@ pub struct AppState {
     metrics: Arc<crate::metrics::Metrics>,
     /// Set by `with_slow_query_log`.
     slow_queries: SlowQueries,
-    /// The completion index of the generation it was last asked for (see [`crate::complete`]).
+    /// The completion indexes of the generation it was last asked for (see [`crate::complete`]).
     #[cfg(feature = "complete")]
     completions: Arc<crate::complete::CompletionCache>,
+    #[cfg(feature = "terse-vectors")]
+    terse_phrases: Arc<crate::terse::phrases::PhraseCache>,
     /// (sq-gos8) The opt-in structured access-audit sink. `None` unless the operator
     /// configured one (`--access-audit` / `SPARQ_ACCESS_AUDIT`); shared across handlers.
     #[cfg(feature = "access-audit")]
@@ -3179,6 +3238,8 @@ impl AppState {
         >,
     ) -> Result<Self, String> {
         let config = config.finalize();
+        #[cfg(feature = "terse-vectors")]
+        let terse_phrases = Arc::new(crate::terse::phrases::PhraseCache::open(&config)?);
         // sq-7cxr: resolve the durable graph (open existing / create fresh) when a
         // persistence dir is configured. `seed` is what the ring starts from; `durable` is the
         // on-disk graph the writer mirrors committed batches to.
@@ -3295,6 +3356,8 @@ impl AppState {
             slow_queries,
             #[cfg(feature = "complete")]
             completions: Arc::default(),
+            #[cfg(feature = "terse-vectors")]
+            terse_phrases,
             #[cfg(feature = "access-audit")]
             access_audit_sink,
             #[cfg(feature = "access-audit")]
@@ -3373,7 +3436,10 @@ impl AppState {
     /// The audit of what this query reads, if the operator asked for one.
     #[cfg(feature = "access-audit")]
     fn read_audit(&self, headers: &HeaderMap, sparql: &str) -> Option<ReadAudit> {
-        let sink = self.access_audit_sink.as_ref().filter(|_| self.audit_graph_reads)?;
+        let sink = self
+            .access_audit_sink
+            .as_ref()
+            .filter(|_| self.audit_graph_reads)?;
         Some(ReadAudit {
             sink: Arc::clone(sink),
             actor: crate::access_audit::Actor::from_session(
@@ -3495,6 +3561,11 @@ impl AppState {
         &self.completions
     }
 
+    #[cfg(feature = "terse-vectors")]
+    pub(crate) fn terse_phrases(&self) -> &crate::terse::phrases::PhraseCache {
+        &self.terse_phrases
+    }
+
     /// Pins the serving lineage and its generation together for authorization caching.
     #[cfg(all(feature = "solid-authz", feature = "backup"))]
     pub(crate) fn authz_core(&self) -> Arc<ServingCore> {
@@ -3577,6 +3648,12 @@ impl AppState {
         // default-graph / dynamically-scoped writes still fall back to the global pod
         // (conservative, never under-invalidating). See [`touched_pods`].
         let touched = touched_pods(sparql);
+        // Before the writer gets the update, so that no other update waits for the network, and
+        // a replayed batch doesn't fetch them again.
+        #[cfg(feature = "load-http")]
+        if let Some(documents) = crate::load_http::read_documents(&self.config, sparql)? {
+            return self.submit_write(WriteOp::Load(sparql.to_string(), documents), touched);
+        }
         self.submit_write(WriteOp::Sparql(sparql.to_string()), touched)
     }
 
@@ -3596,16 +3673,7 @@ impl AppState {
         let result = self.writer().submit(write, touched);
         match result {
             Ok(number) => {
-                // Monotonic max: batch-mates share a generation number and may ack in
-                // any order relative to a later batch's submitters.
-                self.commits.send_if_modified(|g| {
-                    if number > *g {
-                        *g = number;
-                        true
-                    } else {
-                        false
-                    }
-                });
+                self.announce_commit();
                 Ok(number)
             }
             Err(WriteError::Rejected(e)) => Err(e),
@@ -3838,6 +3906,8 @@ impl AppState {
         // Release the replaced graph's index without waiting for another request.
         #[cfg(feature = "complete")]
         self.completions.clear();
+        #[cfg(feature = "terse-vectors")]
+        self.terse_phrases.forget();
         // Advance the commit watch so active subscriptions re-evaluate against the restored store.
         let restored_gen = self.current().number();
         self.commits.send_replace(restored_gen);
@@ -3907,19 +3977,14 @@ impl AppState {
         // Import + FULLY validate the artifact first (fail-closed — nothing on disk is touched yet).
         let (graph, meta) = sparq_serve::backup_import(input)
             .map_err(|e| RestoreError::Refused(e.to_string()))?;
+        // The import gives the terms new ids. Forget the vectors before a request sees them.
+        #[cfg(feature = "terse-vectors")]
+        self.terse_phrases.forget();
         // Route the crash-safe durable swap through the existing writer thread (sequenced with
         // updates; no concurrent durable mutation possible). It publishes the restored snapshot.
         match self.writer().restore(graph) {
-            Ok(Ok(number)) => {
-                // Re-evaluate active subscriptions against the restored (now-published) generation.
-                self.commits.send_if_modified(|g| {
-                    if number > *g {
-                        *g = number;
-                        true
-                    } else {
-                        false
-                    }
-                });
+            Ok(Ok(_)) => {
+                self.announce_commit();
                 Ok(meta.generation)
             }
             // A durable-swap failure: rolled back (the old store intact, the writer appending to
@@ -3934,6 +3999,16 @@ impl AppState {
                 e
             ))),
         }
+    }
+
+    /// Wakes the subscriptions if they have not seen the current generation. Its number is read
+    /// under the lock of the channel and not taken from the write that was acknowledged: a restore
+    /// can have started a new count below that number in the meantime.
+    fn announce_commit(&self) {
+        self.commits.send_if_modified(|seen| {
+            let current = self.current().number();
+            std::mem::replace(seen, current) != current
+        });
     }
 
     /// A receiver of the committed generation number for a subscription connection (T23).
@@ -4070,9 +4145,9 @@ pub fn router(state: AppState) -> Router {
     // sq-vczh2 (epic sq-2m6zm): OPT-IN verifiable terse-transpiler endpoint.
     // Compiled only with the `terse` feature; even then the handler refuses (404) unless the
     // config flag is set. POST only — the client sends a terse query and the server returns the
-    // canonical SPARQL it expands to (it never executes it). See [`terse_transpile_endpoint`].
+    // canonical SPARQL it expands to (it never executes it). See [`crate::terse`].
     #[cfg(feature = "terse")]
-    let routes = routes.route("/terse/transpile", post(terse_transpile_endpoint));
+    let routes = routes.route("/terse/transpile", post(crate::terse::transpile_endpoint));
     // sq-2999l (gh-906): OPT-IN CDC change-stream poll endpoint (Neptune GetRecords
     // shape). Compiled only with the `change-stream` feature; even then the handler refuses (404)
     // unless a durable log directory is configured. READ-only — a GET (with HEAD) only. See
@@ -4153,10 +4228,29 @@ pub fn router(state: AppState) -> Router {
     // the existing bounded-channel streaming/backpressure path is not buffered or materialised.
     #[cfg(feature = "response-compression")]
     let routes = routes.layer(CompressionLayer::new().gzip(true).zstd(true));
-    routes.layer(axum::middleware::from_fn_with_state(
+    let routes = routes.layer(axum::middleware::from_fn_with_state(
         metrics,
         crate::metrics::track,
-    ))
+    ));
+    #[cfg(any(feature = "http2", feature = "http3"))]
+    let routes = routes.layer(axum::middleware::map_request(host_from_authority));
+    routes
+}
+
+/// HTTP/2 and HTTP/3 send the host in `:authority`. The handlers read it from `Host`, for the
+/// IRIs of graphs and descriptions.
+#[cfg(any(feature = "http2", feature = "http3"))]
+async fn host_from_authority(mut req: axum::extract::Request) -> axum::extract::Request {
+    if !req.headers().contains_key(header::HOST) {
+        let host = req
+            .uri()
+            .authority()
+            .map(|a| header::HeaderValue::from_str(a.as_str()));
+        if let Some(Ok(host)) = host {
+            req.headers_mut().insert(header::HOST, host);
+        }
+    }
+    req
 }
 
 /// (sq-pj6u) Router fallback for any path that matched no route: a CATEGORISED,
@@ -4208,7 +4302,7 @@ enum TransportScheme {
     Https,
 }
 
-#[cfg(all(feature = "http2", feature = "federation-descriptors"))]
+#[cfg(feature = "http2")]
 impl TransportScheme {
     fn as_str(self) -> &'static str {
         match self {
@@ -4227,7 +4321,6 @@ impl TransportScheme {
 /// supply `:scheme` through the request URI. A TLS-terminating reverse proxy forwarding
 /// `X-Forwarded-Proto` remains out of scope. If there is no transport scheme or usable `Host`
 /// header, this falls back to plain HTTP and/or `localhost`, preserving the historical result.
-#[cfg(feature = "federation-descriptors")]
 fn request_base(headers: &HeaderMap, uri: &Uri, transport: Option<&str>) -> String {
     let scheme = transport
         .or_else(|| uri.scheme_str())
@@ -4250,7 +4343,7 @@ fn request_base(headers: &HeaderMap, uri: &Uri, transport: Option<&str>) -> Stri
     }
 }
 
-#[cfg(all(test, feature = "federation-descriptors"))]
+#[cfg(test)]
 mod request_base_tests {
     use super::*;
 
@@ -4861,7 +4954,7 @@ fn parse_shapes_graph(body: &Bytes, content_type: &str, redact: bool) -> Result<
         Some(BodyFormat::Core(format)) => {
             let text = std::str::from_utf8(body)
                 .map_err(|_| bad_request("shapes body is not valid UTF-8"))?;
-            load_untrusted(text, format).map_err(|e| {
+            load_untrusted(text, format, None).map_err(|e| {
                 content_error(
                     StatusCode::BAD_REQUEST,
                     "shacl-shapes-parse",
@@ -4978,131 +5071,6 @@ fn shacl_report_to_json(report: &sparq_shacl::ValidationReport) -> String {
     }
     out.push_str("]}");
     out
-}
-
-// ---------------------------------------------------------------------------
-// sq-vczh2 (epic sq-2m6zm) — OPT-IN verifiable terse-transpiler endpoint
-// ---------------------------------------------------------------------------
-
-/// sq-vczh2: `POST /terse/transpile` — transpile a *terse* query into the canonical,
-/// conformant SPARQL it expands to, returning the verifiable EXPANSION (NOT an answer).
-///
-/// OPT-IN: returns `404` unless [`ServerConfig::terse`] is set (the route is mounted only with
-/// the `terse` feature, and the handler refuses unless the operator also turned the flag on).
-///
-/// **Contract.** The request BODY is the terse query text (`text/plain` / unspecified — it is
-/// read verbatim as UTF-8, decoded under the shared gzip zip-bomb cap). The server runs the LEAN
-/// [`sparq_terse::terse_to_sparql`] (the `K:<name>` keyword layer over canonical SPARQL, plus the
-/// silent-rewrite canary) and returns JSON:
-///
-/// ```json
-/// { "canonical_sparql": "SELECT ?s WHERE { ?s <http://www.w3.org/ns/prov#wasDerivedFrom> ?o }",
-///   "keywords":    [ { "keyword": "derivedFrom", "iri": "http://www.w3.org/ns/prov#wasDerivedFrom",
-///                      "legendVersion": "pkg-keywords/v1" } ],
-///   "resolutions": [],
-///   "warnings":    [],
-///   "legendVersion": "pkg-keywords/v1" }
-/// ```
-///
-/// The whole CONTRACT is `canonical_sparql`: it is standard SPARQL, it is what the agent then
-/// runs through the normal `/sparql` path, and it is what the agent can inspect — "a convenience
-/// that shows its work, never an oracle that hides it" (design §6). The endpoint NEVER executes
-/// the query and never touches the store, so `resolutions` is always `[]` in this lean server
-/// build: `V("phrase")` concept resolution needs a graph-bound resolver + an embedder (the
-/// crate's `vectors` feature), which is a future extension — a `V(...)` construct therefore
-/// loud-FAILS with a `400` here rather than being guessed (the `V()` ambiguity caveat is tracked
-/// by `sq-26fdp`). An unknown `K:<name>` keyword, a `PREFIX K:` collision or non-conformant input
-/// (the canary) is likewise a `400` with the transpiler's loud message — never a silent rewrite.
-///
-/// Transpiling neither reads nor mutates the store, but it is a query-shaped operation, so the
-/// endpoint is gated by the read auth like a GET.
-#[cfg(feature = "terse")]
-async fn terse_transpile_endpoint(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    if !state.config().terse {
-        return json_error(StatusCode::NOT_FOUND, "not found");
-    }
-    // Transpiling is a query-shaped op; gate it with the read auth like a GET.
-    if let Some(resp) = auth_gate(state.config(), &headers, Operation::Read) {
-        return resp;
-    }
-    // Decode the (possibly gzip'd) body under the shared decompression-ratio cap.
-    let body = match decode_request_body(&body, &headers, state.config()) {
-        Ok(b) => b,
-        Err(e) => return e.into_response(),
-    };
-    // The terse query is UTF-8 text. Reject a non-UTF-8 body with a 400 rather than lossily
-    // mangling it (a mangled query would transpile to a different canonical SPARQL — exactly the
-    // silent-rewrite the surface refuses).
-    let src = match std::str::from_utf8(&body) {
-        Ok(s) => s,
-        Err(_) => {
-            return json_error(
-                StatusCode::BAD_REQUEST,
-                "terse query body must be valid UTF-8",
-            )
-        }
-    };
-    match sparq_terse::terse_to_sparql(src) {
-        Ok(expansion) => text_response(
-            StatusCode::OK,
-            "application/json; charset=utf-8",
-            terse_expansion_to_json(&expansion),
-            false,
-        ),
-        // Every terse failure is a loud, client-facing input error (unknown keyword, `PREFIX K:`
-        // collision, an un-resolvable `V(...)` in this lean build, or the conformance canary), so
-        // it maps to a 400 carrying the transpiler's own message — never a silent rewrite.
-        Err(e) => json_error(StatusCode::BAD_REQUEST, &e.to_string()),
-    }
-}
-
-/// sq-vczh2: serialise a [`sparq_terse::Expansion`] to the verifiable JSON contract
-/// (`{ canonical_sparql, keywords, resolutions, warnings, legendVersion }`). `serde_json` is
-/// already a `server`-feature dependency, so the JSON is built with the same escaping discipline
-/// the rest of the server's JSON uses.
-#[cfg(feature = "terse")]
-fn terse_expansion_to_json(expansion: &sparq_terse::Expansion) -> String {
-    let keywords: Vec<serde_json::Value> = expansion
-        .keywords
-        .iter()
-        .map(|k| {
-            serde_json::json!({
-                "keyword": k.keyword,
-                "iri": k.iri,
-                "legendVersion": k.legend_version,
-            })
-        })
-        .collect();
-    // `resolutions` is always empty in this lean (no-`vectors`) server build, but the field is in
-    // the contract so a future `vectors`-enabled server can populate it without a shape change.
-    let resolutions: Vec<serde_json::Value> = expansion
-        .resolutions
-        .iter()
-        .map(|r| {
-            serde_json::json!({
-                "phrase": r.phrase,
-                "iri": r.iri,
-                "score": r.score,
-                "runnerUp": r.runner_up,
-                "runnerUpScore": r.runner_up_score,
-                "confidence": r.confidence,
-                "method": r.method.as_str(),
-            })
-        })
-        .collect();
-    let value = serde_json::json!({
-        "canonical_sparql": expansion.canonical_sparql,
-        "keywords": keywords,
-        "resolutions": resolutions,
-        "warnings": expansion.warnings,
-        "legendVersion": sparq_terse::LEGEND_VERSION,
-    });
-    // `to_string` on a serde_json::Value never fails.
-    value.to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -6010,19 +5978,36 @@ fn explain_mode(
 /// published but no longer retained → **410 Gone** (it aged out of the retention window —
 /// gone permanently, retrying that pin cannot help; re-read the current generation and
 /// restart pagination).
+///
+/// A `partial` token pins the generation that it was given out for, see [`Partial`].
 #[allow(clippy::result_large_err)] // Err is axum's Response; boxing would desync the call-site match
 fn resolve_pin(
     state: &AppState,
     url_params: &HashMap<String, String>,
     body_params: Option<&HashMap<String, String>>,
-) -> Result<PinnedGen, Response> {
-    let raw = match body_params
+) -> Result<Read, Response> {
+    let raw = body_params
         .and_then(|m| m.get("generation"))
-        .or_else(|| url_params.get("generation"))
-    {
-        Some(raw) => raw,
-        None => return Ok(state.current()),
+        .or_else(|| url_params.get("generation"));
+    let partial = Partial::requested(url_params, body_params)?;
+    if let Some(partial) = partial {
+        if let Some(number) = partial.generation(raw)? {
+            let gen = state.ring().at(number).filter(|gen| partial.fits(gen));
+            return Ok(Read {
+                gen: gen.ok_or_else(crate::partial::gone)?,
+                partial: Some(partial),
+            });
+        }
+    }
+    let gen = match raw {
+        Some(raw) => pinned_generation(state, raw)?,
+        None => state.current(),
     };
+    Ok(Read { gen, partial })
+}
+
+#[allow(clippy::result_large_err)]
+fn pinned_generation(state: &AppState, raw: &str) -> Result<PinnedGen, Response> {
     // (sq-ci2d6) Positional format args throughout (CodeQL `rust/unused-variable`
     // false-positive on inline captures — this path is now compiled into the DEFAULT build).
     let number: u64 = raw.parse().map_err(|_| {
@@ -6071,6 +6056,18 @@ fn resolve_pin(
     })
 }
 
+/// The generation a query reads, and the part of the answer it asks for.
+struct Read {
+    gen: PinnedGen,
+    partial: Option<Partial>,
+}
+
+impl From<PinnedGen> for Read {
+    fn from(gen: PinnedGen) -> Self {
+        Self { gen, partial: None }
+    }
+}
+
 /// Stamps the `Sparq-Generation` response header: the generation number the response was
 /// produced against — the current generation for unpinned queries (capture it as the
 /// read-your-writes / snapshot-pin token; the same generation-number concept as the
@@ -6111,8 +6108,7 @@ impl<S: Send + Sync> FromRequestParts<S> for SparqlHead {
 
 async fn sparql_endpoint(
     State(state): State<Arc<AppState>>,
-    #[cfg(all(feature = "federation-descriptors", feature = "http2"))]
-    transport: Option<axum::Extension<TransportScheme>>,
+    #[cfg(feature = "http2")] transport: Option<axum::Extension<TransportScheme>>,
     SparqlHead {
         method,
         uri,
@@ -6121,14 +6117,17 @@ async fn sparql_endpoint(
     body: Bytes,
 ) -> Response {
     let raw = uri.query().unwrap_or("");
-    let url_params = parse_form(raw);
-    // sq-z33x: the SPARQL 1.1 Protocol query/update dataset overrides live in the URL
-    // query string for GET and the direct (`application/sparql-query` / `application/sparql-update`)
-    // POSTs; the form-POST path reads them from the request BODY instead (see `handle_post`).
-    let url_dataset = query_dataset_override(raw);
-    let url_using = update_dataset_override(raw);
+    #[cfg(feature = "http2")]
+    let transport = transport.map(|extension| extension.0.as_str());
+    #[cfg(not(feature = "http2"))]
+    let transport = None;
+    let base = format!("{}/sparql", request_base(&headers, &uri, transport));
+    let url = RequestUrl::new(raw, base);
     match method {
         Method::GET | Method::HEAD => {
+            if let Err(resp) = one_operation(raw) {
+                return resp;
+            }
             // Query string carries `query=` (+ optional dataset params). Per protocol, a
             // GET without a `query` parameter is a malformed request (400). A GET is always a
             // READ (the protocol has no GET update), so it is gated only under --auth-token-read.
@@ -6140,7 +6139,7 @@ async fn sparql_endpoint(
                 crate::audit::AuditRecord::begin(
                     crate::audit::AuditOp::Query,
                     bearer_token(&headers),
-                    url_params.get("query").map(String::as_str),
+                    url.params.get("query").map(String::as_str),
                 )
             });
             // sq-gos8: structured access-audit for the GET query (a read on the
@@ -6151,7 +6150,7 @@ async fn sparql_endpoint(
                 crate::access_audit::Action::Query,
                 crate::access_audit::Resource::Dataset("/sparql".to_string()),
                 &headers,
-                url_params.get("query").map(String::as_str),
+                url.params.get("query").map(String::as_str),
             );
             if let Some(resp) = auth_gate(state.config(), &headers, Operation::Read) {
                 #[cfg(feature = "audit-log")]
@@ -6162,9 +6161,9 @@ async fn sparql_endpoint(
                 audit_access_finish(&state, aa, &resp);
                 return resp;
             }
-            match url_params.get("query") {
+            match url.params.get("query") {
                 Some(q) => {
-                    let pin = match resolve_pin(&state, &url_params, None) {
+                    let pin = match resolve_pin(&state, &url.params, None) {
                         Ok(pin) => pin,
                         Err(resp) => {
                             #[cfg(feature = "audit-log")]
@@ -6176,15 +6175,15 @@ async fn sparql_endpoint(
                             return resp;
                         }
                     };
-                    let explain = explain_mode(&url_params, None, &headers);
+                    let explain = explain_mode(&url.params, None, &headers);
                     let resp = run_query(
                         &state,
-                        ParsedQuery::parse(q),
+                        ParsedQuery::parse_at(q, &url.base),
                         &headers,
                         method == Method::HEAD,
                         explain,
                         pin,
-                        &url_dataset,
+                        &url.dataset,
                     )
                     .await;
                     #[cfg(feature = "audit-log")]
@@ -6201,10 +6200,6 @@ async fn sparql_endpoint(
                 // Otherwise the historical 400.
                 #[cfg(feature = "federation-descriptors")]
                 None if method != Method::HEAD => {
-                    #[cfg(feature = "http2")]
-                    let transport = transport.map(|extension| extension.0.as_str());
-                    #[cfg(not(feature = "http2"))]
-                    let transport = None;
                     match service_description_response(
                         &state,
                         &headers,
@@ -6218,18 +6213,7 @@ async fn sparql_endpoint(
                 None => bad_request("missing 'query' parameter"),
             }
         }
-        Method::POST => {
-            handle_post(
-                &state,
-                &headers,
-                &body,
-                &url_params,
-                &url_dataset,
-                &url_using,
-                false,
-            )
-            .await
-        }
+        Method::POST => handle_post(&state, &headers, &body, &url, false).await,
         // sq-b3df9 (epic sq-my8wd, w3c/sparql-protocol#40): the HTTP `QUERY` method.
         // Oxigraph's CLI server already serves this verb (route arm
         // `("/sparql", "POST" | "QUERY")` with `let is_query = method == "QUERY"`). It behaves
@@ -6240,19 +6224,31 @@ async fn sparql_endpoint(
         // (raw body / merged `query` form param) and the URL-query-string dataset overrides feed
         // the SAME `handle_post` downstream — query execution, Accept negotiation and the auth /
         // egress gates are shared, so QUERY cannot bypass them.
-        ref m if m.as_str() == "QUERY" => {
-            handle_post(
-                &state,
-                &headers,
-                &body,
-                &url_params,
-                &url_dataset,
-                &url_using,
-                true,
-            )
-            .await
-        }
+        ref m if m.as_str() == "QUERY" => handle_post(&state, &headers, &body, &url, true).await,
         _ => method_not_allowed(&[Method::GET, Method::HEAD, Method::POST]),
+    }
+}
+
+/// What the URL of a `/sparql` request says.
+struct RequestUrl {
+    params: HashMap<String, String>,
+    /// sq-z33x: the §2.1.4 query dataset override and the §2.2 UPDATE dataset override
+    /// (`using-*`). A form adds the ones in its body.
+    dataset: DatasetOverride,
+    using: UsingOverride,
+    /// The endpoint. A relative IRI in a query or an update resolves against it, unless that has
+    /// a BASE of its own.
+    base: String,
+}
+
+impl RequestUrl {
+    fn new(raw: &str, base: String) -> Self {
+        Self {
+            params: parse_form(raw),
+            dataset: query_dataset_override(raw),
+            using: update_dataset_override(raw),
+            base,
+        }
     }
 }
 
@@ -6260,33 +6256,37 @@ async fn handle_post(
     state: &AppState,
     headers: &HeaderMap,
     body: &Bytes,
-    url_params: &HashMap<String, String>,
-    // sq-z33x: the §2.1.4 query dataset override carried in the URL query string
-    // (applies to the direct `application/sparql-query` POST; the form-POST path overrides it with
-    // the override carried in the form BODY, per the protocol's url-encoded encoding).
-    url_dataset: &DatasetOverride,
-    // sq-z33x: the §2.2 UPDATE dataset override (`using-*`) carried in the URL query
-    // string (applies to the direct `application/sparql-update` POST; the form-POST `update=` path
-    // reads it from the form BODY).
-    url_using: &UsingOverride,
+    url: &RequestUrl,
     // sq-b3df9 (epic sq-my8wd, w3c/sparql-protocol#40): `true` when this is the HTTP
     // `QUERY` method, which is QUERY-ONLY. It mirrors Oxigraph's `is_query` flag: an
     // `application/sparql-update` body is NOT accepted (it falls through to 415) and a `update=`
     // form field is rejected with an explicit 400 — a `POST` (`is_query == false`) accepts both.
-    // Per the protocol, the `default-graph-uri` / `named-graph-uri` dataset override for a `QUERY`
-    // always comes from the URL query string (`url_dataset`), even for the url-encoded form body.
     is_query: bool,
 ) -> Response {
+    let RequestUrl {
+        params: url_params,
+        dataset: url_dataset,
+        using: url_using,
+        base,
+    } = url;
+    // The body carries the operation here. One in the URL besides it would be dropped silently.
+    if url_params.contains_key("query") || url_params.contains_key("update") {
+        return bad_request(ONE_OPERATION);
+    }
     let ct = content_type(headers);
+    let body = match decode_request_body(body, headers, state.config()) {
+        Ok(body) => body,
+        Err(e) => return e.into_response(),
+    };
     if ct.starts_with(SPARQL_QUERY_CT) {
         // POST directly — body IS the SPARQL query. sq-zcby: the auth gate keys on
         // whether the body MUTATES, not on the route — an UPDATE smuggled through the query
         // Content-Type is gated as a write before the query handler ever sees it.
-        let s = match std::str::from_utf8(body) {
+        let s = match std::str::from_utf8(&body) {
             Ok(s) => s,
             Err(_) => return bad_request("request body is not valid UTF-8"),
         };
-        let query = ParsedQuery::parse(s);
+        let query = ParsedQuery::parse_at(s, base);
         let op = if payload_mutates(&query) {
             Operation::Write
         } else {
@@ -6349,11 +6349,16 @@ async fn handle_post(
         // POST url-encoded — `query=` (read) or `update=` (write) in the body.
         // sq-zcby: classify on the payload for the ambiguous `query=` path; an `update=` form
         // is ALWAYS a write (see below).
-        let s = match std::str::from_utf8(body) {
+        let s = match std::str::from_utf8(&body) {
             Ok(s) => s,
             Err(_) => return bad_request("request body is not valid UTF-8"),
         };
         let single = single_form_query(s);
+        if single.is_none() {
+            if let Err(resp) = one_operation(s) {
+                return resp;
+            }
+        }
         let fields = single.is_none().then(|| parse_form(s));
         let params = fields.as_ref();
         // sq-b3df9 (w3c/sparql-protocol#40): the HTTP `QUERY` method is query-ONLY, so
@@ -6378,7 +6383,7 @@ async fn handle_post(
         let query_text = single.as_ref().or_else(|| params?.get("query"));
         let query = query_text
             .filter(|_| update.is_none())
-            .map(|text| ParsedQuery::parse(text));
+            .map(|text| ParsedQuery::parse_at(text, base));
         let op = if update.is_some() || query.as_ref().is_some_and(payload_mutates) {
             Operation::Write
         } else {
@@ -6434,10 +6439,13 @@ async fn handle_post(
                 audit_access_finish(state, aa, &resp);
                 return resp;
             }
-            // sq-z33x: §2.2 UPDATE dataset override — for the url-encoded form encoding
-            // the `using-*` params are carried in the FORM BODY (`s`), not the URL query string.
-            let over = update_dataset_override(s);
-            let resp = match rewrite_update(u, &over, state.config().redact_logs) {
+            // sq-z33x: §2.2 UPDATE dataset override — a url-encoded form carries the
+            // `using-*` params in its body. Those in the URL are honoured too, not dropped.
+            let form = update_dataset_override(s);
+            let mut over = url_using.clone();
+            over.default.extend(form.default);
+            over.named.extend(form.named);
+            let resp = match rewrite_update(u, Some(base), &over, state.config().redact_logs) {
                 Ok(rewritten) => run_update(state, rewritten).await,
                 Err(resp) => resp,
             };
@@ -6464,21 +6472,16 @@ async fn handle_post(
                     }
                 };
                 let explain = explain_mode(url_params, params, headers);
-                // sq-z33x: per the SPARQL 1.1 Protocol url-encoded encoding, a `POST`
-                // form carries the dataset override (`default-graph-uri` / `named-graph-uri`) in the
-                // FORM BODY. sq-b3df9 (w3c/sparql-protocol#40): the HTTP `QUERY` method
-                // instead always reads the dataset override from the URL query string (Oxigraph's
-                // `url_query_parameters(request)` — body graph params are not consulted on QUERY).
-                let form_dataset;
-                let dataset = if is_query {
-                    url_dataset
-                } else {
-                    form_dataset = params
-                        .map(|_| query_dataset_override(s))
-                        .unwrap_or_default();
-                    &form_dataset
-                };
-                run_query(state, q, headers, false, explain, pin, dataset).await
+                // sq-z33x: a url-encoded form carries the dataset override
+                // (`default-graph-uri` / `named-graph-uri`) in its body. Those in the URL are
+                // honoured too: dropping them would answer from graphs the client left out.
+                let mut dataset = url_dataset.clone();
+                if params.is_some() {
+                    let form = query_dataset_override(s);
+                    dataset.default.extend(form.default);
+                    dataset.named.extend(form.named);
+                }
+                run_query(state, q, headers, false, explain, pin, &dataset).await
             }
             None => bad_request("missing 'query' or 'update' parameter in url-encoded body"),
         };
@@ -6502,7 +6505,7 @@ async fn handle_post(
             crate::audit::AuditRecord::begin(
                 crate::audit::AuditOp::Update,
                 bearer_token(headers),
-                std::str::from_utf8(body).ok(),
+                std::str::from_utf8(&body).ok(),
             )
         });
         // sq-gos8: structured access-audit for the SPARQL UPDATE body.
@@ -6512,7 +6515,7 @@ async fn handle_post(
             crate::access_audit::Action::Update,
             crate::access_audit::Resource::Dataset("/sparql".to_string()),
             headers,
-            std::str::from_utf8(body).ok(),
+            std::str::from_utf8(&body).ok(),
         );
         if let Some(resp) = auth_gate(state.config(), headers, Operation::Write) {
             #[cfg(feature = "audit-log")]
@@ -6541,10 +6544,10 @@ async fn handle_post(
             audit_access_finish(state, aa, &resp);
             return resp;
         }
-        let resp = match std::str::from_utf8(body) {
+        let resp = match std::str::from_utf8(&body) {
             // sq-z33x: §2.2 UPDATE dataset override — for the `application/sparql-update`
             // body the `using-*` params are carried in the URL query string (`url_using`).
-            Ok(u) => match rewrite_update(u, url_using, state.config().redact_logs) {
+            Ok(u) => match rewrite_update(u, Some(base), url_using, state.config().redact_logs) {
                 Ok(rewritten) => run_update(state, rewritten).await,
                 Err(resp) => resp,
             },
@@ -6927,11 +6930,11 @@ async fn run_query(
     headers: &HeaderMap,
     head_only: bool,
     explain: ExplainMode,
-    gen: PinnedGen,
+    read: Read,
     dataset: &DatasetOverride,
 ) -> Response {
-    let number = gen.number();
-    let resp = run_query_pinned(state, query, headers, head_only, explain, gen, dataset).await;
+    let number = read.gen.number();
+    let resp = run_query_pinned(state, query, headers, head_only, explain, read, dataset).await;
     with_generation_header(resp, number)
 }
 
@@ -6945,7 +6948,7 @@ fn can_inline_ask(graph: &Graph, query: &sparq_engine::PreparedQuery) -> bool {
     let spargebra::Query::Ask {
         dataset: None,
         pattern,
-        base_iri: None,
+        ..
     } = query.query()
     else {
         return false;
@@ -6984,7 +6987,7 @@ async fn run_query_pinned(
     headers: &HeaderMap,
     head_only: bool,
     explain: ExplainMode,
-    gen: PinnedGen,
+    Read { gen, partial }: Read,
     // sq-z33x: the SPARQL 1.1 Protocol §2.1.4 dataset override
     // (`default-graph-uri` / `named-graph-uri`); empty for the common in-query / no-dataset case.
     dataset: &DatasetOverride,
@@ -7009,6 +7012,22 @@ async fn run_query_pinned(
         Err(PrepareError::BadGraphUri(msg)) => return bad_request(&msg),
     };
     let reads = state.read_audit(headers, sparql);
+    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
+    let part = match partial {
+        None => None,
+        Some(partial) => {
+            if explain != ExplainMode::Off
+                || prepared.form != QueryForm::Select
+                || !matches!(negotiate_or_406(accept), Ok(Format::Json))
+            {
+                return bad_request("'partial' works only for SELECT with JSON results");
+            }
+            match partial.part(sparql, dataset, &gen) {
+                Ok(part) => Some(part),
+                Err(resp) => return resp,
+            }
+        }
+    };
     // The generation was pinned ONCE per request (the caller's `resolve_pin`: the
     // current generation, or — under the `time-travel` feature — the requested
     // retained one); every evaluation below (and the streamed JSON body) reads this
@@ -7040,7 +7059,7 @@ async fn run_query_pinned(
         }
         let config = state.config.clone();
         let cfg = config.clone();
-        let q = sparql.to_string();
+        let q = prepared.runnable();
         let analyze = explain == ExplainMode::Analyze;
         // (sq-t1isr) Register EXPLAIN ANALYZE with the running-query registry
         // (feature `query-registry`), mirroring the SELECT/CONSTRUCT pattern from sq-qsm5z.
@@ -7099,7 +7118,9 @@ async fn run_query_pinned(
             // per-request override hook is installed).
             let r = with_engine_scope_allow(&allow, || {
                 if analyze {
-                    audited(reads, || sparq_engine::explain_analyze_with_budget(graph, &q, &budget))
+                    audited(reads, || {
+                        sparq_engine::explain_analyze_with_budget(graph, &q, &budget)
+                    })
                 } else {
                     sparq_engine::explain(graph, &q)
                 }
@@ -7116,7 +7137,6 @@ async fn run_query_pinned(
         });
         return await_worker(task, &config).await;
     }
-    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
     let config = state.config.clone();
     // sq-9xoh: the per-request SERVICE egress allowlist for this read (the static
     // `service_allow` unless a per-request override hook is installed). Resolved here while the
@@ -7162,14 +7182,19 @@ async fn run_query_pinned(
                     return stream_workers_exhausted();
                 };
                 let inline = reads.is_none();
-                let mut held = StreamHeld { qr_guard, slot, slow: None, reads };
+                let mut held = StreamHeld {
+                    qr_guard,
+                    slot,
+                    slow: None,
+                    reads,
+                };
                 if let Some(select) = select {
                     held.slow = slow.map(Timer::hand_off);
                     return stream_select_rendered(gen, select, fmt, budget, allow, held, &config)
                         .await;
                 }
                 // Only the engine knows what a query reads, so an audited one goes there.
-                let small = inline
+                let small = (inline && part.is_none())
                     .then(|| {
                         crate::small_query::select_json(gen.snapshot(), &prepared.query, &budget)
                     })
@@ -7180,6 +7205,7 @@ async fn run_query_pinned(
                 let shape = StreamShape {
                     head_only,
                     trailers_ok: client_accepts_trailers(headers),
+                    part,
                 };
                 let query = prepared.query;
                 held.slow = slow.map(Timer::hand_off);
@@ -7275,9 +7301,13 @@ async fn run_query_pinned(
                 let Some(slot) = state.try_stream_worker() else {
                     return stream_workers_exhausted();
                 };
-                let held = StreamHeld { qr_guard, slot, slow: slow.map(Timer::hand_off), reads };
-                return stream_graph_result(gen, query, output, budget, allow, held, &config)
-                    .await;
+                let held = StreamHeld {
+                    qr_guard,
+                    slot,
+                    slow: slow.map(Timer::hand_off),
+                    reads,
+                };
+                return stream_graph_result(gen, query, output, budget, allow, held, &config).await;
             }
             let cfg = config.clone();
             let queued = slow.map(Timer::hand_off);
@@ -7467,7 +7497,7 @@ pub(crate) enum UpdateOutcome {
 /// at *coarse* sites (operator entry / per outer-loop iteration), so a single uninstrumented
 /// stretch can overrun the deadline before the next check — this await then answers 503 on
 /// time while the writer thread keeps running to its next budget check and discards the
-/// result; (2) the non-WHERE operations (INSERT/DELETE DATA, CLEAR/DROP/CREATE/LOAD) do not
+/// result; (2) the non-WHERE operations (INSERT/DELETE DATA, CLEAR/DROP/CREATE) do not
 /// consult the budget (they are bounded by operand size, already capped by `--max-body-bytes`);
 /// (3) updates are *sequenced* on a single writer, so a long-running update blocks the queue
 /// behind it until it finishes — this *await* cap bounds the client's own wait, not the writer's
@@ -7758,6 +7788,9 @@ pub(crate) enum StreamItem {
     Chunk(Bytes),
     /// The engine returned `Ok` — every chunk of the complete result has been handed over.
     Done,
+    /// Every chunk of a document that says itself that rows are missing (see
+    /// [`crate::partial`]), and the reason.
+    Partial(&'static str),
     /// The engine returned `Err` (budget row/byte cap, deadline, cancellation) — the chunks
     /// already handed over are a PREFIX of a result that will never be finished.
     Failed(String),
@@ -7911,7 +7944,7 @@ impl StreamingJsonBody {
     /// precede them, because the `]` that closes `results.bindings` is written exactly once,
     /// together with the two closing braces, at the end of the document.
     fn closes_document(chunk: &Bytes) -> bool {
-        chunk.ends_with(b"]}}")
+        chunk.ends_with(b"]}}") || crate::partial::closes(chunk)
     }
 
     /// Records a truncation: DROPS the withheld closing bytes (so the body can never be parsed
@@ -8022,9 +8055,12 @@ impl http_body::Body for StreamingJsonBody {
                             }
                             return Poll::Ready(Some(Ok(http_body::Frame::data(bytes))));
                         }
-                        StreamItem::Done => {
+                        StreamItem::Done | StreamItem::Partial(_) => {
                             this.rx = None;
-                            this.state = BodyState::Trailers(None);
+                            this.state = BodyState::Trailers(match item {
+                                StreamItem::Partial(reason) => Some(reason),
+                                _ => None,
+                            });
                             if let Some(closing) = this.held.take() {
                                 // Complete: the closing bytes are safe to put on the wire.
                                 return Poll::Ready(Some(Ok(http_body::Frame::data(closing))));
@@ -8052,6 +8088,8 @@ struct StreamShape {
     /// The client sent `TE: trailers` (see [`client_accepts_trailers`]), so the completeness
     /// verdict can travel as a trailer instead of an aborted chunked framing.
     trailers_ok: bool,
+    /// The part of the answer to send, if the request allows partial answers.
+    part: Option<Part>,
 }
 
 /// What a streamed-body worker holds until it exits: the running-query registry row (a
@@ -8101,7 +8139,7 @@ async fn stream_select_json(
     // (sq-7d3dj.34.1) The query PARSED ONCE in `prepare` — the engine runs it via
     // `query_json_stream_prepared_with_budget` without re-parsing (the HTTP floor win).
     query: sparq_engine::PreparedQuery,
-    budget: QueryBudget,
+    mut budget: QueryBudget,
     // (sq-7d3dj.26) `HEAD`-ness and `TE: trailers` negotiation, both read off the
     // request head by the caller — see [`StreamShape`].
     shape: StreamShape,
@@ -8111,8 +8149,23 @@ async fn stream_select_json(
     held: StreamHeld,
     config: &ServerConfig,
 ) -> Response {
-    let StreamShape { head_only, trailers_ok } = shape;
+    let StreamShape {
+        head_only,
+        trailers_ok,
+        part,
+    } = shape;
     let mut limits = SendLimits::for_budget(&budget);
+    // Whether --max-results limits the evaluation.
+    let mut results_cap = true;
+    if let Some(part) = &part {
+        part.limit(&mut budget, config);
+        results_cap = config.max_query_rows.is_none();
+    }
+    let max_results = config.max_results;
+    let refuse = |e: &str| match e {
+        crate::partial::MOVED => crate::partial::gone(),
+        e => engine_error_response(e, config, results_cap),
+    };
     let read_deadline = limits.deadline;
     let outcome = Arc::new(StreamOutcome::default());
     let worker_outcome = Arc::clone(&outcome);
@@ -8138,8 +8191,13 @@ async fn stream_select_json(
                     std::ops::ControlFlow::Break(())
                 }
             };
-            let result = audited(held.reads.take(), || {
-                sparq_engine::query_json_stream_prepared_with_budget(gen.snapshot(), &query, &budget, &mut sink)
+            let graph = gen.snapshot();
+            let result = audited(held.reads.take(), || match &part {
+                None => sparq_engine::query_json_stream_prepared_with_budget(
+                    graph, &query, &budget, &mut sink,
+                )
+                .map(|()| StreamItem::Done),
+                Some(part) => part.run(graph, &query, &budget, max_results, &mut sink),
             });
             // A stopped stream is missing chunks, so it must never claim completion: post no
             // marker and let the body report the closed channel with the recorded reason.
@@ -8163,7 +8221,7 @@ async fn stream_select_json(
             // ever come from the engine actually returning `Ok`. If the marker cannot be
             // delivered (cancelled, past the deadline), record the reason instead.
             let (item, failure) = match result {
-                Ok(()) => (StreamItem::Done, None),
+                Ok(end) => (end, None),
                 Err(e) => (StreamItem::Failed(e.clone()), Some(e)),
             };
             if let Err(stop) = limits.send(&tx, item) {
@@ -8179,14 +8237,14 @@ async fn stream_select_json(
     // pre-first-byte failure still maps to the right status.
     let first = match recv_first_chunk(&mut rx, config).await {
         Ok(Some(StreamItem::Chunk(bytes))) => bytes,
-        Ok(Some(StreamItem::Failed(e))) => return engine_error_response(&e, config, true),
+        Ok(Some(StreamItem::Failed(e))) => return refuse(&e),
         // The worker stopped before the first chunk and recorded why (cancel / deadline).
         Ok(None) if outcome.reason().is_some() => {
-            return engine_error_response(outcome.reason().unwrap_or_default(), config, true)
+            return refuse(outcome.reason().unwrap_or_default())
         }
         // The engine reported completion without emitting anything, or the worker died before
         // the first chunk. Nothing is committed, so this is still an honest 500.
-        Ok(Some(StreamItem::Done)) | Ok(None) => {
+        Ok(Some(StreamItem::Done | StreamItem::Partial(_))) | Ok(None) => {
             return stream_ended("query produced no result stream")
         }
         Err(()) => return timeout_response(config),
@@ -8199,19 +8257,22 @@ async fn stream_select_json(
         Err(()) => return timeout_response(config),
     };
     match second {
-        Some(StreamItem::Done) => {
+        Some(end @ (StreamItem::Done | StreamItem::Partial(_))) => {
             let len = first.len();
             let body = if head_only {
                 axum::body::Body::empty()
             } else {
                 axum::body::Body::from(first)
             };
-            Response::builder()
+            let mut builder = Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, ct)
-                .header(header::CONTENT_LENGTH, len)
-                .body(body)
-                .unwrap()
+                .header(header::CONTENT_LENGTH, len);
+            // A body with a length has no trailers.
+            if let StreamItem::Partial(reason) = end {
+                builder = builder.header(TRAILER_TRUNCATED, reason);
+            }
+            builder.body(body).unwrap()
         }
         // (sq-7d3dj.34.2) The engine produced the (only) chunk and THEN failed —
         // e.g. a row/byte cap that the single-pattern scan only confirms after emitting the
@@ -8220,13 +8281,13 @@ async fn stream_select_json(
         // the correct refusal (413 / 503), exactly like the buffered path — never a truncated
         // 200. (A cap tripped on a genuinely multi-chunk result — both peeked items are
         // chunks — cannot be un-committed and is truncated mid-stream; see below.)
-        Some(StreamItem::Failed(e)) => engine_error_response(&e, config, true),
+        Some(StreamItem::Failed(e)) => refuse(&e),
         // (sq-7d3dj.26) The worker vanished without a terminal marker (a panic in
         // the engine or the serialiser) having produced exactly one chunk. Nothing has been
         // flushed to the socket, so the status is NOT yet committed: answer with the honest
         // 500 rather than a truncated 200.
         None => match outcome.reason() {
-            Some(reason) => engine_error_response(reason, config, true),
+            Some(reason) => refuse(reason),
             None => stream_ended("streaming query worker ended before completing the result"),
         },
         Some(StreamItem::Chunk(second)) => {
@@ -9120,6 +9181,31 @@ mod truncation_safety_tests {
         assert_eq!(out.text().trim_end(), HEAD, "no part of the closing chunk's rows is sent");
     }
 
+    /// The end of a partial answer waits for the worker's verdict as well.
+    #[tokio::test]
+    async fn a_partial_document_is_closed_only_by_its_own_verdict() {
+        for tail in [
+            "]},\"partial\":{\"reason\":\"deadline\",\"next\":null,\"rows\":1}}",
+            "]},\"partial\":false}",
+        ] {
+            let document = format!("{HEAD}{tail}");
+            for (trailers_ok, trailer) in [(true, Some("deadline")), (false, None)] {
+                let out = drain(
+                    vec![chunk(HEAD), chunk(tail), StreamItem::Partial("deadline")],
+                    trailers_ok,
+                )
+                .await;
+                assert_eq!((out.text(), out.failed), (document.clone(), false));
+                assert_eq!(out.trailer(TRAILER_TRUNCATED).as_deref(), trailer);
+                assert_eq!(out.trailer(TRAILER_COMPLETE), None);
+            }
+            let failed = StreamItem::Failed("query budget exceeded (cancelled)".into());
+            let out = drain(vec![chunk(HEAD), chunk(tail), failed], true).await;
+            assert_eq!(out.text(), HEAD);
+            assert_eq!(out.trailer(TRAILER_TRUNCATED).as_deref(), Some("cancelled"));
+        }
+    }
+
     /// THE LOAD-BEARING CASE. The engine's streaming scan appends `]}}` when its cooperative
     /// row cap breaks the loop, and only THEN reports the abort — so the closing chunk and the
     /// failure both arrive. The body must drop the closing chunk: the client receives an
@@ -9333,6 +9419,10 @@ pub(crate) fn engine_error_response(e: &str, config: &ServerConfig, apply_max_re
 /// hit (the memory cap / deadline tripped inside a `DELETE/INSERT … WHERE`) is a 413 / 503,
 /// exactly like a query; any other rejection (parse / semantic error) is the client's 400.
 fn update_rejection_response(e: &str, config: &ServerConfig) -> Response {
+    #[cfg(feature = "load-http")]
+    if let Some(response) = crate::load_http::rejection(e, config) {
+        return response;
+    }
     #[cfg(feature = "n3-patch")]
     if let Some(response) = crate::n3_patch::rejection(e) {
         return response;
@@ -9416,26 +9506,40 @@ enum GraphRef {
 async fn graph_store_indirect(
     State(state): State<AppState>,
     method: Method,
-    Query(params): Query<HashMap<String, String>>,
+    Query(params): Query<Vec<(String, String)>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let is_default = params.contains_key("default");
-    let named = params.get("graph").cloned();
-    if is_default && named.is_some() {
-        return bad_request("indirect graph identification accepts exactly one of '?default' or '?graph=<uri>', not both");
-    }
-    let graph = match (is_default, named) {
-        (true, _) => GraphRef::Default,
-        (false, Some(g)) => GraphRef::Named(g),
+    let is_default = params.iter().any(|(key, _)| key == "default");
+    let mut named = params
+        .into_iter()
+        .filter(|(key, _)| key == "graph")
+        .map(|(_, iri)| iri);
+    let graph = match (is_default, named.next(), named.next()) {
+        (true, None, _) => GraphRef::Default,
+        (false, Some(iri), None) => match oxrdf::NamedNode::new(escape_iri(&iri)) {
+            Ok(iri) => GraphRef::Named(iri.into_string()),
+            Err(_) => return bad_request("the 'graph' parameter is not an absolute IRI"),
+        },
         // POST to the GSP endpoint with no graph selector creates a fresh graph (spec
-        // §5.5); other write verbs and reads still require an explicit selector.
-        (false, None) if method == Method::POST => GraphRef::Named(mint_graph_iri()),
-        (false, None) => {
+        // §5.5) and names it in `Location`; other write verbs and reads still require an
+        // explicit selector.
+        (false, None, _) if method == Method::POST => {
+            let iri = mint_graph_iri();
+            let location = header::HeaderValue::from_str(&iri).expect("a minted IRI is ASCII");
+            let mut resp =
+                graph_store(&state, &method, GraphRef::Named(iri), &headers, body).await;
+            if resp.status() == StatusCode::CREATED {
+                resp.headers_mut().insert(header::LOCATION, location);
+            }
+            return resp;
+        }
+        (false, None, _) => {
             return bad_request(
                 "indirect graph identification requires '?default' or '?graph=<uri>'",
             )
         }
+        _ => return bad_request("indirect graph identification accepts exactly one of '?default' or '?graph=<uri>', not both"),
     };
     graph_store(&state, &method, graph, &headers, body).await
 }
@@ -9452,7 +9556,14 @@ async fn graph_store_direct(
     body: Bytes,
 ) -> Response {
     let iri = direct_graph_iri(&headers, &path);
-    graph_store(&state, &method, GraphRef::Named(iri), &headers, body).await
+    graph_store(
+        &state,
+        &method,
+        GraphRef::Named(escape_iri(&iri)),
+        &headers,
+        body,
+    )
+    .await
 }
 
 /// Reconstructs the graph IRI a direct-identification request addresses: `http://<host>/
@@ -9655,7 +9766,7 @@ fn body_to_ntriples(
             // (sq-cz89/sq-j9zs) `oxttl` echoes the offending body token verbatim
             // (e.g. an invalid subject quotes the loaded term) — withhold it; the operator
             // gets the full parse error in the server log.
-            let graph = load_untrusted(text, format).map_err(|e| {
+            let graph = load_untrusted(text, format, base).map_err(|e| {
                 content_error(
                     StatusCode::BAD_REQUEST,
                     "rdf-body-parse",
@@ -9686,6 +9797,33 @@ fn body_to_ntriples(
             crate::graph::triples_to_ntriples(&triples).map_err(|e| execution_error(&e, redact))
         }
     }
+}
+
+/// The merge of the RDF documents in a `multipart/form-data` body, as canonical N-Triples. Each
+/// part is one document with a `Content-Type` of its own.
+#[allow(clippy::result_large_err)]
+fn multipart_to_ntriples(
+    body: &[u8],
+    headers: &HeaderMap,
+    base: Option<&str>,
+    redact: bool,
+) -> Result<String, Response> {
+    // `content_type` is in lower case, but a boundary is not to be changed.
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok());
+    let parts =
+        crate::multipart::parts(content_type.unwrap_or_default(), body).map_err(bad_request)?;
+    let mut merged = String::new();
+    for (number, part) in parts.into_iter().enumerate() {
+        let document = Bytes::copy_from_slice(part.body);
+        let ntriples = body_to_ntriples(&document, &part.content_type, base, redact)?;
+        merged.push_str(
+            &crate::graph::label_blank_nodes(&ntriples, number)
+                .map_err(|e| execution_error(&e, redact))?,
+        );
+    }
+    Ok(merged)
 }
 
 /// sq-rt6v: the base IRI a GSP write body resolves relative references against —
@@ -9834,7 +9972,13 @@ async fn gsp_post(
         Err(e) => return e.into_response(),
     };
     let redact = state.config().redact_logs;
-    let ntriples = match body_to_ntriples(&body, &content_type(headers), base_iri(&graph), redact) {
+    let ct = content_type(headers);
+    let ntriples = if ct.starts_with("multipart/form-data") {
+        multipart_to_ntriples(&body, headers, base_iri(&graph), redact)
+    } else {
+        body_to_ntriples(&body, &ct, base_iri(&graph), redact)
+    };
+    let ntriples = match ntriples {
         Ok(nt) => nt,
         Err(resp) => return resp,
     };
@@ -9959,7 +10103,7 @@ async fn gsp_patch(
                     named: Vec::new(),
                 },
             };
-            match rewrite_update(update, &over, state.config().redact_logs) {
+            match rewrite_update(update, base_iri(&graph), &over, state.config().redact_logs) {
                 // Reuse the shared update path: atomic group-commit, 204 on success, the same
                 // budget/timeout/sanitized-rejection discipline as the /sparql update body.
                 Ok(rewritten) => run_update(state, rewritten).await,
@@ -10389,13 +10533,47 @@ fn update_dataset_override(raw: &str) -> UsingOverride {
     }
 }
 
+const ONE_OPERATION: &str =
+    "a request carries exactly one 'query' or exactly one 'update', a POST or QUERY in its body";
+
+/// Refuses a request with more than one operation: the protocol allows exactly one `query` or
+/// exactly one `update`, and running one of several would drop the others silently.
+// clippy: Err is axum's `Response`, as at `resolve_pin`.
+#[allow(clippy::result_large_err)]
+fn one_operation(raw: &str) -> Result<(), Response> {
+    if !raw.contains('&') {
+        return Ok(());
+    }
+    let operations = raw
+        .split('&')
+        .map(|pair| form_decode(pair.split_once('=').map_or(pair, |(key, _)| key)))
+        .filter(|key| key == "query" || key == "update");
+    if operations.count() > 1 {
+        return Err(bad_request(ONE_OPERATION));
+    }
+    Ok(())
+}
+
 /// sq-z33x: applies the UPDATE dataset override to the update string, mapping a rewrite
-/// failure onto the right HTTP 400. Returns the (possibly rewritten) update on success.
+/// failure onto the right HTTP 400. Returns the (possibly rewritten) update on success. A
+/// relative IRI in it resolves against `base`, unless the update has a BASE of its own.
 // clippy: Err is axum's `Response` (the idiomatic handler error, as at `resolve_pin`); boxing it
 // would only desync the call sites that already thread `Response` errors.
 #[allow(clippy::result_large_err)]
-fn rewrite_update(update: &str, over: &UsingOverride, redact: bool) -> Result<String, Response> {
-    apply_update_dataset(update, over).map_err(|e| match e {
+fn rewrite_update(
+    update: &str,
+    base: Option<&str>,
+    over: &UsingOverride,
+    redact: bool,
+) -> Result<String, Response> {
+    let update = match base {
+        Some(base) => format!("BASE <{}> {update}", escape_iri(base)),
+        None => update.to_string(),
+    };
+    if over.is_empty() {
+        return Ok(update);
+    }
+    apply_update_dataset(&update, over).map_err(|e| match e {
         UpdateDatasetError::Malformed(msg) => content_error(
             StatusCode::BAD_REQUEST,
             "update-parse",
@@ -10438,7 +10616,7 @@ fn content_type(headers: &HeaderMap) -> String {
 
 /// (sq-ebii) The error of a bounded body decode, mapped to its HTTP status.
 #[derive(Debug)]
-enum DecodeError {
+pub(crate) enum DecodeError {
     /// `Content-Encoding` names a codec we do not decode (only `gzip`/`x-gzip` and
     /// `identity` are supported) → 415.
     Unsupported(String),
@@ -10452,7 +10630,7 @@ enum DecodeError {
 }
 
 impl DecodeError {
-    fn into_response(self) -> Response {
+    pub(crate) fn into_response(self) -> Response {
         match self {
             DecodeError::Unsupported(m) => json_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, &m),
             DecodeError::TooLarge(m) => json_error(StatusCode::PAYLOAD_TOO_LARGE, &m),
@@ -10487,7 +10665,7 @@ impl DecodeError {
 /// ceiling is `min(max_decompress_ratio × compressed_len, max_body_bytes)` (see
 /// [`decode_gzip_bounded`]) — so the decompressed output is itself capped at `max_body_bytes`,
 /// never `max_body_bytes × max_decompress_ratio`.
-fn decode_request_body(
+pub(crate) fn decode_request_body(
     body: &Bytes,
     headers: &HeaderMap,
     config: &ServerConfig,
@@ -10645,7 +10823,15 @@ async fn json_error_bodies(resp: Response) -> Response {
         .await
         .unwrap_or_default();
     let msg = String::from_utf8_lossy(&bytes);
-    let json = json_error(status, msg.trim());
+    // axum answers a method that a route does not have with an empty body.
+    let msg = match msg.trim() {
+        "" => status
+            .canonical_reason()
+            .unwrap_or("error")
+            .to_ascii_lowercase(),
+        msg => msg.to_owned(),
+    };
+    let json = json_error(status, &msg);
     parts.headers.remove(header::CONTENT_TYPE);
     parts.headers.remove(header::CONTENT_LENGTH);
     let (jparts, jbody) = json.into_parts();
@@ -10902,7 +11088,7 @@ async fn cors_layer(
 /// client-facing message back to its detailed cause. This is for operator detail (a path, an I/O
 /// error); a detail drawn from the request or the data goes through [`content_error`], which
 /// honours `ServerConfig::redact_logs`.
-fn sanitized_error(status: StatusCode, class: &str, safe_msg: &str, detail: &str) -> Response {
+pub(crate) fn sanitized_error(status: StatusCode, class: &str, safe_msg: &str, detail: &str) -> Response {
     // Detail (the echoed token / path / input) goes ONLY to the server log, gated behind the
     // operator's opt-in subscriber — never into the response body.
     tracing::warn!(target: "sparq_server", class = class, detail = %detail, "request error (detail withheld from client)");
@@ -10910,10 +11096,39 @@ fn sanitized_error(status: StatusCode, class: &str, safe_msg: &str, detail: &str
 }
 
 /// Parses an RDF body in a `sparq-core` format, refusing one that would take memory out of proportion
-/// to its size, or overflow the stack, before it is parsed.
-fn load_untrusted(text: &str, format: &str) -> Result<Graph, String> {
-    sparq_core::untrusted::check_untrusted(text.as_bytes(), format, None)?;
-    Graph::load_str(text, format)
+/// to its size, or overflow the stack, before it is parsed. Relative IRIs resolve against `base`.
+fn load_untrusted(text: &str, format: &str, base: Option<&str>) -> Result<Graph, String> {
+    let load = |base: Option<&str>| {
+        sparq_core::untrusted::check_untrusted(text.as_bytes(), format, base)?;
+        match base {
+            Some(base) => Graph::load_str_with_base(text, format, base),
+            None => Graph::load_str(text, format),
+        }
+    };
+    // Without a base JSON-LD drops the triples of a relative IRI, the other formats refuse the
+    // document. So those take the faster parsers without a base first, which most documents
+    // don't need, and JSON-LD takes a base that shows where it was used.
+    if format == "jsonld" {
+        const NO_BASE: &str = "x-sparq-no-base:";
+        let graph = load(Some(base.unwrap_or("x-sparq-no-base://none/")))?;
+        use sparq_core::dict::TermParts;
+        let relative = |term: TermParts| match term {
+            TermParts::Iri { prefix, .. } => prefix.starts_with(NO_BASE),
+            TermParts::Lit { datatype, .. } => datatype.starts_with(NO_BASE),
+            _ => false,
+        };
+        if base.is_none() && graph.dict().iter().any(|(_, term)| relative(term)) {
+            return Err("a relative IRI without a base".to_owned());
+        }
+        return Ok(graph);
+    }
+    if base.is_none() {
+        return load(None);
+    }
+    load(None).or_else(|e| match sparq_core::untrusted::is_limit(&e) {
+        true => Err(e),
+        false => load(base),
+    })
 }
 
 /// What a client is told about a refused RDF body. A limit is named, since the document may be well
@@ -11806,7 +12021,7 @@ mod auth_tests {
             },
         );
         let ask = "VERSION '1.1' ASK { ?s ?p ?o }";
-        let form = format!("query=ASK+%7B%7D&query={ask}&default-graph-uri=urn:missing");
+        let form = format!("default-graph-uri=urn:missing&query={ask}");
         let denied = StatusCode::UNAUTHORIZED;
         let bad = StatusCode::BAD_REQUEST;
         let single = "query=ASK+%7B?s+?p+?o%7D%23%26update%3Dx";
@@ -11814,34 +12029,34 @@ mod auth_tests {
         let mixed = "query=ASK+{}&update=CLEAR+ALL";
         for (ct, body, query_method, status, parses, answer) in [
             (SPARQL_QUERY_CT, ask, false, StatusCode::OK, 1, Some(true)),
-            (FORM_CT, single, false, StatusCode::OK, 1, Some(true)),
-            (FORM_CT, &encoded_key, false, StatusCode::OK, 1, Some(true)),
+            (FORM_CT, single, false, StatusCode::OK, 1, Some(false)),
+            (FORM_CT, &encoded_key, false, StatusCode::OK, 1, Some(false)),
             (FORM_CT, single, true, StatusCode::OK, 1, Some(false)),
             (FORM_CT, &encoded_key, true, StatusCode::OK, 1, Some(false)),
             (FORM_CT, &form, false, StatusCode::OK, 1, Some(false)),
-            (FORM_CT, &form, true, StatusCode::OK, 1, Some(true)),
+            (FORM_CT, &form, true, StatusCode::OK, 1, Some(false)),
             (FORM_CT, "query=VERSION+'9'+ASK+{}", false, bad, 1, None),
             (SPARQL_QUERY_CT, "DROP ALL", false, denied, 1, None),
             (FORM_CT, "query=invalid", false, denied, 1, None),
-            (FORM_CT, mixed, false, denied, 0, None),
+            (FORM_CT, mixed, false, bad, 0, None),
+            (FORM_CT, "query=ASK+{}&query=ASK+{}", false, bad, 0, None),
             (FORM_CT, "update=CLEAR+ALL", true, bad, 0, None),
         ] {
             let mut headers = HeaderMap::new();
             headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
-            let url_dataset = if body == single || body == encoded_key {
-                query_dataset_override("default-graph-uri=urn:missing")
+            let raw = if body == single || body == encoded_key {
+                "default-graph-uri=urn:missing"
             } else {
-                DatasetOverride::default()
+                ""
             };
+            let url = RequestUrl::new(raw, "http://localhost/sparql".to_owned());
             FORM_DECODES.set(0);
             QUERY_PARSES.set(0);
             let response = handle_post(
                 &state,
                 &headers,
                 &Bytes::copy_from_slice(body.as_bytes()),
-                &HashMap::new(),
-                &url_dataset,
-                &UsingOverride::default(),
+                &url,
                 query_method,
             )
             .await;
@@ -12620,7 +12835,7 @@ mod dataset_override_tests {
     fn rewrite_update_passes_through_when_no_override_is_present() {
         let over = update_dataset_override(""); // empty => is_empty() => verbatim
         let update = "INSERT DATA { <http://ex/s> <http://ex/p> <http://ex/o> }";
-        let rewritten = rewrite_update(update, &over, true).unwrap();
+        let rewritten = rewrite_update(update, None, &over, true).unwrap();
         assert_eq!(rewritten, "INSERT DATA { <http://ex/s> <http://ex/p> <http://ex/o> }");
     }
 
@@ -12630,7 +12845,7 @@ mod dataset_override_tests {
         // USING clause. The wrapper maps the UsingConflict to a 400 with the explanatory message.
         let over = update_dataset_override("using-graph-uri=http://ex/a");
         let update = "DELETE { ?s ?p ?o } USING <http://ex/g> WHERE { ?s ?p ?o }";
-        let resp = rewrite_update(update, &over, true).unwrap_err();
+        let resp = rewrite_update(update, None, &over, true).unwrap_err();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
@@ -12639,7 +12854,7 @@ mod dataset_override_tests {
         // A non-empty override forces a parse; a malformed update is a 400 (the Malformed arm),
         // with the offending detail withheld from the body (sanitized_error).
         let over = update_dataset_override("using-graph-uri=http://ex/a");
-        let resp = rewrite_update("DELETE WHERE {", &over, true).unwrap_err();
+        let resp = rewrite_update("DELETE WHERE {", None, &over, true).unwrap_err();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
@@ -12680,6 +12895,7 @@ mod dataset_override_tests {
         // A non-empty override forces a parse; a bad graph URI → BadGraphUri → bad_request (400).
         let resp = rewrite_update(
             "INSERT DATA { <http://ex/s> <http://ex/p> <http://ex/o> }",
+            None,
             &over,
             true,
         );
@@ -12776,7 +12992,7 @@ mod inline_probe_tests {
                         &headers,
                         head_only,
                         ExplainMode::Off,
-                        raw.current(),
+                        raw.current().into(),
                         &dataset,
                     );
                     let got = check_inline(run).await;
@@ -12788,6 +13004,7 @@ mod inline_probe_tests {
                         StreamShape {
                             head_only,
                             trailers_ok: false,
+                            part: None,
                         },
                         raw.config.resolve_service_allow(&headers),
                         StreamHeld {
@@ -12898,7 +13115,7 @@ mod inline_probe_tests {
                 &headers,
                 false,
                 ExplainMode::Off,
-                s.current(),
+                s.current().into(),
                 &dataset,
             )
         };
@@ -12939,7 +13156,7 @@ mod inline_probe_tests {
                         &headers,
                         head,
                         ExplainMode::Off,
-                        state.current(),
+                        state.current().into(),
                         &dataset,
                     )
                 };
@@ -12997,7 +13214,7 @@ mod inline_probe_tests {
                         &headers,
                         head,
                         ExplainMode::Off,
-                        state.current(),
+                        state.current().into(),
                         &dataset,
                     )
                 };
@@ -13084,7 +13301,7 @@ mod inline_probe_tests {
             &HeaderMap::new(),
             false,
             ExplainMode::Off,
-            state.current(),
+            state.current().into(),
             &DatasetOverride::default(),
         )
         .now_or_never()
@@ -13439,7 +13656,7 @@ async fn sparql_builds_runnable_text_only_for_string_entry_points() {
                     &headers,
                     head,
                     ExplainMode::Off,
-                    state.current(),
+                    state.current().into(),
                     &dataset,
                 )
                 .await;
@@ -14679,6 +14896,25 @@ mod from_env_tests {
             cfg.service_allow.engine_entries().contains(&"api.example.org".to_string()),
             "SPARQ_SERVICE_ALLOW must allowlist api.example.org",
         );
+    }
+
+    #[cfg(feature = "load-http")]
+    #[test]
+    fn from_env_reads_the_load_options() {
+        let _env = env_guard();
+        assert!(ServerConfig::default().load_allow.is_empty());
+        std::env::set_var("SPARQ_LOAD_ALLOW", "data.example.org, *.example.net:443");
+        std::env::set_var("SPARQ_LOAD_MAX_BYTES", "1000");
+        let read = ServerConfig::from_env();
+        std::env::set_var("SPARQ_LOAD_ALLOW", "*");
+        let invalid = ServerConfig::from_env();
+        std::env::remove_var("SPARQ_LOAD_ALLOW");
+        std::env::remove_var("SPARQ_LOAD_MAX_BYTES");
+        let config = read.unwrap();
+        assert_eq!(config.load_allow.engine_entries(), ["data.example.org", ".example.net:443"]);
+        assert!(config.service_allow.is_empty());
+        assert_eq!(config.load_max_bytes, 1000);
+        assert!(invalid.err().unwrap().starts_with("SPARQ_LOAD_ALLOW: invalid host pattern"));
     }
 
     #[test]

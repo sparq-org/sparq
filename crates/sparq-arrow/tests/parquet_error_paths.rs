@@ -41,3 +41,27 @@ fn truncated_valid_parquet_is_rejected_by_all_parquet_readers() {
 
     assert_all_readers_reject(&bytes[..8]);
 }
+
+/// The metadata stores the row count as a signed number. A damaged file can hold a negative
+/// one, which used to be returned as a count of almost 2^64.
+#[test]
+fn a_negative_row_count_is_rejected() {
+    let result = QueryResult {
+        vars: vec![Variable::new("term").unwrap()],
+        rows: vec![vec![None]],
+    };
+    let mut bytes = to_parquet_bytes(&result).unwrap();
+    let mut rejected = 0;
+    for position in 0..bytes.len() {
+        // An odd byte is a negative number where the count is stored.
+        let intact = std::mem::replace(&mut bytes[position], 1);
+        match parquet_row_count_from_bytes(&bytes) {
+            Ok(count) => assert!(count < 1000, "{count} rows with byte {position} changed"),
+            Err(error) => {
+                rejected += usize::from(error.to_string().contains("impossible row count -1"))
+            }
+        }
+        bytes[position] = intact;
+    }
+    assert_eq!(rejected, 1);
+}

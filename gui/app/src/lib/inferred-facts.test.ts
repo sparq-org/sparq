@@ -6,6 +6,7 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
 import { sameN3Rules } from "./n3-rules.js";
+import { diagnoseReasoning } from "./reason-diagnosis.js";
 
 import { parseNTriples, type SparqlTerm } from "@sparq/client";
 
@@ -37,6 +38,33 @@ test("N3 rules ignore empty and cloned re-applications but detect document chang
   assert.equal(sameN3Rules([], rules), false);
   const second = { ...rules[0], text: "different", addedAt: 2 };
   assert.equal(sameN3Rules([...rules, second], [second, ...rules]), false);
+});
+
+// Why reasoning failed (reason-diagnosis.ts).
+
+const reasoner = {
+  reasonN3(text: string): string {
+    if (text.includes("typo")) throw new Error("expected `}` at line 2");
+    return "";
+  },
+};
+const docs = (...texts: string[]) => texts.map((text, i) => ({ name: `rules-${i}.n3`, text }));
+
+test("names the first rule document that the reasoner refuses", async () => {
+  assert.deepEqual(await diagnoseReasoning(docs("fine", "typo", "typo"), async () => reasoner), {
+    kind: "rules",
+    name: "rules-1.n3",
+    message: "expected `}` at line 2",
+  });
+});
+
+test("blames the data when every rule document is fine", async () => {
+  assert.deepEqual(await diagnoseReasoning(docs("fine"), async () => reasoner), { kind: "data" });
+});
+
+test("blames the bundle only when it does not load", async () => {
+  const missing = () => Promise.reject(new Error("404"));
+  assert.deepEqual(await diagnoseReasoning(docs("typo"), missing), { kind: "bundle" });
 });
 
 /** Key a one-line N-Triples statement through the PARSED (RdfTerm) path. */

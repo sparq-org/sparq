@@ -144,9 +144,15 @@ class RunnerRows(unittest.TestCase):
     def test_jsonld_counts(self):
         self.prepare("jsonld", "".join(f"{n}_a\t1\n{n}_b\t1\n" for n in
                                       ("wdc-product", "people-graph", "context-heavy")), "BENCH_JSONLD")
+        shutil.copy(BENCH / "jsonld" / "corpus.py", self.suite)
         stub(self.cli, '''case "$1" in
             equal) if [[ "$2" == */expected/* ]]; then exit "${NEGATIVE:-1}"; fi ;;
             counts) printf "%s" "$ROWS"; exit "${RC:-0}" ;;
+            agree)
+                # In the runner's self-test only the first pair shares a predicate.
+                [[ "$2" == datasets && -s "$3" && -s "$4" ]] || exit 2
+                paste "$3" "$4" | awk -F '\t' '$1 !~ /"urn:p"/ || $2 !~ /<urn:p>/ {print NR - 1}'
+                ;;
         esac''')
         rows = "a\t1\nb\t1\n"
         self.good(self.invoke(rows, "--smoke"))

@@ -23,7 +23,8 @@ pub type Role = u32;
 
 /// An RBox (role-box) axiom in normal form — the two EL+ role forms the Baader–Brandt–Lutz
 /// calculus adds on top of the four concept forms (spike §5, CR10/CR11). Only built when the
-/// `rbox` feature is on; the MVP (E1) drops every role axiom into [`crate::Report::skipped_axioms`].
+/// `rbox` feature is on; without it a role axiom that could matter is counted in
+/// [`crate::Report::skipped_axioms`].
 #[cfg(feature = "rbox")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RoleAxiom {
@@ -91,6 +92,10 @@ enum Definition {
     RhsExists(Role, Concept),
     LhsAnd(Concept, Concept),
     RhsAnd(Vec<Concept>),
+    /// A property range that is not a basic concept, by the dict id of its class expression.
+    Range(Id),
+    /// `C ⊔ D`, of which only `C ⊑ X` and `D ⊑ X` are stated.
+    Upper(Concept, Concept),
 }
 
 /// The internal concept index for ⊤ (`owl:Thing`).
@@ -166,6 +171,11 @@ impl Names {
         let c = self.fresh();
         self.definitions.insert(key, c);
         c
+    }
+
+    /// The name of the property range stated by the class expression at `dict_id`.
+    pub fn range(&mut self, dict_id: Id) -> Concept {
+        self.definition(Definition::Range(dict_id))
     }
 
     /// sq-pbz04.2.1: maps an individual's dict id to its NOMINAL concept `{a}`,
@@ -349,6 +359,8 @@ pub enum Expr {
 pub struct Normalizer<'a> {
     pub(crate) names: &'a mut Names,
     out: Vec<Normal>,
+    /// The ranges of each role, those of its super-roles included.
+    ranges: FxHashMap<Role, Vec<Concept>>,
 }
 
 impl<'a> Normalizer<'a> {
@@ -356,12 +368,89 @@ impl<'a> Normalizer<'a> {
         Normalizer {
             names,
             out: Vec::new(),
+            ranges: FxHashMap::default(),
         }
     }
 
     /// Consumes the normalizer, returning the accumulated normal-form axioms.
-    pub fn finish(self) -> Vec<Normal> {
+    pub fn finish(mut self) -> Vec<Normal> {
+        // What is related to itself lies in the range.
+        for (&role, ranges) in &self.ranges {
+            if let Some(itself) = self.names.self_concept_of(role) {
+                self.out
+                    .extend(ranges.iter().map(|&d| Normal::Sub(itself, d)));
+            }
+        }
         self.out
+    }
+
+    /// Drops the axioms accumulated so far, but not the names they define.
+    #[cfg(feature = "incremental")]
+    pub fn discard(&mut self) {
+        self.out.clear();
+    }
+
+    /// Sets the ranges of each property (by dict id), for the existentials normalized from now on.
+    ///
+    /// EL has no axiom form for `⊤ ⊑ ∀r.D`. It is eliminated instead: `C ⊑ ∃r.E` becomes
+    /// `C ⊑ ∃r.(E ⊓ D)`, so that every `r`-successor the calculus introduces carries `D` (Baader,
+    /// Brandt & Lutz, "Pushing the EL Envelope Further", OWLED 2008).
+    pub fn set_ranges(&mut self, ranges: FxHashMap<Id, Vec<Concept>>) {
+        let mut ranges: Vec<(Id, Vec<Concept>)> = ranges.into_iter().collect();
+        ranges.sort_unstable(); // the same role ids on every run
+        self.ranges = ranges
+            .into_iter()
+            .map(|(p, ranges)| (self.names.role(p), ranges))
+            .collect();
+    }
+
+    /// `c` narrowed to the ranges of `role`: a name `X` with `X ⊑ c` and `X ⊑ D` for each range `D`.
+    fn in_range(&mut self, role: Role, c: Concept) -> Concept {
+        let Some(ranges) = self.ranges.get(&role) else {
+            return c;
+        };
+        let mut atoms = vec![c];
+        atoms.extend(ranges.iter().copied().filter(|&d| d != c && d != TOP));
+        match atoms.len() {
+            1 => c,
+            _ => self.rhs_and_name(atoms),
+        }
+    }
+
+    /// Adds the assertion `r(a, b)` between two nominals: `{a} ⊑ ∃r.{b}`, and `{b} ⊑ D` for each
+    /// range `D` of `r`.
+    #[cfg(feature = "abox")]
+    pub fn add_nominal_link(&mut self, a: Concept, r: Role, b: Concept) {
+        let x = self.exists_name(r, b);
+        self.out.push(Normal::Sub(a, x));
+        let ranges = self.ranges.get(&r).into_iter().flatten();
+        self.out.extend(ranges.map(|&d| Normal::Sub(b, d)));
+    }
+
+    /// Adds `C ⊓ D ⊑ ⊥` for every two of `classes`. A list is halved instead of paired up: each
+    /// half gets a name above all its members, and the two names are disjoint, which takes a number
+    /// of axioms linear in the length of the list.
+    pub fn add_pairwise_disjoint(&mut self, classes: &[Expr]) {
+        let classes: Vec<Concept> = classes.iter().map(|c| self.lhs_concept(c)).collect();
+        if classes.len() >= 2 {
+            self.split_disjoint(&classes);
+        }
+    }
+
+    /// Makes the two halves of `classes` disjoint, and so on within each; returns their names.
+    fn split_disjoint(&mut self, classes: &[Concept]) -> [Concept; 2] {
+        let (left, right) = classes.split_at(classes.len() / 2);
+        let halves = [left, right].map(|half| match *half {
+            [c] => c,
+            _ => {
+                let [c, d] = self.split_disjoint(half);
+                let x = self.names.definition(Definition::Upper(c, d));
+                self.out.extend([Normal::Sub(c, x), Normal::Sub(d, x)]);
+                x
+            }
+        });
+        self.out.push(Normal::AndSub(halves[0], halves[1], BOTTOM));
+        halves
     }
 
     /// Adds the inclusion `lhs ⊑ rhs` (both general [`Expr`]s) to the output in normal form.
@@ -444,20 +533,33 @@ impl<'a> Normalizer<'a> {
             Expr::And(parts) => {
                 // Name the conjunction X with `X ⊑ Di` for each part; return X. This is the
                 // RHS conjunction split: a subclass of the conjunction is a subclass of each.
-                let atoms: Vec<Concept> = parts.iter().map(|p| self.rhs_concept(p)).collect();
-                let x = self.names.definition(Definition::RhsAnd(atoms.clone()));
-                for d in atoms {
-                    self.out.push(Normal::Sub(x, d));
-                }
-                x
+                let atoms = parts.iter().map(|p| self.rhs_concept(p)).collect();
+                self.rhs_and_name(atoms)
             }
             Expr::Exists(r, inner) => {
                 let c = self.rhs_concept(inner);
-                let x = self.names.definition(Definition::RhsExists(*r, c));
-                self.out.push(Normal::SubExists(x, *r, c));
+                let successor = self.in_range(*r, c);
+                let x = self.exists_name(*r, successor);
+                if successor != c && self.names.is_nominal(c) {
+                    // An individual related to itself shows as a link from its nominal to that nominal.
+                    self.out.push(Normal::SubExists(x, *r, c));
+                }
                 x
             }
         }
+    }
+
+    fn rhs_and_name(&mut self, atoms: Vec<Concept>) -> Concept {
+        let x = self.names.definition(Definition::RhsAnd(atoms.clone()));
+        self.out
+            .extend(atoms.into_iter().map(|d| Normal::Sub(x, d)));
+        x
+    }
+
+    fn exists_name(&mut self, r: Role, c: Concept) -> Concept {
+        let x = self.names.definition(Definition::RhsExists(r, c));
+        self.out.push(Normal::SubExists(x, r, c));
+        x
     }
 }
 

@@ -1,17 +1,16 @@
-//! (sq-32i5) A cheap, strongly-distinguishing **graph fingerprint** embedded in
-//! the `.spqv` / `.spqg` headers so a stale store can never silently return WRONG results.
+//! Graph fingerprints in `.spqv` and `.spqg` headers detect changes to the dictionary term
+//! set or triple count. They cannot detect a permutation of dictionary ids.
 //!
 //! # The foot-gun this closes
 //!
 //! A [`VectorStore`](crate::store::VectorStore) (`.spqv`) and a
 //! [`DiskAnnIndex`](crate::diskann::DiskAnnIndex) (`.spqg`) are build-once-immutable and keyed by
-//! **dictionary term id**. They carry no link to the graph they were built against. But a graph
+//! **dictionary term id**. Even when the fingerprint matches, a graph
 //! mutation/rebuild can SHIFT dict ids (interning order changes), and a query entry point such as
 //! [`nearest_term`](crate::diskann::DiskAnnIndex::nearest_term) resolves the query term through the
 //! *caller-provided* graph's dictionary (`graph.id_of(term)`) and then looks that id up in the
-//! store. If the store was built against a different generation of the graph, the id resolves to a
-//! DIFFERENT term's vector — and the search returns plausible-looking but WRONG neighbours, with no
-//! error. This module makes that mismatch a hard, descriptive error instead.
+//! store. A shifted id can silently return a different term's vector. [`check_against`]
+//! only reports missing or unequal fingerprints.
 //!
 //! # What is fingerprinted (the exact inputs — keep this comment in sync with [`Fingerprint::of`])
 //!
@@ -87,7 +86,7 @@
 //! and the re-parse trap are pinned end-to-end in `tests/staleness_contract.rs`. A larger, optional
 //! redesign that would make a *logically*-identical graph queryable at any thread count — re-resolving
 //! neighbours by **term** rather than raw id (a term-keyed store/index/mask) — is tracked as a separate
-//! follow-up (it changes the on-disk format and the `IdMask` mask-cache key; not a doc change).
+//! follow-up (it changes the on-disk format; not a doc change).
 
 use sparq_core::dict::{is_inline, Dict, Id, TermParts, INLINE_BASE};
 use sparq_core::Graph;
@@ -100,10 +99,9 @@ pub const FINGERPRINT_LEN: usize = 24;
 /// term set in a dict-id-order-independent (sorted) order. See the module docs for the exact
 /// inputs and rationale (incl. the sq-xhiv thread-count-stability property).
 ///
-/// (sq-36ol) Derives `Hash` so a fingerprint can key a per-graph cache (the
-/// filtered-ANN `IdMask` cache in `crate::rewrite`): two graphs with the same fingerprint
-/// are treated as the same graph for caching, and any mutation that could change a derived
-/// mask changes the fingerprint (and thus the key), so a stale mask is never served.
+/// It doesn't identify a graph. An update that replaces a triple by another one with the same terms
+/// keeps it, and so does another order of the dictionary ids. Don't use it as the key of a cache of
+/// query answers or ids.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Fingerprint {
     /// `graph.dict().len()` at build time.
@@ -167,6 +165,10 @@ impl Fingerprint {
 
     /// Parses a fingerprint from `FINGERPRINT_LEN` little-endian bytes. `bytes` must be at least
     /// [`FINGERPRINT_LEN`] long (the caller validated the header length first).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bytes` has fewer than [`FINGERPRINT_LEN`] bytes.
     pub fn from_bytes(bytes: &[u8]) -> Fingerprint {
         Fingerprint {
             dict_len: u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
@@ -180,11 +182,12 @@ impl Fingerprint {
     /// `with_fingerprint`) writes a zeroed block; decoding that to `Some(Fingerprint{0,0,0})` would
     /// make [`check_against`] report a stale-graph *mismatch* (a "DIFFERENT graph" error) instead of
     /// the accurate "carries no fingerprint / unverifiable" message the `store.rs`/`diskann.rs` docs
-    /// promise. Treating all-zero as `None` aligns the behaviour with those docs. (An all-zero block
-    /// is unreachable from a real [`Fingerprint::of`]: `content_hash` is the FxHash of at least the
-    /// two folded scalars, so a genuine empty graph still has a non-zero hash; even in the
-    /// astronomically unlikely event a real fingerprint hashed to all-zero, the only consequence is
-    /// that it is reported as "unverifiable" rather than checked — fail-safe, never a false match.)
+    /// promise. A real fingerprint that serializes to an all-zero block is also read as
+    /// `None`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bytes` has fewer than [`FINGERPRINT_LEN`] bytes.
     pub fn from_bytes_opt(bytes: &[u8]) -> Option<Fingerprint> {
         if bytes[0..FINGERPRINT_LEN].iter().all(|&b| b == 0) {
             None
@@ -305,8 +308,8 @@ fn fold_child_lexical(h: &mut rustc_hash::FxHasher, dict: &Dict, child: Id, dept
 const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
 
 /// The result of a stored-fingerprint vs. live-graph check, produced by a CHECKED open path.
-/// `Ok(())` means the store is safe to query against the graph; `Err` carries a descriptive
-/// message naming the mismatch so a stale store can never be queried silently.
+/// `Ok(())` means the fingerprints match. It does not verify the id assignment.
+/// `Err` describes a missing or mismatched fingerprint.
 pub type CheckResult = Result<(), String>;
 
 /// (sq-32i5) Identifies which kind of artifact a [`check_against`] call is guarding, so

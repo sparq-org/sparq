@@ -1,11 +1,14 @@
-// Unit tests for how Browse unfolds blank nodes (#2701).
+// Unit tests for how Browse unfolds blank nodes (#2701), and for how the SHACL tool keeps those of
+// several shape files apart (shape-documents.ts).
 //
 // Run via:   npm run test:unit   (gui/app)
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import type { SparqlBinding, SparqlTerm } from "@sparq/client";
+import type { SparqlBinding, SparqlTerm, WasmStoreCtor } from "@sparq/client";
+import { wasm } from "../../test-support/wasm.js";
 import { groupBlankStatements, unfoldTerms, unreadBlankNodes, type UnfoldedTerm } from "./blank-nodes.js";
+import { joinShapes } from "./shape-documents.js";
 
 const b = (value: string): SparqlTerm => ({ type: "bnode", value });
 const lit = (value: string): SparqlTerm => ({ type: "literal", value });
@@ -24,6 +27,38 @@ function draw({ term, statements, folded }: UnfoldedTerm): string {
 const ALL = { has: () => true } as unknown as ReadonlySet<string>;
 const count = (value: UnfoldedTerm): number =>
   (value.statements ?? []).reduce((n, s) => n + 1 + count(s.value), 0);
+
+const { Store } = await wasm<{ Store: WasmStoreCtor }>("core");
+
+/** The joined shapes as sorted N-Triples lines. */
+const join = (...texts: string[]) =>
+  joinShapes(Store, texts.map((text, i) => ({ name: `file ${i}`, text })))
+    .split("\n")
+    .filter(Boolean)
+    .sort();
+
+test("the same blank node label in two documents stays two nodes", () => {
+  const lines = join("_:p <urn:q> 1 .\n<urn:a> <urn:r> _:p .", "_:p <urn:q> 2 .");
+  assert.equal(lines.length, 3);
+  const nodeOf = (value: string) =>
+    lines.find((line) => line.includes(`"${value}"`))!.split(" ")[0];
+  assert.notEqual(nodeOf("1"), nodeOf("2"));
+  assert.ok(lines.some((line) => line.startsWith("<urn:a>") && line.includes(` ${nodeOf("1")} `)));
+});
+
+test("prefixes and the base of one document do not reach the next", () => {
+  const prefix = "@prefix ex: <urn:ex:> . @base <http://base.example/> .";
+  assert.deepEqual(join(`${prefix} ex:a <b> <c> .`, "@prefix ex: <urn:other:> . ex:a ex:b ex:c ."), [
+    "<urn:ex:a> <http://base.example/b> <http://base.example/c> .",
+    "<urn:other:a> <urn:other:b> <urn:other:c> .",
+  ]);
+  assert.throws(() => join(`${prefix} ex:a ex:b ex:c .`, "ex:a ex:b ex:c ."), /^Error: file 1: /);
+});
+
+test("texts that look like blank nodes, and blank nodes in triple terms, survive", () => {
+  const [line] = join('<urn:a> <urn:b> <<( _:x <urn:c> "_:x \\"_:y\\" <_:z>" )>> .');
+  assert.match(line, /^<urn:a> <urn:b> <<\( _:\S+ <urn:c> "_:x \\"_:y\\" <_:z>" \)>> \.$/);
+});
 
 test("a statement read at two depths is shown once", () => {
   const blanks = groupBlankStatements([
@@ -88,4 +123,14 @@ test("a long chain is cut, unless its far end is also a nearer value", () => {
 
   const near = [...chain.slice(0, 11), row("n0", "other", b("n10"))];
   assert.equal(unfoldTerms([b("n0")], groupBlankStatements(near), ALL).truncated, false);
+});
+
+test("a change of tag case does not repeat a statement, but direction matters", () => {
+  const tagged = { type: "literal" as const, value: "x", "xml:lang": "en" };
+  const blanks = groupBlankStatements([
+    row("b", "p", tagged),
+    row("b", "p", { ...tagged, "xml:lang": "EN" }),
+    row("b", "p", { ...tagged, "its:dir": "ltr" }),
+  ]);
+  assert.equal(blanks.get("b")?.length, 2);
 });

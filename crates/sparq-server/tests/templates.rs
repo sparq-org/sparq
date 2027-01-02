@@ -189,6 +189,10 @@ async fn put_rejects_invalid_definitions() {
     let resp = put_template(&base, "bad", &json!({"name": "other", "text": "ASK { ?s ?p ?o }"}))
         .await;
     assert_eq!(resp.status(), 400);
+    // The same name as in the path is fine.
+    let resp =
+        put_template(&base, "ok", &json!({"name": "ok", "text": "ASK { ?s ?p ?o }"})).await;
+    assert_eq!(resp.status(), 201);
     // Not JSON at all.
     let resp = client()
         .put(format!("{base}/templates/bad"))
@@ -482,4 +486,34 @@ async fn templates_file_survives_restart_and_fails_closed() {
     };
     assert!(err.contains("not valid JSON"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A change that cannot be saved is refused, and the server goes on with what it had.
+#[tokio::test]
+async fn a_template_that_cannot_be_saved_is_not_stored() {
+    let dir = std::env::temp_dir().join(format!("sparq-tpl-unsaved-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = ServerConfig {
+        templates: true,
+        templates_file: Some(dir.join("templates.json")),
+        ..ServerConfig::default()
+    };
+    let base = spawn_with(true, config).await;
+    assert_eq!(put_template(&base, "friends", &friends_def()).await.status(), 201);
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    assert_eq!(put_template(&base, "rename", &rename_def()).await.status(), 500);
+    let friends = format!("{base}/templates/friends");
+    let removed = client().delete(&friends).send().await.unwrap();
+    assert_eq!(removed.status(), 500);
+    let names: Value = client()
+        .get(format!("{base}/templates"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let names: Vec<&Value> = names.as_array().unwrap().iter().map(|t| &t["name"]).collect();
+    assert_eq!(names, ["friends"]);
 }

@@ -312,7 +312,7 @@ impl SecretKey {
         reserve: impl FnMut(u128, u32, u32) -> Result<(), HbsError> + Send + 'static,
     ) -> Result<Self, HbsError> {
         let params = params.check()?;
-        if populated > params.height || populated > 16 || next > 1 << populated {
+        if populated > params.height.min(16) || next > 1 << populated {
             return Err(HbsError::Parameters);
         }
         let leaves = 1usize << populated;
@@ -475,6 +475,41 @@ mod tests {
     }
 
     #[test]
+    fn restoring_checks_the_tree_and_the_counter() {
+        let restore = |height, populated, next| {
+            let params = Params { w: 4, height };
+            SecretKey::restore(params, Fr::from(1u64), 1, populated, next, |_, _, _| Ok(()))
+        };
+        // The counter may stand after the last key, and then no key is left.
+        let mut used = restore(3, 2, 4).unwrap();
+        assert_eq!(used.remaining(), 0);
+        assert_eq!(used.sign(&Fr::from(5u64)), Err(HbsError::Exhausted));
+        assert!(restore(3, 3, 0).is_ok());
+        for (height, populated, next) in [(3, 2, 5), (3, 4, 0), (20, 17, 0)] {
+            assert!(restore(height, populated, next).is_err(), "{populated} {next}");
+        }
+    }
+
+    #[test]
+    fn keys_depend_on_every_part_of_their_address() {
+        let seed = Fr::from(77u64);
+        let starts = [
+            chain_start(&seed, 7, 0, 0),
+            chain_start(&Fr::from(78u64), 7, 0, 0),
+            chain_start(&seed, 8, 0, 0),
+            chain_start(&seed, 7, 1, 0),
+            chain_start(&seed, 7, 0, 1),
+            filler(&seed, 7, 0),
+            filler(&Fr::from(78u64), 7, 0),
+            filler(&seed, 8, 0),
+            filler(&seed, 7, 1),
+        ];
+        for (i, a) in starts.iter().enumerate() {
+            assert!(!a.is_zero() && !starts[..i].contains(a), "{i}");
+        }
+    }
+
+    #[test]
     fn tweak_packs_disjoint_fields() {
         let t = tweak(u128::MAX, u32::MAX, u16::MAX, u8::MAX, u8::MAX);
         assert_eq!(t + Fr::from(1u64), Fr::from(2u64).pow([192]));
@@ -577,11 +612,21 @@ mod tests {
         let mut bad = sig.clone();
         bad.path[2] += Fr::from(1u64);
         assert!(!pk.verify(&m, &bad));
-        let mut bad = sig.clone();
-        bad.q = 1;
-        assert!(!pk.verify(&m, &bad));
+        // The last one is far outside the tree and must not overflow.
+        for q in [1, 1 << 3, u32::MAX] {
+            let mut bad = sig.clone();
+            bad.q = q;
+            assert!(!pk.verify(&m, &bad));
+        }
         let mut bad = sig.clone();
         bad.y.pop();
+        assert!(!pk.verify(&m, &bad));
+        // A signature has one form, so nothing can be added to it either.
+        let mut bad = sig.clone();
+        bad.y.push(Fr::from(1u64));
+        assert!(!pk.verify(&m, &bad));
+        let mut bad = sig.clone();
+        bad.path.push(Fr::from(1u64));
         assert!(!pk.verify(&m, &bad));
         let other = PublicKey {
             id: pk.id + 1,

@@ -15,7 +15,8 @@ export function startTask<T>(
   const deliver = (result: TaskResult<T>) => {
     if (!controller.signal.aborted) settle(result);
   };
-  task(controller.signal).then(
+  const run = async () => task(controller.signal);
+  run().then(
     (data) => deliver({ data, error: null }),
     (cause: unknown) =>
       deliver({ data: null, error: cause instanceof Error ? cause.message : String(cause) }),

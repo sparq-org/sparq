@@ -874,25 +874,28 @@ fn unescape(raw: &str, attribute: bool) -> Result<String, String> {
             "amp" => out.push('&'),
             "quot" => out.push('"'),
             "apos" => out.push('\''),
-            n if n.starts_with("#x") => out.push(
-                u32::from_str_radix(&n[2..], 16)
-                    .ok()
-                    .and_then(char::from_u32)
-                    .ok_or("a bad character reference")?,
-            ),
-            n if n.starts_with('#') => out.push(
-                n[1..]
-                    .parse::<u32>()
-                    .ok()
-                    .and_then(char::from_u32)
-                    .ok_or("a bad character reference")?,
-            ),
+            n if n.starts_with("#x") => {
+                out.push(numbered(&n[2..], 16).ok_or("a bad character reference")?)
+            }
+            n if n.starts_with('#') => {
+                out.push(numbered(&n[1..], 10).ok_or("a bad character reference")?)
+            }
             _ => return Err(format!("the entity &{name}; is not allowed")),
         }
         rest = &after[end + 1..];
     }
     out.push_str(rest);
     Ok(out)
+}
+
+/// The character with the number `digits`, if XML allows it in a document (XML 1.0 sections 2.2
+/// and 4.1). Only digits count: Rust's own reader would take a sign as well.
+fn numbered(digits: &str, radix: u32) -> Option<char> {
+    if !digits.chars().all(|c| c.is_digit(radix)) {
+        return None;
+    }
+    let c = char::from_u32(u32::from_str_radix(digits, radix).ok()?)?;
+    matches!(c, '\t' | '\n' | '\r' | ' '..='\u{FFFD}' | '\u{10000}'..).then_some(c)
 }
 
 fn split_qname(q: &str) -> (String, String) {
@@ -1238,6 +1241,84 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn references_name_the_characters_that_xml_allows() {
+        let all = "&lt;&gt;&amp;&quot;&apos;&#65;&#x42;&#x1F600;&#9;&#xD7FF;&#xFFFD;";
+        let read = "<>&\"'AB\u{1F600}\t\u{D7FF}\u{FFFD}";
+        assert_eq!(unescape(all, false).as_deref(), Ok(read));
+        assert_eq!(unescape(all, true).as_deref(), Ok(read));
+        // Literal space is made plain in an attribute, and a reference is not.
+        assert_eq!(
+            unescape("a\r\nb\tc&#10;", false).as_deref(),
+            Ok("a\nb\tc\n")
+        );
+        assert_eq!(unescape("a\r\nb\tc&#10;", true).as_deref(), Ok("a b c\n"));
+        for bad in [
+            "&#;",
+            "&#x;",
+            "&#+65;",
+            "&#x+41;",
+            "&#-1;",
+            "&#65a;",
+            "&#0;",
+            "&#8;",
+            "&#x1F;",
+            "&#xD800;",
+            "&#xFFFE;",
+            "&#x110000;",
+            "&#99999999999;",
+        ] {
+            let error = unescape(bad, false).unwrap_err();
+            assert_eq!(error, "a bad character reference", "{bad}");
+        }
+        for (bad, reason) in [
+            ("&nbsp;", "the entity &nbsp; is not allowed"),
+            ("&;", "the entity &; is not allowed"),
+            ("a & b", "an unterminated reference"),
+        ] {
+            assert_eq!(unescape(bad, false).unwrap_err(), reason);
+        }
+    }
+
+    #[test]
+    fn only_space_stands_beside_the_root_element() {
+        let read =
+            |xml: &str| parse_tree(xml, &Budget::for_document(xml.len())).map(|root| root.text());
+        assert_eq!(read("\n <a>b</a> \n").as_deref(), Ok("b"));
+        for beside in ["x<a/>", "<a/>x", "<a/> &#32;"] {
+            assert_eq!(read(beside).unwrap_err(), "text outside the root element");
+        }
+    }
+
+    #[test]
+    fn der_lengths_are_short_or_say_how_long_they_are() {
+        let of = |length: &[u8], contents: usize| {
+            let mut input = vec![0x30];
+            input.extend_from_slice(length);
+            input.resize(input.len() + contents, 7);
+            der(&input).map(|(tag, inner, rest)| (tag, inner.len(), rest.len()))
+        };
+        for (length, contents, read) in [
+            (&[0][..], 0, Some((0, 0))),
+            (&[2], 3, Some((2, 1))),
+            (&[0x7f], 0x7f, Some((0x7f, 0))),
+            (&[0x7f], 0x7e, None),
+            (&[0x81, 0], 0, Some((0, 0))),
+            (&[0x81, 0x80], 0x81, Some((0x80, 1))),
+            (&[0x82, 1, 2], 0x102, Some((0x102, 0))),
+            (&[0x82, 1, 2], 0x101, None),
+            (&[0x84, 0, 0, 1, 0], 0x100, Some((0x100, 0))),
+            // No length at all, more than four bytes of it, and fewer than it says.
+            (&[0x80], 0x100, None),
+            (&[0x85, 0, 0, 0, 0, 1], 0x100, None),
+            (&[0x82, 1], 0, None),
+            (&[], 0, None),
+        ] {
+            let read = read.map(|(inner, rest)| (0x30, inner, rest));
+            assert_eq!(of(length, contents), read, "{length:x?} {contents}");
+        }
+    }
+
     /// The authorization server's configuration, as far as the suite sees it.
     struct LwsConfig {
         saml_idps: BTreeMap<String, String>,
@@ -1327,6 +1408,11 @@ mod tests {
         assert_eq!(
             c14n(r#"<r xmlns="urn:x"><s xmlns=""/></r>"#),
             r#"<r xmlns="urn:x"><s xmlns=""></s></r>"#
+        );
+        // An attribute without a prefix is in no namespace, so it doesn't use the default one.
+        assert_eq!(
+            c14n(r#"<p:r xmlns="urn:x" xmlns:p="urn:p" a="1"/>"#),
+            r#"<p:r xmlns:p="urn:p" a="1"></p:r>"#
         );
     }
 

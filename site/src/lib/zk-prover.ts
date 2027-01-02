@@ -41,53 +41,6 @@ export const PROVABLE_AGES = Object.keys(AGE_OPERAND_ENC)
   .map(Number)
   .sort((a, b) => a - b);
 
-/**
- * [OPUS-4.8] sq-8dx2 — the fallback "captured ProofManifest + live in-tab verify".
- *
- * `verifyCapturedManifest` fetches the pre-captured car-hire manifest
- * (`/zk/car-hire-manifest.json`, produced by `scripts/capture-zk-manifest.mjs` or the
- * native `sparq_zk_compose::capture` seam) and runs a GENUINE bb.js `verifyProof` over
- * its bundled age-gate sub-proof — in your tab. This is the honest fallback for
- * devices/browsers where live PROVING (the expensive part) is too heavy: verify is
- * cheap, and the bundled proof bytes are a real UltraHonk transcript (a tamper of any
- * byte makes verify reject). It is NOT a fresh proof — it replays one captured proof
- * and checks it live. This demo path is not designed to keep the compared age confidential.
- *
- * The manifest carries a `subProofs` ARRAY (the fuller car-hire manifest may bundle
- * several native per-circuit sub-proofs). The in-tab fallback verifies the age-gate
- * member (`filter_int_d2`) — the only circuit whose ACIR is shipped to the browser;
- * verifying the other bundled members in-tab needs their circuits shipped (a follow-up).
- * This interface MUST stay in lock-step with the crate's serialized shape
- * (`sparq_zk_compose::capture::{CapturedCarHireManifest, CapturedSubProof}`).
- */
-export interface CapturedSubProof {
-  member: string;
-  relation: string;
-  proof: number[];
-  publicInputs: string[];
-}
-export interface CapturedManifest {
-  type: string;
-  note: string;
-  capturedAt: string;
-  subProofs: CapturedSubProof[];
-}
-
-/** The age-gate circuit member — the only one whose ACIR the browser ships, hence the
- *  only bundled sub-proof the in-tab fallback can `verifyProof`. */
-const AGE_GATE_MEMBER = "filter_int_d2";
-export interface VerifyResult {
-  /** True iff bb.js verified the captured sub-proof in-tab. */
-  verified: boolean;
-  member: string;
-  relation: string;
-  proofByteLength: number;
-  publicInputs: string[];
-  capturedAt: string;
-  verifyMs: number;
-  threads: number;
-}
-
 export interface ProofResult {
   /** The proof bytes. This demo path does not keep the compared age confidential. */
   proofByteLength: number;
@@ -109,12 +62,19 @@ interface NoirModule {
 /** Subset of `@aztec/bb.js`'s `UltraHonkBackendOptions` we use. We pass
  *  `verifierTarget: 'evm'` (the keccak-oracle flavour) to BOTH prove and verify —
  *  it leaves `disableZk` at its default `false`, so the proof keeps its
- *  ZK masking, while shrinking the wire proof ~43% (14656 → 8384 B).
+ *  ZK masking, while halving the wire proof (14656 → 7616 B for this circuit).
  *  We NEVER pass any `*-no-zk` flavour: those set `disableZk:true` and strip the
  *  ZK masking. */
 type VerifierTarget = "evm" | "noir-recursive" | "starknet";
 interface BbBackendOptions {
   verifierTarget?: VerifierTarget;
+}
+/** Checks a proof with the verification key alone, so without the circuit. */
+export interface ProofVerifier {
+  verifyProof(
+    proof: { proof: Uint8Array; publicInputs: string[]; verificationKey: Uint8Array },
+    options?: BbBackendOptions,
+  ): Promise<boolean>;
 }
 interface BbModule {
   Barretenberg: { new: (opts: { threads: number }) => Promise<unknown> };
@@ -134,20 +94,21 @@ interface BbModule {
       options?: BbBackendOptions,
     ): Promise<boolean>;
   };
+  UltraHonkVerifierBackend: new (api: unknown) => ProofVerifier;
 }
 
 /**
  * [OPUS-4.8] The UltraHonk proving/verifying flavour. `verifierTarget: 'evm'` selects
- * the keccak transcript oracle and yields a ~43% smaller proof (8384 B vs the default
- * poseidon2 flavour's 14656 B) at no measured time cost, while keeping `disableZk`
- * false — i.e. the proof keeps its ZK masking
+ * the keccak transcript oracle and yields a proof of half the size (7616 B for this circuit,
+ * vs 14656 B for any circuit with the default poseidon2 flavour) at no measured time cost,
+ * while keeping `disableZk` false — i.e. the proof keeps its ZK masking
  * (verified by a Node re-measurement: two proofs of the same witness differ).
  *
  * Prove and verify MUST be passed the SAME options or the in-tab self-verify fails.
  *
  * ⚠️ `@aztec/bb.js` is pinned to a NIGHTLY (see package.json). The `verifierTarget`
  * option surface can shift between nightlies — RE-TEST this flavour (size still
- * ~8384 B, `verified === true`, proofs still randomised, age still not public) on ANY
+ * ~7616 B, `verified === true`, proofs still randomised, age still not public) on ANY
  * bb.js version bump before trusting it. Never substitute a `*-no-zk` flavour.
  */
 const PROOF_OPTIONS: BbBackendOptions = { verifierTarget: "evm" };
@@ -175,6 +136,7 @@ function basePath(): string {
 interface ProverContext {
   Noir: NoirModule["Noir"];
   backend: InstanceType<BbModule["UltraHonkBackend"]>;
+  verifier: ProofVerifier;
   circuit: { bytecode: string };
   threads: number;
 }
@@ -232,7 +194,8 @@ async function loadProver(): Promise<ProverContext> {
       const threads = maxThreads();
       const api = await bb.Barretenberg.new({ threads });
       const backend = new bb.UltraHonkBackend(circuit.bytecode, api);
-      return { Noir, backend, circuit, threads };
+      const verifier = new bb.UltraHonkVerifierBackend(api);
+      return { Noir, backend, verifier, circuit, threads };
     })();
     proverPromise.catch(() => {
       proverPromise = null; // allow retry on transient failure (fetch/instantiate)
@@ -254,8 +217,15 @@ export function prewarmProver(): Promise<unknown> {
   return loadProver();
 }
 
-/** Cross-origin isolation gates bb.js multithreading (SharedArrayBuffer). GitHub
- *  Pages cannot set COOP/COEP, so this is normally false → single-threaded. */
+/** The verifier for captured proofs. It shares the prover's one cold start. */
+export async function loadVerifier(): Promise<{ verifier: ProofVerifier; threads: number }> {
+  const { verifier, threads } = await loadProver();
+  return { verifier, threads };
+}
+
+/** Cross-origin isolation gates bb.js multithreading (SharedArrayBuffer). GitHub Pages cannot set
+ *  COOP/COEP; a service worker adds them on the prover page only (src/lib/prover-page.ts), so the
+ *  same demo inside the /capabilities gallery proves on one thread. */
 function maxThreads(): number {
   if (typeof window === "undefined") return 1;
   if (!window.crossOriginIsolated) return 1;
@@ -298,51 +268,6 @@ export async function proveAgeEligibility(age: number): Promise<ProofResult> {
     publicInputs: proof.publicInputs,
     verified,
     proveMs,
-    verifyMs,
-    threads,
-  };
-}
-
-/**
- * [OPUS-4.8] sq-8dx2 — fetch the captured car-hire manifest and VERIFY its bundled
- * sub-proof live in-tab with bb.js. The expensive proving was done ahead of time
- * (`scripts/capture-zk-manifest.mjs`); this runs only the cheap verify, so it works on
- * browsers/devices where live proving is too heavy. The proof bytes are a real
- * UltraHonk transcript — a single flipped byte makes `verifyProof` return false, which
- * is the honest "this is a real cryptographic check, not a mock" outcome. Throws on a
- * fetch/parse failure (the caller surfaces it).
- */
-export async function verifyCapturedManifest(): Promise<VerifyResult> {
-  const res = await fetch(`${basePath()}/zk/car-hire-manifest.json`);
-  if (!res.ok) throw new Error(`manifest fetch failed: ${res.status}`);
-  const manifest = (await res.json()) as CapturedManifest;
-  // The fuller manifest bundles a `subProofs` array; verify the age-gate member (the
-  // only circuit whose ACIR the browser ships). Fall back to the first sub-proof so a
-  // singular-member fixture still verifies.
-  const sp =
-    manifest.subProofs?.find((p) => p.member === AGE_GATE_MEMBER) ??
-    manifest.subProofs?.[0];
-  if (!sp) throw new Error("captured manifest has no sub-proofs");
-
-  const { backend, threads } = await loadProver();
-  const proofBytes = Uint8Array.from(sp.proof);
-
-  const t0 = performance.now();
-  // Same keccak-oracle flavour the proof was captured with — a mismatch would make a
-  // valid captured proof spuriously reject.
-  const verified = await backend.verifyProof(
-    { proof: proofBytes, publicInputs: sp.publicInputs },
-    PROOF_OPTIONS,
-  );
-  const verifyMs = performance.now() - t0;
-
-  return {
-    verified,
-    member: sp.member,
-    relation: sp.relation,
-    proofByteLength: proofBytes.length,
-    publicInputs: sp.publicInputs,
-    capturedAt: manifest.capturedAt,
     verifyMs,
     threads,
   };
