@@ -372,7 +372,7 @@ pub const SUITES: &[Suite] = &[
         family: "W3C RDF Semantics",
         runner: Runner::CrateTest { krate: "sparq-conformance", target: "earl_suites" },
         ci_job: "conformance",
-        ratchet_floor: 14,
+        ratchet_floor: 29,
         floor_basis: "pass",
         note: "SPARQ_RDF_TESTS_ROOT; semantics_ratchet; unsupported kinds and regimes fail",
     },

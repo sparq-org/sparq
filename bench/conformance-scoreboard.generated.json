@@ -162,7 +162,7 @@
       "is_extension": false,
       "label": "W3C RDF 1.2 Semantics",
       "note": "SPARQ_RDF_TESTS_ROOT; semantics_ratchet; unsupported kinds and regimes fail",
-      "ratchet_floor": 14,
+      "ratchet_floor": 29,
       "runner": {
         "crate": "sparq-conformance",
         "kind": "crate-test",

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **sparq-reason (feature `d-entail`):** `materialize_d` gives a literal its type also when it
+  stands only inside a triple term, as RDF 1.2 Semantics asks, and `rdf:dirLangString` is
+  always a recognized datatype. The conformance runner now judges entailment with triple
+  terms, `rdf:JSON` values, base directions and the bounds of the XSD integer types, and
+  all W3C tests for RDF 1.2 Semantics pass (#4722).
+
 ## [0.2.2] - 2027-01-01
 
 ### Added

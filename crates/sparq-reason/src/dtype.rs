@@ -111,6 +111,7 @@
 //! | `xsd:gYear`, `xsd:gMonth`, `xsd:gDay`, `xsd:gYearMonth`, `xsd:gMonthDay` | No parser in `sparq-core`; timezone offsets make ordering partial and equality subtle; negligible corpus incidence. |
 //! | `xsd:duration`, `xsd:yearMonthDuration`, `xsd:dayTimeDuration` | Equality is definable as a (months, seconds) pair, but there is no parser and no consumer; the value space is famously partially ordered (`P1M` vs `P30D`), so a naive relational mapping is unsound. |
 //! | `rdf:XMLLiteral`, `rdf:HTML` | Value mapping requires DOM/C14N canonicalization — a heavyweight dependency for near-zero test coverage. |
+//! | `rdf:JSON` | The value mapping needs a JSON parser of its own (members in any order, numbers rounded to `xsd:double`), and nothing here consumes it yet. |
 //!
 //! Not deferred but EXCLUDED: `xsd:QName`, `xsd:ENTITY`/`ENTITIES`, `xsd:ID`,
 //! `xsd:IDREF`/`IDREFS`, `xsd:NOTATION`, and the list types are outside the
@@ -140,6 +141,7 @@ use sparq_substrate::numeric::{parse_xsd_f32, parse_xsd_f64, split_decimal};
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
 const RDF_LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
+const RDF_DIR_LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#dirLangString";
 
 /// Declarative single-table for the D-entailment datatype map.
 ///
@@ -154,9 +156,10 @@ const RDF_LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langSt
 /// `has_value_mapping()` — add a datatype here to enroll it in BOTH.  The key
 /// logic itself lives in `d_value_key`.
 ///
-/// `rdf:langString` and `xsd:string` are always-recognized (by `Recognized::default()`
-/// and this table respectively); `rdf:langString` is not in the XSD namespace so it
-/// cannot appear here, but `has_value_mapping` handles it as a special case.
+/// `rdf:langString`, `rdf:dirLangString` and `xsd:string` are always-recognized (by
+/// `Recognized::default()` and this table respectively); the first two are not in the XSD
+/// namespace so they cannot appear here, but `has_value_mapping` handles them as special
+/// cases.
 ///
 /// sq-pbz04.6.2: one-table refactor + D2 broadening.
 const DTYPE_TABLE: &[(&str, bool)] = &[
@@ -202,10 +205,10 @@ const DTYPE_TABLE: &[(&str, bool)] = &[
     ("base64Binary", true),
 ];
 
-/// The recognized-datatype set D for a materialization. `xsd:string` and
-/// `rdf:langString` are always recognized in RDF 1.1; callers add the others a
-/// test or dataset declares (the `sd:recognizedDatatypes` / OWL 2 datatype map).
-/// The empty constructor (only the always-recognized pair) is the conservative
+/// The recognized-datatype set D for a materialization. `xsd:string`,
+/// `rdf:langString` and `rdf:dirLangString` are always recognized in RDF 1.2; callers
+/// add the others a test or dataset declares (the `sd:recognizedDatatypes` / OWL 2
+/// datatype map). The empty constructor (only the always-recognized ones) is the conservative
 /// default — under it the D closure adds NOTHING beyond what is asserted, so it is
 /// safe to materialize over an arbitrary graph.
 #[derive(Clone, Debug)]
@@ -218,13 +221,14 @@ impl Default for Recognized {
         let mut iris = FxHashSet::default();
         iris.insert(format!("{}string", XSD));
         iris.insert(RDF_LANG_STRING.to_string());
+        iris.insert(RDF_DIR_LANG_STRING.to_string());
         Recognized { iris }
     }
 }
 
 impl Recognized {
-    /// Recognize exactly `iris` (plus the always-recognized `xsd:string` /
-    /// `rdf:langString`).
+    /// Recognize exactly `iris` (plus the always-recognized `xsd:string`,
+    /// `rdf:langString` and `rdf:dirLangString`).
     pub fn new<I: IntoIterator<Item = String>>(iris: I) -> Recognized {
         let mut r = Recognized::default();
         r.iris.extend(iris);
@@ -257,10 +261,15 @@ impl Recognized {
 }
 
 /// Expand `triples` in place with the D-entailment closure for the recognized
-/// datatype map `d`. For each subject or object literal without a language tag,
-/// with a recognized datatype `t` and a value key, add the rdfD1 typing triple
-/// `("l"^^t rdf:type t)`. Returns the number of NEW triples added. Idempotent: a
-/// second call adds nothing (the typing triples are already present).
+/// datatype map `d`: for every well-formed, untagged literal `"l"^^t` whose datatype `t` is
+/// recognized AND has a value mapping here, add the rdfD1 typing triple
+/// `("l"^^t rdf:type t)`, also when the literal stands only inside a triple term (RDF 1.2
+/// Semantics, "Patterns of RDF entailment"). Returns the number of NEW triples added.
+/// Idempotent: a second call adds nothing (the typing triples are already present).
+///
+/// The map recognizes `rdf:langString` and `rdf:dirLangString`. This rule skips
+/// language-tagged literals, including directed strings. [`d_value_key`] returns
+/// `None` for both datatypes, so [`d_value_eq`] cannot establish their equality.
 ///
 /// The triple is GENERALIZED — its subject is a literal id — which the regular
 /// triple store cannot index; callers that feed the result to a SPARQL query must
@@ -278,8 +287,10 @@ pub fn materialize_d(d: &Recognized, dict: &mut Dict, triples: &mut Vec<[Id; 3]>
     // copied out and interned in phase 2.
     let mut to_type: Vec<(Id, String)> = Vec::new();
     let mut literal_ids: FxHashSet<Id> = FxHashSet::default();
+    let mut appearing: Vec<Id> = Vec::new();
     for &[s, _, o] in triples.iter() {
-        for lit_id in [s, o] {
+        appearing.extend([s, o]);
+        while let Some(lit_id) = appearing.pop() {
             if !literal_ids.insert(lit_id) {
                 continue; // a literal seen once needs typing once
             }
@@ -293,9 +304,13 @@ pub fn materialize_d(d: &Recognized, dict: &mut Dict, triples: &mut Vec<[Id; 3]>
                 }
                 continue;
             }
-            if let TermParts::Lit { value, datatype, lang } = dict.term_parts(lit_id) {
-                // A language-tagged literal's datatype is rdf:langString; rdfD1 adds
-                // no useful value-space typing for it, so skip.
+            let parts = dict.term_parts(lit_id);
+            if let TermParts::Triple([s, _, o]) = parts {
+                appearing.extend([s, o]);
+            }
+            if let TermParts::Lit { value, datatype, lang } = parts {
+                // A language-tagged literal's datatype is rdf:langString or
+                // rdf:dirLangString; rdfD1 adds no useful value-space typing for it, so skip.
                 if lang.is_some() {
                     continue;
                 }
@@ -334,14 +349,14 @@ pub fn materialize_d(d: &Recognized, dict: &mut Dict, triples: &mut Vec<[Id; 3]>
 /// Datatypes this module has a value mapping for (so rdfD1 / value comparison can
 /// judge well-formedness). Derived from `DTYPE_TABLE` — the single source of truth.
 ///
-/// `rdf:langString` returns true, but [`d_value_key`] needs more than the lexical
-/// form and datatype to compare language-tagged literals and returns `None` for them.
+/// `rdf:langString` and `rdf:dirLangString` return true, but [`d_value_key`] needs more than
+/// the lexical form and datatype to compare language-tagged literals and returns `None` for them.
 /// An UNRECOGNIZED-shaped IRI returns false (we cannot judge it, so we never type
 /// or clash on it — conservative).
 ///
 /// sq-pbz04.6.2: refactored to use `DTYPE_TABLE`.
 pub fn has_value_mapping(dt: &str) -> bool {
-    if dt == RDF_LANG_STRING {
+    if dt == RDF_LANG_STRING || dt == RDF_DIR_LANG_STRING {
         return true;
     }
     if let Some(local) = dt.strip_prefix(XSD) {
@@ -380,7 +395,7 @@ pub fn has_value_mapping(dt: &str) -> bool {
 /// sq-pbz04.6.2: added anyURI, language/Name/NCName/NMTOKEN,
 /// hexBinary/base64Binary.
 pub fn d_value_key(lex: &str, dt: &str) -> Option<DValue> {
-    if dt == RDF_LANG_STRING {
+    if dt == RDF_LANG_STRING || dt == RDF_DIR_LANG_STRING {
         return None; // language-tagged: keyed by (lex, lang) elsewhere, not here
     }
     if dt == format!("{}string", XSD) {
@@ -886,14 +901,46 @@ mod tests {
         assert_eq!(added2, 0, "second materialization adds nothing");
     }
 
+    /// A literal appears in the graph also when it stands inside a triple term. The predicate and
+    /// the triple of the triple term get no row.
+    #[test]
+    fn materialize_d_types_literals_in_triple_terms() {
+        let n = |local: &str| NamedNode::new_unchecked(format!("http://e/{local}"));
+        let inner = oxrdf::Triple::new(n("a"), n("b"), lit("042", "integer"));
+        let outer = Term::from(oxrdf::Triple::new(n("c"), n("d"), Term::from(inner)));
+        let mut dict = Dict::new();
+        let row = [n("s").into(), n("p").into(), outer].map(|t: Term| dict.intern(&t));
+        let small = [n("s").into(), n("p").into(), Term::from(oxrdf::Triple::new(n("a"), n("b"), lit("5", "integer")))]
+            .map(|t: Term| dict.intern(&t));
+        let mut triples = vec![row, small];
+        let d = Recognized::new([format!("{}integer", XSD)]);
+        assert_eq!(materialize_d(&d, &mut dict, &mut triples), 2);
+        let mut typed: Vec<String> =
+            triples[2..].iter().map(|row| row.map(|id| dict.term(id).to_string()).join(" ")).collect();
+        typed.sort();
+        let integer = format!("{} <{}integer>", rdf::TYPE, XSD);
+        assert_eq!(typed, ["042", "5"].map(|value| format!("\"{value}\"^^<{XSD}integer> {integer}")));
+        assert_eq!(materialize_d(&d, &mut dict, &mut triples), 0, "idempotent");
+    }
+
+    #[test]
+    fn language_strings_are_always_recognized() {
+        for iri in [rdf::LANG_STRING.as_str(), RDF_DIR_LANG_STRING] {
+            assert!(Recognized::default().contains(iri) && Recognized::standard().contains(iri));
+            assert!(has_value_mapping(iri));
+            assert_eq!(d_value_key("x", iri), None);
+        }
+    }
+
     #[test]
     fn materialize_d_skips_unrecognized_datatype() {
         let mut dict = Dict::new();
         let s = dict.intern(&Term::NamedNode(NamedNode::new_unchecked("http://e/s")));
         let p = dict.intern(&Term::NamedNode(NamedNode::new_unchecked("http://e/p")));
-        let one = dict.intern(&lit("1", "integer"));
-        let mut triples = vec![[s, p, one]];
-        // integer NOT in D (only the always-recognized string/langString).
+        let mut triples = [lit("1", "integer"), lit("true", "boolean")]
+            .map(|literal| [s, p, dict.intern(&literal)])
+            .to_vec();
+        // integer and boolean NOT in D (only the always-recognized string/langString).
         let d = Recognized::default();
         let added = materialize_d(&d, &mut dict, &mut triples);
         assert_eq!(added, 0, "an unrecognized datatype yields no typing");

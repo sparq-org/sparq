@@ -11,8 +11,9 @@
 //! exactly how the RDF 1.1 `lg`/`gl` literal-generalization rules surface in a
 //! homomorphism-based checker.
 
+use super::json_value::json_value;
 use oxrdf::vocab::{rdf, rdfs};
-use oxrdf::{NamedNode, Term, Triple};
+use oxrdf::{BlankNode, NamedNode, Term, Triple};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::dict::Dict;
 
@@ -49,15 +50,16 @@ fn iri(s: &str) -> Term {
     Term::NamedNode(NamedNode::new_unchecked(s))
 }
 
-/// The recognized-datatype set of a test (D). `xsd:string` and
-/// `rdf:langString` are always recognized in RDF 1.1.
+/// The recognized-datatype set of a test (D). `xsd:string`, `rdf:langString` and
+/// `rdf:dirLangString` are always recognized in RDF 1.2.
 #[derive(Default, Clone)]
 pub struct Recognized(pub FxHashSet<String>);
 
 impl Recognized {
     pub fn with_defaults(mut iris: FxHashSet<String>) -> Recognized {
         iris.insert(format!("{XSD}string"));
-        iris.insert(format!("{RDF_NS}langString"));
+        iris.insert(RDF_LANG_STRING.to_string());
+        iris.insert(RDF_DIR_LANG_STRING.to_string());
         Recognized(iris)
     }
     pub fn contains(&self, dt: &str) -> bool {
@@ -102,8 +104,8 @@ impl Recognized {
 /// materializer deliberately omits as store-exploding): the FINITE restriction
 /// of the axiomatic triples (`rdf:_n` limited to the container-membership
 /// properties occurring in premise ∪ conclusion — the standard finite-closure
-/// device), the reflexive rules rdfs4a/4b/6/8/10, rdfs12/13, rdfD1/rdfD2 and
-/// rdfs1 datatype recognition.
+/// device), the reflexive rules rdfs4a/4b/6/8/10, rdfs12/13/14/14a, rdfD1/rdfD1a/
+/// rdfD2 and rdfs1 datatype recognition.
 pub fn close(premise: &[Row], conclusion: &[Row], regime: Regime, d: &Recognized) -> Vec<Row> {
     let mut set: FxHashSet<Row> = premise.iter().cloned().collect();
     match regime {
@@ -126,9 +128,13 @@ pub fn close(premise: &[Row], conclusion: &[Row], regime: Regime, d: &Recognized
 
     // Container-membership properties occurring anywhere (finite axiomatic
     // restriction for the infinite rdf:_1, rdf:_2, … axiom family).
+    let mut occupied = FxHashSet::default();
     let mut cmps: FxHashSet<String> = FxHashSet::default();
-    for row in premise.iter().chain(conclusion) {
-        for t in row {
+    for row in premise.iter().chain(conclusion).flat_map(with_triple_terms) {
+        for t in &row {
+            if let Term::BlankNode(node) = t {
+                occupied.insert(node.clone());
+            }
             if let Term::NamedNode(n) = t {
                 if n.as_str().starts_with(&format!("{RDF_NS}_")) {
                     cmps.insert(n.as_str().to_string());
@@ -137,11 +143,12 @@ pub fn close(premise: &[Row], conclusion: &[Row], regime: Regime, d: &Recognized
         }
     }
 
-    // RDF axiomatic triples (RDF 1.1 Semantics §8, finite part).
+    // RDF axiomatic triples (RDF 1.2 Semantics §8, finite part).
     let ty = || iri(rdf::TYPE.as_str());
     let property = || iri("http://www.w3.org/1999/02/22-rdf-syntax-ns#Property");
     for p in [
         rdf::TYPE.as_str(),
+        RDF_REIFIES,
         rdf::SUBJECT.as_str(),
         rdf::PREDICATE.as_str(),
         rdf::OBJECT.as_str(),
@@ -155,9 +162,23 @@ pub fn close(premise: &[Row], conclusion: &[Row], regime: Regime, d: &Recognized
     for cmp in &cmps {
         set.insert([iri(cmp), ty(), property()]);
     }
+    // Both existential rules draw from one sequence. Skip labels from either
+    // input graph, including labels that appear only inside triple terms.
+    let mut next = 0usize;
+    let mut witness = || loop {
+        let node = BlankNode::new_unchecked(format!("witness-{next}"));
+        next += 1;
+        if !occupied.contains(&node) {
+            break Term::BlankNode(node);
+        }
+    };
+    // rdfD1a: a recognized datatype has a value.
+    for dt in d.0.iter().filter(|dt| has_value_mapping(dt)) {
+        set.insert([witness(), ty(), iri(dt)]);
+    }
 
     if regime == Regime::Rdfs {
-        // RDFS axiomatic triples (RDF 1.1 Semantics §9.3, finite part).
+        // RDFS axiomatic triples (RDF 1.2 Semantics §9.3, finite part).
         let dom = || iri(rdfs::DOMAIN.as_str());
         let rng = || iri(rdfs::RANGE.as_str());
         let sc = || iri(rdfs::SUB_CLASS_OF.as_str());
@@ -168,6 +189,9 @@ pub fn close(premise: &[Row], conclusion: &[Row], regime: Regime, d: &Recognized
         let axioms: &[Row] = &[
             [iri(rdf::TYPE.as_str()), dom(), resource()],
             [iri(rdf::TYPE.as_str()), rng(), class()],
+            [iri(RDF_REIFIES), dom(), resource()],
+            [iri(RDF_REIFIES), rng(), iri(RDFS_PROPOSITION)],
+            [iri(RDFS_PROPOSITION), sc(), resource()],
             [dom(), dom(), property()],
             [dom(), rng(), class()],
             [rng(), dom(), property()],
@@ -232,6 +256,8 @@ pub fn close(premise: &[Row], conclusion: &[Row], regime: Regime, d: &Recognized
             [iri(rdfs::DATATYPE.as_str()), sc(), class()],
         ];
         set.extend(axioms.iter().cloned());
+        // rdfs14a: there is a proposition.
+        set.insert([witness(), ty(), iri(RDFS_PROPOSITION)]);
         for cmp in &cmps {
             set.insert([
                 iri(cmp),
@@ -293,14 +319,36 @@ fn materialize_d_through_dict(set: &mut FxHashSet<Row>, d: &Recognized) {
     }
 }
 
+/// `row` and the components of every triple term in it: the triples in which a term of the
+/// graph appears, asserted or not.
+fn with_triple_terms(row: &Row) -> Vec<Row> {
+    let mut rows = vec![row.clone()];
+    let mut next = 0;
+    while let Some([s, _, o]) = rows.get(next) {
+        let inner: Vec<Row> = [s, o]
+            .into_iter()
+            .filter_map(|t| match t {
+                Term::Triple(t) => Some(triple_row(t)),
+                _ => None,
+            })
+            .collect();
+        rows.extend(inner);
+        next += 1;
+    }
+    rows
+}
+
 /// The conformance-only rules the production materializer deliberately omits:
 /// rdfD1/rdfD2 + rdfs1 (datatype recognition), rdfs4a/4b (everything is an
 /// `rdfs:Resource`), rdfs6/8/10 (reflexives), rdfs12 (container-membership →
-/// `rdfs:member`), rdfs13 (datatypes are literal classes).
+/// `rdfs:member`), rdfs13 (datatypes are literal classes), rdfs14 (triple terms
+/// are propositions). A term counts wherever it appears, so also inside a triple
+/// term; the triple of a triple term itself is not asserted.
 fn harness_rules(set: &mut FxHashSet<Row>, regime: Regime, d: &Recognized) {
     let ty = rdf::TYPE.as_str();
     let mut add: Vec<Row> = Vec::new();
-    for [s, p, o] in set.iter() {
+    let appearing: FxHashSet<Row> = set.iter().flat_map(with_triple_terms).collect();
+    for [s, p, o] in &appearing {
         // rdfD2: every predicate is an rdf:Property.
         add.push([
             p.clone(),
@@ -312,15 +360,23 @@ fn harness_rules(set: &mut FxHashSet<Row>, regime: Regime, d: &Recognized) {
         for t in [s, o] {
             if let Term::Literal(l) = t {
                 let dt = l.datatype();
-                if d.contains(dt.as_str()) && xsd_value(l.value(), dt.as_str()).is_some() {
+                if d.contains(dt.as_str()) && lit_value(&l.as_ref()).is_some() {
                     add.push([t.clone(), iri(ty), iri(dt.as_str())]);
                 }
             }
         }
         if regime == Regime::Rdfs {
-            // rdfs4a/4b.
-            add.push([s.clone(), iri(ty), iri(rdfs::RESOURCE.as_str())]);
-            add.push([o.clone(), iri(ty), iri(rdfs::RESOURCE.as_str())]);
+            // rdfs4a/4b, rdfs14.
+            for t in [s, o] {
+                add.push([t.clone(), iri(ty), iri(rdfs::RESOURCE.as_str())]);
+                if matches!(t, Term::Triple(_)) {
+                    add.push([t.clone(), iri(ty), iri(RDFS_PROPOSITION)]);
+                }
+            }
+        }
+    }
+    if regime == Regime::Rdfs {
+        for [s, p, o] in set.iter() {
             if let (Term::NamedNode(pn), Term::NamedNode(on)) = (p, o) {
                 if pn.as_str() == ty {
                     match on.as_str() {
@@ -358,7 +414,7 @@ fn harness_rules(set: &mut FxHashSet<Row>, regime: Regime, d: &Recognized) {
     }
     if regime == Regime::Rdfs {
         // rdfs1: recognized datatypes are rdfs:Datatypes (for the IRIs that occur).
-        let occurring: Vec<String> = set
+        let occurring: Vec<String> = appearing
             .iter()
             .flat_map(|r| r.iter())
             .filter_map(|t| match t {
@@ -398,22 +454,31 @@ pub enum XsdVal {
     Str(String),
     /// rdf:langString — (lexical form, lowercased language tag).
     LangStr(String, String),
+    /// rdf:dirLangString — (lexical form, lowercased language tag, base direction).
+    DirLangStr(String, String, oxrdf::BaseDirection),
     /// rdf:XMLLiteral — the (well-formed) lexical form.
     Xml(String),
+    /// rdf:JSON, for a value that is neither a number (`F64`) nor a string (`Str`).
+    Json(String),
 }
 
 const RDF_LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
+const RDF_DIR_LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#dirLangString";
 const RDF_XML_LITERAL: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#XMLLiteral";
+const RDF_JSON: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#JSON";
+const RDF_REIFIES: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies";
+const RDFS_PROPOSITION: &str = "http://www.w3.org/2000/01/rdf-schema#Proposition";
 
 /// The value of a literal term (handles language-tagged strings).
 fn lit_value(l: &oxrdf::LiteralRef<'_>) -> Option<XsdVal> {
-    match l.language() {
-        Some(lang) => Some(XsdVal::LangStr(
-            l.value().to_string(),
-            lang.to_ascii_lowercase(),
-        )),
-        None => xsd_value(l.value(), l.datatype().as_str()),
-    }
+    let Some(lang) = l.language() else {
+        return xsd_value(l.value(), l.datatype().as_str());
+    };
+    let (value, lang) = (l.value().to_string(), lang.to_ascii_lowercase());
+    Some(match l.direction() {
+        Some(direction) => XsdVal::DirLangStr(value, lang, direction),
+        None => XsdVal::LangStr(value, lang),
+    })
 }
 
 /// Parses a lexical form against a known datatype; `None` = ill-formed OR a
@@ -431,31 +496,19 @@ pub fn xsd_value(lex: &str, dt: &str) -> Option<XsdVal> {
             None
         };
     }
+    if dt == RDF_JSON {
+        return json_value(lex);
+    }
     let local = dt.strip_prefix(XSD)?;
     match local {
-        "string" | "normalizedString" | "token" => Some(XsdVal::Str(lex.to_string())),
+        "string" | "normalizedString" | "token" => {
+            string_in_space(lex, local).then(|| XsdVal::Str(lex.to_string()))
+        }
         "boolean" => match lex {
             "true" | "1" => Some(XsdVal::Bool(true)),
             "false" | "0" => Some(XsdVal::Bool(false)),
             _ => None,
         },
-        "integer" | "long" | "int" | "short" | "byte" | "nonNegativeInteger"
-        | "positiveInteger" | "nonPositiveInteger" | "negativeInteger" | "unsignedLong"
-        | "unsignedInt" | "unsignedShort" | "unsignedByte" => {
-            let v: i128 = lex.parse().ok()?;
-            match local {
-                "nonNegativeInteger" | "unsignedLong" | "unsignedInt" | "unsignedShort"
-                | "unsignedByte"
-                    if v < 0 =>
-                {
-                    None
-                }
-                "positiveInteger" if v <= 0 => None,
-                "nonPositiveInteger" if v > 0 => None,
-                "negativeInteger" if v >= 0 => None,
-                _ => Some(XsdVal::Num(canon_decimal(&v.to_string())?)),
-            }
-        }
         "decimal" => Some(XsdVal::Num(canon_decimal(lex)?)),
         "float" => {
             // Parsed DIRECTLY at f32 — parsing at f64 and narrowing double-rounds.
@@ -475,7 +528,49 @@ pub fn xsd_value(lex: &str, dt: &str) -> Option<XsdVal> {
                 f.to_bits()
             }))
         }
-        _ => None,
+        _ => {
+            let (least, greatest) = integer_bounds(local)?;
+            // The value as text, because it can have any number of digits.
+            let value = canon_decimal(lex).filter(|_| !lex.contains('.'))?;
+            let beyond = if value.starts_with('-') { i128::MIN } else { i128::MAX };
+            let number = value.parse().unwrap_or(beyond);
+            let inside = least.is_none_or(|least| least <= number)
+                && greatest.is_none_or(|greatest| number <= greatest);
+            inside.then_some(XsdVal::Num(value))
+        }
+    }
+}
+
+/// The least and the greatest value of an XSD integer type, where it has them.
+fn integer_bounds(local: &str) -> Option<(Option<i128>, Option<i128>)> {
+    Some(match local {
+        "integer" => (None, None),
+        "long" => (Some(i64::MIN.into()), Some(i64::MAX.into())),
+        "int" => (Some(i32::MIN.into()), Some(i32::MAX.into())),
+        "short" => (Some(i16::MIN.into()), Some(i16::MAX.into())),
+        "byte" => (Some(i8::MIN.into()), Some(i8::MAX.into())),
+        "nonNegativeInteger" => (Some(0), None),
+        "positiveInteger" => (Some(1), None),
+        "nonPositiveInteger" => (None, Some(0)),
+        "negativeInteger" => (None, Some(-1)),
+        "unsignedLong" => (Some(0), Some(u64::MAX.into())),
+        "unsignedInt" => (Some(0), Some(u32::MAX.into())),
+        "unsignedShort" => (Some(0), Some(u16::MAX.into())),
+        "unsignedByte" => (Some(0), Some(u8::MAX.into())),
+        _ => return None,
+    })
+}
+
+/// Whether a string is a value of `xsd:string`, `xsd:normalizedString` or `xsd:token`.
+fn string_in_space(text: &str, local: &str) -> bool {
+    let normalized = !text.contains(['\t', '\n', '\r']);
+    match local {
+        "string" => true,
+        "normalizedString" => normalized,
+        "token" => {
+            normalized && !text.starts_with(' ') && !text.ends_with(' ') && !text.contains("  ")
+        }
+        _ => false,
     }
 }
 
@@ -650,9 +745,14 @@ fn lit_eq(a: &oxrdf::LiteralRef<'_>, b: &oxrdf::LiteralRef<'_>, d: &Recognized) 
     }
 }
 
+/// Do the two terms denote the same thing? A triple term denotes the triple of what its
+/// components denote.
 fn term_eq(a: &Term, b: &Term, d: &Recognized) -> bool {
     match (a, b) {
         (Term::Literal(x), Term::Literal(y)) => lit_eq(&x.as_ref(), &y.as_ref(), d),
+        (Term::Triple(x), Term::Triple(y)) => {
+            triple_row(x).iter().zip(&triple_row(y)).all(|(x, y)| term_eq(x, y, d))
+        }
         _ => a == b,
     }
 }
@@ -662,15 +762,24 @@ fn term_eq(a: &Term, b: &Term, d: &Recognized) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Does `closure` simply entail `conclusion`? Conclusion blank nodes may map
-/// (non-injectively) onto ANY closure term — IRI, bnode or literal; ground
-/// terms must occur (literals modulo D-value equality). Backtracking search;
-/// conclusion graphs in the suites are tiny.
+/// (non-injectively) onto ANY closure term — IRI, bnode, literal or triple
+/// term; ground terms must occur (literals modulo D-value equality). A blank
+/// node stands for the same term everywhere, also inside a triple term.
+/// Backtracking search; conclusion graphs in the suites are tiny.
 pub fn entails(closure: &[Row], conclusion: &[Row], d: &Recognized) -> bool {
     let mut map: FxHashMap<String, Term> = FxHashMap::default();
     // Most-constrained-first: ground triples, then by bnode count — keeps the
     // backtracker shallow on conclusion graphs with many blank nodes.
     let mut ordered: Vec<&Row> = conclusion.iter().collect();
-    let bnodes = |r: &Row| r.iter().filter(|t| matches!(t, Term::BlankNode(_))).count();
+    fn bnodes(row: &Row) -> usize {
+        row.iter()
+            .map(|t| match t {
+                Term::BlankNode(_) => 1,
+                Term::Triple(t) => bnodes(&triple_row(t)),
+                _ => 0,
+            })
+            .sum()
+    }
     ordered.sort_by_key(|r| bnodes(r));
     let mut steps = 0usize;
     solve(0, &ordered, closure, &mut map, d, &mut steps)
@@ -720,7 +829,7 @@ fn pat_match(
         Term::BlankNode(b) => {
             let key = b.as_str().to_string();
             match map.get(&key) {
-                Some(t) => t == actual,
+                Some(t) => term_eq(t, actual, d),
                 None => {
                     map.insert(key.clone(), actual.clone());
                     bound.push(key);
@@ -728,6 +837,13 @@ fn pat_match(
                 }
             }
         }
+        Term::Triple(pat) => match actual {
+            Term::Triple(actual) => {
+                let (pat, actual) = (triple_row(pat), triple_row(actual));
+                (0..3).all(|k| pat_match(&pat[k], &actual[k], map, bound, d))
+            }
+            _ => false,
+        },
         _ => term_eq(pat, actual, d),
     }
 }
@@ -743,32 +859,33 @@ fn value_in_space(v: &XsdVal, dt: &str) -> Option<bool> {
     if dt == RDF_LANG_STRING {
         return Some(matches!(v, XsdVal::LangStr(_, _)));
     }
+    if dt == RDF_DIR_LANG_STRING {
+        return Some(matches!(v, XsdVal::DirLangStr(..)));
+    }
+    if dt == RDF_JSON {
+        return Some(matches!(v, XsdVal::Json(_) | XsdVal::F64(_) | XsdVal::Str(_)));
+    }
     if dt == RDF_XML_LITERAL {
         return Some(matches!(v, XsdVal::Xml(_)));
     }
-    if matches!(v, XsdVal::LangStr(_, _) | XsdVal::Xml(_)) {
+    if matches!(
+        v,
+        XsdVal::LangStr(_, _) | XsdVal::DirLangStr(..) | XsdVal::Xml(_) | XsdVal::Json(_)
+    ) {
         return Some(false);
     }
     let local = dt.strip_prefix(XSD)?;
     Some(match (v, local) {
         (XsdVal::Num(_), "decimal") => true,
-        (XsdVal::Num(c), "integer") => !c.contains('.'),
-        (
-            XsdVal::Num(c),
-            "long" | "int" | "short" | "byte" | "unsignedLong" | "unsignedInt" | "unsignedShort"
-            | "unsignedByte" | "nonNegativeInteger" | "positiveInteger" | "nonPositiveInteger"
-            | "negativeInteger",
-        ) => !c.contains('.') && xsd_value(c, &format!("{XSD}{local}")).is_some(),
-        (XsdVal::Num(_), _) => false,
-        (XsdVal::Str(_), "string" | "normalizedString" | "token") => true,
-        (XsdVal::Str(_), _) => false,
+        (XsdVal::Num(c), _) => integer_bounds(local).is_some() && xsd_value(c, dt).is_some(),
+        (XsdVal::Str(text), _) => string_in_space(text, local),
         (XsdVal::Bool(_), "boolean") => true,
         (XsdVal::Bool(_), _) => false,
         (XsdVal::F32(_), "float") => true,
         (XsdVal::F32(_), _) => false,
         (XsdVal::F64(_), "double") => true,
         (XsdVal::F64(_), _) => false,
-        // LangStr/Xml handled by the early returns above.
+        // LangStr/DirLangStr/Xml/Json handled by the early returns above.
         _ => false,
     })
 }
@@ -777,29 +894,41 @@ fn value_in_space(v: &XsdVal, dt: &str) -> Option<bool> {
 /// intensional-semantics datatype tests: asserting `d1 rdfs:subClassOf d2` is
 /// D-inconsistent when the value spaces are provably NOT in a subset relation.
 fn dt_subset(sub: &str, sup: &str) -> Option<bool> {
-    let (a, b) = (sub.strip_prefix(XSD)?, sup.strip_prefix(XSD)?);
-    if a == b {
+    if sub == sup {
         return Some(true);
     }
-    Some(matches!(
-        (a, b),
-        ("integer", "decimal")
-            | ("nonNegativeInteger", "integer")
-            | ("nonNegativeInteger", "decimal")
-            | ("positiveInteger", "integer")
-            | ("positiveInteger", "decimal")
-    ))
+    if !has_value_mapping(sub) || !has_value_mapping(sup) {
+        return None;
+    }
+    let (sub, sup) = (sub.strip_prefix(XSD)?, sup.strip_prefix(XSD)?);
+    if matches!(
+        (sub, sup),
+        ("token", "normalizedString" | "string") | ("normalizedString", "string")
+    ) {
+        return Some(true);
+    }
+    let Some((least, greatest)) = integer_bounds(sub) else {
+        return Some(false);
+    };
+    Some(match integer_bounds(sup) {
+        Some((low, high)) => {
+            low.is_none_or(|low| least.is_some_and(|least| low <= least))
+                && high.is_none_or(|high| greatest.is_some_and(|greatest| greatest <= high))
+        }
+        None => sup == "decimal",
+    })
 }
 
 /// Detects D/RDFS-inconsistency of a closed graph: an ill-typed literal of a
-/// recognized datatype, a literal typed (via rdfs2/3/9 closure) by a
+/// recognized datatype, also inside a triple term, a literal typed (via rdfs2/3/9 closure) by a
 /// recognized datatype whose value space excludes its value, or a subclass
 /// assertion between recognized datatypes whose value spaces are provably not
 /// in a subset relation (the intensional check).
 pub fn inconsistency(closure: &[Row], d: &Recognized) -> Option<String> {
     let ty = rdf::TYPE.as_str();
-    for [s, p, o] in closure {
-        for t in [s, o] {
+    for row in closure {
+        let [s, p, o] = row;
+        for t in with_triple_terms(row).iter().flat_map(|[s, _, o]| [s, o]) {
             if let Term::Literal(l) = t {
                 let dt = l.datatype();
                 // Only judge datatypes we have a value mapping for.
@@ -851,39 +980,18 @@ pub fn inconsistency(closure: &[Row], d: &Recognized) -> Option<String> {
 }
 
 fn has_value_mapping(dt: &str) -> bool {
-    dt == RDF_XML_LITERAL
-        || dt == RDF_LANG_STRING
-        || matches!(
-            dt.strip_prefix(XSD),
-            Some(
-                "string"
-                    | "normalizedString"
-                    | "token"
-                    | "boolean"
-                    | "integer"
-                    | "long"
-                    | "int"
-                    | "short"
-                    | "byte"
-                    | "nonNegativeInteger"
-                    | "positiveInteger"
-                    | "nonPositiveInteger"
-                    | "negativeInteger"
-                    | "unsignedLong"
-                    | "unsignedInt"
-                    | "unsignedShort"
-                    | "unsignedByte"
-                    | "decimal"
-                    | "float"
-                    | "double"
-            )
-        )
+    [RDF_XML_LITERAL, RDF_LANG_STRING, RDF_DIR_LANG_STRING, RDF_JSON].contains(&dt)
+        || dt.strip_prefix(XSD).is_some_and(|local| {
+            integer_bounds(local).is_some()
+                || ["string", "normalizedString", "token", "boolean", "decimal", "float", "double"]
+                    .contains(&local)
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oxrdf::{BlankNode, Literal};
+    use oxrdf::Literal;
 
     fn lit_int(s: &str) -> Term {
         Term::Literal(Literal::new_typed_literal(
@@ -1083,6 +1191,287 @@ mod tests {
             parse_xsd_float_single("-0.0").map(f32::to_bits),
             Some((-0.0f32).to_bits())
         );
+    }
+
+    /// The rows of a Turtle document.
+    fn rows(turtle: &str) -> Vec<Row> {
+        let prefixes = "PREFIX : <http://e/> PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> \
+            PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> ";
+        let graph = sparq_core::Graph::load_str(&format!("{prefixes}{turtle}"), "turtle").expect(turtle);
+        graph.iter_ids().map(|row| row.map(|id| graph.dict().term(id))).collect()
+    }
+
+    /// Whether one document entails the other, or is inconsistent.
+    fn entailed(premise: &str, conclusion: &str, regime: Regime, recognized: &[&str]) -> Option<bool> {
+        let d = Recognized::with_defaults(recognized.iter().map(|dt| (*dt).to_owned()).collect());
+        let conclusion = rows(conclusion);
+        let closure = close(&rows(premise), &conclusion, regime, &d);
+        inconsistency(&closure, &d).is_none().then(|| entails(&closure, &conclusion, &d))
+    }
+
+    #[test]
+    fn blank_nodes_stand_for_terms_in_triple_terms() {
+        let premise = ":s :p <<( :a :b <<( :c :d 1 )>> )>> . :s :q :a, 1 .";
+        for (conclusion, holds) in [
+            (":s :p <<( :a :b _:x )>> .", true),
+            (":s :p <<( _:x :b <<( _:y :d _:z )>> )>> . :s :q _:x, _:z .", true),
+            // One blank node is one term, inside and outside of a triple term.
+            (":s :p <<( _:x :b _:y )>> . :s :q _:y .", false),
+            (":s :p <<( _:x :b <<( _:x :d 1 )>> )>> .", false),
+            (":s :q _:x . :s :p <<( :a :b <<( :c :d _:x )>> )>> .", true),
+            // The predicate counts, and a triple term matches nothing else.
+            (":s :p <<( :a :c _:x )>> .", false),
+            (":s :q <<( _:x :b _:y )>> .", false),
+            (":s :p <<( :a :b :c )>> .", false),
+            // The triple of a triple term is not asserted.
+            (":a :b _:x .", false),
+        ] {
+            assert_eq!(entailed(premise, conclusion, Regime::Simple, &[]), Some(holds), "{conclusion}");
+        }
+        // A blank node of the premise is a term like any other.
+        let premise = ":s :p <<( _:a :b _:a )>> , <<( _:a :c _:b )>> .";
+        for (conclusion, holds) in [
+            (":s :p <<( _:x :b _:x )>> .", true),
+            (":s :p <<( _:x :c _:x )>> .", false),
+        ] {
+            assert_eq!(entailed(premise, conclusion, Regime::Simple, &[]), Some(holds), "{conclusion}");
+        }
+    }
+
+    #[test]
+    fn values_count_in_triple_terms() {
+        let integer = format!("{XSD}integer");
+        let premise = r#":s :p <<( :a :b "042"^^xsd:integer )>> . :s :q 42 ."#;
+        let conclusion = ":s :p <<( :a :b 42 )>> .";
+        let one_value = ":s :p <<( :a :b _:x )>> . :s :q _:x .";
+        for conclusion in [conclusion, one_value] {
+            assert_eq!(entailed(premise, conclusion, Regime::Simple, &[&integer]), Some(true));
+            assert_eq!(entailed(premise, conclusion, Regime::Simple, &[]), Some(false));
+        }
+        // Both datatypes must be recognized.
+        let decimal = format!("{XSD}decimal");
+        for (recognized, holds) in [(&[&*integer, &decimal][..], true), (&[&*integer], false), (&[&*decimal], false)] {
+            assert_eq!(entailed(":s :p 1 .", ":s :p 1.0 .", Regime::Simple, recognized), Some(holds));
+        }
+        // Also when the blank node is a whole triple term.
+        let premise = r#":s :p <<( :a :b "042"^^xsd:integer )>> . :s :q <<( :a :b 42 )>> ."#;
+        assert_eq!(entailed(premise, ":s :p _:x . :s :q _:x .", Regime::Simple, &[&integer]), Some(true));
+        assert_eq!(entailed(premise, ":s :p _:x . :s :q _:x .", Regime::Simple, &[]), Some(false));
+        // An ill-typed literal has no value, however deep it stands.
+        let premise = r#":s :p <<( :a :b <<( :c :d "x"^^xsd:integer )>> )>> ."#;
+        assert_eq!(entailed(premise, ":x :y :z .", Regime::Rdf, &[&integer]), None);
+        assert_eq!(entailed(premise, ":x :y :z .", Regime::Rdf, &[]), Some(false));
+    }
+
+    #[test]
+    fn terms_in_triple_terms_get_their_types() {
+        let integer = format!("{XSD}integer");
+        let premise = ":s :p <<( :a :b <<( :c :d 1 )>> )>> .";
+        for (conclusion, in_rdf) in [
+            (":d a rdf:Property .", true),
+            (":s :p <<( :a :b <<( :c :d _:x )>> )>> . _:x a xsd:integer .", true),
+            ("_:x a rdf:langString . _:y a rdf:dirLangString .", true),
+            ("rdf:reifies a rdf:Property .", true),
+            (":c a rdfs:Resource .", false),
+            (":s :p <<( :a :b _:x )>> . _:x a rdfs:Proposition .", false),
+            (":s :p _:x . _:x a rdfs:Proposition .", false),
+            (":s :p <<( :a :b <<( :c :d _:x )>> )>> . _:x a rdfs:Literal .", false),
+            ("rdfs:Proposition a rdfs:Class .", false),
+        ] {
+            assert_eq!(entailed(premise, conclusion, Regime::Rdf, &[&integer]), Some(in_rdf), "{conclusion}");
+            assert_eq!(entailed(premise, conclusion, Regime::Rdfs, &[&integer]), Some(true), "{conclusion}");
+        }
+        for conclusion in [":a :b _:x .", ":c :d _:x .", ":a a rdfs:Proposition .", ":s a rdfs:Proposition ."] {
+            assert_eq!(entailed(premise, conclusion, Regime::Rdfs, &[&integer]), Some(false), "{conclusion}");
+        }
+        // The axioms about a container membership property that only a triple term names.
+        let premise = ":s :p <<( rdf:_7 :b :c )>> .";
+        let conclusion = ":s :p <<( _:x :b :c )>> . _:x a rdfs:ContainerMembershipProperty .";
+        assert_eq!(entailed(premise, conclusion, Regime::Rdfs, &[]), Some(true));
+        // There is always a proposition, and a reified thing is one.
+        assert_eq!(entailed("", "_:x a rdfs:Proposition .", Regime::Rdfs, &[]), Some(true));
+        assert_eq!(entailed(":r rdf:reifies :t .", ":t a rdfs:Proposition .", Regime::Rdfs, &[]), Some(true));
+    }
+
+    #[test]
+    fn json_and_direction_are_part_of_the_value() {
+        let premise = r#":s :p "{\"a\":[1,2]}"^^rdf:JSON, "1.0"^^rdf:JSON, "\"x\""^^rdf:JSON, "x"@ar--rtl ."#;
+        for (conclusion, holds) in [
+            (r#":s :p "{ \"a\" : [1.0, 2] }"^^rdf:JSON ."#, true),
+            (r#":s :p "{\"a\":[2,1]}"^^rdf:JSON ."#, false),
+            // The number is an xsd:double and the string an RDF string.
+            (":s :p 1e0 .", true),
+            (r#":s :p "x" ."#, true),
+            (":s :p 1.0 .", false),
+            (r#":s :p "x"@AR--rtl ."#, true),
+            (r#":s :p "x"@ar--ltr ."#, false),
+            (r#":s :p "x"@ar ."#, false),
+            (r#":s :p "x"@en--rtl ."#, false),
+        ] {
+            let recognized = [RDF_JSON, &format!("{XSD}double"), &format!("{XSD}decimal")];
+            assert_eq!(entailed(premise, conclusion, Regime::Rdf, &recognized), Some(holds), "{conclusion}");
+        }
+        let ill_typed = r#":s :p "{'a':1}"^^rdf:JSON ."#;
+        assert_eq!(entailed(ill_typed, ":x :y :z .", Regime::Rdf, &[RDF_JSON]), None);
+        assert_eq!(entailed(ill_typed, ":x :y :z .", Regime::Rdf, &[]), Some(false));
+        // A value outside of the class that the range gives it.
+        for (value, class, consistent) in [
+            ("1e0", "rdf:JSON", true),
+            (r#""x""#, "rdf:JSON", true),
+            ("true", "rdf:JSON", false),
+            (r#""x"@ar--rtl"#, "rdf:dirLangString", true),
+            (r#""x"@ar--rtl"#, "rdf:langString", false),
+            (r#""x"@ar"#, "rdf:dirLangString", false),
+            (r#""x"@ar--rtl"#, "rdf:JSON", false),
+            (r#""{}"^^rdf:JSON"#, "rdf:JSON", true),
+            (r#""{}"^^rdf:JSON"#, "xsd:string", false),
+        ] {
+            let premise = format!(":p rdfs:range {class} . :s :p {value} .");
+            let recognized = [RDF_JSON, &format!("{XSD}double"), &format!("{XSD}boolean")];
+            let judged = entailed(&premise, ":s :p _:x .", Regime::Rdfs, &recognized);
+            assert_eq!(judged.is_some(), consistent, "{value} in {class}");
+        }
+    }
+
+    #[test]
+    fn classes_and_properties_get_their_rows() {
+        let integer = format!("{XSD}integer");
+        for (premise, conclusion, holds) in [
+            (":s :p :o .", ":p rdfs:subPropertyOf :p .", true),
+            (":s :p :o .", ":s rdfs:subPropertyOf :s .", false),
+            (":s a :C .", ":C rdfs:subClassOf :C , rdfs:Resource .", true),
+            (":s a :C .", ":s rdfs:subClassOf rdfs:Resource .", false),
+            ("rdf:_1 a rdfs:Resource .", "rdf:_1 rdfs:subPropertyOf rdfs:member .", true),
+            (":p a rdfs:ContainerMembershipProperty .", ":p rdfs:subPropertyOf rdfs:member .", true),
+            // A recognized datatype that occurs is a datatype, and so a class of literals.
+            (":s :p 1 .", "xsd:integer a rdfs:Datatype ; rdfs:subClassOf rdfs:Literal .", true),
+            (":s :p xsd:integer .", "xsd:integer a rdfs:Datatype .", true),
+            (":s :p 1.5 .", "xsd:decimal a rdfs:Datatype .", false),
+            (":s :p xsd:decimal .", "xsd:decimal a rdfs:Datatype .", false),
+            // Only a recognized datatype gives its literals a type.
+            (":s :p 1 .", ":s :p _:x . _:x a xsd:integer .", true),
+            (":s :p 1.5 .", ":s :p _:x . _:x a xsd:decimal .", false),
+        ] {
+            assert_eq!(entailed(premise, conclusion, Regime::Rdfs, &[&integer]), Some(holds), "{premise} {conclusion}");
+        }
+    }
+
+    #[test]
+    fn values_and_their_datatypes() {
+        let xsd = |local: &str| format!("{XSD}{local}");
+        for (lex, datatype, spaces, others) in [
+            ("007", "integer", "integer decimal long byte unsignedByte nonNegativeInteger positiveInteger", "nonPositiveInteger negativeInteger string double"),
+            ("0", "integer", "nonNegativeInteger nonPositiveInteger int", "positiveInteger negativeInteger boolean"),
+            ("-300", "short", "integer nonPositiveInteger negativeInteger short", "byte unsignedInt nonNegativeInteger positiveInteger"),
+            ("1.50", "decimal", "decimal", "integer int float double string"),
+            ("-2.0", "decimal", "decimal integer negativeInteger", "nonNegativeInteger"),
+            ("1", "boolean", "boolean", "integer string"),
+            ("a", "string", "string normalizedString token", "boolean decimal"),
+            (" a", "string", "string normalizedString", "token integer"),
+            ("a\t", "string", "string", "token normalizedString"),
+            ("170141183460469231731687303715884105728", "integer", "integer nonNegativeInteger", "unsignedLong negativeInteger"),
+            ("1", "float", "float", "double decimal"),
+            ("1", "double", "double", "float decimal"),
+        ] {
+            let value = xsd_value(lex, &xsd(datatype)).expect(lex);
+            for (list, inside) in [(spaces, true), (others, false)] {
+                for space in list.split(' ') {
+                    assert_eq!(value_in_space(&value, &xsd(space)), Some(inside), "{lex} {datatype} {space}");
+                }
+            }
+        }
+        for (lex, datatype) in [
+            ("-1", "nonNegativeInteger"), ("-1", "unsignedLong"), ("0", "positiveInteger"), ("1", "nonPositiveInteger"),
+            ("0", "negativeInteger"), ("128", "byte"), ("-129", "byte"), ("1.0", "integer"), ("1.x", "decimal"), ("x.1", "decimal"),
+            ("TRUE", "boolean"), ("a\nb", "normalizedString"), ("a  b", "token"), ("a ", "token"), ("1", "date"),
+        ] {
+            assert_eq!(xsd_value(lex, &xsd(datatype)), None, "{lex} {datatype}");
+        }
+        for (lex, value) in [("true", true), ("1", true), ("false", false), ("0", false)] {
+            assert_eq!(xsd_value(lex, &xsd("boolean")), Some(XsdVal::Bool(value)));
+        }
+        assert_eq!(xsd_value("-0.0", &xsd("decimal")), xsd_value("0", &xsd("decimal")));
+        assert_ne!(xsd_value("-1.0", &xsd("decimal")), xsd_value("1", &xsd("decimal")));
+
+        // Subclasses: each type in a chain is within those after it and holds none of them.
+        for chain in [
+            "byte short int long integer decimal",
+            "unsignedByte unsignedShort unsignedInt unsignedLong nonNegativeInteger integer",
+            "unsignedByte short", "unsignedShort int", "unsignedInt long",
+            "positiveInteger nonNegativeInteger", "negativeInteger nonPositiveInteger decimal",
+            "token normalizedString string",
+        ] {
+            let chain: Vec<_> = chain.split(' ').map(xsd).collect();
+            for (i, a) in chain.iter().enumerate() {
+                for (j, b) in chain.iter().enumerate() {
+                    assert_eq!(dt_subset(a, b), Some(i <= j), "{a} {b}");
+                }
+            }
+        }
+        for apart in ["byte unsignedByte", "unsignedInt int", "long unsignedLong", "positiveInteger negativeInteger",
+            "nonNegativeInteger nonPositiveInteger", "float double", "decimal double", "integer string", "boolean byte"] {
+            let (a, b) = apart.split_once(' ').unwrap();
+            assert_eq!(dt_subset(&xsd(a), &xsd(b)), Some(false), "{apart}");
+            assert_eq!(dt_subset(&xsd(b), &xsd(a)), Some(false), "{apart}");
+        }
+        let recognized = [xsd("integer"), xsd("decimal"), xsd("date")];
+        let recognized: Vec<_> = recognized.iter().map(String::as_str).collect();
+        for (premise, consistent) in [
+            ("xsd:integer rdfs:subClassOf xsd:decimal .", true),
+            ("xsd:decimal rdfs:subClassOf xsd:integer .", false),
+            ("xsd:decimal rdfs:seeAlso xsd:integer .", true),
+            ("xsd:date rdfs:subClassOf xsd:decimal .", true),
+            // Without a reading of its values nothing is wrong with a literal.
+            (r#":s :p "x"^^xsd:date ."#, true),
+        ] {
+            let judged = entailed(premise, ":s :p :o .", Regime::Rdfs, &recognized);
+            assert_eq!(judged.is_some(), consistent, "{premise}");
+        }
+    }
+
+    #[test]
+    fn existential_witnesses_are_fresh_across_both_graphs_and_triple_terms() {
+        let blank = |label: &str| Term::BlankNode(BlankNode::new_unchecked(label));
+        let p = NamedNode::new_unchecked("http://e/p");
+        let nested = Triple::new(
+            BlankNode::new_unchecked("witness-0"),
+            p.clone(),
+            blank("rdfs14a"),
+        );
+        let premise = [
+            [blank("rdfs14a"), p.clone().into(), blank("rdfD1a-0")],
+            [
+                blank("rdfD1a-0"),
+                p.clone().into(),
+                Term::Triple(Box::new(nested)),
+            ],
+        ];
+        let conclusion = [[blank("witness-1"), p.into(), blank("rdfs14a")]];
+        let d = Recognized::with_defaults([format!("{XSD}integer")].into_iter().collect());
+        let closure = close(&premise, &conclusion, Regime::Rdfs, &d);
+        let mut witnesses = FxHashSet::default();
+        for class in
+            d.0.iter()
+                .filter(|dt| has_value_mapping(dt))
+                .map(String::as_str)
+                .chain([RDFS_PROPOSITION])
+        {
+            let subjects: Vec<_> = closure
+                .iter()
+                .filter_map(|[s, pred, object]| {
+                    (matches!(s, Term::BlankNode(_))
+                        && *pred == iri(rdf::TYPE.as_str())
+                        && *object == iri(class))
+                    .then_some(s)
+                })
+                .collect();
+            assert_eq!(subjects.len(), 1, "{class}");
+            let subject = subjects[0];
+            for label in ["rdfD1a-0", "rdfs14a", "witness-0", "witness-1"] {
+                assert_ne!(subject, &blank(label), "{class}");
+            }
+            assert!(witnesses.insert(subject), "shared witness for {class}");
+        }
     }
 
     #[test]
