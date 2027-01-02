@@ -41,6 +41,16 @@ The native build needs network access for dependencies and CRS material. The par
 clones rdf-shuttle. Its default uses the recorded revision and applies the previous-token
 diagnostic change only to SHACL. An explicit upstream checkout still selects its own revision.
 
+Both catalogue commands need Git. For each tagged library, the source bundler reads a clean
+checkout in `~/nargo/github.com/<owner>/<repository>/<tag>`, then looks in
+`<temporary directory>/sparq-query-source-cache/<owner>/<repository>/<tag>`.
+On a cache miss it clones the specified tag from GitHub. The bundle pin includes the
+resolved revisions. Cargo and npm offline settings alone cannot prevent Git or the CRS
+downloader from accessing the network. The wrapper rejects network-dependent writes
+before the first target when passed `--offline`, `CARGO_NET_OFFLINE=true` or
+`npm_config_offline=true`, even with warm caches. Use `check --offline` on a disconnected
+machine. Invoking the underlying scripts directly does not enforce this wrapper policy.
+
 ## CI and local verification
 
 The ci-fast step uses the same verified merge diff as the side checks, including a refreshed
@@ -51,16 +61,20 @@ inputs, generators, configuration and outputs together. Changes to the selector 
 Lightweight generators run directly or compare bytes. For costly targets the command records
 the recipe and SHA-256 digests of named inputs and outputs after successful regeneration.
 The Rust selection follows the existing bundle dependency walk, including workspace patches.
-Local Noir dependencies follow Nargo manifests. Changes to shared manifests and the lockfile
+Cargo manifests are hashed as parsed TOML, excluding only the top-level `lints` and
+`workspace.lints` tables. Local Noir dependencies follow Nargo manifests. Changes to shared manifests and the lockfile
 can therefore require several rebuilds even if the output bytes stay the same. The receipts
 detect drift, but cannot prove who built an artifact. Review source and receipt changes together.
 The existing full bundle and native verification jobs remain necessary.
 
-For unchanged catalogue assets, `python3 scripts/generated.py write catalogue --replay-plans`
+Initial generation or recovery from a missing or invalid receipt requires a full native
+`write catalogue`. For unchanged catalogue assets with a valid receipt, `python3 scripts/generated.py write catalogue --replay-plans`
 rebuilds the host, snapshots the libraries, regenerates every plan and compares its build-input
 pin and key digest. It cannot update keys or check the native program bytes. Use the full
 `write catalogue` command for native changes. Ignored program files are rebuilt by the native
-builder. New plan examples must be supplied to that builder before they can be replayed.
+builder. If #8493 lands first, its builder logging change invalidates the catalogue input
+digest. Replay the plans after integrating that change and expect only
+`ci/generated/catalogue.json` to change if the pins are unchanged. New plan examples must be supplied to that builder before they can be replayed.
 
 Run `python3 -m unittest scripts.tests.test_generated` for selection and drift tests.
 

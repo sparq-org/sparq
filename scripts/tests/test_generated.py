@@ -1,6 +1,8 @@
 """Scope and freshness tests for scripts/generated.py. No external toolchains."""
 import contextlib
 import io
+import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -45,6 +47,17 @@ class Scope(unittest.TestCase):
     def test_deleted_or_renamed_output(self):
         paths = ("packages/sparq-client/src/generated/sparq_wasm.d.ts", "docs/moved.txt")
         self.assertEqual(self.selected(*paths), {"wasm"})
+
+    def test_offline_refuses_before_first_write(self):
+        for option, env in ((["--offline"], {}), ([], {"CARGO_NET_OFFLINE": "true"}),
+                            ([], {"npm_config_offline": "1"})):
+            with patch.dict(os.environ, env, clear=True), patch.object(gen, "run") as run, \
+                    patch.object(sys, "argv", ["generated", "write", *option]), \
+                    contextlib.chdir(gen.ROOT), contextlib.redirect_stderr(io.StringIO()) as err:
+                with self.assertRaises(SystemExit):
+                    gen.main()
+                run.assert_not_called()
+                self.assertIn("offline request", err.getvalue())
 
     def test_ci_uses_merge_plan_and_falls_back(self):
         for plan, expected in (
@@ -102,6 +115,34 @@ class Freshness(unittest.TestCase):
         self.names.remove("output")
         with self.assertRaisesRegex(ValueError, "missing output"):
             gen.run(self.target, False)
+
+    def test_only_manifest_lints_are_ignored(self):
+        path = Path("Cargo.toml")
+        manifest = '[workspace]\nmembers = ["a"]\n[dependencies]\nexample = "1"\n'
+        path.write_text(manifest)
+        before = gen.input_bytes(path)
+        path.write_text(manifest + '[workspace.lints.rust]\nunused = "warn"\n[lints]\nworkspace = true\n')
+        self.assertEqual(gen.input_bytes(path), before)
+        for extra in ('[profile.dev]\nopt-level = 1', '[features]\nextra = []',
+                      '[package.metadata.lints]\nother = true'):
+            path.write_text(manifest + extra)
+            self.assertNotEqual(gen.input_bytes(path), before)
+        path.write_text(manifest.replace('"1"', '"2"'))
+        self.assertNotEqual(gen.input_bytes(path), before)
+
+    def test_replay_requires_a_valid_existing_receipt(self):
+        valid = json.loads(Path(self.target.receipt).read_bytes())
+        with patch.object(subprocess, "run") as run:
+            with patch.object(Path, "read_bytes", side_effect=FileNotFoundError):
+                with self.assertRaisesRegex(ValueError, "full native rebuild"):
+                    gen.run(self.target, True, replay=True)
+            for bad in ("{", "[]", "{}", json.dumps(dict(valid, inputs="bad")),
+                        json.dumps(dict(valid, commands=[]))):
+                Path(self.target.receipt).write_text(bad)
+                with self.assertRaisesRegex(ValueError, "full native rebuild"):
+                    gen.run(self.target, True, replay=True)
+                self.assertEqual(Path(self.target.receipt).read_text(), bad)
+            run.assert_not_called()
 
     def test_replay_rejects_changed_output(self):
         Path("output").write_text("stale")

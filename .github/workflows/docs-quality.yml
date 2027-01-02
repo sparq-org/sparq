@@ -198,6 +198,10 @@ jobs:
           # needs: crates/sparq-zk-exact/src/**
           python3 scripts/tests/test_ci_fast_scope.py
 
+          # The generator registry follows the local Cargo and Nargo dependency graphs.
+          # needs: tools Cargo.toml crates/**/Cargo.toml vendor/**/Cargo.toml zk/**/Nargo.toml
+          python3 scripts/tests/test_generated.py
+
           # SUITES THAT ALSO READ A PART OF THE TREE.
           # needs: tools crates/sparq-geo/** bench/geo/**
           python3 scripts/tests/test_geosparql_benchmark_report.py

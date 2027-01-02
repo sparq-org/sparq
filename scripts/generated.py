@@ -8,6 +8,7 @@ from fnmatch import fnmatchcase
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -159,11 +160,23 @@ def files():
     return sorted(set(os.fsdecode(raw).split("\0")) - {""})
 
 
+def input_bytes(path):
+    if path.name != "Cargo.toml":
+        return path.read_bytes()
+    # Keep the ordered TOML data, including all feature, dependency and profile
+    # settings. Lint inheritance and lint levels only change diagnostics.
+    with path.open("rb") as stream:
+        manifest = tomllib.load(stream)
+    manifest.pop("lints", None)
+    manifest.get("workspace", {}).pop("lints", None)
+    return json.dumps(manifest, ensure_ascii=False).encode()
+
+
 def digest(names, patterns):
     h = hashlib.sha256()
     for name in names:
         if matches(name, patterns) and Path(name).is_file():
-            h.update(os.fsencode(name) + b"\0" + hashlib.sha256(Path(name).read_bytes()).digest())
+            h.update(os.fsencode(name) + b"\0" + hashlib.sha256(input_bytes(Path(name))).digest())
     return h.hexdigest()
 
 
@@ -183,6 +196,24 @@ def fingerprint(target):
                 raise ValueError(f"key differs for {entry['vk']}")
     return json.dumps({"commands": target.commands, "inputs": digest(names, target.inputs),
                        "outputs": digest(names, target.outputs)}, indent=2) + "\n"
+
+
+def require_receipt(target):
+    """Replaying plans cannot establish an initial native output baseline."""
+    message = "missing or invalid catalogue receipt: a full native rebuild is required"
+    try:
+        old = json.loads(Path(target.receipt).read_bytes())
+    except (OSError, ValueError) as exc:
+        raise ValueError(message) from exc
+    if (not isinstance(old, dict) or set(old) != {"commands", "inputs", "outputs"}
+            or old["commands"] != list(target.commands)
+            or any(not isinstance(old[k], str) or not re.fullmatch("[0-9a-f]{64}", old[k])
+                   for k in ("inputs", "outputs"))):
+        raise ValueError(message)
+    if old["outputs"] != digest(files(), target.outputs):
+        raise ValueError("changed catalogue outputs need a full native rebuild")
+    subprocess.run(["git", "diff", "--quiet", "HEAD", "--", ASSETS], check=True)
+    return old["outputs"]
 
 
 def run(target, write, replay=False):
@@ -213,12 +244,7 @@ def run(target, write, replay=False):
         if target.name == "scoreboard":
             Path("target").mkdir(exist_ok=True)
         receipt = Path(target.receipt)
-        if replay:
-            subprocess.run(["git", "diff", "--quiet", "HEAD", "--", ASSETS], check=True)
-        if replay and receipt.exists():
-            old = json.loads(receipt.read_bytes())
-            if old["outputs"] != digest(files(), target.outputs):
-                raise ValueError("changed catalogue outputs need a full native rebuild")
+        prior_outputs = require_receipt(target) if replay else None
         before = digest(files(), target.inputs)
         # The replay reconstructs the source bundle, host plans and build-input pins.
         # It can never repair a pin or run in place of CI's native validation.
@@ -226,6 +252,8 @@ def run(target, write, replay=False):
         for command in commands:
             subprocess.run(command.split(), check=True)
         result = fingerprint(target)
+        if replay and prior_outputs != json.loads(result)["outputs"]:
+            raise ValueError("catalogue outputs changed during replay")
         if before != json.loads(result)["inputs"]:
             raise ValueError("inputs changed during generation")
         receipt.parent.mkdir(parents=True, exist_ok=True)
@@ -243,6 +271,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("write", "check"))
     parser.add_argument("names", nargs="*")
+    parser.add_argument("--offline", action="store_true", help="refuse network-dependent writes")
     parser.add_argument("--ci", action="store_true", help="use the validated CI merge diff")
     parser.add_argument("--replay-plans", action="store_true",
                         help="reproduce catalogue inputs against unchanged native pins")
@@ -256,6 +285,12 @@ def main():
     if set(args.names) - registry.keys():
         parser.error(f"choose from {', '.join(registry)}")
     selected = args.names or list(registry)
+    offline = args.offline or any(os.getenv(key, "").lower() in ("true", "1", "yes", "on")
+                                  for key in ("CARGO_NET_OFFLINE", "npm_config_offline", "NPM_CONFIG_OFFLINE"))
+    if offline and args.action == "write" and set(selected) & {
+        "parsers", "catalogue", "wasm", "forms", "ages", "scoreboard"
+    }:
+        parser.error("offline request: this write may fetch tools or tagged sources. Use check instead.")
     paths = None
     if args.ci:
         plan = side_checks.make_plan(ROOT)
