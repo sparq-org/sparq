@@ -7,6 +7,7 @@ use sparq_wrapper::proposed::cardinality::{
     live_mapped, many, optional, required, CardinalityViewError, CollectionError,
 };
 use sparq_wrapper::{Cardinality, Store};
+use std::error::Error;
 
 fn iri(local: &str) -> NamedNode {
     NamedNode::new(format!("http://example.org/{local}")).unwrap()
@@ -262,4 +263,67 @@ fn live_clear_removes_every_current_term() {
     assert_eq!(values.clear().unwrap(), 2);
     assert!(values.values().unwrap().is_empty());
     assert_eq!(values.clear().unwrap(), 0);
+}
+
+#[test]
+fn errors_say_what_failed_and_keep_the_cause() {
+    let mut store = Store::new();
+    let (alice, name) = (iri("alice"), iri("name"));
+
+    let missing = required(&store.node(alice.clone()), &name, decode_string).unwrap_err();
+    let text = "expected exactly one value for <http://example.org/name> \
+                from <http://example.org/alice>, found 0";
+    assert_eq!(missing.to_string(), text);
+    assert_eq!(missing.source().unwrap().to_string(), text);
+
+    for object in [iri("a"), iri("b")] {
+        store.insert(alice.clone(), name.clone(), object).unwrap();
+    }
+    let two = optional(&store.node(alice.clone()), &name, decode_string).unwrap_err();
+    assert_eq!(
+        two.to_string(),
+        "expected at most one value for <http://example.org/name> \
+         from <http://example.org/alice>, found 2"
+    );
+
+    store.remove(alice.clone(), name.clone(), iri("b")).unwrap();
+    let wrong = required(&store.node(alice.clone()), &name, decode_string).unwrap_err();
+    assert_eq!(
+        wrong.to_string(),
+        "mapped value conversion failed: expected literal, found named node"
+    );
+    assert_eq!(
+        wrong.source().unwrap().to_string(),
+        "expected literal, found named node"
+    );
+
+    let graph = store.into_graph().unwrap();
+    let mut borrowed = Store::borrowed(&graph);
+    let mut names = live_mapped(
+        &mut borrowed,
+        alice,
+        name,
+        decode_string,
+        |value: &String| {
+            // The accessor's error stands for one of the application here.
+            let store = Store::new();
+            let node = store.node(iri("not-a-literal"));
+            match value.as_str() {
+                "reject" => node.as_str().map(|_| unreachable!()),
+                _ => Ok(Literal::new_simple_literal(value).into()),
+            }
+        },
+    );
+    let rejected = names.insert(&"reject".to_owned()).unwrap_err();
+    assert_eq!(
+        rejected.to_string(),
+        "RDF term conversion failed: expected literal, found named node"
+    );
+    assert_eq!(
+        rejected.source().unwrap().to_string(),
+        "expected literal, found named node"
+    );
+    let borrowed = names.insert(&"Alice".to_owned()).unwrap_err();
+    assert_eq!(borrowed.to_string(), "operation requires an owned store");
+    assert_eq!(borrowed.source().unwrap().to_string(), borrowed.to_string());
 }

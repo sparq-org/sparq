@@ -1,9 +1,7 @@
 //! The `SolutionStream` boundary (design §4.4, §7) — **Phase 5**.
 //!
-//! `SolutionStream` is the async/iterator abstraction the client owns **at its boundary**.
-//! It carries federated solutions ([`Solution`]) as they become derivable — adapters
-//! produce it, the [`crate::operators`] streaming operators consume and produce it — so a
-//! result can be handed to the caller **before** every input source has been exhausted.
+//! [`SolutionStream`] is a blocking iterator. Workers fetch each leaf response in
+//! full and feed its solutions to [`crate::operators`] over bounded channels.
 //!
 //! # The honest limit (design §7)
 //!
@@ -29,9 +27,8 @@
 //! # Backpressure + bounded memory
 //!
 //! `SolutionStream` is a blocking `Iterator<Item = Result<Solution, FedError>>`. Pulling an
-//! item dequeues one solution (or blocks until one is ready / the producers finish). Because
-//! the channel is bounded, the resident in-flight set is capped at the channel capacity plus
-//! whatever the streaming join operator holds (itself bounded by the `StreamJoin` spill).
+//! item dequeues one solution or waits for a solution or channel closure. Capacity
+//! bounds queued items. Materialised responses and join state use additional memory.
 //!
 //! sq-vtba (epic sq-dnko): Phase-5 streaming boundary. Flagged for Fable
 //! re-review when available.
@@ -99,10 +96,8 @@ impl SolutionSink {
 }
 
 /// A bounded, backpressured stream of federated [`Solution`]s — the boundary abstraction the
-/// client owns (design §4.4). Iterate it to pull solutions as they arrive; the producers run
-/// on the [`ScatterPool`](crate::operators::ScatterPool) and feed a bounded channel, so a
-/// solution is delivered **before** the inputs are exhausted and resident memory stays
-/// bounded by the channel capacity (+ the streaming-join spill).
+/// client owns (design §4.4). Iterate it to pull solutions as they arrive. Channel
+/// capacity limits queued solutions. Producers can also hold materialised results.
 ///
 /// Construct a connected (sink, stream) pair with [`SolutionStream::bounded`]; or wrap an
 /// already-materialised set of rows with [`SolutionStream::from_rows`] (the adapter for a

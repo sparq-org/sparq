@@ -1,6 +1,9 @@
 //! Block output from the last join of a SELECT. The caller owns the plan and inputs.
 
+use super::answer_part::Part;
 use super::*;
+use crate::{AnswerPart, PartEnd};
+use std::hash::{DefaultHasher, Hasher};
 use std::ops::Range;
 
 /// Rows of the first block. Small, as the first solutions wait for it.
@@ -60,7 +63,7 @@ pub(crate) mod testing {
         }) };
     }
 
-    pub(super) fn count(f: impl FnOnce(&mut Stats)) {
+    pub(crate) fn count(f: impl FnOnce(&mut Stats)) {
         STATS.with(|s| {
             let mut stats = s.get();
             f(&mut stats);
@@ -75,6 +78,10 @@ enum Stop {
     Full,
     /// The consumer went away.
     Gone,
+    /// This part has as many rows as it may have, and there are more.
+    PartFull,
+    /// The rows of earlier parts are no longer the same.
+    Moved,
     Failed(String),
 }
 
@@ -92,16 +99,142 @@ pub(super) struct Sink<'s> {
     skip: usize,
     remaining: usize,
     distinct: bool,
+    order: Option<&'s [OrderExpression]>,
     prefix: Option<Bindings>,
     doc: Option<Box<Document>>,
+    part: Option<&'s mut Part>,
 }
 
-struct Document {
+pub(super) struct Document {
     text: String,
-    written: usize,
+    pub(super) written: usize,
     seen: Option<Seen>,
     pool: Pool,
     stop: Option<Stop>,
+}
+
+impl Document {
+    pub(super) fn new(head: String, distinct: bool) -> Self {
+        Self {
+            text: head,
+            written: 0,
+            seen: distinct.then(Seen::default),
+            pool: Pool::default(),
+            stop: None,
+        }
+    }
+
+    pub(super) fn stopped(&self) -> bool {
+        self.stop.is_some()
+    }
+
+    fn write<R: Sync>(
+        &mut self,
+        rows: &[R],
+        flush: usize,
+        emit: &mut dyn FnMut(String) -> ControlFlow<()>,
+        encode: impl Fn(&R, &mut String, &mut [RecentTerm]) + Sync,
+    ) {
+        let comma = self.written > 0;
+        let write = |r: Range<usize>| {
+            let mut text = String::new();
+            let mut recent = [None; RECENT_TERMS];
+            for (i, row) in rows[r.clone()].iter().enumerate() {
+                if comma || r.start + i != 0 {
+                    text.push(',');
+                }
+                encode(row, &mut text, &mut recent);
+            }
+            (r.len(), text)
+        };
+        let mut push = |(count, part): (usize, String)| {
+            if self.text.is_empty() {
+                self.text = part;
+            } else {
+                self.text.push_str(&part);
+            }
+            self.written += count;
+            if self.text.len() >= flush {
+                budget::check_with_width(self.written, 1)?;
+                if emit(std::mem::take(&mut self.text)).is_break() {
+                    return Err(Stop::Gone);
+                }
+            }
+            Ok(())
+        };
+        // A buffered UNION branch can be larger than a join block.
+        self.stop = (0..rows.len())
+            .step_by(BLOCK_MAX)
+            .try_for_each(|i| {
+                self.pool
+                    .run(i..rows.len().min(i + BLOCK_MAX), write, &mut push)
+            })
+            .err();
+    }
+
+    /// [`write`](Self::write) for the rows that belong to `part`.
+    pub(super) fn write_part<R: Sync>(
+        &mut self,
+        part: &mut Part,
+        rows: &[R],
+        flush: usize,
+        emit: &mut dyn FnMut(String) -> ControlFlow<()>,
+        hash: impl Fn(&R, &mut DefaultHasher),
+        encode: impl Fn(&R, &mut String, &mut [RecentTerm]) + Sync,
+    ) {
+        if rows.is_empty() {
+            return;
+        }
+        // From here on the query must keep its plan, whether or not a chunk leaves.
+        budget::commit_output();
+        let (before, rows) = rows.split_at(part.skip.min(rows.len()));
+        if !part.pass(before, &hash) {
+            self.stop = Some(Stop::Moved);
+            return;
+        }
+        let written = self.written;
+        let fits = &rows[..rows.len().min(part.max_rows - written)];
+        self.write(fits, flush, emit, encode);
+        part.delivered(&fits[..self.written - written], hash);
+        if fits.len() < rows.len() && self.stop.is_none() {
+            self.stop = Some(Stop::PartFull);
+        }
+    }
+
+    /// Ends the document of a part. `error` is what stopped the evaluation after the last row.
+    pub(super) fn close(
+        mut self,
+        part: &Part,
+        error: Option<String>,
+        close: &mut dyn FnMut(&AnswerPart) -> String,
+        emit: &mut dyn FnMut(String) -> ControlFlow<()>,
+    ) -> Result<AnswerPart, String> {
+        let end = match self.stop.take() {
+            Some(Stop::Gone) => {
+                return Ok(AnswerPart {
+                    rows: self.written,
+                    end: PartEnd::Abandoned,
+                })
+            }
+            Some(Stop::Moved) => {
+                return Ok(AnswerPart {
+                    rows: 0,
+                    end: PartEnd::Moved,
+                })
+            }
+            Some(Stop::PartFull) => part.full(self.written)?,
+            Some(Stop::Failed(e)) => part.end(self.written, self.seen.is_some(), Some(e))?,
+            Some(Stop::Full) | None => {
+                let error = error.or_else(|| budget::check(self.written).err());
+                part.end(self.written, self.seen.is_some(), error)?
+            }
+        };
+        if end.end != PartEnd::Moved {
+            self.text.push_str(&close(&end));
+            let _ = emit(self.text);
+        }
+        Ok(end)
+    }
 }
 
 impl<'s> Sink<'s> {
@@ -109,6 +242,7 @@ impl<'s> Sink<'s> {
         pattern: &'s GraphPattern,
         flush: usize,
         emit: &'s mut dyn FnMut(String) -> ControlFlow<()>,
+        part: Option<&'s mut Part>,
     ) -> Option<Self> {
         use GraphPattern as P;
         let config = testing::CONFIG.get();
@@ -140,7 +274,13 @@ impl<'s> Sink<'s> {
         let P::Project { inner, variables } = body else {
             return None;
         };
-        if remaining < config.min_rows
+        let (order, inner) = match inner.as_ref() {
+            P::OrderBy { inner, expression } => (Some(expression.as_slice()), inner.as_ref()),
+            inner => (None, inner),
+        };
+        // The input of an ordered join is complete before it starts, so an early end always pays.
+        let least = if order.is_some() { 1 } else { config.min_rows };
+        if remaining < least
             || !supported(inner, true)
             || variables
                 .iter()
@@ -155,13 +295,20 @@ impl<'s> Sink<'s> {
             skip,
             remaining,
             distinct,
+            order,
             prefix: None,
             doc: None,
+            part,
         })
     }
 
     pub(super) fn large_limit(&self) -> bool {
-        self.remaining >= MIN_ROWS && !budget::working_set_limited()
+        if budget::working_set_limited() {
+            // The rows that the limits allow are still a part of the answer.
+            return self.part.is_some()
+                && !budget::fits(self.skip.saturating_add(self.remaining), 1);
+        }
+        self.remaining >= MIN_ROWS
     }
 
     pub(super) fn input(
@@ -189,10 +336,27 @@ impl<'s> Sink<'s> {
             budget::check_with_width(b.rows.len(), b.vars.len())?;
             return Ok(b);
         }
+        if let GraphPattern::OrderBy { inner, expression } = inner {
+            let mut b = self.sorted_input(graph, local, inner)?;
+            order_bindings(graph, local, &mut b, expression, None)?;
+            return Ok(b);
+        }
         let projection =
             cfg!(all(feature = "dp-planner", not(feature = "yannakakis"))).then_some(self.vars);
         eval_operator(graph, inner, &[], || {
             eval_pattern_to(graph, local, inner, projection, Some(self))
+        })
+    }
+
+    /// The input of an ORDER BY. It is empty if the join gave the rows in order.
+    pub(super) fn sorted_input(
+        &mut self,
+        graph: &Graph,
+        local: &mut LocalVocab,
+        inner: &GraphPattern,
+    ) -> Result<Bindings, String> {
+        eval_operator(graph, inner, &[], || {
+            eval_pattern_to(graph, local, inner, None, Some(self))
         })
     }
 
@@ -249,12 +413,29 @@ impl<'s> Sink<'s> {
         match doc.stop {
             Some(Stop::Gone) => return Ok(()),
             Some(Stop::Failed(e)) => return Err(e),
-            Some(Stop::Full) | None => {}
+            _ => {}
         }
         budget::check(doc.written)?;
         doc.text.push_str("]}}");
         let _ = (self.emit)(doc.text);
         Ok(())
+    }
+
+    /// [`finish`](Self::finish) for a part, also after a failed evaluation.
+    pub(super) fn close(
+        self,
+        error: Option<String>,
+        close: &mut dyn FnMut(&AnswerPart) -> String,
+    ) -> Result<AnswerPart, String> {
+        self.doc
+            .unwrap()
+            .close(self.part.unwrap(), error, close, self.emit)
+    }
+
+    /// Whether all rows so far went to earlier parts, and none of them is kept.
+    fn passing(&self) -> bool {
+        self.part.as_ref().is_some_and(|p| p.skip > 0)
+            && self.doc.as_ref().is_some_and(|d| d.seen.is_none())
     }
 
     fn buffered(&mut self, graph: &Graph, mut b: Bindings) {
@@ -273,40 +454,24 @@ impl<'s> Sink<'s> {
         self.skip -= skip;
         let n = (rows.len() - skip).min(self.remaining);
         self.remaining -= n;
-        let comma = doc.written > 0;
-        let write = |r: Range<usize>| {
-            let mut text = String::new();
-            let mut recent = [None; RECENT_TERMS];
-            for (i, row) in rows[r.clone()].iter().enumerate() {
-                if i != 0 || comma || r.start != skip {
-                    text.push(',');
-                }
-                write_store_row::<SPARSE>(graph, &layout.cols, row, &mut text, &mut recent);
-            }
-            (r.len(), text)
+        let rows = &rows[skip..skip + n];
+        let encode = |row: &Row, text: &mut String, recent: &mut [RecentTerm]| {
+            write_store_row::<SPARSE>(graph, &layout.cols, row, text, recent)
         };
-        let mut push = |(count, part): (usize, String)| {
-            if doc.text.is_empty() {
-                doc.text = part;
-            } else {
-                doc.text.push_str(&part);
+        match &mut self.part {
+            None => doc.write(rows, self.flush, self.emit, encode),
+            Some(part) => {
+                let hash = |row: &Row, digest: &mut DefaultHasher| {
+                    layout
+                        .project
+                        .iter()
+                        .for_each(|c| digest.write_u32(c.map_or(NO_ID, |c| row[c])))
+                };
+                doc.write_part(part, rows, self.flush, self.emit, hash, encode);
             }
-            doc.written += count;
-            if doc.text.len() >= self.flush {
-                budget::check_with_width(doc.written, 1)?;
-                if (self.emit)(std::mem::take(&mut doc.text)).is_break() {
-                    return Err(Stop::Gone);
-                }
-            }
-            Ok(())
-        };
-        // A buffered UNION branch can be larger than a join block.
-        let end = skip + n;
-        doc.stop = (skip..end)
-            .step_by(BLOCK_MAX)
-            .try_for_each(|i| doc.pool.run(i..end.min(i + BLOCK_MAX), write, &mut push))
-            .err();
-        if self.remaining == 0 && doc.stop.is_none() && !budget::working_set_limited() {
+        }
+        let whole = self.part.is_some() || !budget::working_set_limited();
+        if self.remaining == 0 && doc.stop.is_none() && whole {
             doc.stop = Some(Stop::Full);
         }
     }
@@ -398,29 +563,47 @@ impl<'a, 's> JoinSink<'a, 's> {
     pub(super) fn admits_estimate(&self, size: usize) -> bool {
         size >= testing::CONFIG.get().min_rows
             && !budget::replanned()
-            && (!budget::working_set_limited() || budget::fits(size, 1))
+            // A part may end at the cap, other answers would be lost there.
+            && (!budget::working_set_limited() || self.sink.part.is_some() || budget::fits(size, 1))
             && !budget::exhausted(0)
     }
 
-    pub(super) fn begin<'b>(&'b mut self, kind: Join, vars: &[Variable]) -> Blocks<'b, 's> {
-        self.streamed = true;
-        testing::count(|s| s.joins[kind as usize] += 1);
+    /// `None` if the answer needs another order than the join gives.
+    pub(super) fn begin<'b>(
+        &'b mut self,
+        kind: Join,
+        vars: &[Variable],
+        probe: Probe<'b>,
+    ) -> Option<Blocks<'b, 's>> {
+        let config = testing::CONFIG.get();
+        let first = config.block_first.max(1);
+        let (order, next) = match self.sink.order {
+            None => (None, first),
+            Some(keys) => {
+                let order = Order {
+                    columns: sort_columns(probe.vars, keys)?,
+                    probe,
+                };
+                // A few rows from everywhere rule out most tables.
+                let step = order.probe.rows.len() / 64 + 1;
+                if !order.holds(
+                    self.graph,
+                    self.local,
+                    order.probe.rows.iter().step_by(step),
+                ) {
+                    return None;
+                }
+                // Reading all sort keys only pays if many solutions follow, or no more.
+                let wanted = self.sink.skip.saturating_add(self.sink.remaining);
+                let many = (order.probe.rows.len() / 8).max(first);
+                (Some(order), wanted.min(many).min(held_rows(vars)))
+            }
+        };
         let union = self.sink.prefix.as_ref().map(|b| {
             let extra = vars.iter().filter(|v| !b.vars.contains(v)).count();
             (b.rows.len(), b.vars.len() + extra)
         });
-        if !self.sink.started() {
-            testing::count(|s| s.streamed += 1);
-            self.sink.doc = Some(Box::new(Document {
-                text: json_layout(self.sink.vars, |_| None).0,
-                written: 0,
-                seen: self.sink.distinct.then(Seen::default),
-                pool: Pool::default(),
-                stop: None,
-            }));
-        }
-        let config = testing::CONFIG.get();
-        Blocks {
+        let mut blocks = Blocks {
             graph: self.graph,
             local: self.local,
             residual: self.residual,
@@ -431,11 +614,57 @@ impl<'a, 's> JoinSink<'a, 's> {
             layout: Layout::new(self.sink.vars, vars),
             batch: Bindings::unsorted(vars.to_vec(), vec![]),
             sink: self.sink,
+            streamed: &mut self.streamed,
+            kind,
+            order,
+            pool: Pool::default(),
             union,
             total: 0,
-            next: config.block_first.max(1),
+            next,
             max: config.block_max.max(1),
+        };
+        if blocks.order.is_none() {
+            blocks.start();
         }
+        Some(blocks)
+    }
+}
+
+/// How many rows a join can hold for a sort, and one more so that the limit is noticed.
+fn held_rows(vars: &[Variable]) -> usize {
+    budget::admitted_rows(vars.len()).saturating_add(1)
+}
+
+/// The input that a join reads row by row. Its solutions have the same order.
+pub(super) struct Probe<'a> {
+    pub(super) vars: &'a [Variable],
+    pub(super) rows: &'a [Row],
+    /// Set if the rows of a run with the same value in this column can come more than once.
+    pub(super) run: Option<usize>,
+}
+
+/// An ORDER BY that the probe rows may satisfy already.
+struct Order<'a> {
+    columns: Vec<(bool, usize)>,
+    probe: Probe<'a>,
+}
+
+impl Order<'_> {
+    fn holds<'r>(
+        &self,
+        graph: &Graph,
+        local: &LocalVocab,
+        mut rows: impl Iterator<Item = &'r Row>,
+    ) -> bool {
+        let Some(mut last) = rows.next() else {
+            return true;
+        };
+        rows.all(|row| {
+            let order = cmp_columns(graph, local, &self.columns, last, row);
+            let same_run = self.probe.run.is_some_and(|c| last[c] == row[c]);
+            last = row;
+            order.is_eq() || (order.is_lt() && !same_run)
+        })
     }
 }
 
@@ -450,6 +679,11 @@ pub(super) struct Blocks<'a, 's> {
     layout: Layout,
     batch: Bindings,
     sink: &'a mut Sink<'s>,
+    streamed: &'a mut bool,
+    kind: Join,
+    /// To be checked before the first block leaves.
+    order: Option<Order<'a>>,
+    pool: Pool,
     union: Option<(usize, usize)>,
     total: usize,
     next: usize,
@@ -457,9 +691,41 @@ pub(super) struct Blocks<'a, 's> {
 }
 
 impl Blocks<'_, '_> {
+    fn start(&mut self) {
+        *self.streamed = true;
+        testing::count(|s| s.joins[self.kind as usize] += 1);
+        if !self.sink.started() {
+            testing::count(|s| s.streamed += 1);
+            let head = json_layout(self.sink.vars, |_| None).0;
+            self.sink.doc = Some(Box::new(Document::new(head, self.sink.distinct)));
+        }
+    }
+
+    /// Takes the rows once there are enough of them. Returns whether to stop.
     #[inline]
     pub(super) fn full(&mut self, rows: &mut Vec<Row>) -> bool {
-        rows.len() >= self.next && self.flush(rows)
+        rows.len() >= self.next && self.take(rows)
+    }
+
+    fn take(&mut self, rows: &mut Vec<Row>) -> bool {
+        if let Some(order) = self.order.take() {
+            let (graph, local, probe) = (self.graph, self.local, order.probe.rows);
+            // Each part reads one row of the next.
+            let part = |r: Range<usize>| order.holds(graph, local, probe[r.start..=r.end].iter());
+            let all = |holds: bool| holds.then_some(()).ok_or(Stop::Full);
+            let pairs = 0..probe.len().saturating_sub(1);
+            if self.pool.run(pairs, part, all).is_ok() {
+                self.start();
+            }
+        }
+        if !*self.streamed {
+            // All rows stay here to be sorted.
+            testing::count(|s| s.joined = rows.len());
+            let vars = &self.batch.vars;
+            self.next = rows.len().saturating_add(self.max).min(held_rows(vars));
+            return budget::check_with_width(rows.len(), vars.len()).is_err();
+        }
+        self.flush(rows)
     }
 
     pub(super) fn room(&self, used: usize) -> usize {
@@ -483,8 +749,7 @@ impl Blocks<'_, '_> {
                 find(&rows[r.clone()], r.start, &mut found);
                 found
             };
-            let pool = &mut self.sink.doc.as_mut().unwrap().pool;
-            let looked_up = pool.run(start..end, work, |part| {
+            let looked_up = self.pool.run(start..end, work, |part| {
                 parts.push(part);
                 Ok(())
             });
@@ -502,7 +767,11 @@ impl Blocks<'_, '_> {
         }
     }
 
+    /// The last rows. They stay in `rows` if the order was not checked or didn't fit.
     pub(super) fn flush(&mut self, rows: &mut Vec<Row>) -> bool {
+        if !*self.streamed {
+            return false;
+        }
         if (!rows.is_empty() || self.sink.prefix.is_some()) && !self.sink.stopped() {
             testing::count(|s| {
                 s.blocks += usize::from(!rows.is_empty());
@@ -514,6 +783,11 @@ impl Blocks<'_, '_> {
                 self.sink.doc.as_mut().unwrap().stop = Some(Stop::Failed(e));
             }
             std::mem::swap(rows, &mut self.batch.rows);
+            if self.sink.passing() {
+                // Nothing of them is held, so the limits count from the first row of this part.
+                self.total = 0;
+                self.union.iter_mut().for_each(|(count, _)| *count = 0);
+            }
             self.next = self.next.saturating_mul(8).min(self.max);
             if budget::working_set_limited()
                 && !budget::fits(self.total.saturating_add(self.next), self.batch.vars.len())
@@ -522,10 +796,7 @@ impl Blocks<'_, '_> {
             }
             // Keep the next filter on this thread if the workers are occupied.
             #[cfg(feature = "parallel")]
-            if self.next >= PAR_THRESHOLD
-                && !self.residual.is_empty()
-                && !self.sink.doc.as_mut().unwrap().pool.has_room()
-            {
+            if self.next >= PAR_THRESHOLD && !self.residual.is_empty() && !self.pool.has_room() {
                 self.next = PAR_THRESHOLD - 1;
             }
         }

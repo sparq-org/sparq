@@ -83,11 +83,12 @@ pub(crate) use rdfs::RdfsIndex;
 /// Which entailment regime to materialize.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Profile {
-    /// RDFS (subset rdfs2,3,5,7,9,11 — subclass/subproperty/domain/range; no axiomatic or
-    /// reflexive triples, which add no useful inferences and explode the store).
+    /// RDFS rules rdfs2, 3, 5, 7, 9 and 11. No axioms or general reflexivity rules are
+    /// added, though subclass and subproperty cycles can imply reflexive triples.
     Rdfs,
     /// OWL 2 RL (a useful subset: equality/sameAs, inverseOf, Symmetric/Transitive/
     /// Functional/InverseFunctional properties, equivalentClass/Property) — includes RDFS.
+    /// The `quoted-triples` feature also enables both reification bridge rules.
     OwlRl,
     /// D-entailment (datatype / value-space, RDF 1.1 Semantics §7-8): the rdfD1
     /// datatype-typing rule under a recognized datatype map, with CORRECT TYPED
@@ -101,8 +102,8 @@ pub enum Profile {
 }
 
 impl Profile {
-    /// Parse a CLI/profile name (`"rdfs"`, `"owl"`/`"owl-rl"`; with the `d-entail`
-    /// feature also `"d"`).
+    /// Parse an ASCII case-insensitive profile name (`"rdfs"`, `"owl"`, `"owl-rl"`,
+    /// `"owlrl"` or, with `d-entail`, `"d"`). Other inputs return `None`.
     pub fn parse(s: &str) -> Option<Profile> {
         match s.to_ascii_lowercase().as_str() {
             "rdfs" => Some(Profile::Rdfs),
@@ -117,6 +118,8 @@ impl Profile {
 /// Materialize the closure for `profile` in place: expands `triples` with every entailed
 /// triple (deduplicated against the input), interning any vocabulary terms it needs into
 /// `dict`. Returns the number of NEW triples added. Idempotent: a second call adds nothing.
+/// RDFS and OWL remove duplicate input triples and may reorder them. D-entailment
+/// preserves the input and appends new triples sorted by ID.
 pub fn materialize(profile: Profile, dict: &mut Dict, triples: &mut Vec<[Id; 3]>) -> usize {
     match profile {
         Profile::Rdfs => materialize_rdfs(dict, triples),

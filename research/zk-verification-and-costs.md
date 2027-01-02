@@ -1,5 +1,9 @@
 # ZK verification and costs
 
+> **Partly archived code.** The manifest verifier and its circuits, which this document builds on,
+> left sparq on 2 January 2027. They are not sound and must not be used for real proofs. The code is in
+> [sparq-zk-compose-archive](https://github.com/sparq-org/sparq-zk-compose-archive).
+
 What the sparq ZK circuit family actually verifies, and where the proving time and
 gates go. This is a plain-language companion to the circuit relations in
 `zk/compose/compose_core/src/*.nr`, the orchestration crate
@@ -125,58 +129,64 @@ What drives the count of the operators this record covers:
 
 | Member | What drives the count |
 | --- | --- |
-| `scan_k*_n*_r*` | Commitment recomputation and the completeness double loop. `scan_k2_n64_r8` is the largest V1 scan |
-| `hidden_issuer_d4` | In-circuit signature verification: four scalar multiplications, two of them the prime-order-subgroup guards on `pk` and `R` |
-| `join_eq_na*_nb*` | Recomputing both commitments, so `na16_nb64` and `na64_nb16` are equal |
-| `filter_int_d*`, `filter_f64_d*`, `filter_signed_int_d*`, `filter_decimal_i3_f2` | The BLAKE3 hash of the canonical token, which fits one 64-byte block. All of them tie |
+| `scan_k*_n*_r*` | Commitment recomputation: one hash for each triple the graph has room for. Completeness is one check for each triple, which names the row that holds it, so rows are cheap. `scan_k2_n64_r8` is the largest V1 scan |
+| `hidden_issuer_d*` | In-circuit signature verification: one run of doublings that `s*G` and `e*pk` share, with a small table for each. The prime order of `pk` is shown by naming an eighth of it, which costs three doublings |
+| `join_eq_na*_nb*` | Recomputing both commitments, so `na16_nb64` and `na64_nb16` are equal. A row of the join is found among the leaves by its hash |
+| `filter_int_d*`, `filter_f64_d*`, `filter_signed_int_d*`, `filter_decimal_i3_f2` | The BLAKE3 hash of the canonical token, which fits one 64-byte block. A digit or a sign adds a few gates |
 | `filter_f64` (raw) | No string hash and no binding to a committed term. A building block, not composable |
-| `filter_value_dl_*` | Two Poseidon2 permutations instead of the token hash. The price is trust: the issuer must commit to a value that matches the literal's text |
-| `holder_pok`, `holder_set_d4` | One scalar multiplication; the set member adds a depth-4 Merkle fold |
-| `path_reach_d*_k*_n*` | One commitment recomputation for each committed graph, plus the path steps |
-| `revoke_unset_d10` | A depth-10 Merkle path only. The smallest member |
+| `filter_value_dl_*` | Two Poseidon2 permutations instead of the token hash, and one range check for the comparison. The smallest members with `filter_f64`, which binds nothing. The price is trust: the issuer must commit to a value that matches the literal's text |
+| `holder_pok`, `holder_set_d*` | One multiplication of the base point, from constant tables without a doubling; the set members add a Merkle fold |
+| `path_reach_d*_k*_n*` | One commitment recomputation for each committed graph, plus one hash for each step, which is looked for among the leaves |
+| `revoke_unset_d10` | A depth-10 Merkle path only |
 
 The `result_v*` members prove a whole query result in one circuit and are the largest in
 the snapshot. This record does not analyze them.
 
-Scaling: scan members scale ~linearly in `k*n`, with `r` adding a row-soundness pass.
-Every token-bound filter member ties because the cost driver is the single-block BLAKE3
-hash of the canonical N-Triples token, which is identical regardless of the operand's
-sign, fractional part, or digit count. These filters are therefore **flat in `D`** (the
-digit count only changes what leaks, not the gate count) and flat across the integer →
-signed → decimal extension. The signature member is dominated by elliptic-curve scalar
+Scaling: scan members scale ~linearly in `k*n`, and `r` hardly matters. Before 2026-12-31
+completeness compared every triple with every row, which made it a product of `k*n` and `r`.
+The token-bound filter members differ by a few gates only, because the cost driver is the
+single-block BLAKE3 hash of the canonical N-Triples token, whatever the operand's sign,
+fractional part, or digit count. These filters are therefore **nearly flat in `D`** (the
+digit count mostly changes what leaks) and across the integer → signed → decimal
+extension. Until 2026-12-31 they used the `blake3` blackbox of `bb`, whose tables cost more
+than the hash; `compose_core/src/short_literal.nr` writes the compression as constraints.
+The signature member is dominated by elliptic-curve scalar
 multiplication, not hashing.
 
 ### Hotspots
 
 These are the hotspots among the per-property operators in the table above.
 
-1. **Scan is the heavy end**: the per-graph Poseidon2 commitment recompute plus the
-   completeness double-loop dominate.
-2. **In-circuit signature verification is expensive** (`hidden_issuer_d4`):
-   **four** ~251-bit twisted-Edwards scalar muls implemented in explicit Field
-   constraints (the `embedded_curve_*` blackboxes are Grumpkin — the wrong curve) —
-   `s*G` and `e*pk` for the Schnorr verification equation, plus the two `[L]*P`
-   prime-order-subgroup checks on `pk` and `R` that the `sq-l15mi` torsion-key
-   soundness fix (#1962) added to close a no-secret forgery via a cofactor-8 torsion
-   key. The two guards are an *intentional, correctness-motivated* cost, not drift.
-   Only depth-4 / 16-issuer membership is compiled — a larger trusted-issuer set would
-   push it higher still.
-3. **Filter token-binding**: the BLAKE3 blackbox over the canonical
-   `"<digits>"^^xsd:integer` token is the cost driver and fits one 64-byte block — so
-   `D` does not move gates (it only leaks `ceil(log10(value))`).
+1. **Hashing decides**: a scan, a join and a path compute the Poseidon2 commitment of each
+   graph again, and the filters below hash the text of a number with BLAKE3.
+2. **In-circuit signature verification is no longer a hotspot** (`hidden_issuer_d*`).
+   The curve arithmetic is still written in explicit Field constraints (the
+   `embedded_curve_*` blackboxes are Grumpkin — the wrong curve). It used to take four
+   ~251-bit twisted-Edwards scalar multiplications, one after the other: `s*G` and `e*pk`
+   for the Schnorr verification equation, and `[L]*P` for `pk` and for `R`, which the
+   `sq-l15mi` torsion-key soundness fix (#1962) added to close a no-secret forgery via a
+   cofactor-8 torsion key. `compose_core/src/signature.nr` refuses the same keys and
+   signatures with one run of doublings. The guard on `pk` is a point whose eightfold is
+   `pk`, and `R` needs none of its own, because the equation makes it a sum of two points
+   of prime order. `result_v*` members keep the older form (`issuer.nr::schnorr_verify`),
+   because their programs are pinned byte for byte.
+3. **Filter token-binding**: one BLAKE3 compression over the canonical
+   `"<digits>"^^xsd:integer` token is the cost driver — so `D` hardly moves gates (it
+   leaks `ceil(log10(value))`).
 
 ### Proving time (indicative, Node / native, non-canonical)
 
-Prove time tracks gate count: scan members slowest, filter members fastest. From the
-full-family cost curve (`bench/zk-compose/family_cost_curve.json`, darwin/aarch64,
+Prove time tracks gate count. These times are older than the smaller scan, join, path and
+signature circuits of 2026-12-31. From the full-family cost curve (`bench/zk-compose/family_cost_curve.json`, darwin/aarch64,
 t8): `scan_k2_n64_r8 ~1.828 s`, `scan_k2_n16_r8 ~1.061 s`,
 `filter_int_d{1,2,4} ~1.05–1.07 s`, `filter_f64 (raw) ~0.777 s` (fastest),
 `scan_k1_n16_r4 ~0.902 s`.
 
 **Proof size, vk size, and verify time are CONSTANT across the whole family**
-(UltraHonk succinctness): **14656 B** proof (noir-recursive / poseidon2 flavour) or
-**8384 B** (evm / keccak flavour, still zero-knowledge), **3680 B** vk, **~12 ms**
-verify on aarch64. (An older 2-member timing file reported a ~0.95 s scan verify on
+(UltraHonk succinctness): **14656 B** proof (noir-recursive / poseidon2 flavour),
+**3680 B** vk, **~12 ms** verify on aarch64. The evm / keccak flavour, which the browser
+uses and which is still zero-knowledge, is not padded to a fixed size: it takes 384 bytes
+more each time the circuit gets twice as large (**7616 B** for `filter_int_d2`). (An older 2-member timing file reported a ~0.95 s scan verify on
 darwin/8-thread; that looks like a cold-vk artefact and is superseded by the ~12 ms
 uniform verify in the cost curve.)
 

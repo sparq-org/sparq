@@ -34,8 +34,8 @@ use std::cmp::Ordering;
 
 /// An EXACT fixed-point decimal: `mant * 10^-scale`. Used to evaluate `+ - *` on
 /// integer / `xsd:decimal` operands without f64 rounding (`0.1 + 0.2` is exactly `0.3`),
-/// which the f64 arithmetic path gets wrong. Within `i128` range; overflow → `None` →
-/// the caller falls back to f64. Division and `xsd:double`/`float` stay f64.
+/// which the f64 arithmetic path gets wrong. [`Num::binop`] uses [`Dec::checked_div`]
+/// for decimal division and falls back to double on checked arithmetic overflow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Dec {
     /// The scaled integer mantissa.
@@ -45,7 +45,7 @@ pub struct Dec {
 }
 
 impl Dec {
-    /// Parses an integer / decimal lexical (`[+-]?digits(.digits)?`), `None` otherwise
+    /// Parses a decimal as accepted by [`split_decimal`]. Returns `None` on invalid input
     /// (including `i128` mantissa overflow). Normalises insignificant zeros away (see
     /// [`split_decimal`]); use [`Dec::parse_lexical`] when the written scale must survive.
     #[inline]
@@ -122,8 +122,7 @@ impl Dec {
 
     /// Parses an integer / decimal lexical PRESERVING the written scale ("1.0" keeps
     /// scale 1), unlike [`Dec::parse`] which normalises trailing fraction zeros away.
-    /// The scale is what XSD-canonical serialisation of decimal arithmetic preserves
-    /// (`1.0 + 2` is `"3.0"`), so typed values must carry it.
+    /// Decimal arithmetic preserves scale in results such as `1.0 + 2` → `"3.0"`.
     #[inline]
     pub fn parse_lexical(s: &str) -> Option<Dec> {
         let s = s.trim();
@@ -151,10 +150,14 @@ impl Dec {
         Some(Dec { mant, scale: frac.len() as u32 })
     }
 
-    /// EXACT decimal division. The result's scale is the SMALLEST `s >= 1` at which the
-    /// quotient terminates (`0 / 2 = "0.0"`, `11.1 / 5 = "2.22"`); a non-terminating
-    /// quotient is rounded half-up at scale 18. `None` on overflow (caller falls back
-    /// to double); the caller must reject a zero divisor first (type error).
+    /// Uses the smallest exact scale from 1 through 18, or rounds at scale 18
+    /// with ties away from zero. Returns `None` if checked scaling or conversion
+    /// of the quotient magnitude to `i128` fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics on a zero divisor. With overflow checks, extreme scales can also
+    /// cause a panic in the exponent calculation.
     #[inline]
     pub fn checked_div(self, o: Dec) -> Option<Dec> {
         debug_assert!(o.mant != 0);
@@ -204,9 +207,9 @@ impl Dec {
                 match mode {
                     RoundMode::Floor => q,
                     RoundMode::Ceil => q + i128::from(r > 0),
-                    // Compare against the half threshold without doubling
+                    // Compare against the half threshold (`scale > 0`, so `p` is even) without doubling
                     // a remainder near 10^38, which can overflow signed i128.
-                    RoundMode::HalfUp => q + i128::from(r >= p / 2 + p % 2),
+                    RoundMode::HalfUp => q + i128::from(r >= p / 2),
                 }
             }
             None => match mode {
@@ -329,8 +332,8 @@ impl Dec {
 
 /// Splits a decimal lexical into (negative, integer-digits, fraction-digits), normalised
 /// (no leading zeros on the integer part, no trailing zeros on the fraction). `None` if
-/// the lexical is not digits with at most one `.`. Shared with the engine's exact
-/// decimal-string comparison and significant-digit count.
+/// the trimmed input, after an optional sign, contains anything except ASCII digits
+/// and at most one decimal point, or has no digits.
 #[inline]
 pub fn split_decimal(s: &str) -> Option<(bool, &str, &str)> {
     let s = s.trim();
@@ -345,7 +348,7 @@ pub fn split_decimal(s: &str) -> Option<(bool, &str, &str)> {
     Some((neg, int.trim_start_matches('0'), frac.trim_end_matches('0')))
 }
 
-/// Exact comparison of two plain decimal lexicals (`[+-]?digits(.digits)?`) of ANY
+/// Exact comparison of two decimal lexicals accepted by [`split_decimal`] of ANY
 /// length — pure string arithmetic, no `f64` and no `i128` bound. `None` if either
 /// lexical is not a well-formed decimal. Signed zeros (`-0`, `-0.0`) compare equal to
 /// zero. This is the string-exact tier [`Num::cmp_total`]'s f64-tie disambiguation
@@ -514,12 +517,9 @@ impl Num {
         }
     }
 
-    /// The TOTAL order over numeric values used by the SPARQL `ORDER BY` extension
-    /// (the `CompareTerm::exact_cmp` hook of `sparq_substrate::compare`) —
-    /// sq-wjl8i. Unlike the relational comparison (XPath `op:numeric-*`, where a
-    /// float/double operand PROMOTES the pair to a possibly-collapsing `f64` and `NaN`
-    /// is incomparable), this is the **exact-rational** order over the values,
-    /// totalised:
+    /// The total order for `ORDER BY` (`CompareTerm::exact_cmp`). It compares
+    /// exact rational values and places `NaN` first. [`Self::cmp_relational`]
+    /// promotes mixed floating pairs to `f32` or `f64` and leaves `NaN` incomparable.
     ///
     /// - `NaN` sorts FIRST (before `-INF`), and `NaN == NaN` — the fixed position that
     ///   makes the order total (the choice XPath 3.1's `fn:sort` makes: "NaN least");
@@ -570,7 +570,7 @@ impl Num {
     /// Mapping*: if one operand is `xs:double` the other becomes double; OTHERWISE if one
     /// is `xs:float` the other becomes **float**). So:
     ///
-    /// - both `Int`/`Dec` — exact value via [`Dec::cmp`], no floating promotion at all;
+    /// - both `Int`/`Dec` — exact value at every scale, no floating promotion at all;
     /// - either operand `Double` — promote the pair to `f64`;
     /// - otherwise an operand is `Float` — promote the pair to **`f32`**, through
     ///   [`Num::f32`](Self::f32) so the promotion is a SINGLE correctly-rounded conversion.
@@ -597,11 +597,10 @@ impl Num {
     /// sq-v5evr — the value-space equality/relational-compare hoist.
     #[inline]
     pub fn cmp_relational(self, o: Num) -> Option<Ordering> {
-        // Exact tier: both Int/Dec → exact Dec comparison (no f64 promotion).
+        // Exact tier: both Int/Dec → exact Dec comparison (no f64 promotion), by the
+        // lexicals where the common scale does not fit the mantissa.
         if let (Some(x), Some(y)) = (self.to_dec(), o.to_dec()) {
-            if let Some(ord) = x.cmp(y) {
-                return Some(ord);
-            }
+            return x.cmp(y).or_else(|| cmp_plain_decimal(&x.lexical(), &y.lexical()));
         }
         // FLOAT tier: no operand is a Double, but one is a Float, so XPath's least common
         // type is `xs:float` — promote BOTH through `Num::f32` (a single correctly-rounded
@@ -610,7 +609,7 @@ impl Num {
         if self.rank().max(o.rank()) == 2 {
             return self.f32().partial_cmp(&o.f32());
         }
-        // DOUBLE tier (or an exact pair whose `Dec::cmp` overflowed): f64 promotion.
+        // DOUBLE tier: f64 promotion.
         // NaN → None (SPARQL type error).
         self.f64().partial_cmp(&o.f64())
     }
@@ -747,10 +746,10 @@ impl Num {
         }
     }
 
-    /// XSD CANONICAL lexical form of the value: integers as plain digits; decimals
-    /// preserving the arithmetic scale ("3.0" for 1.0+2, "3" for CEIL(2.5)); float /
-    /// double in mantissa-E-exponent form with a mandatory fractional digit ("3.21E4",
-    /// "2.0E-1") and NaN / INF / -INF spelled per XSD.
+    /// Integers use plain digits and decimals preserve their scale. Integral
+    /// floats and doubles with magnitude below `1e15` use plain integer form.
+    /// Other finite floats and doubles use scientific notation. Special values
+    /// use `NaN`, `INF` or `-INF`.
     pub fn lexical(self) -> String {
         match self {
             Num::Int(i) => i.to_string(),
@@ -778,7 +777,7 @@ impl Num {
         }
     }
 
-    /// STRICT XSD-canonical lexical: a FINITE float/double always in mantissa-E-exponent
+    /// As [`Num::lexical`], with finite floats and doubles always in mantissa-E-exponent
     /// form ("3.21E4", "1.0E2"), never plain. The specials keep their XSD spellings
     /// (`INF` / `-INF` / `NaN` — not scientific), delegating to [`Num::lexical`]. The W3C
     /// aggregate expected results use this scientific form for MIN/MAX/SUM, while arithmetic
@@ -891,10 +890,9 @@ impl Num {
     }
 }
 
-/// Free-function alias of [`Num::of_literal`]: the typed numeric value of a literal, or
-/// `None` if it is not a well-formed numeric (an ill-formed numeric operand is a SPARQL
-/// type error; a language-tagged literal is never numeric). This is the substrate's
-/// public literal → numeric-tower classifier the engine and a value-space reasoner share.
+/// Alias of [`Num::of_literal`]. Returns `None` for nonnumeric datatypes, malformed
+/// values, language-tagged literals or integers and decimals beyond the supported
+/// precision.
 #[inline]
 pub fn as_numeric(l: &oxrdf::Literal) -> Option<Num> {
     Num::of_literal(l)
@@ -1010,10 +1008,9 @@ fn integral_lexical(i: i64, negative: bool) -> String {
     }
 }
 
-/// Float/double serialisation: an INTEGRAL value prints as a plain integer ("6",
-/// "1050" — matching the dominant convention across the W3C expected results, which
-/// mix plain and scientific forms); anything else uses the XSD canonical
-/// mantissa-E-exponent form with a mandatory fractional digit ("2.0E-1", "1.5E1").
+/// Integral doubles with magnitude below `1e15` use plain integer form. Other
+/// finite doubles use scientific notation with a fractional digit. Special values
+/// use `NaN`, `INF` or `-INF`.
 pub fn fmt_xsd_double(v: f64) -> String {
     if v.is_nan() {
         return "NaN".to_string();
@@ -1408,7 +1405,9 @@ mod tests {
     #[test]
     fn dec_round_to_int_early_return_and_overflow_scale() {
         // Early return: scale 0 is already integer-valued; a zero mantissa is too.
-        assert_eq!(Dec { mant: 5, scale: 0 }.round_to_int(RoundMode::Floor), Dec { mant: 5, scale: 0 });
+        for mode in [RoundMode::Floor, RoundMode::Ceil, RoundMode::HalfUp] {
+            assert_eq!(Dec { mant: 5, scale: 0 }.round_to_int(mode), Dec { mant: 5, scale: 0 });
+        }
         assert_eq!(Dec { mant: 0, scale: 3 }.round_to_int(RoundMode::Ceil), Dec { mant: 0, scale: 0 });
         // Ordinary scale: 2.5 floors to 2, ceils to 3, half-up to 3.
         let two_five = Dec { mant: 25, scale: 1 };
@@ -2489,5 +2488,57 @@ mod tests {
         // The exact fast path: small mantissa and scale.
         assert_eq!(Dec { mant: 15, scale: 1 }.f64(), 1.5);
         assert_eq!(Dec { mant: -1, scale: 22 }.f64(), -1e-22);
+    }
+
+    /// The sum fits although the coarser operand does not at the common scale: both signs,
+    /// either order of the operands, and a coarser operand that has a scale of its own.
+    #[test]
+    fn dec_checked_add_brings_an_overflowing_operand_back() {
+        let e37 = 10i128.pow(37);
+        for sign in [1, -1] {
+            // 2e38 at the common scale is beyond i128; the sum, 0.5e38, is not.
+            for (coarse, sum) in [
+                (Dec { mant: sign * 2 * e37, scale: 0 }, 1),
+                (Dec { mant: sign * 2 * e37, scale: 3 }, 4),
+            ] {
+                let fine = Dec { mant: -sign * 15 * e37, scale: sum };
+                let sum = Some(Dec { mant: sign * 5 * e37, scale: sum });
+                assert_eq!(coarse.checked_add(fine), sum);
+                assert_eq!(fine.checked_add(coarse), sum);
+                // Without the cancellation it stays beyond the mantissa.
+                let away = Dec { mant: sign, scale: fine.scale };
+                assert_eq!(coarse.checked_add(away), None);
+                assert_eq!(away.checked_add(coarse), None);
+            }
+        }
+        // Zero needs no common scale.
+        let tiny = Dec { mant: 7, scale: 60 };
+        assert_eq!(Dec { mant: 0, scale: 0 }.checked_add(tiny), Some(tiny));
+        assert_eq!(tiny.checked_add(Dec { mant: 0, scale: 0 }), Some(tiny));
+    }
+
+    #[test]
+    fn dec_lexical_with_as_many_digits_as_the_scale() {
+        assert_eq!(Dec { mant: 5, scale: 1 }.lexical(), "0.5");
+        assert_eq!(Dec { mant: -123, scale: 3 }.lexical(), "-0.123");
+    }
+
+    /// Two decimals that no common scale fits are compared by their digits, not as doubles.
+    #[test]
+    fn cmp_relational_is_exact_where_the_alignment_overflows() {
+        use Ordering::*;
+        for (a, b, order) in [
+            // One double, two values: only the first one fits at the scale of the first.
+            ("1.70141183460469231731687303715884105727", "1.7014118346046923173168730371588410573", Less),
+            ("-1.70141183460469231731687303715884105727", "-1.7014118346046923173168730371588410573", Greater),
+            ("1.00000000000000000000000000000000000001", "7.0", Less),
+            ("1.00000000000000000000000000000000000001", "-70000000000000000000000000000000000000", Greater),
+        ] {
+            let (x, y) = (Dec::parse_lexical(a).unwrap(), Dec::parse_lexical(b).unwrap());
+            assert_eq!(x.cmp(y), None, "{a} and {b} have no common scale");
+            let (a, b) = (Num::Dec(x), Num::Dec(y));
+            assert_eq!(a.cmp_relational(b), Some(order));
+            assert_eq!(b.cmp_relational(a), Some(order.reverse()));
+        }
     }
 }

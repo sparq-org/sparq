@@ -95,8 +95,13 @@ impl fmt::Display for PatchError {
 
 impl std::error::Error for PatchError {}
 
-/// Parses and validates a `text/n3` patch document. Relative IRIs resolve against `base`; without
-/// one they are an error.
+/// Parses and validates a `text/n3` patch. `base` supplies the initial base IRI.
+/// The document can also declare a base for relative IRIs.
+///
+/// # Errors
+///
+/// Returns [`PatchError`] for an invalid base, syntax or text limit errors,
+/// invalid patch structure or unbound template variables.
 pub fn parse(document: &[u8], base: Option<&str>) -> Result<N3Patch, PatchError> {
     let mut parser = N3Parser::new();
     if let Some(base) = base {
@@ -129,6 +134,13 @@ pub fn parse(document: &[u8], base: Option<&str>) -> Result<N3Patch, PatchError>
     // The name of a formula is the parser's own, so the document does not have it as a label.
     let text = std::str::from_utf8(document).map_err(|e| PatchError::Syntax(e.to_string()))?;
     let labelled = |b: &BlankNode| text.contains(&format!("_:{}", b.as_str()));
+    let formulas: HashSet<&BlankNode> = quads
+        .iter()
+        .filter_map(|q| match &q.graph_name {
+            GraphName::BlankNode(b) => Some(b),
+            _ => None,
+        })
+        .collect();
     let mut patch: Option<&N3Term> = None;
     let mut typed = false;
     let (mut inserts, mut deletes, mut conditions) = (None, None, None);
@@ -153,10 +165,14 @@ pub fn parse(document: &[u8], base: Option<&str>) -> Result<N3Patch, PatchError>
             // Anything else the document says is not about how to patch.
             _ => continue,
         };
-        if !matches!(q.subject, N3Term::NamedNode(_) | N3Term::BlankNode(_)) {
-            return Err(PatchError::Invalid(
-                "the patch resource must be an IRI or a blank node",
-            ));
+        match &q.subject {
+            N3Term::NamedNode(_) => {}
+            N3Term::BlankNode(b) if !formulas.contains(b) => {}
+            _ => {
+                return Err(PatchError::Invalid(
+                    "the patch resource must be an IRI or a blank node",
+                ));
+            }
         }
         if **patch.get_or_insert(&q.subject) != q.subject {
             return Err(PatchError::Invalid(
@@ -187,13 +203,6 @@ pub fn parse(document: &[u8], base: Option<&str>) -> Result<N3Patch, PatchError>
         ));
     }
 
-    let formulas: HashSet<&BlankNode> = quads
-        .iter()
-        .filter_map(|q| match &q.graph_name {
-            GraphName::BlankNode(b) => Some(b),
-            _ => None,
-        })
-        .collect();
     let read = |formula, kind| read_formula(&quads, &formulas, formula, kind);
     let patch = N3Patch {
         conditions: read(conditions, Formula::Conditions)?,

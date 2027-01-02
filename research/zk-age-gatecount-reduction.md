@@ -1,6 +1,10 @@
 <!-- [OPUS-4.8] Design-for-review authored by Opus 4.8 (Fable 5 unavailable) — re-review when Fable returns. -->
 # Age-proof gate-count reduction: why the FILTER members are ~17k, and how to reach ~4k
 
+> **Archived code.** This document is about the manifest verifier and its circuits, which left sparq
+> on 2 January 2027. They are not sound and must not be used for real proofs. The code is in
+> [sparq-zk-compose-archive](https://github.com/sparq-org/sparq-zk-compose-archive).
+
 Maintainer-review design record. Question answered: *the "age ≥ 18 over a hidden
 DOB/credential literal" proof in sparq measures **17,416 gates**, while comparable
 range/comparison circuits elsewhere reportedly land around **~4,000 gates** — why
@@ -12,6 +16,13 @@ upgrades"). Companion analyses: `research/zk-soundness-audit.md`,
 `research/zk-verifier-reaudit.md`, `research/zk-hidden-join-design.md`. NO
 production circuit change is made by this record (see §4 for the decision and the
 impl beads); it is a design-for-review.
+
+> **Update, 2026-12-31.** The counts below are those of the time. Two things have changed
+> since. The value lane of §3 exists (`filter_value_dl_*`). And the string-bound members no
+> longer call the `blake3` blackbox of `bb`, whose tables made up most of the 17,416 gates:
+> `compose_core/src/short_literal.nr` writes the one compression as constraints, which
+> leaves about a third. Every constraint of §3.4 is kept. The current counts are in
+> [`gate_count_snapshot.json`](../crates/sparq-zk-compose/tests/gate_count_snapshot.json).
 
 ## Honesty framing (load-bearing — read first)
 
@@ -202,6 +213,13 @@ Recorded only to show it was considered and is the worse form.
 
 ### 3.3 The signature-member cost class (separate from the ~4k FILTER question)
 
+> **Update (2026-12-30).** This section measured `hidden_issuer_d4` when it did two
+> scalar multiplications. Since the `sq-l15mi` soundness fix it does **four**: the two
+> new ones are the prime-order-subgroup checks (`[L]*P == O`) on `pk` and `R`, and they
+> are must-keep constraints. The counts below, here and in §6, are the values of that
+> time. The current ones are in
+> [`gate_count_snapshot.json`](../crates/sparq-zk-compose/tests/gate_count_snapshot.json).
+
 The `hidden_issuer_d4` (16,932) and `holder_pok` (10,334) members are a **different**
 dominant cost: in-circuit Baby-JubJub scalar-multiplication. `issuer.nr:117-135`
 (`scalar_mul`) is a 251-bit double-and-add; each `point_add` (`issuer.nr:99-108`)
@@ -255,11 +273,29 @@ Two curve-preserving / curve-changing levers:
   Grumpkin black-box would verify a signature on the *wrong curve*, a silent
   soundness break. So (b) is a host **signature-scheme change** in
   `crates/sparq-zk/src/sig.rs`, audit-gated.
+- **(c) Fewer point operations, in the same affine coordinates — DONE** (2026-12-31,
+  `curve.nr` and `signature.nr`, used by every member with a signature or a key except the
+  pinned `result_*` programs). Lever (a) made each operation dearer to save divisions that
+  cost nothing here. This one keeps the cheap division and leaves out operations:
+  - `s·G` and `e·pk` share their doublings and take three bits of both numbers at a time
+    from a table of 64 sums. A table read costs far less than the additions it replaces.
+  - The two prime-order guards multiplied a point by `L`. A point has a prime order exactly
+    if it is eight times a point of the curve, so the prover brings that point and the
+    circuit doubles it three times. `R` needs no guard: it equals `s·G − e·pk`, and both
+    parts have a prime order.
+  - `hsk·G` needs no doublings at all, because every multiple comes from a fixed table.
+  - Ranges are checked in digits of up to six bits. The first check of more than 14 bits
+    brings a table of its own, which costs more than a whole key-pair check does now.
 
-Neither is the ~4k FILTER lever, but both are recorded because the user's question
-("comparable ops at ~4k") generalises to the issuer/holder members. Lever (a) is the
-highest-value curve-preserving optimisation and does not change any soundness
-constraint; (b) is the larger, audit-gated scheme change.
+  Together that is about a sixth of the gates for each of these members. The counts are in
+  `crates/sparq-zk-compose/tests/gate_count_snapshot.json`. The statement, the inputs and
+  the signatures are the same; the verification keys are not. The numbers in the tables of
+  this record are from before.
+
+Neither (a) nor (b) is the ~4k FILTER lever, but both are recorded because the user's question
+("comparable ops at ~4k") generalises to the issuer/holder members. (c) answers it: a
+hidden-issuer signature check now costs about as much as a FILTER in the value lane. (b) stays
+the audit-gated scheme change.
 
 ### 3.4 Must-keep soundness constraint set, and exactly how each survives §3.1
 
@@ -400,6 +436,8 @@ captured as beads, children of the ZK epic **sq-1s2**, linking this record:
   numeric-lane FILTER member, scan anchoring, and the verifier reconstruction +
   real-bb cross-vectors; re-measure `bb gates`, re-baseline the snapshot. Audit-gated
   (sq-qhy4). Expected member ~3,200 gates (estimate; must be measured).
+  *Since landed* as the opt-in `dual-leaf` feature (`filter_value_dl_*` members, measured
+  in the snapshot); still not externally audited.
 - **sq-hb75** — rewrite `issuer.nr` `point_add`/`scalar_mul` in projective/extended
   TE coordinates (one normalisation per scalar-mul); re-measure. Curve-preserving
   (keeps all A9 binds). **[OPUS-4.8] DONE / measured / REJECTED:** implemented and
@@ -427,7 +465,8 @@ tens of percent), so any landed reduction must re-run
 ## 6. Measured baselines and impl beads
 
 Measured on this box (`bb gates -s ultra_honk`, `circuit_size`), reproducing
-`crates/sparq-zk-compose/tests/gate_count_snapshot.json`:
+`crates/sparq-zk-compose/tests/gate_count_snapshot.json` as it was when this record was
+written. That file is the current source; the table is not updated with it:
 
 | Member | `circuit_size` | Note |
 | --- | ---: | --- |
@@ -437,7 +476,7 @@ Measured on this box (`bb gates -s ultra_honk`, `circuit_size`), reproducing
 | `filter_int_d{1..4}` | 17,416 | age-style FILTER (blake3 binding) |
 | `filter_signed_int_d{2,4}` | 17,416 | signed variant |
 | `filter_decimal_i3_f2` | 17,416 | decimal variant |
-| `hidden_issuer_d4` | 16,932 | two Baby-JubJub scalar-muls (§3.3) |
+| `hidden_issuer_d4` | 16,932 | two Baby-JubJub scalar-muls when measured; four since `sq-l15mi` (§3.3) |
 | `holder_pok` | 10,334 | one scalar-mul (§3.3) |
 
 Expected after §3.1 (estimate, must be measured): a numeric-lane FILTER member

@@ -138,6 +138,52 @@ fn empty_and_singleton_graphs_are_zero() {
     assert_eq!(closeness_centrality(&singleton), vec![0.0]);
 }
 
+/// A chain of 520 layers with four parallel routes each has 4^520 shortest paths from end to
+/// end, more than the largest `f64`. The scores have a closed form.
+#[test]
+fn betweenness_stays_exact_beyond_the_range_of_path_counts() {
+    const LAYERS: usize = 520;
+    const WIDTH: usize = 4;
+    let mut nt = String::new();
+    for layer in 0..LAYERS {
+        for route in 0..WIDTH {
+            nt += &format!(
+                "<http://e/{layer:03}> <http://p/k> <http://e/{layer:03}-{route}> .\n\
+                 <http://e/{layer:03}-{route}> <http://p/k> <http://e/{:03}> .\n",
+                layer + 1
+            );
+        }
+    }
+    let (rdf, nodes) = build(&nt);
+    let scores = betweenness_centrality(&nodes);
+
+    // The nodes on one side of a hub that has `layer` layers there.
+    let before = |layer: usize| layer * (WIDTH + 1);
+    // Two routes of one layer meet at either of its two hubs.
+    let pairs_in_layer = (WIDTH * (WIDTH - 1) / 2) as f64;
+    for layer in 0..=LAYERS {
+        let through = (before(layer) * before(LAYERS - layer)) as f64;
+        let layers = usize::from(layer > 0) + usize::from(layer < LAYERS);
+        let expected = through + layers as f64 * pairs_in_layer / 2.0;
+        let actual = scores[index(&rdf, &nodes, &format!("{layer:03}"))];
+        assert!(
+            (actual - expected).abs() <= expected * 1e-9,
+            "hub {layer}: {actual} instead of {expected}"
+        );
+    }
+    for layer in 0..LAYERS {
+        let ends = (before(layer) + 1) * (before(LAYERS - 1 - layer) + 1);
+        let expected = ends as f64 / WIDTH as f64;
+        for route in 0..WIDTH {
+            let actual = scores[index(&rdf, &nodes, &format!("{layer:03}-{route}"))];
+            assert!(
+                (actual - expected).abs() <= expected * 1e-9,
+                "route {route} of layer {layer}: {actual} instead of {expected}"
+            );
+        }
+    }
+}
+
 fn tree_graph(parents: &[u8]) -> NodeGraph {
     let n = parents.len() + 1;
     let mut triples = String::new();

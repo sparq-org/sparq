@@ -91,7 +91,8 @@ pub(super) fn eval_modifiers(
                     // threshold, use bounded selection instead of a full stable sort.
                     // Result is byte-identical to the full-sort+slice path. sq-7d3dj.30.2
                     if cap <= TOP_K_ORDER_BY_THRESHOLD && !budget::canonical_answers() {
-                        if let Some(mut b) = try_topk_orderby(graph, local, inner, cap)? {
+                        let output = sink.as_deref_mut();
+                        if let Some(mut b) = try_topk_orderby(graph, local, inner, cap, output)? {
                             slice_bindings(&mut b, *start, *length);
                             return Ok(b);
                         }
@@ -176,14 +177,18 @@ pub(super) fn try_topk_orderby(
     local: &mut LocalVocab,
     inner: &GraphPattern,
     row_budget: usize,
+    sink: Option<&mut Sink>,
 ) -> Result<Option<Bindings>, String> {
     match inner {
-        GraphPattern::Project { inner: proj_inner, variables } => {
-            Ok(try_topk_orderby(graph, local, proj_inner, row_budget)?
-                .map(|b| project_bindings(b, variables)))
-        }
+        GraphPattern::Project {
+            inner: proj_inner,
+            variables,
+        } => Ok(
+            try_topk_orderby(graph, local, proj_inner, row_budget, sink)?
+                .map(|b| project_bindings(b, variables)),
+        ),
         GraphPattern::Reduced { inner: red_inner } => {
-            try_topk_orderby(graph, local, red_inner, row_budget)
+            try_topk_orderby(graph, local, red_inner, row_budget, sink)
         }
         GraphPattern::OrderBy { inner: ord_inner, expression } => {
             // (sq-artifact-keeper-topk) Try the index-ordered seed path
@@ -201,7 +206,10 @@ pub(super) fn try_topk_orderby(
             if let Some(b) = try_string_scan(graph, local, ord_inner, expression, row_budget)? {
                 return Ok(Some(b));
             }
-            let mut b = eval_modified(graph, local, ord_inner)?;
+            let mut b = match sink {
+                Some(sink) => sink.sorted_input(graph, local, ord_inner)?,
+                None => eval_modified(graph, local, ord_inner)?,
+            };
             // Use the top-k path only when the budget is strictly less than n;
             // otherwise the heap adds overhead with no benefit.
             let use_topk = b.rows.len() > row_budget;
@@ -1458,7 +1466,8 @@ pub(super) fn try_capped(
             if patterns.is_empty() {
                 return Ok(None); // the unit relation: nothing to cap
             }
-            if patterns.len() == 1 {
+            let (_, triple_terms) = extract_quoted_constraints(&patterns);
+            if patterns.len() == 1 && triple_terms.is_empty() {
                 let (pat_filters, residual) = split_sargable(graph, &patterns, &filters);
                 if residual.is_empty() {
                     // Single pattern, every FILTER pushed into the scan: stop the
@@ -1545,7 +1554,7 @@ pub(super) fn try_capped(
                     let r = if local.path_groups && matches!(right.as_ref(), GraphPattern::Path { .. }) {
                         restrict::eval_restricted(graph, local, right, &l, None)?
                     } else {
-                        eval_graph_pattern(graph, local, right)?
+                        eval_operand(graph, local, right, &l)?
                     };
                     #[cfg(target_arch = "wasm32")]
                     let r = eval_graph_pattern(graph, local, right)?;
@@ -1574,7 +1583,7 @@ pub(super) fn try_capped(
                 || !local.correlation.is_empty()
                 || local.substitute_exists_domains
             {
-                let r = eval_graph_pattern(graph, local, right)?;
+                let r = eval_operand(graph, local, right, &l)?;
                 return Ok(Some(left_outer_join(graph, local, l, r, expression.as_ref())?));
             }
             // Every left row survives OPTIONAL, so a final slice can trim
@@ -1639,7 +1648,7 @@ pub(super) fn try_capped(
                     budget::check_with_width(r.rows.len(), r.vars.len())?;
                     r
                 }
-                None => eval_graph_pattern(graph, local, right)?,
+                None => eval_operand(graph, local, right, &l)?,
             };
             // Even if seeding would disconnect the right, the final join
             // only needs to emit the slice. Probes still retain all matches.
@@ -2123,7 +2132,7 @@ fn capped_hash_join_to(
     #[cfg(test)]
     capped_rhs_tests::observe(6);
     let mut rows = Vec::new();
-    let mut blocks = sink.map(|s| s.begin(stream_pipeline::Join::Hash, &vars));
+    let mut blocks = probe_blocks(sink, &vars, left);
     'probe: for l in &left.rows {
         let mut i = heads[bucket(l, false)];
         while i != u32::MAX {
@@ -2917,6 +2926,17 @@ pub(super) fn eval_pattern_to(
                 let l = eval_graph_pattern(graph, local, left)?;
                 return Ok(join_bindings(l, r));
             }
+            // The written order often has the inline data last.
+            #[cfg(not(target_arch = "wasm32"))]
+            if matches!(right.as_ref(), GraphPattern::Values { variables, .. }
+                if variables.iter().any(|v| pattern_has_var(left, v)))
+                && !matches!(left.as_ref(), GraphPattern::Values { .. })
+                && restrict::allowed(local)
+                && !budget::keep_ordinary_plan()
+            {
+                let r = eval_graph_pattern(graph, local, right)?;
+                return restrict::join_operand(graph, local, r, left);
+            }
             let l = eval_graph_pattern(graph, local, left)?;
             #[cfg(feature = "service")]
             if let Some(r) = try_bound_join_service(graph, local, &l, right)? {
@@ -2927,11 +2947,16 @@ pub(super) fn eval_pattern_to(
             // (incl. inside UNION branches) from `l`'s bound IRIs instead of cold.
             // Conservative: any scope/threshold condition failure returns `None` and
             // we fall through to the cold join below, bit-for-bit. (sq-7d3dj.30.3)
-            if let Some(joined) = try_sip_join(graph, local, &l, right, SipJoin::Inner)? {
-                return Ok(joined);
+            #[cfg(not(target_arch = "wasm32"))]
+            return restrict::join_operand(graph, local, l, right);
+            #[cfg(target_arch = "wasm32")]
+            {
+                if let Some(joined) = try_sip_join(graph, local, &l, right, SipJoin::Inner)? {
+                    return Ok(joined);
+                }
+                let r = eval_graph_pattern(graph, local, right)?;
+                Ok(join_bindings(l, r))
             }
-            let r = eval_graph_pattern(graph, local, right)?;
-            Ok(join_bindings(l, r))
         }
         GraphPattern::LeftJoin { left, right, expression } => {
             // zk-trace: operator boundary marker (one thread-local read; the
@@ -2957,6 +2982,12 @@ pub(super) fn eval_pattern_to(
             #[cfg(feature = "zk")]
             let _zk = crate::zk::op_scope(crate::zk::Op::Minus);
             let l = eval_graph_pattern_in_scope(graph, local, left, true)?;
+            #[cfg(not(target_arch = "wasm32"))]
+            let r = match restrict::operand(graph, local, right, &l)? {
+                Some(r) => r,
+                None => eval_graph_pattern_in_scope(graph, local, right, true)?,
+            };
+            #[cfg(target_arch = "wasm32")]
             let r = eval_graph_pattern_in_scope(graph, local, right, true)?;
             Ok(minus_bindings(l, r))
         }

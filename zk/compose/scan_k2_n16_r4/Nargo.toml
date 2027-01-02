@@ -1,7 +1,0 @@
-[package]
-name = "scan_k2_n16_r4"
-type = "bin"
-authors = ["sparq"]
-
-[dependencies]
-sparq_zk_compose_core = { path = "../compose_core" }

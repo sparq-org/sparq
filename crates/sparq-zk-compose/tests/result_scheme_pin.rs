@@ -25,7 +25,7 @@
 //! unbound message cannot be reintroduced alongside the bound one.
 //!
 //! Research-grade, NOT externally audited (sq-qhy4). Authenticating the
-//! commitment method opens no value-lane gate and is not a soundness claim.
+//! commitment method is not a soundness claim.
 
 use sparq_zk::commit::CommitmentMethod;
 use sparq_zk::field::{field_from_hex_str, field_to_hex};

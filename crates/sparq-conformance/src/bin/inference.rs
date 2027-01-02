@@ -4,8 +4,7 @@
 //! inference-conformance-report.md). Fetch the data once with
 //! `scripts/fetch-inference-suites.sh`; everything runs offline after that.
 //!
-//! Informational by default (always exits 0); `--strict` exits 1 on any FAIL
-//! so the pass rate can be ratcheted in CI once it stabilizes.
+//! In strict mode failed tests exit with status 1 and incomplete runs exit with status 2.
 #![forbid(unsafe_code)] // sq-emay: crate has zero `unsafe`
 
 use sparq_conformance::inference::report::{Outcome, Section, TestResult};
@@ -45,7 +44,7 @@ fn main() {
     let owl_export = root.join("owl2/all.rdf");
     // (B4) W3C rdf-turtle suite directory inside the same rdf-tests clone.
     let turtle_root = rdf_tests.join("rdf/rdf11/rdf-turtle");
-    if !rdf_tests.is_dir() {
+    if !root.is_dir() {
         eprintln!(
             "test data not found under {} — run scripts/fetch-inference-suites.sh first",
             root.display()
@@ -54,14 +53,19 @@ fn main() {
     }
 
     let mut sections: Vec<Section> = Vec::new();
+    let mut incomplete = false;
     let mut run_section =
         |label: &str,
-         notes: Vec<String>,
+         mut notes: Vec<String>,
          f: &dyn Fn(&mut Vec<TestResult>) -> Result<(), String>| {
             let mut results = Vec::new();
             match f(&mut results) {
                 Ok(()) => {}
-                Err(e) => eprintln!("[{label}] suite error: {e}"),
+                Err(e) => {
+                    incomplete = true;
+                    notes.push(format!("**Suite error** — {e}"));
+                    eprintln!("[{label}] suite error: {e}");
+                }
             }
             if let Some(flt) = &filter {
                 results.retain(|r| r.name.contains(flt.as_str()) || r.suite.contains(flt.as_str()));
@@ -148,6 +152,7 @@ fn main() {
     print!("{md}");
     if let Err(e) = std::fs::write(&report_path, &md) {
         eprintln!("could not write {}: {e}", report_path.display());
+        std::process::exit(1);
     } else {
         eprintln!("\nreport written to {}", report_path.display());
     }
@@ -157,6 +162,17 @@ fn main() {
         .flat_map(|s| s.results.iter())
         .filter(|r| matches!(r.outcome, Outcome::Fail(_)))
         .count();
+    if incomplete
+        || sections
+            .iter()
+            .flat_map(|s| &s.results)
+            .all(|r| matches!(r.outcome, Outcome::OutOfScope(_)))
+    {
+        eprintln!("incomplete inference run");
+        if strict {
+            std::process::exit(2);
+        }
+    }
     if strict && total_fail > 0 {
         std::process::exit(1);
     }

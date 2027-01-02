@@ -7,6 +7,7 @@ import {
   type SparqlTerm,
 } from "@sparq/client";
 
+import { keyOfSparqlTerm } from "./inferred-facts.js";
 import { abbreviateIri } from "./iri-label.js";
 
 export const MAX_SELECT_GRAPH_NODES = 24;
@@ -34,22 +35,9 @@ export interface SelectResultGraph {
   truncated: boolean;
 }
 
-function termKey(term: SparqlTerm): string {
-  return JSON.stringify([
-    term.type,
-    term.value,
-    term.type === "literal" ? (term.datatype ?? "") : "",
-    term.type === "literal" ? (term["xml:lang"] ?? "") : "",
-    // RDF 1.2 base direction is part of the literal's identity.
-    term.type === "literal" ? (term["its:dir"] ?? "") : "",
-  ]);
-}
-
 function termLabel(term: SparqlTerm): string {
   if (term.type === "uri") return abbreviateIri(term.value);
-  if (term.type === "bnode") return `_:${term.value}`;
-  if (term.type === "triple") return formatTerm(term);
-  return `"${term.value}"`;
+  return formatTerm(term);
 }
 
 /** Derive real nodes and row co-occurrence edges from an entity-shaped SELECT result. */
@@ -63,7 +51,7 @@ export function deriveSelectResultGraph(results: SparqlResults): SelectResultGra
   const edges = new Map<string, SelectGraphEdge>();
 
   const register = (term: SparqlTerm): string | null => {
-    const id = termKey(term);
+    const id = keyOfSparqlTerm(term);
     allNodes.add(id);
     if (!nodes.has(id)) {
       if (nodes.size >= MAX_SELECT_GRAPH_NODES) return null;
@@ -74,7 +62,7 @@ export function deriveSelectResultGraph(results: SparqlResults): SelectResultGra
 
   for (const row of rows) {
     const bound = vars.flatMap((variable) => {
-      const term = row[variable];
+      const term = Object.hasOwn(row, variable) ? row[variable] : undefined;
       return term ? [{ variable, id: register(term) }] : [];
     });
     for (let index = 0; index + 1 < bound.length; index += 1) {

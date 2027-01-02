@@ -99,7 +99,7 @@ pub const ZK_SCHEME_POSEIDON2_DUALLEAF_V1: &str = "https://sparq.dev/ns/zk#posei
 /// [`crate::commit::CommitmentMethod::DualLeafV2`]. The versioned dual-leaf
 /// scheme: value-lane constants derived in BLAKE3's key-derivation mode over
 /// length-framed `(datatype, params)`, an out-of-band no-value sentinel, and a
-/// bit-domain boolean member. This is the dual-leaf method a new issuance
+/// bit-domain boolean lane. This is the dual-leaf method a new issuance
 /// selects; `DualLeafV1` stays recognised and verifiable but is no longer
 /// production-selectable.
 pub const ZK_SCHEME_POSEIDON2_DUALLEAF_V2: &str = "https://sparq.dev/ns/zk#poseidon2-dualleaf-v2";
@@ -185,6 +185,8 @@ impl RegistryEntry {
     /// Minimal UNSIGNED entry for a freshly committed graph, recording the
     /// default `string-canonical` method
     /// ([`CommitmentMethod::StringCanonicalV1`](crate::commit::CommitmentMethod::StringCanonicalV1)).
+    /// With the [`GraphCommitment`](crate::commit::GraphCommitment) at hand, use
+    /// [`Self::from_commitment`], which takes the method from it.
     /// An entry under another method is built by [`Self::new_for_issuance`],
     /// [`Self::new_already_issued`], [`Self::issued`] or
     /// [`Self::issued_with_status`] — the method is chosen at construction and
@@ -195,6 +197,22 @@ impl RegistryEntry {
             commitment,
             salt,
             NamedNode::new_unchecked(ZK_SCHEME_POSEIDON2_RDFC10_V1),
+        )
+    }
+
+    /// Minimal UNSIGNED entry for a graph commitment. `C(G)`, the salt and the
+    /// method all come from `commitment`, so the recorded `zk:scheme` is the one
+    /// whose encoder produced the leaves. The ingest paths build their entries here.
+    pub fn from_commitment(
+        document: NamedNode,
+        commitment: &crate::commit::GraphCommitment,
+    ) -> Self {
+        let committed = commitment.method_commitment();
+        Self::with_scheme(
+            document,
+            committed.commitment,
+            commitment.salt,
+            committed.method.scheme_node(),
         )
     }
 
@@ -977,6 +995,44 @@ mod tests {
         assert!(read_registry(&g).is_empty());
     }
 
+    // An entry is read only if every part is what the registry writes: a value of
+    // another datatype and an unknown status drop it, and a revoked entry stays revoked.
+    #[test]
+    fn an_entry_is_read_as_written_or_not_at_all() {
+        let read = |edit: &dyn Fn(&str, &mut Term)| {
+            let mut e = entry("https://dmv.example/vc/lic-123");
+            e.status = Status::Revoked;
+            let mut dict = Dict::new();
+            let mut ids = Vec::new();
+            for mut t in e.to_triples() {
+                let Term::NamedNode(p) = &t[1] else { unreachable!("a predicate is an IRI") };
+                let p = p.as_str().to_owned();
+                edit(&p, &mut t[2]);
+                ids.push(t.each_ref().map(|x| dict.intern(x)));
+            }
+            let mut g = Graph::load_str("", "turtle").unwrap();
+            let name = Term::NamedNode(NamedNode::new_unchecked(ZK_GRAPH));
+            g.add_named(name, Graph::from_parts(dict, ids)).unwrap();
+            (e, read_registry(&g))
+        };
+        let (e, back) = read(&|_, _| ());
+        assert_eq!(back, [e]);
+        for field in [ZK_COMMITMENT, ZK_RDFC10_SALT] {
+            let (_, back) = read(&|p, o| {
+                if let (true, Term::Literal(l)) = (p == field, &*o) {
+                    *o = Term::Literal(oxrdf::Literal::new_simple_literal(l.value()));
+                }
+            });
+            assert!(back.is_empty(), "{field}");
+        }
+        let (_, back) = read(&|p, o| {
+            if p == ZK_STATUS {
+                *o = Term::NamedNode(NamedNode::new_unchecked("https://sparq.dev/ns/zk#paused"));
+            }
+        });
+        assert!(back.is_empty());
+    }
+
     #[test]
     fn proof_graph_convention() {
         let d = NamedNode::new("https://dmv.example/vc/lic-123").unwrap();
@@ -996,6 +1052,24 @@ mod tests {
         // The byte-unchanged default: a fresh entry records string-canonical.
         assert_eq!(e.scheme().as_str(), ZK_SCHEME_POSEIDON2_RDFC10_V1);
         assert_eq!(e.method(), Some(CommitmentMethod::StringCanonicalV1));
+    }
+
+    /// The entry takes the method from the commitment, and signing the same
+    /// commitment gives an entry with the same document, `C(G)`, salt and scheme.
+    #[test]
+    fn from_commitment_records_what_was_committed() {
+        let doc = NamedNode::new("https://dmv.example/vc/m-commitment").unwrap();
+        let triple = oxrdf::Triple::new(
+            NamedNode::new("https://people.example/alice").unwrap(),
+            NamedNode::new("http://schema.org/name").unwrap(),
+            oxrdf::Literal::new_simple_literal("Alice"),
+        );
+        let c = crate::commit::commit_triples(&[triple], salt_from_bytes(&[4u8; 32])).unwrap();
+        let e = RegistryEntry::from_commitment(doc.clone(), &c);
+        assert_eq!(e.method(), Some(c.method_commitment().method));
+        assert_eq!((&e.document, e.commitment, e.salt), (&doc, c.commitment, c.salt));
+        assert_eq!(e, RegistryEntry::new(doc, c.commitment, c.salt), "the default method");
+        assert!(e.commitment_signature.is_none());
     }
 
     #[test]

@@ -100,6 +100,32 @@ fn threshold_boundaries_and_empty() {
 }
 
 #[test]
+fn only_files_read_into_memory_count_as_heap() {
+    let dir = Directory::new();
+    let path = dir.0.join("bytes");
+    std::fs::write(&path, [1; 24]).unwrap();
+    let open = |threshold| {
+        let file = File::open(&path).unwrap();
+        Backing::from_file(file, 24, threshold).unwrap()
+    };
+    let owned = open(24);
+    let Backing::Owned(bytes) = &owned else {
+        panic!("a small file is read into memory")
+    };
+    assert_eq!(owned.heap_bytes(), bytes.capacity());
+    let words = owned.decode(u64::from_le_bytes);
+    let Array::Owned(values) = &words else {
+        panic!("bytes in memory decode into memory")
+    };
+    assert_eq!(values.len(), 3);
+    assert_eq!(words.heap_bytes(), values.capacity() * 8);
+
+    let mapped = open(23);
+    assert_eq!(mapped.heap_bytes(), 0);
+    assert_eq!(mapped.decode(u64::from_le_bytes).heap_bytes(), 0);
+}
+
+#[test]
 fn changed_size_is_bounded_and_refused() {
     use std::io::Seek;
     let dir = Directory::new();
@@ -133,6 +159,8 @@ fn mapping_failure_names_limit() {
     assert_eq!(error.kind(), io::ErrorKind::Other);
     assert!(error.to_string().contains("vm.max_map_count"));
     assert!(error.get_ref().unwrap().is::<MappingLimit>());
+    let cause = std::error::Error::source(error.get_ref().unwrap()).unwrap();
+    assert_eq!(cause.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::OutOfMemory);
     let other = mapping_error(io::Error::from(io::ErrorKind::PermissionDenied));
     assert_eq!(other.kind(), io::ErrorKind::PermissionDenied);
 }
@@ -319,8 +347,8 @@ fn owned_open_miri() {
         }
         with_threshold(65536, || {
             let graph = Graph::open_dir(&dir.0, None, false, crate::Role::Root).unwrap();
-            assert!(matches!(graph.numerics, crate::NumData::Owned(_)));
-            assert!(matches!(graph.temporals, crate::TempData::Owned(_)));
+            assert!(!matches!(graph.numerics, crate::NumData::Mapped(..)), "read into memory");
+            assert!(!matches!(graph.temporals, crate::TempData::Mapped(..)), "read into memory");
             assert_eq!(exercise(&graph), exercise(&source));
             assert!(graph.dict.heap_bytes() > 0);
         });

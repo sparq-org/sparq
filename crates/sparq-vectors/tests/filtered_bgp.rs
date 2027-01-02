@@ -240,12 +240,8 @@ fn empty_constraint_yields_no_rows() {
     );
 }
 
-/// (sq-36ol) ADVERSARIAL end-to-end cache-invalidation through the PUBLIC
-/// `query_vec` seam: the derived-mask cache must never serve a stale mask after the graph
-/// changes. We run the same constrained `vec:` query against graph g1 (Cars {a,b,c}), then
-/// against a MUTATED graph g2 that demotes `c` to a Boat. With a sound cache the second query
-/// must reflect the change — `c` is no longer an admissible Car neighbour — NOT replay the
-/// cached g1 result. (Caching is transparent: the only observable is the correct answer.)
+/// The same query against graph g1 (cars a, b, c) and then against g2, where `c` is a boat. The
+/// second answer has no `c`. `tests/filtered_snapshots.rs` has updates that keep the terms.
 #[test]
 fn mutation_changes_filtered_result_through_query_vec() {
     // g1: a,b,c are Cars (matches the standard fixture's kinds for a,b,c).
@@ -268,10 +264,7 @@ fn mutation_changes_filtered_result_through_query_vec() {
         "g1: the three Cars are admissible"
     );
 
-    // g2: MUTATION — `c` is now a Boat (its :kind triple changed). The store is rebuilt against
-    // g2 so the fingerprint binding holds; the constraining sub-BGP is byte-identical to g1's, so
-    // a sub-BGP-only cache would WRONGLY replay the g1 mask (still admitting `c`). The graph
-    // fingerprint differs (a changed triple), so the real cache MISSES and recomputes.
+    // g2: `c` is now a boat. The store is rebuilt against g2.
     let g2 = Graph::load_str(
         r#"
         <http://ex/a> <http://ex/kind> <http://ex/Car> .
@@ -298,11 +291,9 @@ fn mutation_changes_filtered_result_through_query_vec() {
 
     let mut got2 = iris(&query_vec(&g2, &q, &store2).unwrap(), 0);
     got2.sort();
-    // `c` is no longer a Car: it MUST be gone. The stale g1 result (which still contained c) must
-    // NOT be served. Remaining admissible Cars are {a, b}.
     assert!(
         !got2.contains(&"http://ex/c".to_string()),
-        "after demoting c to a Boat, the cache must NOT replay the stale result still admitting c: {got2:?}"
+        "c is a boat now: {got2:?}"
     );
     assert_eq!(
         got2,

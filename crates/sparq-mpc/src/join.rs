@@ -352,8 +352,8 @@ fn compatible(lrow: &[Option<Term>], rrow: &[Option<Term>], shared: &[(usize, us
 /// Sort rows into a canonical order (by their `{:?}` term tuple) so the
 /// disclosed result multiset is independent of holder/row ordering — the
 /// verifier recomputes ORDER BY over the disclosed multiset (convention #4).
-fn canonicalize_rows(rows: &mut [Vec<Option<Term>>]) {
-    rows.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+pub(crate) fn canonicalize_rows(rows: &mut [Vec<Option<Term>>]) {
+    rows.sort_by_cached_key(|row| format!("{row:?}"));
 }
 
 // =====================================================================

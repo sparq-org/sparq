@@ -259,6 +259,7 @@ fn store_scope_subject(subject: &Term, rule: &super::model::Rule) -> bool {
 /// the text-side loader for tests/harnesses. Production callers of the compiled path
 /// should feed `[Id; 3]` facts straight from their own store instead; this helper exists
 /// so a differential against [`crate::reason_n3`] can start both paths from one text.
+/// Returns facts in parser order, including duplicates.
 ///
 /// # Errors
 ///
@@ -948,18 +949,15 @@ impl BoundRuleSet<'_> {
         self.eval_with_limits(dict, facts, ClosureLimits::default())
     }
 
-    /// [`BoundRuleSet::eval`] under `limits`: the round, fact and term-size allowance of
-    /// the text engine's forward closure (see the module docs, "Limits"). The closure is
+    /// [`BoundRuleSet::eval`] under the supplied [`ClosureLimits`]. The closure is
     /// bounded by the same limits as the text engine's and refused with the same error;
     /// near a boundary the two engines can accept or refuse differently, since their
     /// fixpoint schedules differ.
     ///
     /// # Errors
     ///
-    /// Returns `Err` naming the limit (`"forward closure limit exceeded"`, the text
-    /// engine's error) when the closure runs past `limits.max_rounds` rounds, holds more
-    /// than `limits.max_facts` facts at the start of a round, or a builtin would build a
-    /// term past `limits.max_term_bytes`. No truncated closure is returned.
+    /// Returns `Err` if a round, fact, term-size or join-work limit is exceeded, or
+    /// the deadline expires on a native target. No truncated closure is returned.
     ///
     /// The fact allowance covers the GIVEN facts too: each one is checked against
     /// `limits.max_facts` as it is inserted, so an input set past the allowance is refused

@@ -3,14 +3,17 @@
 relation, with a Prover.toml that repeats one honest witness K times, so the
 same statement can be proved at several sizes by UltraHonk and QuickSilver.
 
+The witness is hidden_issuer.toml in this directory, which the example
+hidden_issuer_inputs of crates/sparq-zk-compose prints.
+
 Usage: gen.py K [K ...]   (run from this directory)
 """
 import os, re, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SRC = os.path.join(HERE, "..", "..", "..", "zk", "compose", "hidden_issuer_d4", "Prover_hi_ok.toml")
+SRC = os.path.join(HERE, "hidden_issuer.toml")
 
-MAIN = """// K independent copies of the hidden-issuer relation (zk/compose/hidden_issuer_d4).
+MAIN = """// K independent copies of the hidden-issuer relation (zk/compose/compose_core).
 use sparq_zk_compose_core::issuer::{{hidden_issuer_attestation, Point}};
 
 global K: u32 = {k};

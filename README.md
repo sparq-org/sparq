@@ -39,17 +39,16 @@ JavaScript/WASM.
 > [`inference-conformance-report.md`](inference-conformance-report.md)).
 > SPARQL `SERVICE` federation ships behind the opt-in `service` cargo feature (off in the
 > default build); when built in it is default-DENY-all egress, allowlisted per host as an SSRF
-> guard (see [`crates/sparq-server/README.md`](crates/sparq-server/README.md) and
-> [`research/roadmap.md`](research/roadmap.md)).
+> guard (see [`crates/sparq-server/README.md`](crates/sparq-server/README.md)).
 <!-- ANCHOR_END: status-caveat -->
 
 ## 🚀 Quickstart
 
 <!-- [GPT-6] Shared with the mdBook install page; keep this block link-portable. -->
 <!-- ANCHOR: release-install -->
-### v0.2.0 release install paths
+### v0.2.2 release install paths
 
-These are the install commands for the planned `v0.2.0` release. Use them only after
+These are the install commands for the planned `v0.2.2` release. Use them only after
 the tagged release and corresponding registry publications have succeeded. `v0.1.8`
 published the three npm packages and the PyPI wheels; the crates.io bootstrap is still
 pending, so until it lands the Cargo commands below do not resolve and Rust users build
@@ -57,22 +56,22 @@ from source.
 
 ```sh
 # Rust CLI and HTTP server
-cargo install sparq-cli --version 0.2.0
-cargo install sparq-server --version 0.2.0
+cargo install sparq-cli --version 0.2.2
+cargo install sparq-server --version 0.2.2
 
 # Rust libraries (run inside your Cargo project)
-cargo add sparq-core@0.2.0 sparq-engine@0.2.0
+cargo add sparq-core@0.2.2 sparq-engine@0.2.2
 
 # Python: distribution name sparq-rdf, import name sparq
-python -m pip install sparq-rdf==0.2.0
+python -m pip install sparq-rdf==0.2.2
 python -c 'import sparq'
 
 # JavaScript/WASM RDF store
-npm install @sparq-org/sparq@0.2.0
+npm install @sparq-org/sparq@0.2.2
 # Loopback-only Solid/LDP development host (not a production server)
-npm install @sparq-org/solid-server@0.2.0
+npm install @sparq-org/solid-server@0.2.2
 # eye-js / eyereasoner migration API backed by sparq's N3 reasoner
-npm install @sparq-org/eyereasoner-compat@0.2.0
+npm install @sparq-org/eyereasoner-compat@0.2.2
 ```
 <!-- ANCHOR_END: release-install -->
 
@@ -191,6 +190,7 @@ standard it implements.
   The separate [Merkle credential suite](skills/merkle-credentials/SKILL.md) adds
   native issuance and Noir credential openings; research grade and externally unaudited.
   The [Rust answer comparison](skills/zk-answers/SKILL.md) runs a common request through circuit, zkVM and disclosure methods. It is research grade and externally unaudited.
+  Its post-quantum method runs in the [workbench](gui/README.md), on facts of your own workspace.
 - **[zkRDF selective disclosure](skills/zkrdf/SKILL.md)** *(research grade, externally unaudited)* — open-world SPARQL answers with hidden joins and integer or date bounds.
 - **Federated MPC** *(research scaffold — no security guarantee yet)* — model evaluating SPARQL
   across parties with multi-party computation ([guide](skills/mpc/SKILL.md)); honest-majority
@@ -225,10 +225,10 @@ See [`AGENTS.md`](AGENTS.md) for the full crate map and what each one does.
   the router pointing at the per-surface usage skill (Rust, CLI, HTTP, Python, JS/WASM, plus
   reasoning, SHACL, full-text, vector, GeoSPARQL, RSP-QL, ZK query proofs). In Claude Code:
   `/plugin marketplace add sparq-org/sparq` then `/plugin install sparq@sparq-tools`.
-- **Design** — [`research/ARCHITECTURE.md`](research/ARCHITECTURE.md) (blueprint),
-  [`research/roadmap.md`](research/roadmap.md) and its
-  [completion audit](research/roadmap-completion-audit.md). The `research/` tree holds the design
-  notes and measured verdicts for the engine internals.
+- **Design** — [`research/ARCHITECTURE.md`](research/ARCHITECTURE.md) (how the code works). The
+  `research/` tree holds the design notes and measured verdicts for the engine internals, also the
+  [plan of June 2026](research/roadmap.md) and
+  [what became of it](research/roadmap-completion-audit.md).
 - **Performance** — numbers are **not baked into the docs** (they drift). Live per-commit metrics
   are at the [benchmarks dashboard](https://sparq.jeswr.org/dev/bench); the registry and
   exact invocations are in [`bench/benchmarks.d/`](bench/benchmarks.d/) and
@@ -242,9 +242,8 @@ See [`AGENTS.md`](AGENTS.md) for the full crate map and what each one does.
   conformance ratchets, and the crate-README conventions) and [`SECURITY.md`](SECURITY.md).
 
 > **Note (crates.io installs):** builds installed from crates.io (e.g. `cargo install sparq-cli`)
-> resolve the upstream `spargebra` parser — the vendored SPARQL-parser conformance fixes
-> ([`vendor/spargebra/SPARQ-PATCHES.md`](vendor/spargebra/SPARQ-PATCHES.md)) apply only to git
-> builds until the upstream PRs land.
+> use the same `sparq-spargebra` parser fork as source builds. See
+> [`vendor/spargebra/SPARQ-PATCHES.md`](vendor/spargebra/SPARQ-PATCHES.md) for the changes.
 
 ## License
 
