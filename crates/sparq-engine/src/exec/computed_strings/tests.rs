@@ -84,6 +84,42 @@ fn each_growing_function_is_refused_just_above_the_bound() {
     at_the_bound(&format!("ENCODE_FOR_URI('{}')", "-".repeat(700)), 700);
 }
 
+/// A discarded BIND can still abort the whole query, even without a byte budget.
+#[test]
+fn filter_before_bind_preserves_computed_string_limits() {
+    let q = "SELECT * WHERE { ?s <urn:v> ?n BIND(CONCAT(STR(?s), 'x') AS ?m) FILTER(?n = 5) }";
+    for (len, string, held) in [(60, 60, MAX_HELD_BYTES), (100, MAX_STRING_BYTES, 1)] {
+        let iri = format!("urn:{}", "a".repeat(len - 4));
+        let g = Graph::load_str(&format!("<{iri}> <urn:v> 4 . <urn:b> <urn:v> 5 ."), "turtle").unwrap();
+        let result = with_bounds(string, held, || run(&g, q, &QueryBudget::unlimited()));
+        assert_eq!(result.unwrap_err(), REFUSED);
+        let rows = run(&g, q, &QueryBudget::unlimited()).unwrap();
+        assert_eq!(rows.rows.len(), 1);
+    }
+}
+
+/// Negation can add a sign and supply a leading zero to a decimal fraction.
+/// Use the real per-term allowance, with no space for any excess bytes.
+#[test]
+fn filter_before_bind_preserves_decimal_retention_errors() {
+    let fraction = format!(".{}1", "0".repeat(85));
+    for lexical in [format!("0{fraction}"), fraction] {
+        let decimal = format!("'{lexical}'^^<http://www.w3.org/2001/XMLSchema#decimal>");
+        let g = Graph::load_str(&format!("<urn:a> <urn:v> {decimal} ."), "turtle").unwrap();
+        let negative = format!("-({decimal})");
+        let short = Graph::load_str("<urn:a> <urn:v> 1 .", "turtle").unwrap();
+        for expr in ["-?n", "-(+?n)", "-(?n + ?n)", "?n - (?n + ?n)", &negative] {
+            // For a constant, keep the dictionary small so only the literal guard can fire.
+            let source = if expr == negative { &short } else { &g };
+            for filter in ["", "FILTER(?s = <urn:other>)"] {
+                let q = format!("SELECT * {{ ?s <urn:v> ?n BIND({expr} AS ?m) {filter} }}");
+                let result = with_bounds(MAX_STRING_BYTES, 0, || run(source, &q, &QueryBudget::unlimited()));
+                assert_eq!(result.unwrap_err(), REFUSED, "{q}");
+            }
+        }
+    }
+}
+
 /// CONCAT takes over its first argument, also a stored one, only once its size is checked.
 #[test]
 fn a_first_argument_above_the_bound_is_refused() {

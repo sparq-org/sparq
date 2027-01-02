@@ -134,6 +134,8 @@ pub fn inline_id_of_int(v: i64) -> Option<Id> {
 /// as a general-purpose copy (a `Graph` remains deliberately non-`Clone`).
 #[derive(Default, Clone)]
 pub struct Dict {
+    // Maintained as terms arrive so planning never has to walk the dictionary.
+    term_bytes_bound: usize,
     prefixes: Vec<Box<str>>,                  // id -> IRI namespace prefix
     prefix_ids: FxHashMap<Box<str>, u32>,     // prefix -> id
     datatypes: Vec<NamedNode>,                // id -> literal datatype (a small set)
@@ -417,6 +419,20 @@ pub(crate) enum StoredRef<'a> {
     Lit { value: &'a str, datatype: u32, lang: Option<&'a str> },
     Blank(&'a str),
     Triple([Id; 3]),
+}
+
+impl StoredRef<'_> {
+    fn bytes_bound(self, prefixes: &[Box<str>], datatypes: &[NamedNode]) -> usize {
+        match self {
+            Self::Iri { prefix, suffix } => prefixes[prefix as usize].len().saturating_add(suffix.len()),
+            Self::Lit { value, datatype, lang } => value.len()
+                .saturating_add(datatypes[datatype as usize].as_str().len())
+                .saturating_add(lang.map_or(0, str::len)),
+            Self::Blank(label) => label.len(),
+            // Decoding a triple can repeat the text of many component terms.
+            Self::Triple(_) => usize::MAX,
+        }
+    }
 }
 
 /// sq-ky2a — the safe placeholder `record` returns for an OUT-OF-RANGE id (one
@@ -1192,6 +1208,7 @@ impl Dict {
         // as integers — silent corruption. 2^31 ≈ 2.1B distinct non-integer terms is the
         // hard capacity limit of the u32 scheme; fail loudly (widen Id to u64).
         assert!(id < INLINE_BASE, "dictionary exceeded the id capacity (2^31 distinct non-integer terms); widen Id to u64");
+        self.term_bytes_bound = self.term_bytes_bound.max(term.bytes_bound(&self.prefixes, &self.datatypes));
         self.terms.push(&term);
         let (base, terms, prefixes, datatypes) = (self.base, &self.terms, &self.prefixes, &self.datatypes);
         self.table.insert_unique(hash, id, |&i| hash_tabled(i, base, terms, prefixes, datatypes));
@@ -1737,6 +1754,7 @@ impl Dict {
         terms.shrink_to_fit();
 
         let mut rebuilt = Dict {
+            term_bytes_bound: self.term_bytes_bound,
             prefixes,
             prefix_ids,
             datatypes,
@@ -1854,6 +1872,7 @@ impl Dict {
         let t0 = std::time::Instant::now();
         let nt = read_u32(r)? as usize;
         let mut terms = TermArena::with_capacity(nt.min(file_len));
+        let mut term_bytes_bound = 0;
         for i in 0..nt {
             // The strings of one record: (value or suffix or label, language tag).
             let (text, lang);
@@ -1888,6 +1907,7 @@ impl Dict {
                     "invalid dictionary term reference",
                 ));
             }
+            term_bytes_bound = term_bytes_bound.max(term.bytes_bound(&prefixes, &datatypes));
             terms.push(&term);
         }
         let t_parse = t0.elapsed();
@@ -1906,6 +1926,7 @@ impl Dict {
             );
         }
         Ok(Dict {
+            term_bytes_bound,
             prefixes,
             prefix_ids,
             datatypes,
@@ -2059,7 +2080,7 @@ impl Dict {
             hashids: hashids.decode(u32::from_le_bytes),
             _pin: pin,
         };
-        Ok(Dict { prefixes, datatypes, mapped: Some(std::sync::Arc::new(mapped)), base: len, ..Default::default() })
+        Ok(Dict { term_bytes_bound: usize::MAX, prefixes, datatypes, mapped: Some(std::sync::Arc::new(mapped)), base: len, ..Default::default() })
     }
 
     /// A structural FORK of this dictionary (the dict half of `Graph::fork`): the
@@ -2084,6 +2105,7 @@ impl Dict {
         }
         let base_len = self.len();
         Dict {
+            term_bytes_bound: self.term_bytes_bound,
             prefixes: self.prefixes.clone(),
             prefix_ids: self.prefix_ids.clone(),
             datatypes: self.datatypes.clone(),
@@ -2135,6 +2157,7 @@ impl Dict {
         // identical indices (fork-time clone + append-only growth), so every record
         // copied above stays valid against them.
         let mut flat = Dict {
+            term_bytes_bound: self.term_bytes_bound,
             prefixes: self.prefixes.clone(),
             prefix_ids: self.prefix_ids.clone(),
             datatypes: self.datatypes.clone(),
@@ -2148,6 +2171,7 @@ impl Dict {
         };
         flat.build_table();
         Dict {
+            term_bytes_bound: flat.term_bytes_bound,
             prefixes: flat.prefixes.clone(),
             prefix_ids: flat.prefix_ids.clone(),
             datatypes: flat.datatypes.clone(),
@@ -2159,6 +2183,13 @@ impl Dict {
             base: n,
             frozen: Some(std::sync::Arc::new(flat)),
         }
+    }
+
+    /// Constant-time upper bound on the UTF-8 bytes of any term, including inline
+    /// integers, literal datatypes and language tags. May overestimate after removal.
+    /// Returns `usize::MAX` for unmeasured terms (mapped dictionaries or triple terms).
+    pub fn term_bytes_upper_bound(&self) -> usize {
+        self.term_bytes_bound.max(10 + xsd::INTEGER.as_str().len())
     }
 
     /// Every datatype a stored literal has (possibly more: entries are never removed).
@@ -2774,11 +2805,12 @@ impl ShardedDict {
             .zip(&dt_remap)
             .map(|(prefixes, datatypes)| Renumber { prefixes, datatypes })
             .collect();
+        let term_bytes_bound = self.shards.iter().map(|sh| sh.term_bytes_bound).max().unwrap_or(0);
         let shards = self.shards.into_iter().map(|sh| sh.terms).collect();
         let terms = TermArena::concat(shards, &renumber, |id| remap_sharded(id, &base, stride));
         let prefix_ids = uni_prefixes.iter().enumerate().map(|(i, p)| (p.clone(), i as u32)).collect();
         let datatype_ids = uni_dts.iter().enumerate().map(|(i, d)| (d.as_str().into(), i as u32)).collect();
-        let merged = Dict { prefixes: uni_prefixes, prefix_ids, datatypes: uni_dts, datatype_ids, terms, ..Default::default() };
+        let merged = Dict { term_bytes_bound, prefixes: uni_prefixes, prefix_ids, datatypes: uni_dts, datatype_ids, terms, ..Default::default() };
         (merged, base, stride)
     }
 }
@@ -2995,6 +3027,29 @@ mod tests {
         // Compaction is idempotent.
         let d = d.into_blob();
         assert_eq!(d.term(ids[0]), terms[0]);
+    }
+
+    #[test]
+    fn term_bytes_upper_bound_survives_storage_changes() {
+        let iri = format!("http://{}/tail", "é".repeat(64));
+        let mut shards = ShardedDict::new(2);
+        shards.intern_terms(vec![(0, 1, Term::NamedNode(NamedNode::new_unchecked(&iri)))]);
+        let (dict, _, _) = shards.into_merged();
+        assert_eq!(dict.term_bytes_upper_bound(), iri.len());
+        let mut bytes = Vec::new();
+        dict.write_compact(&mut bytes).unwrap();
+        let read = Dict::read_compact(&mut bytes.as_slice(), bytes.len()).unwrap();
+        let mut fork = read.fork();
+        assert_eq!(fork.term_bytes_upper_bound(), iri.len());
+        let literal = Literal::new_language_tagged_literal("x".repeat(200), "en").unwrap();
+        let size = literal.value().len() + literal.datatype().as_str().len() + 2;
+        fork.intern(&Term::Literal(literal));
+        assert_eq!(fork.term_bytes_upper_bound(), size);
+        assert_eq!(read.term_bytes_upper_bound(), iri.len());
+        let (mut rebuilt, _) = fork.compacted().rebuild_filtered(|_| true);
+        assert_eq!(rebuilt.term_bytes_upper_bound(), size);
+        rebuilt.intern(&triple("http://ex/a", "http://ex/b", int("7")));
+        assert_eq!(rebuilt.term_bytes_upper_bound(), usize::MAX);
     }
 
     #[test]
@@ -3530,6 +3585,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sparq-dict-hashfirst-{}", std::process::id()));
         d.save_mmap(&dir).unwrap();
         let m = Dict::open_mmap(&dir, None).unwrap();
+
+        assert_eq!(m.term_bytes_upper_bound(), usize::MAX);
 
         // (a) A hash that is present: `eq` runs for exactly the entries carrying that hash.
         //     With 64 distinct terms and a 64-bit hash that is one entry, so one compare —

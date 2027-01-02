@@ -441,6 +441,17 @@ simplification, including removal of an outer ORDER BY when only existence matte
 For `GRAPH <g>`, planning uses the visible named graph's indexes and dictionary. For
 `GRAPH ?g`, the graph-specific scans and estimates are deferred to execution.
 
+When a basic graph pattern feeds one or more `BIND`s, the dry plan can show a
+`FILTER` comparison on the scan below them. For example, in
+`?s <urn:v> ?n BIND(?n + 1 AS ?m) FILTER(?n = 5 && ?m > 0)`, only `?n = 5`
+can run before the binding. The engine keeps the original order for calls it cannot
+safely skip, including `EXISTS` and custom functions, and while tracing or checking
+capacity. The planner checks the dictionary's term size bound, leaving room for
+a decimal sign and leading zero. It keeps the original order on mapped graphs,
+graphs with large terms and expressions with multiplication. A string binding
+such as `CONCAT(STR(?s), "x")` can move only if every result fits within the
+allowance for retained strings. ANALYZE records the original intermediate rows.
+
 Structured EXPLAIN *(opt-in `explain-json` feature, OFF by default)* — a MACHINE-READABLE plan:
 `explain_plan(&Graph, &str)` and `explain_plan_analyze(&Graph, &str)` return a typed `PlanNode` tree
 (`operator`, `estimated` cardinality on BGP nodes, and — after ANALYZE — `actual` rows, wall `nanos`,

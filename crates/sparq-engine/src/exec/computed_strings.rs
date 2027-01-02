@@ -68,6 +68,12 @@ fn bounds(max_bytes: Option<usize>) -> (usize, usize) {
     bounds.unwrap_or((MAX_STRING_BYTES, MAX_HELD_BYTES))
 }
 
+/// Safe to compute or discard regardless of how many rows an operator sees.
+/// The caller has already ruled out an explicit byte budget.
+pub(super) fn unconditionally_small(bytes: usize) -> bool {
+    bytes <= bounds(None).0 && counted(bytes) == 0
+}
+
 /// Whether a quick evaluation may build a string of `bytes` bytes.
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]

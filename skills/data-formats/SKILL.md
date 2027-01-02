@@ -966,6 +966,10 @@ echo '{"@context":{"name":"urn:name"}}' > "$dir/ctx.jsonld"
 
 ## Gotchas / feature flags / prerequisites
 
+`g.dict().term_bytes_upper_bound()` gives a constant-time upper bound on one term's
+UTF-8 bytes, including datatype and language. It can overestimate after removals
+and returns `usize::MAX` for mapped dictionaries or triple terms.
+
 **One holder per directory:** `Graph::open`, `open_or_create`, `save`, `save_compressed`,
 `restore_into_durable`, `restore_in_place` and the `build_external*` builders lock the
 directory exclusively (`dir_lock`: advisory `flock` on Unix, `LockFileEx` on Windows; the lock
