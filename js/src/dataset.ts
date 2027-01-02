@@ -35,7 +35,9 @@
  * SHACL `validate`, streaming cursors, …) stays one accessor away.
  */
 import type * as RDF from '@rdfjs/types';
-import { quadsToNQuads, termToNT } from './sparql.js';
+import { mapsInto, sameUpToLabels } from './isomorphism.js';
+import { hasBlankNode, isRdfQuad, quadsToNQuads } from './sparql.js';
+import { QuadStream } from './source.js';
 import { SparqStore, type RdfFormat, type SparqStoreOptions } from './store.js';
 import { canonicalizeNQuads } from './wasm.js';
 
@@ -152,13 +154,18 @@ export class Dataset implements RDF.Dataset {
    * `this` per the RDF/JS spec.
    */
   delete(quad: RDF.Quad): this {
-    this.#store.removeQuads([quad]);
+    try {
+      this.#store.removeQuads([quad]);
+    } catch (error) {
+      // A quad that RDF does not allow cannot be written for the engine, and it is not here either.
+      if (this.has(quad)) throw error;
+    }
     return this;
   }
 
   /** Whether the dataset contains `quad` (graph-aware). */
   has(quad: RDF.Quad): boolean {
-    return this.#store.countQuads(quad.subject, quad.predicate, quad.object, quad.graph) > 0;
+    return isRdfQuad(quad) && this.#store.countQuads(quad.subject, quad.predicate, quad.object, quad.graph) > 0;
   }
 
   /**
@@ -240,52 +247,30 @@ export class Dataset implements RDF.Dataset {
 
   /**
    * Whether this dataset is a SUPERSET of `quads` — every quad of `quads` is present here, with
-   * **blank nodes normalized** per the RDF/JS spec (matched by RDF-dataset isomorphism, not by
-   * label). INTEROP: `quads` may be a sparq {@link Dataset} or any foreign RDF/JS dataset /
-   * `Quad[]`.
+   * **blank nodes normalized** per the RDF/JS spec: labels do not count. Each blank node of `quads`
+   * has to stand for a blank node of this dataset, the same one in all its quads. INTEROP: `quads`
+   * may be a sparq {@link Dataset} or any foreign RDF/JS dataset / `Quad[]`.
    *
-   * [OPUS-4.8] sq-1dd5t (#1047): now isomorphism-aware. When the operand carries no blank nodes
-   * the fast exact-label membership test is used (blank-node relabelling cannot matter). When it
-   * does, containment is "`E` maps into `D`": there is a consistent assignment of `E`'s blank
-   * nodes to `D`'s terms such that every quad of `E` becomes a quad of `D` (ground terms fixed).
-   * So a subgraph whose blank nodes are relabelled — even an isomorphic copy — is recognised as
-   * contained. This is the blank-node homomorphism the spec's "differences in blank node labels
-   * are ignored" entails; it is found by a bounded backtracking search ({@link containsByMapping}).
+   * Throws for a pathological operand, with so many blank nodes alike that the search does not end.
    */
   contains(quads: QuadSource): boolean {
     const otherQuads = toQuadArray(quads);
-    // Fast, exact path: with no blank nodes in the operand, label equality IS the test.
-    if (!anyBlankNode(otherQuads)) {
-      for (const q of otherQuads) if (!this.has(q)) return false;
-      return true;
-    }
-    return containsByMapping(this.toArray(), otherQuads);
+    // Without blank nodes in the operand, look its quads up instead of reading this dataset.
+    if (!anyBlankNode(otherQuads)) return otherQuads.every((quad) => this.has(quad));
+    return otherQuads.every(isRdfQuad) && mapsInto(otherQuads, this);
   }
 
   /**
-   * Whether this dataset denotes the SAME RDF dataset as `quads` — mutual containment, with
-   * **blank nodes normalized** (RDF-dataset isomorphism). INTEROP: `quads` may be a sparq
-   * {@link Dataset} or any foreign RDF/JS dataset / `Quad[]`.
+   * Whether this dataset denotes the SAME RDF dataset as `quads`, with **blank nodes normalized**
+   * (RDF-dataset isomorphism): datasets that differ only in blank-node labels or in the order of
+   * their quads are equal. INTEROP: `quads` may be a sparq {@link Dataset} or any foreign RDF/JS
+   * dataset / `Quad[]`. RDF 1.2 terms, which {@link toCanonical} refuses, are compared as well.
    *
-   * [OPUS-4.8] sq-1dd5t (#1047): equality is now decided by RDFC-1.0 — two datasets are equal
-   * iff their canonical N-Quads are byte-identical — so two isomorphic datasets that differ only
-   * in blank-node labels (and/or quad order) compare equal. When neither side carries blank
-   * nodes this short-circuits to the fast exact-label set comparison.
+   * Throws for pathological datasets, with so many blank nodes alike that the search does not end.
    */
   equals(quads: QuadSource): boolean {
     const otherQuads = toQuadArray(quads);
-    if (!anyBlankNode(otherQuads) && !this.#hasBlankNode()) {
-      const other = new QuadSet(otherQuads);
-      if (other.size !== this.size) return false;
-      for (const q of this) if (!other.has(q)) return false;
-      return true;
-    }
-    return this.toCanonical() === canonicalizeNQuads(quadsToNQuads(otherQuads));
-  }
-
-  /** Whether any quad of this dataset carries a blank node in any position. */
-  #hasBlankNode(): boolean {
-    return anyBlankNode(this.toArray());
+    return otherQuads.every(isRdfQuad) && sameUpToLabels(this, otherQuads);
   }
 
   // --- Dataset: iteration helpers ----------------------------------------------------------------
@@ -366,12 +351,9 @@ export class Dataset implements RDF.Dataset {
     });
   }
 
-  /** A readable RDF/JS `Stream` over every quad of the dataset. */
-  toStream(): RDF.Stream<RDF.Quad> {
-    // `ArrayQuadStream` implements the EventEmitter SUBSET the RDF/JS stream spec actually
-    // exercises (`on`/`once`/`emit`/`removeListener`/`read`) without pulling in `node:events`
-    // (so it stays browser-safe); the cast bridges to the full `EventEmitter`-typed interface.
-    return new ArrayQuadStream(this.toArray()) as unknown as RDF.Stream<RDF.Quad>;
+  /** A readable RDF/JS `Stream` over every quad that the dataset has now. */
+  toStream(): QuadStream {
+    return new QuadStream(this.toArray());
   }
 
   /**
@@ -428,236 +410,32 @@ export const datasetFactory: RDF.DatasetCoreFactory<RDF.Quad, RDF.Quad, Dataset>
 
 // --- interop helpers -----------------------------------------------------------------------------
 
-/** Iterates any quad source (a sparq `Dataset`, a foreign RDF/JS dataset/store, or a `Quad[]`). */
-function toIterable(quads: QuadSource): Iterable<RDF.Quad> {
-  return quads;
-}
-
 /** Materialises any quad source to an array (a fast no-op when it already is one). */
 function toQuadArray(quads: QuadSource | RDF.Quad[]): RDF.Quad[] {
   return Array.isArray(quads) ? quads : [...quads];
 }
 
-/** Whether any quad in `quads` carries a `BlankNode` in subject, predicate, object or graph. */
-function anyBlankNode(quads: Iterable<RDF.Quad>): boolean {
-  for (const q of quads) {
-    if (
-      q.subject.termType === 'BlankNode' ||
-      q.object.termType === 'BlankNode' ||
-      q.graph.termType === 'BlankNode'
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
+/** Whether any quad in `quads` carries a blank node, also inside a triple term. */
+const anyBlankNode = (quads: RDF.Quad[]): boolean =>
+  quads.some(({ subject, object, graph }) => [subject, object, graph].some(hasBlankNode));
 
 /**
- * [OPUS-4.8] sq-1dd5t: decides blank-node-aware containment — whether `pattern` (the `contains`
- * operand) maps into `data` (this dataset): is there a consistent assignment μ of `pattern`'s
- * blank nodes to `data`'s terms such that μ(`pattern`) ⊆ `data`? Ground terms are fixed; only the
- * operand's blank nodes are variables. This is exactly the "differences in blank node labels are
- * ignored" of the RDF/JS `contains` spec — a relabelled (even isomorphic) subgraph is contained.
- *
- * Found by a backtracking search: the operand's quads are ordered most-constrained-first (fewest
- * candidate matches in `data`) and assigned one at a time, propagating μ. Subgraph matching is
- * NP-hard in the worst case, so the search is bounded by {@link CONTAINS_STEP_BUDGET}; on
- * exceeding it the method FAILS CLOSED (returns `false`) rather than running unbounded — a
- * conservative answer for a pathological operand, never a wrong `true`.
- */
-function containsByMapping(data: readonly RDF.Quad[], pattern: readonly RDF.Quad[]): boolean {
-  // Index `data` by its concrete terms so a candidate lookup for one operand quad is cheap.
-  const dataKeys = new Set<string>();
-  for (const q of data) dataKeys.add(quadKey(q));
-
-  // Operand quads that are fully ground must already be present verbatim.
-  const open: RDF.Quad[] = [];
-  for (const q of pattern) {
-    if (quadHasBlank(q)) open.push(q);
-    else if (!dataKeys.has(quadKey(q))) return false;
-  }
-  if (open.length === 0) return true;
-
-  // Candidate sets: for each open operand quad, the data quads it could map onto (same ground
-  // positions; blank positions are wildcards here, pinned during the search).
-  const candidates: RDF.Quad[][] = open.map((pq) =>
-    data.filter((dq) => quadMatchesPattern(dq, pq)),
-  );
-  // Most-constrained-first: assign the operand quad with the fewest candidates earliest.
-  const order = open.map((_, i) => i).sort((a, b) => candidates[a]!.length - candidates[b]!.length);
-
-  const mapping = new Map<string, string>(); // operand bnode label -> data term key (`_:x` / IRI / literal NT)
-  let steps = 0;
-
-  const search = (k: number): boolean => {
-    if (k === order.length) return true;
-    if (++steps > CONTAINS_STEP_BUDGET) return false;
-    const idx = order[k]!;
-    const pq = open[idx]!;
-    for (const dq of candidates[idx]!) {
-      const undo: string[] = [];
-      if (unify(pq, dq, mapping, undo)) {
-        if (search(k + 1)) return true;
-      }
-      for (const key of undo) mapping.delete(key); // backtrack
-    }
-    return false;
-  };
-  return search(0);
-}
-
-/** Tries to extend `mapping` so operand quad `pq` maps onto data quad `dq`; records new keys in `undo`. */
-function unify(pq: RDF.Quad, dq: RDF.Quad, mapping: Map<string, string>, undo: string[]): boolean {
-  return (
-    unifyTerm(pq.subject, dq.subject, mapping, undo) &&
-    unifyTerm(pq.object, dq.object, mapping, undo) &&
-    unifyTerm(pq.graph, dq.graph, mapping, undo)
-    // predicate is always an IRI (no blank nodes), so it is compared structurally by quadMatchesPattern
-  );
-}
-
-/** Unifies one operand term `pt` with the data term `dt`, binding `pt` if it is a blank node. */
-function unifyTerm(pt: RDF.Term, dt: RDF.Term, mapping: Map<string, string>, undo: string[]): boolean {
-  if (pt.termType !== 'BlankNode') return termKey(pt) === termKey(dt);
-  const dtKey = termKey(dt);
-  const bound = mapping.get(pt.value);
-  if (bound !== undefined) return bound === dtKey;
-  mapping.set(pt.value, dtKey);
-  undo.push(pt.value);
-  return true;
-}
-
-/** Whether a data quad `dq` could match operand quad `pq` on its NON-blank (fixed) positions. */
-function quadMatchesPattern(dq: RDF.Quad, pq: RDF.Quad): boolean {
-  return (
-    posMatches(pq.subject, dq.subject) &&
-    termKey(pq.predicate) === termKey(dq.predicate) &&
-    posMatches(pq.object, dq.object) &&
-    posMatches(pq.graph, dq.graph)
-  );
-}
-
-/** A blank operand position matches any data term of a compatible KIND; a fixed one must be equal. */
-function posMatches(pt: RDF.Term, dt: RDF.Term): boolean {
-  if (pt.termType === 'BlankNode') return dt.termType === 'BlankNode'; // bnode maps only to a bnode
-  return termKey(pt) === termKey(dt);
-}
-
-function quadHasBlank(q: RDF.Quad): boolean {
-  return (
-    q.subject.termType === 'BlankNode' ||
-    q.object.termType === 'BlankNode' ||
-    q.graph.termType === 'BlankNode'
-  );
-}
-
-/** A stable string key for a term (the N-Triples form is exact for IRIs/literals; bnodes keyed by label). */
-function termKey(t: RDF.Term): string {
-  return t.termType === 'BlankNode'
-    ? `_:${t.value}`
-    : t.termType === 'DefaultGraph'
-      ? ''
-      : termToNT(t);
-}
-
-function quadKey(q: RDF.Quad): string {
-  return `${termKey(q.subject)} ${termKey(q.predicate)} ${termKey(q.object)} ${termKey(q.graph)}`;
-}
-
-/**
- * Step budget for the {@link containsByMapping} blank-node backtracking search. Subgraph matching
- * is NP-hard, so a pathological operand could otherwise run unbounded; on exceeding this the
- * search fails closed (returns `false`). Generous for the realistic small-operand `contains` use.
- */
-const CONTAINS_STEP_BUDGET = 200_000;
-
-/**
- * A membership set over quads keyed on their N-Quads serialisation — the basis for the
- * INTEROP-aware `intersection` / `difference` / `equals`. Building it from a FOREIGN RDF/JS
+ * A membership set over quads keyed on their N-Quads serialisation, the basis for the
+ * INTEROP-aware `intersection` / `difference`. Building it from a FOREIGN RDF/JS
  * dataset only relies on `[Symbol.iterator]` (which `DatasetCore` mandates), so an `N3.Store`,
  * an `@rdfjs/dataset`, or a plain `Quad[]` all work; a sparq {@link Dataset} iterates the same
  * way. Keying on N-Quads gives RDF/JS `Quad.equals` semantics (term-by-term, blank nodes by
  * label) without an O(n·m) pairwise scan.
  */
 class QuadSet {
-  readonly #keys: Set<string>;
+  readonly #keys = new Set<string>();
 
   constructor(quads: QuadSource) {
-    this.#keys = new Set<string>();
-    for (const q of toIterable(quads)) this.#keys.add(quadsToNQuads([q]));
+    for (const quad of quads) if (isRdfQuad(quad)) this.#keys.add(quadsToNQuads([quad]));
   }
 
+  /** Whether a quad of a {@link Dataset} is in the set. */
   has(quad: RDF.Quad): boolean {
     return this.#keys.has(quadsToNQuads([quad]));
-  }
-
-  get size(): number {
-    return this.#keys.size;
-  }
-}
-
-/** An event listener registered on {@link ArrayQuadStream}. */
-type StreamListener = (arg?: unknown) => void;
-
-/**
- * A minimal, browser-safe RDF/JS `Stream` over an in-memory array of quads (for {@link
- * Dataset.toStream}). It implements just the `EventEmitter` surface the RDF/JS stream spec needs
- * (`on` / `once` / `emit` / `removeListener`) rather than depending on `node:events`, so it runs
- * unchanged in the browser. Emits `data` for each quad then `end` on the next microtask, so
- * listeners attached synchronously after the call still receive every event. Also `read()`-able
- * per the stream spec.
- */
-class ArrayQuadStream {
-  #quads: RDF.Quad[];
-  #i = 0;
-  #flushed = false;
-  readonly #listeners = new Map<string, Set<StreamListener>>();
-
-  constructor(quads: RDF.Quad[]) {
-    this.#quads = quads;
-    queueMicrotask(() => this.#flush());
-  }
-
-  read(): RDF.Quad | null {
-    return this.#i < this.#quads.length ? this.#quads[this.#i++]! : null;
-  }
-
-  on(event: string | symbol, listener: (...args: never[]) => void): this {
-    const key = String(event);
-    let set = this.#listeners.get(key);
-    if (!set) this.#listeners.set(key, (set = new Set()));
-    set.add(listener as StreamListener);
-    return this;
-  }
-
-  once(event: string | symbol, listener: (...args: never[]) => void): this {
-    const wrapper: StreamListener = (arg) => {
-      this.removeListener(event, wrapper as (...args: never[]) => void);
-      (listener as StreamListener)(arg);
-    };
-    return this.on(event, wrapper as (...args: never[]) => void);
-  }
-
-  removeListener(event: string | symbol, listener: (...args: never[]) => void): this {
-    this.#listeners.get(String(event))?.delete(listener as StreamListener);
-    return this;
-  }
-
-  off(event: string | symbol, listener: (...args: never[]) => void): this {
-    return this.removeListener(event, listener);
-  }
-
-  emit(event: string | symbol, ...args: unknown[]): boolean {
-    const set = this.#listeners.get(String(event));
-    if (!set || set.size === 0) return false;
-    for (const listener of [...set]) listener(args[0]);
-    return true;
-  }
-
-  #flush(): void {
-    if (this.#flushed) return;
-    this.#flushed = true;
-    for (const q of this.#quads) this.emit('data', q);
-    this.emit('end');
   }
 }

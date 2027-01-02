@@ -582,14 +582,10 @@ test('fromStringSync with baseIri resolves relative IRIs', async () => {
   assert.equal(rows[0].get('s').value, 'http://ex/a');
 });
 
-test('baseIri rejects an invalid base, and is not combinable with dataset/compressed', async () => {
+test('baseIri rejects an invalid base, and is not combinable with compressed', async () => {
   await assert.rejects(
     SparqStore.fromString('<a> <p> <o> .', 'turtle', { baseIri: 'not a iri' }),
     /base|iri/i,
-  );
-  await assert.rejects(
-    SparqStore.fromString('<a> <p> <o> .', 'turtle', { baseIri: 'http://ex/', dataset: true }),
-    /baseIri/,
   );
   await assert.rejects(
     SparqStore.fromString('<a> <p> <o> .', 'turtle', { baseIri: 'http://ex/', compressed: true }),

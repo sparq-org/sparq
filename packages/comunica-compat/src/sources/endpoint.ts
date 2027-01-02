@@ -162,7 +162,7 @@ export class EndpointSource implements Source, Endpoint {
     try {
       const context = { ...this.context, httpTimeout: timeout, httpBodyTimeout: true };
       for await (const [row] of this.#rows(query.replace('SELECT *', 'SELECT (COUNT(*) AS ?count)'), context)) {
-        const count = Number.parseInt(row?.count?.value ?? '', 10);
+        const count = Number.parseInt(String(row?.count?.value ?? ''), 10);
         if (!Number.isNaN(count)) return count;
       }
     } catch (error) {

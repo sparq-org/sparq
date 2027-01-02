@@ -18,7 +18,7 @@
 
 import N3 from 'n3';
 import datasetMod from '@rdfjs/dataset';
-import { runDataFactoryTests, runDatasetTests } from '../src/index.mjs';
+import { runDataFactoryTests, runDatasetTests, runStreamTests } from '../src/index.mjs';
 
 const { DataFactory, Store } = N3;
 
@@ -31,6 +31,19 @@ await runDatasetTests({
   datasetFactory: (quads) => new Store(quads ? [...quads] : undefined),
   label: 'n3 (Store)',
 });
+
+// ── N3.js: Stream (a Store is a Source and a Sink; its streams are Node's readable streams) ──
+{
+  const node = DataFactory.namedNode;
+  const graphs = [DataFactory.defaultGraph(), node('http://example.org/g')];
+  const quads = graphs.flatMap((graph) =>
+    ['a', 'b'].map((name) => DataFactory.quad(node(`http://example.org/${name}`), node('http://example.org/p'), DataFactory.literal(name), graph)));
+  await runStreamTests({
+    source: /** @type {any} */ (new Store(quads)),
+    sink: /** @type {any} */ (new Store()),
+    label: 'n3 (Store)',
+  });
+}
 
 // ── @rdfjs/dataset: DatasetCore conformance (algebra feature-detect-skipped) ─
 // @rdfjs/dataset has no DataFactory of its own, so we build quads with N3's

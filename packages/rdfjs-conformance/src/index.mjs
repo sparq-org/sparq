@@ -631,6 +631,21 @@ export async function runDatasetTests(options) {
 /* ───────────────────────── Stream suite ───────────────────────── */
 
 /**
+ * The quads of a stream, from its `data` events.
+ * @param {any} stream
+ * @returns {Promise<any[]>}
+ */
+function collect(stream) {
+  return new Promise((resolve, reject) => {
+    /** @type {any[]} */
+    const quads = [];
+    stream.on('data', (/** @type {any} */ quad) => quads.push(quad));
+    stream.on('end', () => resolve(quads));
+    stream.on('error', reject);
+  });
+}
+
+/**
  * OPTIONAL RDF/JS Stream/Source/Sink suite. No-op-with-skip when neither
  * `source` nor `sink` is provided.
  *
@@ -677,6 +692,69 @@ export async function runStreamTests(options) {
       for (const q of quads) {
         assert.equal(typeof q.termType === 'string' || q.subject != null, true, 'emitted item must be a quad');
       }
+    });
+
+    // An RDF/JS Stream is an EventEmitter with `read()`. The spec leaves open how the ways to read it
+    // go together. The tests below expect what Node's readable streams do, which consumers rely on.
+    const skipMatch = { skip: !(source && has(source, 'match')) };
+    /** Every quad of the source, as its `data` events give them. */
+    const all = () => collect(src.match(null, null, null, null));
+
+    test('source.match keeps its quads for a listener that comes later', skipMatch, async () => {
+      const expected = await all();
+      const stream = src.match(null, null, null, null);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      assert.deepEqual(sortedKeys(await collect(stream)), sortedKeys(expected));
+    });
+
+    test('source.match can be read with readable events and read()', skipMatch, async () => {
+      const expected = await all();
+      const stream = src.match(null, null, null, null);
+      /** @type {any[]} */
+      const quads = [];
+      await new Promise((resolve, reject) => {
+        stream.on('readable', () => {
+          for (let quad = stream.read(); quad !== null; quad = stream.read()) quads.push(quad);
+        });
+        stream.on('end', resolve);
+        stream.on('error', reject);
+      });
+      assert.deepEqual(sortedKeys(quads), sortedKeys(expected));
+      assert.equal(stream.read(), null, 'read() must return null after the end');
+    });
+
+    test('source.match filters by each term', skipMatch, async () => {
+      const expected = await all();
+      for (const quad of expected.slice(0, 5)) {
+        for (const position of ['subject', 'predicate', 'object', 'graph']) {
+          const pattern = ['subject', 'predicate', 'object', 'graph'].map((name) => (name === position ? quad[name] : null));
+          assert.deepEqual(
+            sortedKeys(await collect(src.match(...pattern))),
+            sortedKeys(expected.filter((other) => other[position].equals(quad[position]))),
+            `match by ${position}`,
+          );
+        }
+      }
+    });
+
+    test('the stream of source.match has the methods of an EventEmitter', skipMatch, () => {
+      const stream = src.match(null, null, null, null);
+      let calls = 0;
+      const listener = () => { calls += 1; };
+      for (const add of ['on', 'addListener', 'prependListener', 'once', 'prependOnceListener']) {
+        assert.equal(stream[add]('custom', listener), stream, `${add} must return the stream`);
+        assert.equal(stream.listenerCount('custom'), 1);
+        assert.deepEqual(stream.listeners('custom'), [listener]);
+        assert.equal(stream.emit('custom'), true);
+        assert.equal(stream.off('custom', listener), stream, 'off must return the stream');
+        assert.equal(stream.emit('custom'), false, `off must remove a listener added with ${add}`);
+      }
+      assert.equal(calls, 5);
+      stream.once('custom', listener);
+      stream.emit('custom');
+      assert.equal(stream.emit('custom'), false, 'a listener added with once is called once');
+      stream.on('custom', listener).removeAllListeners('custom');
+      assert.equal(stream.emit('custom'), false);
     });
 
     test('sink.import consumes a stream', {

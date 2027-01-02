@@ -17,12 +17,12 @@
 //     `chunkSize: 0` restores the all-or-nothing single-delta form.
 //   * every mutation (`import`/`remove`/`removeMatches`/`deleteGraph`) returns a
 //     `QuadStream.pending()` out-channel, so `end` fires when the delta has ACTUALLY been
-//     applied — a plain `new QuadStream()` auto-emits `end` on the next microtask, which let a
-//     consumer's `end` handler observe the store before the write landed.
+//     applied.
 //   * `deleteGraph` validates its argument (see `toGraphName`) rather than letting a `Variable`
 //     graph fall through to `match`'s "every graph" wildcard and delete the whole dataset.
 import type * as RDF from '@rdfjs/types';
 import { DefaultGraph, NamedNode } from './terms.js';
+import { ResultStream } from './result-stream.js';
 import type { SparqStore } from './store.js';
 
 const DEFAULT_GRAPH = new DefaultGraph();
@@ -90,134 +90,28 @@ function toGraphName(graph: RDF.Quad_Graph | string): RDF.Quad_Graph {
 }
 
 /**
- * An event listener registered on {@link QuadStream}. The RDF/JS Stream events this class emits
- * (`data` / `end` / `error`) all carry AT MOST ONE argument (the quad, or the error — `end`
- * carries none), so the listener takes a single optional argument, matching how {@link
- * QuadStream.emit} invokes it.
+ * An RDF/JS `Stream<Quad>` that pulls its quads one at a time from an iterable, for example the
+ * generator over a store's matches, and only when somebody reads it: see {@link ResultStream} for
+ * when that is. It works in browsers, without `node:events`.
  */
-type StreamListener = (arg?: unknown) => void;
-
-/**
- * A minimal, browser-safe RDF/JS `Stream<Quad>` that PULLS quads lazily from an underlying
- * iterable (a generator over the store's match) rather than holding a materialised array. It
- * implements exactly the `EventEmitter` subset the RDF/JS Stream spec exercises (`on` / `once` /
- * `removeListener` / `off` / `emit` / `read`) rather than depending on `node:events`, so it runs
- * unchanged in the browser. It pulls one quad at a time: `read()` returns the next quad (or
- * `null` at end), and on the next microtask it drains the iterator, emitting a `data` event per
- * quad then `end` (or `error` if the iterator throws). Listeners attached synchronously after
- * construction still receive every event.
- *
- * It implements the `EventEmitter` SUBSET the RDF/JS Stream spec actually exercises rather than
- * the full `node:events` surface (so it stays browser-safe); call sites bridge to the full
- * `RDF.Stream` type via {@link asStream}.
- */
-export class QuadStream {
-  readonly #iterator: Iterator<RDF.Quad>;
-  #done = false;
-  #flushed = false;
-  readonly #listeners = new Map<string, Set<StreamListener>>();
-
+export class QuadStream extends ResultStream<RDF.Quad> implements RDF.Stream<RDF.Quad> {
   /**
-   * @param source the quads to stream — any iterable (a generator/iterator-backed source is
-   *   pulled lazily one quad at a time; an array is iterated without being copied). Defaults to
-   *   an empty stream (for the consume/`removeMatches` paths that only ever emit `end`/`error`).
+   * @param source the quads to stream. It is opened when the first quad is asked for, and an array
+   *   is not copied. `null` gives a {@link pending} stream.
    */
-  constructor(source: Iterable<RDF.Quad> = []) {
-    this.#iterator = source[Symbol.iterator]();
-    queueMicrotask(() => this.#flush());
+  constructor(source: Iterable<RDF.Quad> | null = []) {
+    super(source && (() => source[Symbol.iterator]()));
   }
 
   /**
-   * [SONNET-4.6] sq-y9v8n — an OUT-CHANNEL stream: one that carries no quads and emits NOTHING
-   * on its own, so the producer decides when `end`/`error` fires.
-   *
-   * A plain `new QuadStream()` auto-emits `end` on the next microtask (correct for an empty quad
-   * source). Using that as the return value of a *mutation* — `import` / `remove` /
-   * `removeMatches` / `deleteGraph` — makes the consumer's `end` listener fire on that microtask,
-   * i.e. BEFORE the mutation the consumer is waiting for has been applied. Whenever the work
-   * finishes later than that first microtask (any stream that emits on a timer, a fetch, or a
-   * parser), `await`-ing `end` then observing the store reads STALE state. Those methods return
-   * a `pending()` stream and emit `end` themselves once the delta is actually applied.
+   * sq-y9v8n: the stream that a mutation returns (`import` / `remove` /
+   * `removeMatches` / `deleteGraph`). It carries no quads, and it emits `end` or `error` only when
+   * the mutation says so, once the delta is actually applied. If nobody listens for `end` by then,
+   * the first listener that comes later still gets it.
    */
   static pending(): QuadStream {
-    const stream = new QuadStream();
-    // Suppress the queued auto-flush: `#flush` is a no-op once `#flushed` is set, so the
-    // constructor's microtask does nothing and only the producer's explicit `emit` is seen.
-    stream.#flushed = true;
-    return stream;
+    return new QuadStream(null);
   }
-
-  /** Pulls the next quad from the underlying source, or `null` once exhausted (per the spec). */
-  read(): RDF.Quad | null {
-    if (this.#done) return null;
-    const next = this.#iterator.next();
-    if (next.done) {
-      this.#done = true;
-      return null;
-    }
-    return next.value;
-  }
-
-  on(event: string | symbol, listener: StreamListener): this {
-    const key = String(event);
-    let set = this.#listeners.get(key);
-    if (!set) this.#listeners.set(key, (set = new Set()));
-    set.add(listener);
-    return this;
-  }
-
-  once(event: string | symbol, listener: StreamListener): this {
-    const wrapper: StreamListener = (arg) => {
-      this.removeListener(event, wrapper);
-      listener(arg);
-    };
-    return this.on(event, wrapper);
-  }
-
-  removeListener(event: string | symbol, listener: StreamListener): this {
-    this.#listeners.get(String(event))?.delete(listener);
-    return this;
-  }
-
-  off(event: string | symbol, listener: StreamListener): this {
-    return this.removeListener(event, listener);
-  }
-
-  emit(event: string | symbol, arg?: unknown): boolean {
-    const set = this.#listeners.get(String(event));
-    if (!set || set.size === 0) return false;
-    // Iterate the listener Set directly: a `once` wrapper deletes itself before invoking the
-    // user callback, and deleting the current entry mid-iteration is well-defined for a Set.
-    for (const listener of set) listener(arg);
-    return true;
-  }
-
-  /** Drains the underlying iterator on the microtask, emitting `data` per quad then `end`. */
-  #flush(): void {
-    if (this.#flushed) return;
-    this.#flushed = true;
-    try {
-      for (let next = this.#iterator.next(); !next.done; next = this.#iterator.next()) {
-        this.#done = false;
-        this.emit('data', next.value);
-      }
-      this.#done = true;
-      this.emit('end');
-    } catch (err) {
-      this.#done = true;
-      this.emit('error', err instanceof Error ? err : new Error(String(err)));
-    }
-  }
-}
-
-/**
- * Bridges a browser-safe {@link QuadStream} (which implements only the `EventEmitter` subset the
- * RDF/JS Stream spec exercises) to the full `RDF.Stream<Quad>` interface (whose nominal type
- * extends the whole `node:events` `EventEmitter`). The subset is exactly what consumers use, so
- * the cast is faithful — see the same pattern in `dataset.ts`.
- */
-function asStream(s: QuadStream): RDF.Stream<RDF.Quad> {
-  return s as unknown as RDF.Stream<RDF.Quad>;
 }
 
 /**
@@ -254,8 +148,8 @@ export class SparqSource implements RDF.Store<RDF.Quad> {
    * which streams solutions from the engine in ~64 KiB chunks — so a very large match is never
    * materialised whole on the JS side.
    */
-  match(subject?: MatchTerm, predicate?: MatchTerm, object?: MatchTerm, graph?: MatchTerm): RDF.Stream<RDF.Quad> {
-    return asStream(new QuadStream(this.#store.matchStream(subject, predicate, object, graph)));
+  match(subject?: MatchTerm, predicate?: MatchTerm, object?: MatchTerm, graph?: MatchTerm): QuadStream {
+    return new QuadStream(this.#store.matchStream(subject, predicate, object, graph));
   }
 
   /**
@@ -297,12 +191,13 @@ export class SparqSource implements RDF.Store<RDF.Quad> {
       try {
         const toRemove = this.#store.match(subject, predicate, object, graph);
         if (toRemove.length > 0) this.#store.removeQuads(toRemove);
-        out.emit('end');
       } catch (err) {
         out.emit('error', toError(err));
+        return;
       }
+      out.emit('end');
     });
-    return asStream(out);
+    return out;
   }
 
   /**
@@ -324,7 +219,7 @@ export class SparqSource implements RDF.Store<RDF.Quad> {
       const out = QuadStream.pending();
       // Deferred so the caller's `.on('error', …)` — attached after this returns — still sees it.
       queueMicrotask(() => out.emit('error', toError(err)));
-      return asStream(out);
+      return out;
     }
     return this.removeMatches(undefined, undefined, undefined, graphName);
   }
@@ -341,18 +236,18 @@ export class SparqSource implements RDF.Store<RDF.Quad> {
     const out = QuadStream.pending();
     const chunkSize = normalizeChunkSize(options.chunkSize, this.#chunkSize);
     let buffered: RDF.Quad[] = [];
-    let failed = false;
+    let settled = false;
 
     /** Terminates the consume with `error`, once — no `end` follows, and no further applies. */
     const fail = (err: unknown): void => {
-      if (failed) return;
-      failed = true;
+      if (settled) return;
+      settled = true;
       buffered = [];
       out.emit('error', toError(err));
     };
 
     stream.on('data', (quad: RDF.Quad) => {
-      if (failed) return;
+      if (settled) return;
       buffered.push(quad);
       if (chunkSize === 0 || buffered.length < chunkSize) return;
       const chunk = buffered;
@@ -365,16 +260,19 @@ export class SparqSource implements RDF.Store<RDF.Quad> {
     });
     stream.on('error', (err: Error) => fail(err));
     stream.on('end', () => {
-      if (failed) return;
+      if (settled) return;
+      settled = true;
+      const last = buffered;
+      buffered = [];
       try {
-        if (buffered.length > 0) apply(buffered);
-        buffered = [];
-        out.emit('end');
+        if (last.length > 0) apply(last);
       } catch (err) {
-        fail(err);
+        out.emit('error', toError(err));
+        return;
       }
+      out.emit('end');
     });
-    return asStream(out);
+    return out;
   }
 }
 

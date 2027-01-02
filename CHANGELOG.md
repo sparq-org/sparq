@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **@sparq-org/sparq:** RDF 1.2 triple terms work in both directions, as a `Quad` in the
+  default graph. Before, `match()`, `query()` and reading a `Dataset` failed on a store that
+  held one, and `queryQuads()` returned a wrong address in its place. The type
+  `SparqlJsonTerm` now has the triple term as well. `parseNTriples()` refuses a second
+  triple on a line, which it left out before, and reads comments.
+- **@sparq-org/sparq:** `match()`, `countQuads()` and `Dataset.has()` find nothing for a term
+  that the store cannot hold, such as a relative address or a literal as the predicate, instead
+  of failing with a syntax error. A lookup of one whole quad no longer reads every quad with
+  the same predicate and object, and `fromQuads()` loads quads without graph names faster.
+- **@sparq-org/sparq:** `Dataset.contains()` no longer answers `false` for data that is there
+  but has a chain or list of about 20 alike blank nodes, and `Dataset.equals()` no longer fails
+  on longer ones or on RDF 1.2 terms next to blank nodes. If blank nodes are too much alike to
+  decide, both throw. `Dataset.has()` no longer reads a variable as "any term".
+- **@sparq-org/sparq:** all loaders skip a leading byte order mark and refuse invalid UTF-8.
+  `baseIri` can be combined with `dataset` for TriG and N-Quads, so `Dataset.fromString()`
+  takes it, and `compressed` with `dataset` for Turtle and N-Triples. `fromBytes()` no longer
+  ignores `dataset`, and refuses an `ArrayBuffer`, which it took for an empty document.
+- **@sparq-org/sparq:** `SparqDictionaryClient` works in browsers without a `fetch` option.
+  `query()` recognises `ASK` after a prefix such as `ask.x:`. `DataFactory.blankNode()` no
+  longer returns labels such as `b1`, which a loaded document may have. A second `free()` does
+  nothing.
+- **@sparq-org/sparq:** the streams of `Source.match()`, `Dataset.toStream()` and
+  `QuadStream` wait for their reader, as Node's readable streams do. Before, they emitted
+  everything at once, so a listener attached a moment later got neither quads nor `end`. They
+  have `readable`, `pause()`, `resume()`, `destroy()` and all methods of an `EventEmitter`. An
+  `error` that nobody listens for, for example of `import()`, is thrown instead of lost.
+
 ## [0.2.2] - 2027-01-01
 
 ### Added

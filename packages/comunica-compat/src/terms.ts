@@ -118,10 +118,10 @@ export class TermReader {
     readonly origin: (engineLabel: string) => { source: string; label: string } | undefined,
   ) {}
 
-  read(term: SparqlJsonTerm | { type: 'triple'; value: unknown }): RDF.Term {
+  read(term: SparqlJsonTerm): RDF.Term {
     switch (term.type) {
       case 'uri': {
-        const value = term.value as string;
+        const { value } = term;
         let node = this.#iris.get(value);
         if (!node) {
           node = this.#iri(value);
@@ -132,11 +132,11 @@ export class TermReader {
         return node;
       }
       case 'bnode': {
-        const origin = this.origin(term.value as string);
-        return origin ? this.scoped(origin.source, origin.label) : this.factory.blankNode(term.value as string);
+        const origin = this.origin(term.value);
+        return origin ? this.scoped(origin.source, origin.label) : this.factory.blankNode(term.value);
       }
       case 'triple': {
-        const { subject, predicate, object } = term.value as Record<'subject' | 'predicate' | 'object', SparqlJsonTerm>;
+        const { subject, predicate, object } = term.value;
         return this.factory.quad(
           this.read(subject) as RDF.Quad_Subject,
           this.read(predicate) as RDF.Quad_Predicate,
@@ -144,14 +144,13 @@ export class TermReader {
         ) as unknown as RDF.Term;
       }
       default: {
-        const literal = term as SparqlJsonTerm;
-        const language = literal['xml:lang'];
+        const language = term['xml:lang'];
         if (language !== undefined) {
-          return this.factory.literal(literal.value, { language, direction: literal['its:dir'] });
+          return this.factory.literal(term.value, { language, direction: term['its:dir'] });
         }
-        return literal.datatype === undefined
-          ? this.factory.literal(literal.value)
-          : this.factory.literal(literal.value, this.factory.namedNode(literal.datatype));
+        return term.datatype === undefined
+          ? this.factory.literal(term.value)
+          : this.factory.literal(term.value, this.factory.namedNode(term.datatype));
       }
     }
   }
