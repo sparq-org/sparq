@@ -1,9 +1,9 @@
 //! Ranked prefix and typo-tolerant completion over the IRIs and labels of a graph.
 //!
 //! A [`CompletionIndex`] covers the default graph it was built from: every IRI that occurs as
-//! the subject, predicate or object of a triple, and every literal attached to an IRI through a
-//! configured label predicate. Blank nodes are never offered, because their identifiers mean
-//! nothing outside the store. An IRI that occurs only inside a triple term, as a datatype, or as
+//! the subject, predicate or object of a triple, and nonempty literal labels on IRIs under
+//! configured predicates, excluding inline integers. Blank nodes are never offered.
+//! An IRI that occurs only inside a triple term, as a datatype, or as
 //! a graph name is not offered either.
 //!
 //! Text is compared after Unicode canonical composition and case folding, so `É` typed as one
@@ -76,7 +76,8 @@ pub struct CompletionQuery<'a> {
     /// typo is allowed from three typed characters, the second from six, both counted after the
     /// last `/`, `#` or `:`.
     pub max_edits: u8,
-    /// Return each entity once, as its best candidate, instead of once per matching key.
+    /// Keep only the best candidate per entity. By default each matching source can
+    /// produce a candidate, even for the same key and entity.
     pub distinct_entities: bool,
 }
 

@@ -574,7 +574,8 @@ pub struct CardinalityError {
     pub predicate: NamedNode,
     /// The expected result arity.
     pub expected: Cardinality,
-    /// The number of values found.
+    /// The number of values found. Asynchronous singular reads stop at two,
+    /// so `2` there means at least two.
     pub found: usize,
 }
 

@@ -170,11 +170,91 @@ impl AsyncRead for ObservedStream {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use super::*;
     use std::time::Duration;
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn connected() -> (TcpStream, ObservedStream, Arc<SocketProgress>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let connect = TcpStream::connect(listener.local_addr().unwrap());
+        let (client, accepted) = tokio::join!(connect, listener.accept());
+        let (stream, progress) = ObservedStream::new(accepted.unwrap().0);
+        (client.unwrap(), stream, progress)
+    }
+
+    /// The observed connection is an ordinary one, and what it accepts is counted to the byte.
+    #[tokio::test]
+    async fn an_observed_connection_carries_and_counts_what_is_written() {
+        let (mut client, mut stream, progress) = connected().await;
+        assert!(stream.is_write_vectored());
+        assert_eq!(stream.write(b"ab").await.unwrap(), 2);
+        assert_eq!(progress.observe(), 2);
+        let parts = [IoSlice::new(b"cde"), IoSlice::new(b"fghi")];
+        assert_eq!(stream.write_vectored(&parts).await.unwrap(), 7);
+        assert_eq!(progress.observe(), 9);
+        stream.flush().await.unwrap();
+
+        // Ended in one direction only: the client sees the end, and can still send.
+        stream.shutdown().await.unwrap();
+        let mut received = String::new();
+        client.read_to_string(&mut received).await.unwrap();
+        assert_eq!(received, "abcdefghi");
+        client.write_all(b"back").await.unwrap();
+        let mut back = [0; 4];
+        stream.read_exact(&mut back).await.unwrap();
+        assert_eq!(&back, b"back");
+        assert_eq!(progress.observe(), 9, "reading is not progress of the client");
+    }
+
+    /// A write to a full socket waits, and one to a client that is gone fails, also when an
+    /// observer has asked for a direct attempt.
+    #[tokio::test]
+    async fn a_direct_attempt_waits_on_a_full_socket_and_reports_a_lost_client() {
+        let (client, mut stream, progress) = connected().await;
+        let data = vec![0; 1 << 20];
+        let write = |stream: &mut ObservedStream, cx: &mut Context<'_>| {
+            Pin::new(stream).poll_write(cx, &data)
+        };
+        std::future::poll_fn(|cx| {
+            // Until the socket is full. Then ask for the direct attempt, which finds it full too.
+            while write(&mut stream, cx).is_ready() {}
+            progress.observe();
+            assert!(progress.probe.load(Relaxed));
+            while let Poll::Ready(sent) = write(&mut stream, cx) {
+                sent.unwrap();
+                progress.observe();
+            }
+            assert!(!progress.probe.load(Relaxed), "an attempt answers the observer");
+            Poll::Ready(())
+        })
+        .await;
+        drop(client);
+        let failed = tokio::time::timeout(Duration::from_secs(10), async {
+            while stream.write(&data).await.is_ok() {}
+        });
+        failed.await.expect("a write to a lost client fails");
+        let direct = send_now(&stream.stream, &[IoSlice::new(b"x")]);
+        assert!(matches!(direct, Poll::Ready(Err(_))), "{direct:?}");
+    }
+
+    #[test]
+    fn progress_adds_the_pieces_taken_to_the_bytes_of_the_socket() {
+        let client = Arc::new(ClientProgress::default());
+        assert_eq!(client.observe(), 0);
+        client.piece_taken();
+        client.piece_taken();
+        assert_eq!(client.observe(), 2);
+        let socket = Arc::<SocketProgress>::default();
+        socket.written.store(40, Relaxed);
+        let mut response = Response::new(axum::body::Body::empty());
+        response.extensions_mut().insert(Arc::clone(&client));
+        let response = ClientProgress::attach(response, &socket);
+        assert!(response.extensions().is_empty());
+        assert_eq!(client.observe(), 42);
+    }
 
     /// A client that reads only a little, far less than frees enough of the send buffer for the
     /// kernel to report the socket writable, is still seen to make progress.

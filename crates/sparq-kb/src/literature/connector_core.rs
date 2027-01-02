@@ -50,9 +50,12 @@ pub const CORE_SEARCH_WORKS_URL: &str = "https://api.core.ac.uk/v3/search/works/
 /// (they cannot be content-addressed); the skipped count is returned so the caller can
 /// report it (never silently lost).
 ///
-/// Each stub's `license` is captured from the record's `license` field when present, else
-/// `None` (UNKNOWN = non-redistributable downstream). Pure + deterministic; reads the
-/// committed JSON string only — NO network.
+/// Keeps input order and duplicate DOIs. Licences are trimmed. Blank or missing licences
+/// become `None`.
+///
+/// # Errors
+///
+/// Returns an error for invalid JSON or a missing or non-array `results` field.
 pub fn parse_core_batch(json: &str) -> Result<(Vec<SourceStub>, usize), String> {
     let root: Value = serde_json::from_str(json).map_err(|e| format!("CORE JSON: {}", e))?;
     let results = root
@@ -118,7 +121,7 @@ fn core_license(rec: &Value) -> Option<String> {
 pub struct HttpResponse {
     /// The HTTP status code (e.g. `200`, `429`).
     pub status: u16,
-    /// The `Retry-After` header parsed as whole seconds, when the server sent one.
+    /// Whole seconds parsed from `Retry-After`, or `None` for a missing or non-numeric value.
     pub retry_after: Option<u64>,
     /// The response body (empty for a status-only response).
     pub body: String,
@@ -133,9 +136,8 @@ pub trait Transport {
     fn get(&self, url: &str) -> Result<HttpResponse, String>;
 }
 
-/// Rate-limit + retry + pagination policy. Defaults are conservative discipline knobs (not
-/// tuned/benchmarked numbers): honour a small burst of retries with bounded backoff, and
-/// HARD-cap the total requests per run so a query cannot hammer the API.
+/// Defaults to four retries per page with a 500 ms base delay and a 30 s maximum delay.
+/// Each run requests 25 records per page, up to 20 pages and 50 requests including retries.
 #[derive(Debug, Clone)]
 pub struct RetryPolicy {
     /// Maximum retries per URL after a retryable status before giving up.
@@ -173,7 +175,7 @@ pub fn is_retryable_status(status: u16) -> bool {
 }
 
 /// Compute the backoff delay for a retry attempt. Prefers the server's `Retry-After`
-/// (capped at `max_delay`); otherwise bounded exponential backoff `base * 2^attempt`, capped
+/// when present. Otherwise it uses `base * 2^attempt` in whole milliseconds. Both are capped
 /// at `max_delay`. Pure — the caller does the sleeping (so tests never actually sleep).
 pub fn backoff_delay(attempt: u32, retry_after: Option<u64>, policy: &RetryPolicy) -> Duration {
     if let Some(secs) = retry_after {
@@ -244,10 +246,14 @@ pub struct CoreSearchResult {
 }
 
 /// Drive a paged CORE search over an injected `Transport`, honouring the `RetryPolicy`
-/// (rate-limit backoff + HARD request/page caps). Stops when a page is empty, the reported
-/// `totalHits` is reached, an under-full page arrives, or a HARD cap is hit. The `sleep`
-/// sink receives each backoff delay (production passes `thread::sleep`; tests pass a
-/// recorder). This is the load-bearing logic and is fully exercised with ZERO sockets.
+/// with bounded backoff. `sleep` receives each delay. Returns records in page order, including
+/// duplicates. Stops after an empty or short page, at `totalHits` or at a page or request
+/// limit between pages.
+///
+/// # Errors
+///
+/// Returns an error for transport or response parsing failures, a permanent HTTP error,
+/// exhausted retries or a request limit that prevents the first request or a retry.
 pub fn fetch_paginated<T: Transport>(
     transport: &T,
     base_url: &str,
@@ -389,10 +395,12 @@ pub struct CoreClient {
 
 #[cfg(feature = "literature-live")]
 impl CoreClient {
-    /// Build the client, reading the CORE API key from the `CORE_API_KEY` environment
-    /// variable (loaded locally from `~/.config/sparq/core-api.env`). The key value is NEVER
-    /// included in the returned error, logged, or echoed. Errors if the variable is unset or
-    /// empty.
+    /// Read `CORE_API_KEY` from the environment. The caller must load any environment file.
+    /// The default request timeout is 30 seconds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the variable is absent, blank or not valid Unicode.
     pub fn from_env() -> Result<Self, String> {
         let api_key = std::env::var("CORE_API_KEY").map_err(|_| {
             "CORE: CORE_API_KEY is not set in the environment (load it locally from \
@@ -420,7 +428,7 @@ impl CoreClient {
     }
 
     /// Run a paged live CORE search for `query`, honouring the rate-limit + retry policy.
-    /// NETWORK — this is the sole networked entry point and is never called in CI.
+    /// Returns the same errors as [`fetch_paginated`].
     pub fn search(&self, query: &str) -> Result<CoreSearchResult, String> {
         fetch_paginated(
             &self.transport,

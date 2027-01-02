@@ -48,15 +48,14 @@ pub type TriplePattern = (
     Option<oxrdf::Term>,
 );
 
-/// The error type for HDT loading.
+/// Errors reading or writing HDT archives.
 #[derive(Debug)]
 pub enum Error {
-    /// The file could not be opened / read.
+    /// An I/O error or invalid data such as a bitmap checksum mismatch.
     Io(std::io::Error),
-    /// The archive could not be decoded (unsupported section type, checksum
-    /// mismatch, truncation, …).
+    /// The `hdt` crate reported a read, validation or write error.
     Hdt(hdt::hdt::Error),
-    /// A dictionary entry could not be translated to an RDF term.
+    /// An RDF term or header conversion failed, or the triples format or order is unsupported.
     Term(String),
 }
 
@@ -105,9 +104,8 @@ fn with_hdt_stream<T>(
 ///
 /// Supports the standard HDT v1.0 layout (FourSectionDictionary with Plain Front
 /// Coding + BitmapTriples in SPO order) as written by hdt-cpp, hdt-java and the
-/// `hdt` crate; GZipped containers (`.hdt.gz`) are detected by magic bytes and
-/// decompressed on the fly. HDT carries a single graph, so the result has no
-/// named graphs.
+/// `hdt` crate. Gzip, bzip2 and zstd are detected by magic bytes and decompressed
+/// on the fly. HDT carries a single graph, so the result has no named graphs.
 pub fn load(path: impl AsRef<Path>) -> Result<Graph, Error> {
     let file = std::fs::File::open(path)?;
     load_reader(std::io::BufReader::new(file))
@@ -116,8 +114,7 @@ pub fn load(path: impl AsRef<Path>) -> Result<Graph, Error> {
 /// Loads an HDT archive from any buffered reader into a sparq [`Graph`].
 ///
 /// The reader must be positioned at the start of the HDT data: the `$HDT`
-/// cookie, or the gzip magic of a compressed container (decompressed
-/// transparently, as in [`load`]).
+/// cookie or the magic bytes of a compressed container, as in [`load`].
 pub fn load_reader<R: BufRead>(reader: R) -> Result<Graph, Error> {
     // Default path is the direct decoder (H1–H4): it never builds the
     // upstream wavelet matrix / OP-index that a one-shot SPO load throws away.
@@ -158,8 +155,8 @@ pub fn load_reader_filtered<R: BufRead>(
 
 /// Loads via the WRAPPED `hdt` crate's full `Hdt::read` (which builds the query
 /// indexes) and the per-id `id_to_string` translation — the path the direct
-/// decoder ([`load_reader`]) replaces. Kept as the in-process differential oracle
-/// for the round-trip tests and for callers that need an [`Hdt`] for other reasons.
+/// decoder ([`load_reader`]) replaces. Returns the converted graph only.
+/// To keep the `Hdt`, use [`graph_from_hdt`] on a borrowed archive.
 pub fn load_reader_via_upstream<R: BufRead>(reader: R) -> Result<Graph, Error> {
     with_hdt_stream(reader, |r| graph_from_hdt(&Hdt::read(r)?))
 }
@@ -221,11 +218,11 @@ fn header_length(info: &ControlInfo) -> Result<u64, hdt::header::Error> {
 
 /// Cardinalities stored in an HDT archive's dictionary and triples sections.
 ///
-/// These values are read directly from the validated HDT metadata without
-/// decoding dictionary strings, materializing triples, or building indexes.
+/// [`stats_reader`] reads these from metadata. With `load-filter`, a non-wildcard
+/// `stats_reader_filtered` call decodes the dictionary and counts matching triples.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HdtStats {
-    /// The exact number of triples in the archive.
+    /// The number of matching triples, or all triples for unfiltered statistics.
     pub triples: usize,
     /// Terms used in both subject and object position.
     pub shared: usize,
@@ -283,8 +280,7 @@ pub fn stats_reader_filtered<R: BufRead>(
     with_hdt_stream(reader, |r| decode::stats_from_reader_filtered(r, pattern))
 }
 
-/// Converts an already-decoded [`hdt::Hdt`] into a sparq [`Graph`] — the seam for
-/// callers that hold an `Hdt` (e.g. to also query its header metadata).
+/// Converts an already-decoded [`hdt::Hdt`] into a sparq [`Graph`].
 pub fn graph_from_hdt(hdt: &Hdt) -> Result<Graph, Error> {
     // HDT id spaces (all 1-based):
     //   subject id  s: 1..=n_shared          -> shared section (terms used as S and O)

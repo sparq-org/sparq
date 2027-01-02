@@ -89,9 +89,8 @@ pub struct TaxonomyDag {
 }
 
 impl TaxonomyDag {
-    /// Build the `subClassOf` DAG from `graph`. Every class that appears as either side of a
-    /// `rdfs:subClassOf` triple becomes a node; the edges are the asserted-plus-entailed
-    /// `subClassOf` pairs present in the (ideally closed) graph.
+    /// Build the hierarchy from default-graph `rdfs:subClassOf` edges between IRIs or
+    /// blank nodes. Self-loops are ignored and do not introduce nodes.
     ///
     /// An empty result (no `subClassOf` triples) is valid — [`is_empty`](Self::is_empty) reports it,
     /// and the encoder degrades to a zero block.
@@ -157,6 +156,10 @@ impl TaxonomyDag {
 
     /// All ancestor dense indices of `idx` (its proper super-classes, transitively), cycle-safe.
     /// Does **not** include `idx` itself.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `idx` is outside the dense class index.
     pub fn ancestors(&self, idx: usize) -> FxHashSet<usize> {
         let mut out = FxHashSet::default();
         let mut stack: Vec<usize> = self.parents[idx].clone();
@@ -171,6 +174,10 @@ impl TaxonomyDag {
     /// The depth of `idx`: the length of the **longest** path from `idx` up to a root (a class with
     /// no parents). Roots have depth `0`. Cycle-safe (a visited-guard bounds the recursion); a class
     /// inside a cycle gets the longest acyclic path length.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `idx` is outside the dense class index.
     pub fn depth(&self, idx: usize) -> usize {
         // Iterative longest-path-to-root with memoisation over a visited frontier; the visited set
         // makes a cyclic input terminate (a back-edge is ignored).
@@ -215,6 +222,10 @@ impl TaxonomyDag {
     /// (treating each edge as bidirectional), or `None` if they are in disconnected components. This
     /// is the *graph distance* the distortion gate compares the embedding distance against (§3.3 /
     /// §6.B "measured embedding distortion … on the actual `subClassOf` DAG"). `0` for `a == b`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `a != b` and `a` is outside the dense class index.
     pub fn graph_distance(&self, a: usize, b: usize) -> Option<usize> {
         if a == b {
             return Some(0);
@@ -300,6 +311,7 @@ impl<'a> EuclideanTaxonomyEncoder<'a> {
     /// Encode class `idx` into `out` (which must be exactly [`width`](Self::width) long).
     ///
     /// Layout: `out[0]` is the normalised depth; `out[1..]` is the hashed ancestor bag.
+    /// An unknown `idx` gives a zero block. A wrong output length can panic.
     pub fn encode_into(&self, idx: usize, out: &mut [f32]) {
         debug_assert_eq!(out.len(), self.width());
         out.fill(0.0);
@@ -411,8 +423,8 @@ pub enum Geometry {
     /// Euclidean (the **default**; the only one searched under whole-row L2/cosine without a
     /// dedicated kernel).
     Euclidean,
-    /// Hyperbolic (Poincaré-ball). **Only** chosen when its measured distortion strictly beats
-    /// Euclidean on the actual DAG, and requires a non-Euclidean search kernel.
+    /// Hyperbolic (Poincaré-ball). Requires a measured pair and satisfaction of the
+    /// [`GeometryGate::margin`] threshold. Needs a non-Euclidean search kernel.
     Hyperbolic,
 }
 
@@ -436,7 +448,7 @@ pub struct DistortionReport {
 /// The **measured-distortion gate** (design §3.3 must-fix + §9.4). It refuses to adopt the
 /// non-Euclidean taxonomy block on a heuristic: it **measures** the embedding distortion of
 /// Euclidean vs hyperbolic on the *actual* `subClassOf` DAG and picks Euclidean **unless**
-/// hyperbolic strictly wins by at least a margin.
+/// at least one pair is measured and hyperbolic meets the margin threshold.
 ///
 /// This is the honest, conservative default the design demands: Euclidean is the safe block (it is
 /// the one whole-row L2 search handles), and a non-Euclidean block — which needs a dedicated search
@@ -448,7 +460,7 @@ pub struct GeometryGate {
     pub bag_dim: usize,
     /// Required relative improvement: hyperbolic is adopted only if
     /// `hyperbolic_distortion <= euclidean_distortion * (1 − margin)`. A positive margin makes the
-    /// default biased toward Euclidean (the design's posture). `0.0` would adopt on any improvement.
+    /// default biased toward Euclidean. With zero margin a tie qualifies.
     pub margin: f64,
 }
 

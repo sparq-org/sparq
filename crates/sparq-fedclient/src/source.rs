@@ -12,12 +12,9 @@
 //!   complete §4.1 type surface, statically resolved (a fine-grained capability
 //!   descriptor instead of Comunica's coarse runtime "service-description? /
 //!   search-form? / totalItems?" negotiation).
-//! * **The `Endpoint` adapter** over the engine's transport *seam*: it sends a SPARQL
-//!   query string and gets an SRJ body back, exactly like
-//!   `sparq-engine`'s `service.rs` `Transport::fetch(endpoint, query) -> String`
-//!   (`service.rs:66`). The engine's own `Transport`/`HttpTransport`/`EgressFilterResolver`
-//!   are `pub(crate)` (not exported), so this crate re-declares the *same* one-method
-//!   seam ([`Transport`]) and owns its own [`EgressGuard`] — the same default-deny SSRF
+//! * **The `Endpoint` adapter** sends a SPARQL query and receives an SRJ body.
+//!   The client defines its own [`Transport`]
+//!   and [`EgressGuard`] and uses the engine’s default address classification
 //!   policy (loopback / RFC1918 / link-local / cloud-metadata / unique-local /
 //!   unspecified / CGNAT refused unless explicitly allowlisted), DNS-rebinding-safe
 //!   because it vets the *resolved* IP, not the literal host.
@@ -25,20 +22,13 @@
 //!   a private/loopback endpoint is rejected before any request is issued; a host must be
 //!   explicitly allowlisted to re-open it. Tested both ways (allow + deny).
 //!
-//! # What is STUBBED for later phases (no overclaim)
+//! # Discovery and execution
 //!
-//! * `discover()` on [`Endpoint`] is a **stub** that returns the "everything an endpoint
-//!   can do" [`Capability`] with **no** [`SourceDescriptor`](sparq_fedplan::SourceDescriptor) — the real VoID/SD discovery
-//!   (GET `/.well-known/void` + SD, parse via `SourceDescriptor::from_void_nt`, the
-//!   client-side SD parser, ASK-probe fallback) is **Phase 1** (`discovery` module).
-//! * `execute()` returns the raw SRJ body (after the egress check + transport round-trip)
-//!   rather than a streamed `SolutionStream` (the Phase-5 [`stream`] item, not yet
-//!   defined); the SRJ→solution parse and the streaming
-//!   boundary are **Phase 5** (`stream`/`operators` modules). The transport seam and the
-//!   SSRF gate — the load-bearing reuse + safety pieces of §4.1 — are real here.
-//! * [`SourceType::Local`] (in-process `Graph` via `sparq-engine` local eval) is wired in
-//!   the planner/operators phases; here it is represented in the enum with a capability
-//!   of "everything" and a `not-yet-wired` execute stub.
+//! [`Endpoint`] returns static capabilities and no statistics. Use
+//! [`crate::discovery::discover`] for network discovery. Endpoint execution returns
+//! raw SPARQL Results JSON. [`crate::operators`] parses it and can stream solutions.
+//! [`LocalSource`] advertises local capabilities but returns [`FedError::Unsupported`]
+//! on execution.
 //!
 //! # What **Phase 6** adds (brTPF + TPF — bead sq-2qze)
 //!
@@ -56,9 +46,8 @@
 //!   only triples that join with at least one attached binding (the standardised brTPF
 //!   bind-join, Hartig & Buil-Aranda, ODBASE 2016). The adapter chunks the upstream
 //!   bindings into `maxMpR`-sized blocks, issues one fragment request per block (paginated
-//!   to exhaustion), and concatenates the per-block matches — a block/bind nested-loop
-//!   join that is **complete** by construction (every binding is offered to the server in
-//!   exactly one block, and every matching triple comes back).
+//!   to exhaustion), and keeps the first occurrence of each matching row. An
+//!   unrestricted scan preserves duplicate rows.
 //! * **Count-metadata cardinality** — both adapters read the fragment's
 //!   `hydra:totalItems`/`void:triples` count (the TPF cardinality oracle) and expose it via
 //!   [`TpfSource::cardinality`] / [`BrTpfSource::cardinality`] and a one-pattern
@@ -71,14 +60,12 @@
 //! The wire seam is the [`FragmentTransport`] trait (one method: fetch one fragment page,
 //! optionally with an attached binding block, → matched triples + the page's count + the
 //! next-page token). It is the TPF analogue of the [`Transport`] SRJ seam and is tested
-//! with an in-memory fixture server ([`source` tests]) so the adapters are exercised on the
-//! REAL fetch→parse→bind→paginate→bind-join path with **zero** network.
+//! with an in-memory fixture server that exercises fetching, binding and pagination.
 //!
-//! The **native HTTP `FragmentTransport`** ([`HttpFragmentTransport`], bead `sq-yzca`) is the
-//! production seam: a blocking ureq GET behind the same default-deny SSRF resolver as
-//! [`HttpTransport`], that serialises a [`FragPattern`] into the Hydra TPF URI template
-//! (`?subject=&predicate=&object=`), attaches a brTPF binding block as the `values` parameter
-//! (the server's text wire), follows the `hydra:next` page link to exhaustion, and parses the
+//! The native `HttpFragmentTransport` uses the same resolver as `HttpTransport`.
+//! It sends one GET per call, with a [`FragPattern`] in the Hydra URI template
+//! and any brTPF block in the `values` parameter. It returns a page token for the
+//! adapter to follow. It parses the
 //! Turtle/TriG fragment body — splitting the Hydra/VoID control triples (the
 //! `hydra:totalItems`/`void:triples` count + the `hydra:next` link) from the data triples
 //! (kept only when they match the requested pattern). Native-only (gated out of wasm).
@@ -119,9 +106,8 @@ pub enum FedError {
     /// The underlying transport (`fetch`) returned an error (DNS, connect, non-2xx,
     /// malformed body) — the engine's `Transport`-error string, forwarded verbatim.
     Transport(String),
-    /// A capability/interface answered through a different entry point (a fragment source's
-    /// `execute` points the caller at its typed `solutions` method; `Local` execute is wired
-    /// in the planner/operators phases).
+    /// The requested operation is unsupported. Fragment sources use `solutions`
+    /// and [`LocalSource`] has no execution backend.
     Unsupported(String),
 }
 
@@ -217,10 +203,8 @@ pub enum FilterClass {
 /// What a source can do — the fine-grained, statically-resolved capability descriptor
 /// (design §4.1, "far richer than Comunica's coarse model").
 ///
-/// Phase 2 fills this from a *static default per interface* (see [`Capability::endpoint`]
-/// / [`Capability::local`] / [`Capability::tpf`] / [`Capability::brtpf`]); the
-/// `discovery` module (Phase 1) will refine an `Endpoint`'s capability from its parsed
-/// Service Description (`sd:supportedLanguage`, `sd:resultFormat`, …). sq-rsxf.
+/// Adapters return static defaults per interface. The separate discovery module
+/// parses Service Descriptions into [`crate::discovery::Capability`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Capability {
     /// The remote interface this capability describes.
@@ -241,8 +225,7 @@ pub struct Capability {
 }
 
 impl Capability {
-    /// "Everything a conformant SPARQL 1.1 endpoint can do" — the Phase-2 default until
-    /// the `discovery` module refines it from the endpoint's Service Description.
+    /// Default capabilities assumed for a SPARQL 1.1 endpoint.
     pub fn endpoint() -> Self {
         Capability {
             interface: Interface::Endpoint,
@@ -293,14 +276,8 @@ impl Capability {
 /// The HTTP round-trip seam: send a SPARQL `query` string to `endpoint` and get the raw
 /// response body (SPARQL-Results-JSON) back, or a transport-error string.
 ///
-/// This is the *same* one-method seam as `sparq-engine`'s `service.rs` `Transport`
-/// (`service.rs:66`, `fn fetch(&self, endpoint: &str, query: &str) -> Result<String,
-/// String>`). The engine's trait + its `HttpTransport` impl are `pub(crate)` and so cannot
-/// be imported; re-declaring the identical shape here lets the `Endpoint` adapter wrap any
-/// transport — including a test double — without depending on engine internals, while the
-/// dependency arrow still points one-way *into* the engine. A native `HttpTransport`
-/// (ureq, default-deny SSRF resolver) lands alongside `execute()`'s streaming in a later
-/// phase; Phase 2 ships the seam + the egress gate that fronts it. sq-rsxf.
+/// The native `HttpTransport` implements this trait using a blocking HTTP POST.
+/// The client defines its own trait so adapters can also use custom transports.
 pub trait Transport: Send + Sync {
     /// Send `query` to `endpoint`; return the raw response body or an error string.
     fn fetch(&self, endpoint: &str, query: &str) -> Result<String, String>;
@@ -320,12 +297,8 @@ pub use sparq_engine::is_forbidden_ip;
 /// issued — the client-side analogue of the engine's `with_service_egress_allow`
 /// default-deny `EgressFilterResolver` (which is `pub(crate)`).
 ///
-/// **Default-deny by construction.** [`EgressGuard::deny_private`] (the [`Default`]) is
-/// the secure default: an endpoint whose host resolves to *any* private/internal address
-/// is refused, and a deployer must explicitly allowlist a host to re-open it. This is
-/// DNS-rebinding-safe: [`EgressGuard::check_addr`] vets a *resolved* [`IpAddr`], not the
-/// literal IRI host, so a hostile DNS answer pointing at loopback / cloud-metadata is
-/// dropped on the resolved IP. sq-rsxf.
+/// By default [`Self::check_endpoint`] refuses hosts that resolve only to forbidden
+/// addresses. The native transport also checks addresses when opening a connection.
 #[derive(Debug, Clone, Default)]
 pub struct EgressGuard {
     /// Hosts (DNS name or IP literal, lowercased authority) exempt from the
@@ -386,10 +359,8 @@ impl EgressGuard {
             .any(|entry| sparq_engine::allowlist_entry_permits(entry, &h, port))
     }
 
-    /// The set of allowlisted hosts (lowercased bare authorities), so a native transport can
-    /// bridge *this guard's* allowlist into the ureq SSRF resolver — making the IP the guard
-    /// vets and the IP the socket dials come from the **same** resolution (no second,
-    /// unguarded re-resolve). sq-25xk.
+    /// Lowercased allowlist entries, including any port restrictions. Native
+    /// transports copy these entries into their resolver.
     pub fn allowed_hosts(&self) -> &HashSet<String> {
         &self.allow
     }
@@ -528,9 +499,8 @@ fn endpoint_host_port(endpoint: &str) -> Option<(String, u16)> {
 /// private/cloud-metadata IP to the socket lookup (a time-of-check-to-time-of-use SSRF
 /// re-bind). The check is on a *different* address than the one dialled.
 ///
-/// [`HttpTransport`] removes that gap exactly as `sparq-engine`'s `service.rs`
-/// `HttpTransport` does (`.resolver(EgressFilterResolver)`, `service.rs:692`): the egress
-/// policy runs **inside ureq's own resolver**, so ureq connects ONLY to the addresses the
+/// Like the HTTP transport in `sparq-engine-service`, this transport checks addresses
+/// inside the HTTP resolver, so it connects only to the addresses the
 /// resolver returns — the resolved-and-vetted IP IS the dialled IP. There is no second,
 /// unguarded re-resolve. The guard's [`allowlist`](EgressGuard::allowed_hosts) is bridged
 /// into the resolver, so an allowlisted private host is reachable through BOTH the pre-flight
@@ -564,9 +534,8 @@ impl HttpTransport {
         }
     }
 
-    /// A transport whose SSRF resolver shares `guard`'s allowlist, so the IP the guard vets in
-    /// [`EgressGuard::check_endpoint`] and the IP this transport's socket dials come from the
-    /// SAME guarded resolution. This is the bridge that closes the re-resolve TOCTOU window.
+    /// Copies the guard’s allowlist. The transport checks addresses during its own
+    /// DNS lookup, separately from [`EgressGuard::check_endpoint`].
     pub fn from_guard(guard: &EgressGuard) -> HttpTransport {
         HttpTransport {
             http: GuardedHttp::new(Client::Federation, guard.allowed_hosts().clone()),
@@ -601,21 +570,19 @@ impl Transport for HttpTransport {
 /// One remote (or local) RDF source the federation engine can query — the sparq analogue
 /// of Comunica's `IQuerySource`.
 ///
-/// `discover()` resolves the source's [`Capability`] (and, once Phase 1 lands, its
-/// [`SourceDescriptor`](sparq_fedplan::SourceDescriptor) statistics) one-shot; `execute()` answers the most-precise
-/// sub-query the source can evaluate. Phase 2 returns the raw SRJ body from `execute()`;
-/// the streamed `SolutionStream` boundary is Phase 5. sq-rsxf.
+/// [`Self::discover`] returns capabilities and optional source statistics.
+/// [`Self::execute`] returns a response body for sources that accept SPARQL.
 pub trait FederatedSource {
     /// Which interface this source speaks — drives pushdown shape and operator choice.
     fn source_type(&self) -> SourceType<'_>;
 
-    /// Discover the source's capability (and statistics, once Phase 1's discovery lands).
-    /// Phase 2: returns the static per-interface [`Capability`] with no descriptor.
+    /// Endpoints and local sources return static capabilities without statistics.
+    /// Fragment sources fetch the open pattern count and can return a transport error.
     fn discover(&self) -> Result<(Capability, Option<sparq_fedplan::SourceDescriptor>), FedError>;
 
-    /// Answer `sub` against this source. Phase 2: vets the endpoint through the SSRF guard,
-    /// forwards `sub.sparql` to the transport, and returns the raw SRJ body. The SRJ→
-    /// solution parse and the streaming boundary are Phase 5. sq-rsxf.
+    /// Endpoints check the URL and forward `sub.sparql`, returning raw SPARQL Results
+    /// JSON or an endpoint, egress or transport error. The built-in local and fragment
+    /// sources return [`FedError::Unsupported`].
     fn execute(&self, sub: &SubQuery) -> Result<String, FedError>;
 }
 
@@ -629,8 +596,7 @@ pub trait FederatedSource {
 /// * [`SourceType::BrTpf`] / [`SourceType::Tpf`] — bindings-restricted / plain TPF
 ///   (**Phase 6, real here**: a fragment-server adapter that returns a complete answer for
 ///   one triple pattern via [`BrTpfSource::solutions`] / [`TpfSource::solutions`]);
-/// * [`SourceType::Local`] — the in-process engine (capability "everything"; `execute`
-///   is wired in the planner/operators phases). sq-rsxf / sq-2qze.
+/// * [`SourceType::Local`] identifies a local source without an execution backend.
 pub enum SourceType<'a> {
     /// A full SPARQL 1.1 endpoint.
     Endpoint(&'a Endpoint),
@@ -687,8 +653,7 @@ impl Endpoint {
 
     /// A new endpoint source over the native IP-pinning [`HttpTransport`] with the **secure
     /// default** SSRF guard. The transport's ureq resolver and the pre-flight guard share the
-    /// (empty) default-deny allowlist, so the IP vetted before the request is the IP dialled —
-    /// the DNS-rebinding re-resolve window is closed end-to-end. Native-only. sq-25xk.
+    /// empty default allowlist. Each checks its own resolution. Native only.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn native(endpoint: impl Into<String>) -> Self {
         Endpoint {
@@ -895,7 +860,7 @@ pub struct FragmentPage {
 /// from a prior [`FragmentPage::next`] (`None` for the first page). The implementation
 /// returns the page's triples + count + next token, or a transport-error string.
 ///
-/// The native HTTP implementation is [`HttpFragmentTransport`] (bead `sq-yzca`): ureq + the
+/// The native `HttpFragmentTransport` uses a blocking HTTP client and the
 /// default-deny SSRF resolver, serialising the pattern into the Hydra URI template + the binding
 /// block as the brTPF `values` parameter, and parsing the Turtle/TriG fragment body. The trait
 /// is also exercised through an in-memory fixture server in the tests (zero network).
@@ -943,13 +908,13 @@ const BRTPF_VALUES_PARAM: &str = "values";
 /// 3. **Pagination.** A `page` token is the OPAQUE next-page URL the server published as
 ///    `hydra:next`; the transport GETs it verbatim, so following pagination to exhaustion is
 ///    "GET the `hydra:next` link until there is none" — exactly what `drain_fragment` drives.
-/// 4. **Turtle/TriG fragment-body parse.** The response (`Accept: text/turtle, application/trig`)
+/// 4. **Turtle/TriG fragment-body parse.** The response (`Accept: application/trig, text/turtle`)
 ///    is parsed with oxttl's TriG parser (a superset of Turtle — it handles a default-graph
 ///    Turtle body and a named-graph TriG body identically). The parse SPLITS the document into
-///    the **control** triples (`hydra:totalItems` / `void:triples` → the count; `hydra:next` →
-///    the next-page link) and the **data** triples (everything whose predicate is NOT in the
-///    Hydra/VoID control vocabulary), and the data triples are filtered to those that actually
-///    match the requested pattern, so a control triple can never be mistaken for a match.
+///    the control triples and the matching data triples. The parser uses the largest
+///    `hydra:totalItems` or `void:triples` count (zero if absent) and the last IRI
+///    from `hydra:next` or `hydra:nextPage`. It excludes all Hydra and VoID predicates
+///    and `rdf:type` from the data, even if the pattern asks for them.
 ///
 /// Native-only (`cfg(not(target_arch = "wasm32"))`): ureq + its TLS stack never enter the wasm
 /// bundle (a wasm federation client would carry a `fetch`-based transport). Construct with
@@ -1293,7 +1258,7 @@ fn descriptor_from_count(
 /// result is **complete**: every upstream binding that can match a triple sits in exactly one
 /// block, and every matching triple for that block comes back, so no join result is lost.
 /// With an empty `bindings` slice, or a binding that shares no variable with the pattern,
-/// brTPF degrades to a plain fragment scan (one unbound request).
+/// brTPF scans the unrestricted fragment and preserves duplicate rows.
 ///
 /// `discover()` reports the brTPF [`Capability`] and a count-metadata [`SourceDescriptor`](sparq_fedplan::SourceDescriptor)
 /// for the open pattern (`?s ?p ?o`), the recall-safe upper-bound cardinality the planner
@@ -1301,7 +1266,7 @@ fn descriptor_from_count(
 pub struct BrTpfSource {
     /// The brTPF fragment-template / base URL.
     pub url: String,
-    /// `maxMpR` — at most this many bound mappings per request.
+    /// Maximum mappings per restricted request. Zero is treated as one.
     pub max_mpr: u32,
     transport: Box<dyn FragmentTransport>,
 }
@@ -1321,9 +1286,14 @@ impl BrTpfSource {
     }
 
     /// Answer `pattern` against this brTPF source, pushing `bindings` in `maxMpR`-bounded
-    /// blocks (the brTPF bind-join). Returns the complete set of bound solution mappings.
+    /// blocks. Restricted scans skip non-IRI predicate bindings and keep the first
+    /// occurrence of each row. Unrestricted scans keep duplicates.
     /// Bindings that do not restrict the pattern issue a single unbound fragment scan: an
     /// empty slice, or one with a binding that shares no variable with the pattern.
+    ///
+    /// # Errors
+    /// Returns [`FedError::Transport`] on a fetch error or if any scan needs more
+    /// than 1,000,000 pages.
     pub fn solutions(
         &self,
         pattern: &FragPattern,
@@ -1368,8 +1338,7 @@ impl BrTpfSource {
         Ok(all)
     }
 
-    /// The fragment's count metadata for the open pattern (`hydra:totalItems`) — the TPF
-    /// cardinality oracle. A network round-trip (one unbound first page).
+    /// Fetches the first page for `pattern` without a binding block and returns its count.
     pub fn cardinality(&self, pattern: &FragPattern) -> Result<u64, FedError> {
         let page = self
             .transport
@@ -1430,8 +1399,11 @@ impl TpfSource {
         }
     }
 
-    /// Answer `pattern` by materialising its fragment to exhaustion and binding every
-    /// matched triple. The complete set of bound solution mappings for this pattern.
+    /// Returns matching rows in page order, including duplicates.
+    ///
+    /// # Errors
+    /// Returns [`FedError::Transport`] on a fetch error or if more than 1,000,000
+    /// pages are needed.
     pub fn solutions(&self, pattern: &FragPattern) -> Result<Vec<FragBinding>, FedError> {
         let (rows, _) = drain_fragment(
             self.transport.as_ref(),
@@ -1477,10 +1449,8 @@ impl FederatedSource for TpfSource {
     }
 }
 
-/// The in-process local engine source over a `Graph`. The capability is "everything"; the
-/// actual local BGP evaluation through `sparq-engine` is wired in the planner/operators
-/// phases, so `execute` is a clearly-labelled stub here (no overclaim). The source id lets
-/// the planner address it. sq-rsxf.
+/// A local source identifier with [`Capability::local`] capabilities.
+/// It holds no graph. `execute` returns [`FedError::Unsupported`].
 pub struct LocalSource {
     /// A stable id for the local source (used by the planner to address it).
     pub id: String,

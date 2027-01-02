@@ -16,6 +16,10 @@ test("a slow first restore adds Credentials without taking the selected tab", as
       host.fs = {
         BaseDirectory: { AppLocalData: 1 },
         writeTextFile: async () => {},
+        remove: async () => {},
+        exists: async () => true,
+        mkdir: async () => {},
+        readDir: async () => [],
         readTextFile: async (path: string) => {
           await ready;
           if (path.endsWith("__last__.json")) return JSON.stringify(id);

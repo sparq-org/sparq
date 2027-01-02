@@ -21,34 +21,19 @@ use crate::window::{Window, WindowSpec, WindowedStream};
 
 /// How each closed window's graph is materialised for evaluation.
 ///
-/// All four modes produce IDENTICAL query results (pinned by tests); they
-/// differ only in how much per-window work is redone. Numbers below are the
-/// crate benchmark (`examples/throughput.rs`, see README).
+/// All four modes materialise a set of triples per window. They differ in
+/// how they maintain dictionaries and indexes between windows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EvalMode {
-    /// v1 baseline: every closed window interns its terms into a FRESH
-    /// dictionary and builds fresh indexes. Honest, allocation-heavy; kept as
-    /// the benchmark baseline and for streams with unbounded vocabulary
-    /// (nothing persists between windows, so memory is bounded by one window).
+    /// Build a fresh dictionary and indexes for each closed window.
     Rebuild,
-    /// ONE dictionary for the continuous query's lifetime: every term is
-    /// interned once at push time and each closed window builds its indexes
-    /// from already-interned `[Id; 3]`s (`Graph::from_parts`), removing term
-    /// hashing/allocation from the window loop. The benchmark winner across
-    /// every scenario; the default.
+    /// The default. Intern terms at push time and build each window's indexes
+    /// from already-interned `[Id; 3]`s (`Graph::from_parts`).
     ///
-    /// The dictionary no longer grows monotonically with the
-    /// stream's vocabulary. Liveness is exact: a term is reachable iff some
-    /// live window (a buffered/open window, the count ring, or a closed window
-    /// not yet taken) still references it; terms that have aged out of every
-    /// window are unreachable, so their dictionary entries are reclaimable. A
-    /// bounded amount of post-eviction churn triggers a COMPACTION pass that
-    /// rebuilds the dictionary from only the still-live terms and atomically
-    /// remaps the live window indexes onto the fresh dense ids (see
-    /// `WindowEval::compact_dict`). Bound: the dictionary stays O(distinct
-    /// terms across the live windows), not O(distinct terms over all time. So a
-    /// long-running query over an unbounded vocabulary holds memory proportional
-    /// to its window content, not its history.
+    /// After a successful batch, the dictionary is checked once it has grown by
+    /// at least 1024 entries since the last check. It is rebuilt from live terms
+    /// if at least 1024 entries are unused and their count is at least half the
+    /// live count. Unused entries can remain indefinitely if growth stops.
     #[default]
     PersistentDict,
     /// ONE live graph maintained by `Graph::apply_delta(inserts, deletes)` per
@@ -57,16 +42,10 @@ pub enum EvalMode {
     /// into a persistent diff dictionary and diffed as `Id = u32` id-rows
     /// against the previous window's persisted
     /// `sparq_substrate::join::delta::DeltaTable`, the semi-naive Δ-vs-full
-    /// probe shape; see `WindowDiff`) — compacted when the pending overlay
-    /// outgrows the live window. Measured SLOWER than `PersistentDict` in every
-    /// benchmark scenario (`Graph::apply_delta` still does term-level work —
-    /// interning inserts, `id_of` lookups for deletes — and overlay rows are
-    /// re-sorted per scan); kept as an option because its per-slide cost is
-    /// O(changes), so it can win when windows are huge and the engine
-    /// evaluation itself is cheap relative to an index rebuild. Like
-    /// `PersistentDict`, the live graph's dictionary grows monotonically (as
-    /// does the separate diff dictionary, which tracks the same all-time
-    /// vocabulary).
+    /// probe shape). Each slide scans the current window and previous distinct
+    /// triples. Only the differences are applied. The graph is compacted when
+    /// cumulative inserts and deletes reach the larger of 256 and the graph size.
+    /// The separate diff dictionary retains terms from all evaluated windows.
     Delta,
     /// (sq-j39) The TRUE overlay-snapshot mode: identical per-slide
     /// maintenance to [`Delta`](Self::Delta) — ONE live mutable graph evolved by
@@ -86,10 +65,8 @@ pub enum EvalMode {
     /// the production serving shape: keep one mutable master, hand out one cheap
     /// immutable snapshot per closed window.
     ///
-    /// Results are IDENTICAL to every other mode (pinned by the equivalence
-    /// tests). It is a thin wrapper over `Delta`'s maintenance, so its per-slide
-    /// cost is the same `O(changes)` plus one O(overlay) snapshot per window;
-    /// the snapshot itself adds no index rebuild.
+    /// Each slide performs the same scans as [`Delta`](Self::Delta), then takes
+    /// one snapshot without rebuilding the indexes.
     Snapshot,
 }
 

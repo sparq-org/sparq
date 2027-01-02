@@ -55,8 +55,8 @@ use sparq_core::Graph;
 /// How a [`PropertyGroup`] renders the objects it finds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum ObjectKind {
-    /// Take **literal** objects; the text is the literal's lexical value. Non-literal
-    /// objects are skipped. Inline-integer literals are rendered too — only include a
+    /// Take **literal** objects and trim their lexical values. Skip empty values and
+    /// non-literals. Inline-integer literals are rendered too — only include a
     /// numeric predicate deliberately (and with a [`prefix`](PropertyGroup::prefix));
     /// raw numbers are usually better left to structured filters than embedded.
     #[default]
@@ -64,8 +64,8 @@ pub enum ObjectKind {
     /// Take **IRI / blank-node** objects and render each via its *own* label: the first
     /// literal found under the config's [`naming_predicates`](EntityTextConfig::naming_predicates)
     /// (honoring the language chain), falling back to the IRI's local name (the part
-    /// after the last `#` or `/`). This is how `rdf:type` becomes the word "athlete"
-    /// instead of a meaningless IRI. Literal objects are skipped.
+    /// after the last `#` or `/`) or the whole IRI if that part is empty. Skip blank
+    /// nodes without a label, literals and triple terms.
     EntityLabel,
 }
 
@@ -84,8 +84,9 @@ pub struct PropertyGroup {
     pub prefix: Option<String>,
     /// Literal values, or entity objects rendered via their labels.
     pub kind: ObjectKind,
-    /// How many values the group may contribute (joined with `", "`). The winning
-    /// predicate's candidates are ranked by the language chain, then by scan order.
+    /// Maximum distinct rendered values, joined with `", "`. Zero acts as one.
+    /// Literal values use language preference then scan order. Entity labels use scan
+    /// order after choosing each label by language.
     pub max_values: usize,
 }
 
@@ -175,10 +176,9 @@ pub struct EntityTextConfig {
     pub separator: String,
     /// Character budget for the whole text. Pieces are appended in group order while
     /// they fit; the piece that overflows is truncated at a word or sentence boundary
-    /// and ends the text. Default: 2048 —
-    /// passage-sized, comfortably within every embedding model's window.
+    /// and ends the text. If no boundary fits, the piece is omitted. Default is 2048.
     pub max_chars: usize,
-    /// Texts per [`Embedder::embed`] call in [`embed_entities`]. Default: 256.
+    /// Texts per [`Embedder::embed`] call in [`embed_entities`]. Default 256. Zero acts as one.
     pub batch: usize,
 }
 
@@ -452,7 +452,7 @@ fn lang_rank(languages: &[String], lang: Option<&str>) -> usize {
     languages.len()
 }
 
-/// Verbalizes and embeds every entity with at least one literal-group value under
+/// Verbalizes IRI and blank node subjects in the default graph with literal text under
 /// `cfg`, writing one vector per entity into `store` (build phase). Returns the number
 /// of entities embedded. The store is left **unfinalized** so callers can add more
 /// vectors; call [`VectorStore::finalize`] when done.
@@ -462,7 +462,12 @@ fn lang_rank(languages: &[String], lang: Option<&str>) -> usize {
 /// [`embed_labels`](crate::embed_labels); each candidate is then verbalized with
 /// [`verbalize`] semantics — entities whose verbalization is `None` are skipped.
 /// Deterministic: candidates keep first-seen scan order, and the embedder sees the
-/// texts in that order, `cfg.batch` at a time.
+/// texts in that order, up to `cfg.batch.max(1)` at a time.
+///
+/// # Errors
+///
+/// Returns `Err` if dimensions differ, embedding fails, the batch result count is wrong,
+/// or [`VectorStore::put`] fails. Earlier writes remain in the store.
 ///
 /// ```no_run
 /// use sparq_core::Graph;

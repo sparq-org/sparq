@@ -118,6 +118,7 @@
 # regressions still hard-fail.
 
 import json
+import math
 import os
 import sys
 
@@ -175,6 +176,27 @@ def is_deterministic(cfg):
     return not is_timing(cfg)
 
 
+def _number(value):
+    if type(value) not in (int, float) or not math.isfinite(value):
+        raise ValueError(f"expected a finite number, got {value!r}")
+    return float(value)
+
+
+def _reading(name, value, unit=None):
+    number = _number(value)
+    byte_metric = name.endswith("_bytes") or "_bytes_per_" in name
+    if number < 0 or (number == 0 and (byte_metric or name == "parse_ns_per_byte")):
+        raise ValueError(f"{name}: invalid measurement {number}")
+    if unit is not None:
+        if byte_metric and unit != "bytes":
+            raise ValueError(f"{name}: expected bytes")
+        if (name == "op_allocs_total" or name in bench_series.RETRIEVAL_ALLOCS) and unit != "count":
+            raise ValueError(f"{name}: expected count")
+        if name == "parse_ns_per_byte" and unit != "ns/byte":
+            raise ValueError(f"{name}: expected ns/byte")
+    return number
+
+
 def load_baseline(path):
     """Read the committed ratchet floors. Returns {metric: {floor, threshold, mode}}.
 
@@ -186,8 +208,8 @@ def load_baseline(path):
     out = {}
     for name, cfg in metrics.items():
         out[name] = {
-            "floor": (None if cfg.get("floor") is None else float(cfg["floor"])),
-            "threshold": float(cfg.get("threshold", 0.02)),
+            "floor": (None if cfg.get("floor") is None else _number(cfg["floor"])),
+            "threshold": _number(cfg.get("threshold", 0.02)),
             "mode": cfg.get("mode", "auto"),
         }
     # Any DEFAULT metric not present in the file is bootstrapped (floor=None).
@@ -225,10 +247,15 @@ def _round_floor(v):
     return round(float(v), 4)
 
 
-def load_current(path, metric_names):
+def load_current(path, metric_names, *, updating=False):
     """Current run: github-action-benchmark customSmallerIsBetter JSON = list of {name,unit,value}."""
     current = {}
-    for row in ratchet.load(path):
+    rows = ratchet.load(path)
+    if not isinstance(rows, list) or (not rows and not updating):
+        raise ValueError("expected a non-empty list of measurements")
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("name"), str) or not row["name"]:
+            raise ValueError("missing metric name")
         name = row["name"]
         if name not in metric_names:
             continue
@@ -240,7 +267,9 @@ def load_current(path, metric_names):
             or not (value > 0 and float(value).is_integer())
         ):
             raise ValueError(f"{name}: expected one positive integer measurement")
-        current[name] = float(value)
+        if name in current:
+            raise ValueError(f"{name}: duplicate measurement")
+        current[name] = _reading(name, value, row.get("unit"))
     return current
 
 
@@ -276,21 +305,27 @@ def _parse_remeasure_stdout(stdout, metric_names):
         )
         return {}
     out = {}
+    seen = set()
     for b in data:
         if not isinstance(b, dict):
             sys.stderr.write("perf-gate: re-measure entry was not an object; skipping it.\n")
             continue
         name = b.get("name")
-        if name not in metric_names:
+        if not isinstance(name, str) or name not in metric_names:
             continue
+        if name in seen:
+            out.pop(name, None)
+            sys.stderr.write(f"perf-gate: duplicate re-measurement {name!r}; ignoring it.\n")
+            continue
+        seen.add(name)
         if "value" not in b:
             sys.stderr.write(f"perf-gate: re-measure entry {name!r} had no 'value'; skipping it.\n")
             continue
         try:
-            out[name] = float(b["value"])
-        except (TypeError, ValueError):
+            out[name] = _reading(name, b["value"], b.get("unit"))
+        except (ValueError, OverflowError):
             sys.stderr.write(
-                f"perf-gate: re-measure entry {name!r} had a non-numeric value {b['value']!r}; skipping it.\n"
+                f"perf-gate: re-measure entry {name!r} had an invalid value {b['value']!r}; skipping it.\n"
             )
             continue
     return out
@@ -339,11 +374,14 @@ def load_series_metric(data_js_path, metric, n=6):
         return []
     series = obj.get("entries", {}).get("sparq engine", [])
     vals = []
-    for pt in series:
-        for b in pt.get("benches", []):
-            if b["name"] == metric:
-                vals.append(float(b["value"]))
-    return vals[-n:]
+    for pt in sorted(series, key=lambda p: p.get("date", 0)):
+        rows = [b for b in pt.get("benches", []) if b["name"] == metric]
+        if rows:
+            vals.append(rows)
+    recent = vals[-n:]
+    if any(len(rows) != 1 for rows in recent):
+        raise ValueError(f"{metric}: duplicate historical measurement")
+    return [_reading(metric, row["value"], row.get("unit")) for row, in recent]
 
 
 def _median(xs):
@@ -534,7 +572,8 @@ def update_baseline(current, baseline, allow=frozenset(), recent=None):
             # SUSTAINED = the recent-points MEDIAN must itself be below the floor (a one-off low leaves
             # the median at/above the floor, so it does not tighten). Fall back to `current` only when
             # no recent series is supplied (the workflow always supplies one via --recent-data).
-            med = _median(recent.get(name, [])) if recent.get(name) else cur
+            values = [_reading(name, v) for v in recent.get(name, [])]
+            med = _median(values) if values else cur
             if med < floor:
                 cfg["floor"] = med
                 changes.append((name, floor, med, "sustained improvement (noise floor lowered)"))
@@ -627,6 +666,7 @@ def self_test():
     edited = mk({"wasm_bundle_bytes": 1_100_000.0})  # human-raised floor committed in the PR
     assert evaluate({"wasm_bundle_bytes": 1_100_000.0}, edited)[0] == []
 
+    assert _median([9, 1, 2, 4]) == 3
     # 5) NOISE metric: within-noise jitter does NOT trip, AND a one-off noise-low does NOT ratchet
     #    the floor; but a SUSTAINED improvement (recent median below floor) DOES lower it, and
     #    sustained DRIFT above the noise band DOES trip.
@@ -820,7 +860,12 @@ def self_test():
         false pass/fail). We temporarily clear PERF_GATE_ALLOW for the duration of the main() call —
         equivalent to an explicit empty allow-list — and restore the original env afterwards, so the
         self-test exercises the gate's intrinsic exit-code contract regardless of the caller's shell."""
-        results = [{"name": n, "unit": "x", "value": v} for n, v in current_metrics.items()]
+        results = []
+        for name, value in current_metrics.items():
+            unit = "count" if "allocs" in name else "bytes"
+            if name == "parse_ns_per_byte":
+                unit = "ns/byte"
+            results.append({"name": name, "unit": unit, "value": value})
         with ratchet.fixtures({"metrics": metrics_cfg}, results) as (base_path, cur_path):
             saved_allow = os.environ.pop("PERF_GATE_ALLOW", None)
             try:
@@ -892,7 +937,14 @@ def do_update(argv):
     """--update-baseline path (push-to-main only). Recompute floors, write file, report changes.
     Exit 0 if the baseline changed (workflow then commits it), 3 if nothing changed."""
     recent, rest = _split_recent_arg(argv)
-    if not rest:
+    djs = None
+    if "--recent-data" in rest:
+        index = rest.index("--recent-data")
+        if index + 1 == len(rest):
+            raise ValueError("--recent-data needs a path")
+        djs = rest[index + 1]
+        del rest[index:index + 2]
+    if not 1 <= len(rest) <= 2:
         sys.stderr.write("usage: perf-gate.py --update-baseline <current.json> [baseline.json] "
                          "[--recent metric=a,b,c] [--recent-data data.js]\n")
         return 1
@@ -900,14 +952,13 @@ def do_update(argv):
     base_path = rest[1] if len(rest) > 1 else DEFAULT_BASELINE
     baseline = load_baseline(base_path)
     # If a benchmark-data data.js was passed via --recent-data, derive the noise metrics' recent series.
-    if "--recent-data" in argv:
-        djs = argv[argv.index("--recent-data") + 1]
+    if djs is not None:
         for name, cfg in baseline.items():
             if cfg["mode"] == "noise":
                 vals = load_series_metric(djs, name)
                 if vals:
                     recent[name] = vals
-    current = load_current(cur_path, set(baseline))
+    current = load_current(cur_path, set(baseline), updating=True)
     allow = {m.strip() for m in os.environ.get("PERF_GATE_ALLOW", "").split(",") if m.strip()}
     new, changes = update_baseline(current, baseline, allow=allow, recent=recent)
     if not changes:

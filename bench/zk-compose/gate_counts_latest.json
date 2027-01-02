@@ -1,95 +1,122 @@
 {
-  "timestamp": "2026-11-13T13:13:52Z",
+  "timestamp": "2026-12-30T23:57:24Z",
   "tool": "bb gates -s ultra_honk",
   "bb_version": "5.0.0-nightly.20260324",
   "nargo_version": "nargo version = 1.0.0-beta.21",
   "benchmarks": {
+    "derivation_k1_n16_m4": {
+      "circuit_size": 6159
+    },
+    "derivation_k1_n16_m8": {
+      "circuit_size": 8033
+    },
     "filter_decimal_i3_f2": {
-      "circuit_size": 17416
+      "circuit_size": 6397
+    },
+    "filter_double_n24": {
+      "circuit_size": 14661
     },
     "filter_f64": {
-      "circuit_size": 3634
+      "circuit_size": 202
     },
     "filter_f64_d1": {
-      "circuit_size": 17416
+      "circuit_size": 6844
     },
     "filter_f64_d2": {
-      "circuit_size": 17416
+      "circuit_size": 6859
     },
     "filter_f64_d3": {
-      "circuit_size": 17416
+      "circuit_size": 6877
     },
     "filter_f64_d4": {
-      "circuit_size": 17416
+      "circuit_size": 6907
     },
     "filter_int_d1": {
-      "circuit_size": 17416
+      "circuit_size": 6037
     },
     "filter_int_d2": {
-      "circuit_size": 17416
+      "circuit_size": 6052
     },
     "filter_int_d3": {
-      "circuit_size": 17416
+      "circuit_size": 6071
     },
     "filter_int_d4": {
-      "circuit_size": 17416
+      "circuit_size": 6099
     },
     "filter_signed_int_d2": {
-      "circuit_size": 17416
+      "circuit_size": 6334
     },
     "filter_signed_int_d4": {
-      "circuit_size": 17416
+      "circuit_size": 6373
     },
     "filter_value_dl_bool": {
-      "circuit_size": 3032
+      "circuit_size": 232
     },
     "filter_value_dl_datetime": {
-      "circuit_size": 3070
+      "circuit_size": 315
     },
     "filter_value_dl_decimal": {
-      "circuit_size": 3070
+      "circuit_size": 315
     },
     "filter_value_dl_f64": {
-      "circuit_size": 4502
+      "circuit_size": 363
     },
     "filter_value_dl_int": {
-      "circuit_size": 3033
+      "circuit_size": 305
+    },
+    "hidden_issuer_d10": {
+      "circuit_size": 4249
     },
     "hidden_issuer_d4": {
-      "circuit_size": 24452
+      "circuit_size": 3779
     },
     "holder_pok": {
-      "circuit_size": 10334
+      "circuit_size": 1669
     },
     "holder_set_d4": {
-      "circuit_size": 10650
+      "circuit_size": 1985
+    },
+    "holder_set_once_d10": {
+      "circuit_size": 2532
+    },
+    "holder_set_once_d4": {
+      "circuit_size": 2062
     },
     "join_eq_na16_nb16": {
-      "circuit_size": 7025
+      "circuit_size": 3684
     },
     "join_eq_na16_nb64": {
-      "circuit_size": 12885
+      "circuit_size": 8644
     },
     "join_eq_na64_nb16": {
-      "circuit_size": 12885
+      "circuit_size": 8644
     },
     "join_eq_na64_nb64": {
-      "circuit_size": 18681
+      "circuit_size": 13604
     },
     "join_eq_v2dl_na16_nb16": {
-      "circuit_size": 45233
+      "circuit_size": 44763
+    },
+    "n3_k1_n16_r2_p2_c1_m4_v4": {
+      "circuit_size": 10630
+    },
+    "n3_k1_n16_r2_p3_c1_m4_v4_o4": {
+      "circuit_size": 39014
+    },
+    "n3_k1_n16_r4_p3_c1_m8_v4": {
+      "circuit_size": 22629
     },
     "path_reach_d2_k1_n16": {
-      "circuit_size": 5156
+      "circuit_size": 2029
     },
     "path_reach_d4_k1_n16": {
-      "circuit_size": 5497
+      "circuit_size": 2254
     },
     "path_reach_d4_k2_n16": {
-      "circuit_size": 8322
+      "circuit_size": 4385
     },
     "path_reach_d8_k1_n16": {
-      "circuit_size": 6180
+      "circuit_size": 2703
     },
     "result_v1_k1_n16_p3_r4_f0": {
       "circuit_size": 32288
@@ -224,37 +251,49 @@
       "circuit_size": 136021
     },
     "revoke_hidden_ref_d10_a4": {
-      "circuit_size": 4308
+      "circuit_size": 1597
     },
     "revoke_unset_d10": {
       "circuit_size": 899
     },
+    "sameas_k1_n16_u4": {
+      "circuit_size": 6170
+    },
+    "sameas_k1_n16_u8": {
+      "circuit_size": 7933
+    },
     "scan_k1_n16_r4": {
-      "circuit_size": 5991
+      "circuit_size": 2302
     },
     "scan_k1_n16_r8": {
-      "circuit_size": 7038
+      "circuit_size": 2663
     },
     "scan_k1_n64_r4": {
-      "circuit_size": 14923
+      "circuit_size": 7806
     },
     "scan_k1_n64_r8": {
-      "circuit_size": 18850
+      "circuit_size": 8167
     },
     "scan_k2_n16_r4": {
-      "circuit_size": 9254
+      "circuit_size": 4423
     },
     "scan_k2_n16_r8": {
-      "circuit_size": 11261
+      "circuit_size": 4784
     },
     "scan_k2_n64_r4": {
-      "circuit_size": 27054
+      "circuit_size": 15431
     },
     "scan_k2_n64_r8": {
-      "circuit_size": 34821
+      "circuit_size": 15792
     },
     "scan_v2dl_k1_n16_r4": {
-      "circuit_size": 25095
+      "circuit_size": 24215
+    },
+    "unlinkable_claims_n16_c4_i4_d10_a4": {
+      "circuit_size": 9329
+    },
+    "unlinkable_delegated_n16_c4_i4_d10_a4": {
+      "circuit_size": 13083
     }
   }
 }

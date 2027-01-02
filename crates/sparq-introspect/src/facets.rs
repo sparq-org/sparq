@@ -22,7 +22,8 @@ pub struct FacetRequest {
     /// Predicates whose value distributions are requested; `None` means every
     /// predicate occurring on a candidate subject.
     pub facet_predicates: Option<Vec<String>>,
-    /// Maximum entries retained in each distribution.
+    /// Maximum entries per type, predicate or object-value ranking. Numeric
+    /// histograms use all matching numeric values.
     pub top_k: usize,
 }
 
@@ -242,8 +243,10 @@ fn numeric_facet(predicate: String, values: Vec<(f64, u64)>) -> NumericFacet {
     }
 }
 
-/// Computes type, predicate, and object-value distributions for subjects matching
-/// all request filters. Invalid or absent filter terms produce an empty candidate set.
+/// Computes distributions over default graph subjects matching all filters.
+/// With no filters, all subjects qualify. Invalid or unknown filter terms give
+/// no candidates. Rankings count triples, with ties broken by ascending label.
+/// Object-value distributions appear in predicate IRI order.
 pub fn facets(graph: &Graph, req: &FacetRequest) -> FacetResponse {
     let rdf_type = iri_id(graph, RDF_TYPE);
     let mut filters = Vec::with_capacity(req.constraints.len() + usize::from(req.class.is_some()));
