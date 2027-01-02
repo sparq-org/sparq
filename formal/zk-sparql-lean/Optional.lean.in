@@ -1,0 +1,101 @@
+import Sparql.Operators
+namespace Sparql.Optional
+-- EXTRACT
+
+variable {n : Nat} {T : Type} [DecidableEq T]
+
+def passes : Option Bool → Bool
+  | none => passGate false true
+  | some v => passGate v false
+
+theorem passes_eq (v : Option Bool) : passes v = (v == some true) := by
+  cases v <;> simp [passes, passGate]
+
+abbrev Slots (n : Nat) (T : Type) := List (Bool × Row n T)
+
+def rows (slots : Slots n T) : Bag n T :=
+  slots.filterMap fun (live, y) => if live then some y else none
+
+def scan (p : Predicate n T) (x : Row n T) (live : Bool) :
+    Slots n T → Bool → Bag n T
+  | [], seen => if fallback live seen then [x] else []
+  | (valid,y) :: ys, seen =>
+    let active := enabled live valid (compatible x y) (passes (p (merge x y)))
+    let rest := scan p x live ys (update seen active)
+    if active then merge x y :: rest else rest
+
+omit [DecidableEq T] in
+theorem step (v : Bool) (y : Row n T) (ys : Slots n T) :
+    rows ((v,y) :: ys) = if v then y :: rows ys else rows ys := by
+  cases v <;> simp [rows]
+
+theorem extend (p : Predicate n T) (x y : Row n T) (ys : Bag n T) :
+    extensions p x (y :: ys) = if compatible x y && accepts p (merge x y) then
+      merge x y :: extensions p x ys else extensions p x ys := by
+  simp [extensions]; split <;> simp_all
+
+theorem scan_eq (p : Predicate n T) (x : Row n T) (live : Bool)
+    (slots : Slots n T) (seen : Bool) :
+    scan p x live slots seen =
+      if live then
+        let ext := extensions p x (rows slots)
+        ext ++ if !seen && ext.isEmpty then [x] else []
+      else [] := by
+  induction slots generalizing seen with
+  | nil => cases live <;> cases seen <;> rfl
+  | cons slot ys ih =>
+    obtain ⟨valid,y⟩ := slot
+    cases live <;> cases valid <;> cases hc : compatible x y <;>
+      cases hp : p (merge x y) with
+      | none => simp [scan, enabled, update, ih, step, extend, passes, passGate, accepts, hc, hp]
+      | some v => cases v <;> simp [scan, enabled, update, ih, step, extend, passes, passGate, accepts, hc, hp]
+
+theorem check_iff (p : Predicate n T) (a : Bag n T) (b : Slots n T)
+    (k : Code (Row n T)) (out : Table (Row n T)) :
+    Recompute k blank out (a.flatMap fun x => scan p x true b initial) ↔
+      Represents k blank out (leftJoin p a (rows b)) := by
+  simp only [scan_eq, initial, Bool.not_false, Bool.true_and, if_true]
+  exact optional_iff
+
+#print axioms check_iff
+
+omit [DecidableEq T] in
+theorem flags (f : Bool → Bool × Row n T → Bool) (test : Row n T → Bool)
+    (gate : ∀ acc v y, f acc (v,y) = (acc || (v && test y)))
+    (b : Slots n T) (acc : Bool) :
+    b.foldl f acc = (acc || (rows b).any test) := by
+  induction b generalizing acc with
+  | nil => simp [rows]
+  | cons slot ys ih =>
+    obtain ⟨v,y⟩ := slot
+    cases v <;> simp [step, ih, gate, Bool.or_assoc]
+
+variable {k : Code (Row n T)} {a : Bag n T} {out : Table (Row n T)}
+
+theorem minus_spec (s : Ordered k a) (b : Slots n T) :
+    Exact k blank out (a.filter fun x =>
+      keep true (b.foldl (fun acc t =>
+        removeStep acc t.1 (compatible x t.2) (shared x t.2)) startRemove)) ↔
+      Represents k blank out (minus a (rows b)) := by
+  have h (x : Row n T) := flags
+    (fun acc t => removeStep acc t.1 (compatible x t.2) (shared x t.2))
+    (fun y => compatible x y && shared x y)
+    (by intros; simp [removeStep, Bool.and_assoc]) b startRemove
+  simp only [h]
+  simp only [startRemove, Bool.false_or, keep, Bool.true_and]
+  exact minus_iff s
+
+theorem semi_spec (s : Ordered k a) (b : Slots n T) (neg : Bool) :
+    FilterCheck k (fun x => some ((b.foldl (fun acc t =>
+      foundStep acc t.1 (compatible x t.2)) startFound) != neg)) a out ↔
+      Represents k blank out (semi neg a (rows b)) := by
+  have h (x : Row n T) := flags
+    (fun acc t => foundStep acc t.1 (compatible x t.2))
+    (compatible x) (by intros; rfl) b startFound
+  simp only [h]
+  simp only [startFound, Bool.false_or]
+  exact semi_iff s
+
+#print axioms minus_spec
+#print axioms semi_spec
+end Sparql.Optional
