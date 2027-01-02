@@ -238,6 +238,7 @@ Replay protection lives in the caller's synchronous, atomic, durable
 `consume(nonce)` store. Return `fresh` or `alreadyConsumed`; throw on failure.
 Use a shared namespace across methods. A `Set` is only an in-memory test store.
 The method consumes the original challenge last, after proof and final validity.
+The [SQLite example](../../js/zk-query/README.md#local-sqlite-acceptance-example) uses a caller-owned Node 24 database to check current issuer and setup keys and commit one receipt in that callback. It is source-only and externally unaudited.
 Missing stores fail closed; refusals carry no report.
 
 Successful reports bind `rule` to the query and plan hash, `issuers` to the whole trusted

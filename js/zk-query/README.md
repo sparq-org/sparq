@@ -218,6 +218,52 @@ share a challenge namespace across methods. A `Set` is supported for in-memory
 tests. Consumption follows statement, key, proof and final validity checks.
 Missing stores fail closed.
 
+### Local SQLite acceptance example
+
+[acceptance.mjs](examples/acceptance.mjs) is an opt-in, externally unaudited
+source example for Node 24. It uses the existing verifier and a caller-owned
+SQLite connection. Run from the built source package directory.
+
+```js
+import { DatabaseSync } from 'node:sqlite';
+import { initialize, updateIssuer, updateSetup, verifyOnce } from './examples/acceptance.mjs';
+
+const db = new DatabaseSync(databasePath, { timeout: 5000 });
+try {
+  initialize(db);
+  // Administrative provisioning only, from independently approved local records.
+  updateIssuer(db, approved.issuer, 1, approved.publicKey);
+  updateSetup(db, approved.planHash, 1, approved.verificationKey);
+  // In the verifier, use the request saved by the relying party.
+  const result = await verifyOnce(db, { request: stored, presentation });
+  if (result.verified) console.log(result.released);
+} finally {
+  db.close();
+}
+```
+
+Provision each issuer and plan once. Separate administrative updates from
+presentation handling. Rotate with a higher positive safe integer revision
+and new lowercase hex bytes, or withdraw with a higher revision and `null`.
+One key is active per issuer IRI and one verification key per plan hash.
+Moving to a different plan or issuer requires explicitly withdrawing the old
+scope. The existing trust-member, method, catalogue and CRS checks still apply.
+The example manages verification key approval only, without changing setup files.
+
+The verifier checks the proof outside the write lock. Its final synchronous
+callback starts an immediate transaction and checks every trusted issuer
+(the signer can be hidden) and the plan key before inserting the unique nonce
+and request digest. The receipt is the acceptance record. A committed receipt
+survives a lost reply. External effects are outside this transaction.
+Keep the full history and receipts in one durable, access-controlled database
+shared across methods. Use a dedicated connection outside other transactions.
+Treat exceptions and unverified results as refusals.
+
+Revision checks and retained retired bytes prevent rollback within that
+database. Restoring an older database also rewinds its history and receipts.
+Resume only after reconciling both with an independent current record.
+Protect the database as linkable verifier data. No secrets are needed.
+
 For a verifier-agreed `inputCommitment`, the holder passes the existing commitment's
 salt as `backend: { type: 'native', presentationSaltHex }` (or the corresponding
 WebAssembly option). The salt is a full hexadecimal byte string, goes only into
