@@ -18,5 +18,5 @@ if (process.argv[2] === 'snapshot') {
   await precompute({
     root: fileURLToPath(new URL('../../../', import.meta.url)), directory,
     nargo: process.env.SPARQ_NARGO, bb: process.env.SPARQ_BB, jobs: 1,
-  }, Number(process.argv[2]), Number(process.env.SPARQ_QUERY_DEADLINE));
+  }, process.argv[2] === 'live' ? 'live' : Number(process.argv[2]), Number(process.env.SPARQ_QUERY_DEADLINE));
 }

@@ -195,10 +195,12 @@ jobs:
         id: plan
         run: bash js/zk-query/scripts/ci-plan.sh
       - name: Collect completed entries from this run while proofs execute
-        if: steps.plan.outputs.warm == 'false' && !inputs.full_query_proofs
+        if: github.event_name == 'workflow_dispatch' && !inputs.full_query_proofs
         env:
+          QUERY_WARM: ${{ steps.plan.outputs.warm }}
           GH_TOKEN: ${{ github.token }}
         run: |
+          echo "SPARQ_QUERY_LIVE_UNTIL=$(( ($(date +%s) + 25 * 60) * 1000 ))" >> "$GITHUB_ENV"
           python3 js/zk-query/scripts/ci-collect.py > "$RUNNER_TEMP/query-import.log" 2>&1 < /dev/null &
       - name: Build and exercise the split query prover package offline
         run: |
@@ -280,15 +282,15 @@ jobs:
         id: plan
         run: bash js/zk-query/scripts/ci-plan.sh
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
-        if: steps.plan.outputs.warm == 'false'
+        if: matrix.stripe == 0 || steps.plan.outputs.warm == 'false'
         with:
           node-version: '24'
       - uses: ./.github/actions/noir-toolchain
-        if: steps.plan.outputs.warm == 'false'
+        if: matrix.stripe == 0 || steps.plan.outputs.warm == 'false'
       - uses: ./.github/actions/wasm-bindgen
-        if: steps.plan.outputs.warm == 'false'
+        if: matrix.stripe == 0 || steps.plan.outputs.warm == 'false'
       - name: Prepare missing compiler entries offline
-        if: steps.plan.outputs.warm == 'false'
+        if: matrix.stripe == 0 || steps.plan.outputs.warm == 'false'
         env:
           STRIPE: ${{ matrix.stripe }}
         run: |
@@ -298,10 +300,32 @@ jobs:
           export SPARQ_BB="$(command -v bb)"
           export SPARQ_QUERY_TEST_DIR="$RUNNER_TEMP/stripe-evidence"
           export SPARQ_QUERY_AGREEMENT_CACHE="$RUNNER_TEMP/query-package-agreement"
+          echo "SPARQ_QUERY_DEADLINE=$SPARQ_QUERY_DEADLINE" >> "$GITHUB_ENV"
           rustup target add wasm32-unknown-unknown
           npm ci --prefix js/zk-query --ignore-scripts
           node js/zk-query/scripts/build.mjs
           node js/zk-query/scripts/ci-precompute.mjs snapshot
+          if [[ "$STRIPE" == 0 ]]; then
+            export SPARQ_QUERY_LIVE_OUTPUT="$RUNNER_TEMP/query-live"
+            python3 js/zk-query/scripts/offline.py node js/zk-query/scripts/ci-precompute.mjs live
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: matrix.stripe == 0
+        with:
+          name: query-live-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/query-live/receipt.json
+          retention-days: 1
+          if-no-files-found: ignore
+      - name: Prepare remaining compiler entries offline
+        if: steps.plan.outputs.warm == 'false'
+        env:
+          STRIPE: ${{ matrix.stripe }}
+        run: |
+          set -euo pipefail
+          export SPARQ_NARGO="$(command -v nargo)"
+          export SPARQ_BB="$(command -v bb)"
+          export SPARQ_QUERY_TEST_DIR="$RUNNER_TEMP/stripe-evidence"
+          export SPARQ_QUERY_AGREEMENT_CACHE="$RUNNER_TEMP/query-package-agreement"
           python3 js/zk-query/scripts/offline.py node js/zk-query/scripts/ci-precompute.mjs "$STRIPE"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: steps.plan.outputs.warm == 'false'

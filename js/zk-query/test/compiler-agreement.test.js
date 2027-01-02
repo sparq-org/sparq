@@ -329,3 +329,46 @@ test('weighted work starts expensive plans early and covers every program once',
   assert.ok(own.length > 0);
   assert.deepEqual([...left, ...right, ...own].sort(), [...names].sort());
 });
+
+test('only a fresh native-key trap receipt can stand for this attempt’s live comparison', async t => {
+  const { liveProgram, liveReceipt, receiveLive } = await import('../scripts/compiler-agreement.mjs');
+  const directory = scratch(t);
+  const env = { GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '2', GITHUB_SHA: 'abc' };
+  const status = () => 'bytecode-agreement-native-key';
+  const receipt = liveReceipt(['tool', 'impl'], status, env);
+  const files = { source: 'fixture' };
+  const sourceHash = hash('sha256', JSON.stringify(files));
+  const result = { status: 'native-key-wasm-compiler-trap', circuitSize: 1234, sourceHash };
+  const diagnostic = 'WebAssembly compile: RuntimeError: unreachable';
+  const data = receipt.seal(result, Buffer.from('native key'), diagnostic);
+  assert.throws(() => receipt.seal(result, Buffer.alloc(0), diagnostic));
+  assert.throws(() => receipt.seal(result, Buffer.from('key'), 'unknown failure'));
+  for (const key of Object.keys(env)) {
+    assert.equal(liveReceipt(['tool', 'impl'], status, { ...env, [key]: 'other' }).verify(data, sourceHash), undefined);
+  }
+  assert.equal(liveReceipt(['other'], status, env).verify(data, sourceHash), undefined);
+  assert.equal(liveReceipt(['tool', 'impl'], expectedStatus, env).verify(data, sourceHash), undefined);
+  assert.equal(receipt.verify(data, 'wrong'), undefined);
+  assert.equal(receipt.verify({ ...data, digest: 'wrong' }, sourceHash), undefined);
+  assert.equal(receipt.verify(receipt.seal({ ...result, status: 'agreement' }, Buffer.from('key'), diagnostic), sourceHash), undefined);
+  let local = 0;
+  const run = () => checkPrograms([{ id: 'claim' }], {
+    directory, prepare: () => ({ name: liveProgram, files }),
+    cache: { read: assert.fail, write: assert.fail },
+    receive: source => receiveLive(directory, receipt, source, 0),
+    check: async () => { local++; return result; },
+  });
+  await run();
+  mkdirSync(join(directory, 'live'));
+  const path = join(directory, 'live', 'receipt.json');
+  writeFileSync(path, '{');
+  await run();
+  writeFileSync(path, JSON.stringify(data));
+  const stale = liveReceipt(['tool', 'impl'], status, { ...env, GITHUB_RUN_ATTEMPT: '1' });
+  assert.equal(await receiveLive(directory, stale, sourceHash, Date.now() + 10000), undefined);
+  const [verified] = await run();
+  assert.equal(verified.status, result.status);
+  assert.equal(verified.liveHelper, true);
+  assert.equal(verified.cached, undefined);
+  assert.equal(local, 2);
+});

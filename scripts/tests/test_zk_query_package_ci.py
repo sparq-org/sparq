@@ -127,13 +127,49 @@ class PackageExecution(unittest.TestCase):
             with (patch.object(collector.time, "sleep"),
                   patch.object(collector.subprocess, "check_output", side_effect=[
                       '["query-programs-other-2-0","query-programs-abc-1-1","query-programs-abc-2-0"]',
-                      '["query-programs-abc-2-1"]',
+                      '["query-programs-abc-2-1","query-live-abc-2"]',
+                      '[["abc","success"]]',
                   ]) as listing, patch.object(collector.subprocess, "run", side_effect=download)):
                 collector.collect(root, "101", "2", "abc")
-            self.assertEqual(listing.call_count, 2)
+            self.assertEqual(listing.call_count, 3)
+            self.assertIn('runs/101/attempts/2/jobs', listing.call_args.args[0][2])
+            self.assertEqual((root / 'query-incoming/live/entry.json').read_text(), 'query-live-abc-2')
             for stripe in ("0", "1"):
                 self.assertEqual((root / "query-incoming" / stripe / "entry.json").read_text(),
                                  f"query-programs-abc-2-{stripe}")
+
+    def test_live_work_independent_of_cache_scope_and_plan_hint(self):
+        owner = self.doc["jobs"]["query-package"]
+        helper = self.doc["jobs"]["query-precompute"]
+        collect = next(s for s in owner["steps"] if "ci-collect.py" in s.get("run", ""))
+        self.assertEqual(collect["if"], "github.event_name == 'workflow_dispatch' && !inputs.full_query_proofs")
+        steps = helper["steps"]
+        live = next(i for i, s in enumerate(steps) if "ci-precompute.mjs live" in s.get("run", ""))
+        self.assertEqual(steps[live]["if"], "matrix.stripe == 0 || steps.plan.outputs.warm == 'false'")
+        self.assertIn('if [[ "$STRIPE" == 0 ]]', steps[live]["run"])
+        self.assertIn('offline.py node js/zk-query/scripts/ci-precompute.mjs live', steps[live]["run"])
+        self.assertEqual(steps[live + 1]["if"], "matrix.stripe == 0")
+        self.assertEqual(steps[live + 1]["with"]["path"], "${{ runner.temp }}/query-live/receipt.json")
+        self.assertEqual(steps[live + 2]["if"], "steps.plan.outputs.warm == 'false'")
+        self.assertIn('ci-precompute.mjs "$STRIPE"', steps[live + 2]["run"])
+        self.assertEqual(helper["timeout-minutes"], 90)
+
+    def test_live_requires_matching_successful_helper(self):
+        spec = importlib.util.spec_from_file_location("collector", ROOT / "js/zk-query/scripts/ci-collect.py")
+        collector = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(collector)
+        with tempfile.TemporaryDirectory() as tmp:
+            with (patch.object(collector.time, "sleep"),
+                  patch.object(collector.subprocess, "check_output", side_effect=[
+                      '["query-live-abc-1","query-programs-abc-2-0"]',
+                      '["query-live-abc-2"]', '[["other","success"]]',
+                      '["query-live-abc-2"]', '[["abc","failure"]]',
+                      '["query-live-abc-2"]', '[["abc",null]]',
+                      OSError("unavailable"),
+                  ]) as listing, patch.object(collector.subprocess, "run") as download):
+                collector.collect(Path(tmp), "101", "2", "abc", warm=True)
+            download.assert_not_called()
+            self.assertEqual(listing.call_count, 8)
 
     def test_agreement_cache_saves_completed_entries_after_live_failure(self):
         steps = self.doc["jobs"]["query-package"]["steps"]

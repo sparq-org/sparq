@@ -72,7 +72,49 @@ export function agreementCacheInputs(nargo, bb, crsPins) {
     ...files.map(name => hash('sha256', readFileSync(new URL(name, import.meta.url))))];
 }
 
-export async function checkPrograms(claims, { directory, prepare, check, cache, jobs = 1, localFirst = false }) {
+// Only this comparison may cross runners without a persistent agreement.
+// The collector exposes its receipt only after the exact helper job succeeds.
+export const liveProgram = 'query_7434756280a6f4c6b9c14d6c2912a89e9bfd2bc17871381ae35911d724291f16';
+const trapStatus = 'native-key-wasm-compiler-trap';
+const trapPattern = /^WebAssembly compile: RuntimeError: (unreachable|memory access out of bounds|Out of memory)/m;
+
+export function liveReceipt(inputs, expectedStatus, env = process.env) {
+  const identity = [env.GITHUB_RUN_ID, env.GITHUB_RUN_ATTEMPT, env.GITHUB_SHA];
+  if (!identity.every(Boolean)) return;
+  const digest = record => hash('sha256', JSON.stringify([identity, liveProgram, inputs, record]));
+  return {
+    seal(result, nativeKey, diagnostic) {
+      assert(nativeKey.length && trapPattern.test(diagnostic));
+      const record = { result, keyHash: hash('sha256', nativeKey), diagnostic };
+      return { record, digest: digest(record) };
+    },
+    verify(receipt, sourceHash) {
+      const record = receipt?.record;
+      const r = record?.result;
+      if (r?.sourceHash !== sourceHash || r.status !== trapStatus ||
+          !Number.isSafeInteger(r.circuitSize) || r.circuitSize <= 0 ||
+          expectedStatus(r.circuitSize) !== 'bytecode-agreement-native-key' ||
+          !/^[a-f0-9]{64}$/.test(record.keyHash) || !trapPattern.test(record.diagnostic) ||
+          receipt.digest !== digest(record)) return;
+      return { sourceHash, circuitSize: r.circuitSize, status: trapStatus, liveHelper: true };
+    },
+  };
+}
+
+export async function receiveLive(path, receipt, sourceHash, deadline) {
+  if (!receipt || !path) return;
+  for (;;) {
+    try {
+      const data = JSON.parse(readFileSync(join(path, 'live', 'receipt.json')));
+      return receipt.verify(data, sourceHash);
+    } catch (error) {
+      if (error.code !== 'ENOENT' || !(Date.now() < deadline)) return;
+      await new Promise(resolve => setTimeout(resolve, 5000));
+    }
+  }
+}
+
+export async function checkPrograms(claims, { directory, prepare, check, cache, receive, jobs = 1, localFirst = false }) {
   const programs = new Map(), outcomes = [];
   for (const claim of claims) {
     let generated;
@@ -103,23 +145,24 @@ export async function checkPrograms(claims, { directory, prepare, check, cache, 
   }
   const run = async ({ sourceHash, generated, step }) => {
     const start = performance.now();
-    const cached = await step('read agreement cache', () => cache?.read(sourceHash));
+    const cached = generated.name === liveProgram ? undefined : await step('read agreement cache', () => cache?.read(sourceHash));
     const work = await step('prepare evidence directory', () => {
       mkdirSync(directory, { recursive: true });
       return mkdtempSync(join(directory, '.compiler-agreement-'));
     });
     try {
-      const result = cached ?? await check(work, generated, sourceHash, step);
+      const fresh = generated.name === liveProgram && receive ? await receive(sourceHash) : undefined;
+      const result = fresh ?? cached ?? await check(work, generated, sourceHash, step);
       await step('write agreement evidence', () => {
         writeFileSync(join(work, 'agreement-result.json'), JSON.stringify(result));
         const evidence = join(directory, generated.name);
         rmSync(evidence, { recursive: true, force: true });
         renameSync(work, evidence);
       });
-      if (!cached) await step('write agreement cache', () => cache?.write(result));
+      if (!cached && !fresh && generated.name !== liveProgram) await step('write agreement cache', () => cache?.write(result));
       if (process.env.SPARQ_QUERY_TIMINGS) {
         appendFileSync(process.env.SPARQ_QUERY_TIMINGS, JSON.stringify({
-          program: generated.name, status: result.status, cached: Boolean(cached), imported: Boolean(cached?.imported), ms: performance.now() - start,
+          program: generated.name, status: result.status, liveHelper: Boolean(fresh), cached: !fresh && Boolean(cached), imported: Boolean(cached?.imported), ms: performance.now() - start,
         }) + '\n');
       }
       return result;
@@ -133,7 +176,10 @@ export async function checkPrograms(claims, { directory, prepare, check, cache, 
   // queues to minimize duplication if an artifact is late.
   const all = [...programs.values()];
   const [left, right, own] = localFirst ? schedulePrograms(all, item => item.generated.name) : [[], [], all];
-  const queue = [...own, ...left.reverse(), ...right.reverse()].values();
+  // Use any remaining local work before waiting for the helper's conclusion.
+  const ordered = [...own, ...left.reverse(), ...right.reverse()];
+  if (receive) ordered.sort((a, b) => Number(a.generated.name === liveProgram) - Number(b.generated.name === liveProgram));
+  const queue = ordered.values();
   await Promise.all(Array.from({ length: jobs }, async () => {
     for (const program of queue) {
       try { program.result = await run(program); } catch (error) { program.failure = error.message; }
@@ -191,7 +237,12 @@ async function context({ root, directory, nargo, bb, jobs }) {
   const cacheDir = process.env.SPARQ_QUERY_AGREEMENT_CACHE;
   const incoming = process.env.SPARQ_QUERY_IMPORT_DIR;
   const imports = incoming ? ['0', '1'].map(id => join(incoming, id)) : [];
-  const cache = cacheDir ? agreementCache(cacheDir, agreementCacheInputs(nargo, bb, crsPins), expectedStatus, imports) : undefined;
+  const inputs = cacheDir && agreementCacheInputs(nargo, bb, crsPins);
+  const cache = cacheDir ? agreementCache(cacheDir, inputs, expectedStatus, imports) : undefined;
+  const receipt = inputs && liveReceipt(inputs, expectedStatus);
+  const liveDir = process.env.SPARQ_QUERY_LIVE_OUTPUT;
+  const deadline = Number(process.env.SPARQ_QUERY_LIVE_UNTIL);
+  const receive = incoming && deadline ? source => receiveLive(incoming, receipt, source, deadline) : undefined;
   const check = async (work, generated, sourceHash, step) => {
     await step('stage sources', () => {
       for (const [name, text] of Object.entries(generated.files)) {
@@ -223,9 +274,23 @@ async function context({ root, directory, nargo, bb, jobs }) {
       // Above the prover bound the WebAssembly compiler can run out of its 32-bit
       // memory. Only that trap is tolerated, and the program keeps its native key
       // with no agreement claim; any other failure still fails the ratchet.
-      let trapped = false;
-      await step('WebAssembly compile', async () => { try { await compile(); } catch (error) { if (/^WebAssembly compile: RuntimeError: (unreachable|memory access out of bounds|Out of memory)/m.test(String(error.stderr || ''))) trapped = true; else throw error; } });
-      if (trapped) return result('native-key-wasm-compiler-trap');
+      let diagnostic;
+      await step('WebAssembly compile', async () => {
+        try { await compile(); } catch (error) {
+          const match = trapPattern.exec(String(error.stderr || ''));
+          if (!match || error.code !== 1 || error.signal) throw error;
+          diagnostic = match[0];
+        }
+      });
+      if (diagnostic) {
+        const outcome = result(trapStatus);
+        if (liveDir && generated.name === liveProgram) {
+          const data = receipt.seal(outcome, readFileSync(join(work, 'vk')), diagnostic);
+          mkdirSync(liveDir, { recursive: true });
+          writeFileSync(join(liveDir, 'receipt.json'), JSON.stringify(data), { flag: 'wx' });
+        }
+        return outcome;
+      }
     }
     await step('bytecode and ABI agreement', () => equalArtifacts(JSON.parse(readFileSync(join(work, 'wasm-program.json'))), JSON.parse(readFileSync(artifactPath))));
     if (keyed) await step('key agreement', () => equalKeys(readFileSync(join(work, 'wasm.vk')), readFileSync(join(work, 'vk'))));
@@ -240,6 +305,7 @@ async function context({ root, directory, nargo, bb, jobs }) {
       return { name: generated.name, files: { ...sources, ...generated.files } };
     },
     check,
+    receive,
     cache,
     jobs: pipeline ? 2 : jobs,
     localFirst: Boolean(incoming),
@@ -252,7 +318,7 @@ async function context({ root, directory, nargo, bb, jobs }) {
 // the other 69 averaged 77 seconds. Two slots overlap, so the coordinator's
 // 38 minutes of build + proofs give each helper about 4560 slot-seconds.
 const estimates = new Map([
-  ['query_7434756280a6f4c6b9c14d6c2912a89e9bfd2bc17871381ae35911d724291f16', 1800],
+  [liveProgram, 1800],
   ['query_03bc47154cae90f2635973fc584079e3e19b6eb6fe921055d1f4622533c0dc52', 1442],
   ['query_46436d20b1524003e3938c428923f883d3a090c395abc42d16000afa05e73436', 1199],
   ['query_560599cb4c1ca8b0ae2e46985dec5148d2af9138b4c26c568678ce007fc5b224', 1138],
@@ -289,7 +355,16 @@ export async function precompute(inputs, stripe, deadline) {
   assert(Number.isSafeInteger(deadline), 'missing compiler deadline');
   const { claims, options } = await context(inputs);
   assert(options.cache, 'precomputation needs a cache');
-  const selected = stripePrograms(claims, options.prepare, stripe);
+  if (stripe === 'live') {
+    const claim = claims.find(c => options.prepare(c).name === liveProgram);
+    if (claim) {
+      const [result] = await checkPrograms([claim], { ...options, cache: undefined, jobs: 1 });
+      console.log('Fresh comparison', liveProgram, result.status);
+    }
+    return;
+  }
+  const selected = stripePrograms(claims, options.prepare, stripe)
+    .filter(c => options.prepare(c).name !== liveProgram);
   const queue = selected.values();
   let checked = 0;
   const workers = await Promise.allSettled(Array.from({ length: options.jobs }, async () => {
