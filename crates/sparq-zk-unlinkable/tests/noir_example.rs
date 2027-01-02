@@ -178,7 +178,7 @@ fn delegated_noir() -> String {
     let first = delegated(Some(SHOP), Some(&["ageOver", "livesIn"]));
     for (field, value) in &first[""] {
         match field.as_str() {
-            "now" => global("NOW", "u64", value),
+            "now" => global("NOW", "Field", value),
             "verifier" | "nullifier" | "dsk" => global(&field.to_uppercase(), "Field", value),
             _ => {}
         }

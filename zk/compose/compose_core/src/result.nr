@@ -15,7 +15,7 @@
 use crate::hashes::{commit_fold, h2, h3, h4, TYPE_CODE_LITERAL};
 use crate::issuer::{schnorr_verify, Point};
 use crate::revoke::revoke_unset_check;
-use crate::filter_int::filter_int_check;
+use crate::filter_int::filter_int_check_blackbox;
 use crate::result_integer::full_u64_check;
 
 pub global N: u32 = 16;
@@ -33,9 +33,9 @@ global ACCEPTED_STATUS: Field = 0x5a4b5349475f414c;
 pub fn small_integer_check(operand: Field, op: u32, bound: u64, value: u8) {
     assert(value <= 99, "integer exceeds successful-result lane");
     if value < 10 {
-        filter_int_check::<1>(operand, op, bound, true, [48 + value]);
+        filter_int_check_blackbox::<1>(operand, op, bound, true, [48 + value]);
     } else {
-        filter_int_check::<2>(operand, op, bound, true, [48 + value / 10, 48 + value % 10]);
+        filter_int_check_blackbox::<2>(operand, op, bound, true, [48 + value / 10, 48 + value % 10]);
     }
 }
 

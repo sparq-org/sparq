@@ -32,7 +32,9 @@
 //! - An end before `until`, unless the issuer revokes the credential.
 
 use crate::holder::{holder_key_digest, holder_pok};
-use crate::issuer::{Point, schnorr_verify};
+use crate::issuer::Point;
+use crate::order::{assert_64_bits, compare, OP_LE};
+use crate::signature::verify;
 use crate::unlinkable::{credential_with_claims, Graph, Issuer, Policy, Status};
 use poseidon::poseidon2::Poseidon2;
 
@@ -50,7 +52,7 @@ pub struct Delegation {
     /// The name of the only verifier, or zero for each one.
     pub verifier: Field,
     /// The last moment, in seconds since 1970.
-    pub until: u64,
+    pub until: Field,
     /// Whether every claim may be shown.
     pub all: bool,
     /// If not, the claims with these predicates. With fewer of them, one is there twice.
@@ -69,7 +71,7 @@ pub fn delegation_message(credential: Field, delegate: Field, d: Delegation) -> 
             credential,
             delegate,
             d.verifier,
-            d.until as Field,
+            d.until,
             d.all as Field,
             d.predicates[0],
             d.predicates[1],
@@ -81,9 +83,11 @@ pub fn delegation_message(credential: Field, delegate: Field, d: Delegation) -> 
 }
 
 /// The delegation allows this verifier, this moment and these claims.
-fn allows<let C: u32>(d: Delegation, verifier: Field, now: u64, claims: [[Field; 2]; C]) {
+fn allows<let C: u32>(d: Delegation, verifier: Field, now: Field, claims: [[Field; 2]; C]) {
     assert(d.verifier * (d.verifier - verifier) == 0, "the delegation is for another verifier");
-    assert(now <= d.until, "the delegation has ended");
+    assert_64_bits(now);
+    assert_64_bits(d.until);
+    assert(compare(OP_LE, now, d.until), "the delegation has ended");
     for claim in claims {
         let mut allowed = d.all;
         for predicate in d.predicates {
@@ -97,7 +101,7 @@ fn allows<let C: u32>(d: Delegation, verifier: Field, now: u64, claims: [[Field;
 pub fn delegated_claims<let N: u32, let C: u32, let I: u32, let D: u32, let A: u32>(
     policy: Policy,
     verifier: Field,
-    now: u64,
+    now: Field,
     epoch: Field,
     nullifier: Field,
     claims: [[Field; 2]; C],
@@ -113,7 +117,7 @@ pub fn delegated_claims<let N: u32, let C: u32, let I: u32, let D: u32, let A: u
 
     // The holder allows the delegate to do this.
     let delegate_digest = holder_key_digest(dpk);
-    schnorr_verify(
+    verify(
         delegation.holder,
         delegation.r,
         delegation.s,
@@ -138,7 +142,7 @@ use crate::unlinkable_example as credential;
 
 struct Case {
     verifier: Field,
-    now: u64,
+    now: Field,
     epoch: Field,
     nullifier: Field,
     claims: [[Field; 2]; 4],
@@ -208,6 +212,20 @@ fn a_delegation_has_an_end() {
     let mut c = case(example::DELEGATION);
     c.now = c.delegation.until + 1;
     c.check();
+}
+
+// A time before all others would be in time for every delegation.
+#[test(should_fail_with = "number out of range, or digits of another number")]
+fn a_negative_time_is_refused() {
+    let delegation = example::DELEGATION;
+    allows(delegation, delegation.verifier, -1, [[delegation.predicates[0], 0]]);
+}
+
+#[test(should_fail_with = "call to assert_max_bit_size")]
+fn an_end_of_65_bits_is_refused() {
+    let mut delegation = example::DELEGATION;
+    delegation.until = 0x10000000000000000;
+    allows(delegation, delegation.verifier, 0, [[delegation.predicates[0], 0]]);
 }
 
 #[test(should_fail_with = "the delegation is for another verifier")]

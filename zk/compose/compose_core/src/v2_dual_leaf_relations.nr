@@ -107,7 +107,15 @@ pub fn scan_v2_dual_leaf_check<let K: u32, let N: u32, let R: u32>(
             identities[g],
         );
     }
-    scan_check::<K, N, R>(commitments, pattern, rows, row_count, attribution, counts, enc);
+    scan_check::<K, N, R>(
+        commitments,
+        pattern,
+        rows,
+        row_count as Field,
+        attribution,
+        counts.map(|c| c as Field),
+        enc,
+    );
 }
 
 /// The V2 component-witnessed HIDDEN-JOIN relation: recompute both graphs'
@@ -163,12 +171,12 @@ pub fn join_eq_v2_dual_leaf_check<let N_A: u32, let N_B: u32>(
         commit_a,
         commit_b,
         join_commitment,
-        slot_a,
-        slot_b,
+        slot_a as Field,
+        slot_b as Field,
         enc_a,
-        counts_a,
+        counts_a as Field,
         enc_b,
-        counts_b,
+        counts_b as Field,
         row_a,
         row_b,
         blinding,
@@ -270,7 +278,7 @@ mod tests {
         scan(commitment + 1, triple);
     }
 
-    #[test(should_fail_with = "disclosed row not in any committed graph")]
+    #[test(should_fail_with = "matching triple missing from disclosed rows")]
     fn the_v2_scan_relation_refuses_another_row() {
         let (commitment, triple) = committed();
         scan(commitment, [triple[0], triple[1], triple[2] + 1]);

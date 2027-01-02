@@ -8,7 +8,7 @@
 //! per-length conditional writes. `proof-methods/acir/` has the derivation
 //! and a hand-written ACIR version of the same relation.
 
-global IV: [u32; 8] = [
+pub(crate) global IV: [u32; 8] = [
     0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
 ];
 global PERMUTATION: [u32; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
@@ -68,7 +68,7 @@ fn g(s: &mut [u32; 16], a: u32, b: u32, c: u32, d: u32, x: u32, y: u32) {
 }
 
 /// The BLAKE3 compression function, returning the chaining value.
-fn compress(cv: [u32; 8], block: [u32; 16], block_len: u32, flags: u32) -> [u32; 8] {
+pub(crate) fn compress(cv: [u32; 8], block: [u32; 16], block_len: u32, flags: u32) -> [u32; 8] {
     let mut s: [u32; 16] = [0; 16];
     for i in 0..8 {
         s[i] = cv[i];

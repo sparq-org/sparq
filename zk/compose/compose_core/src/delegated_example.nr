@@ -6,7 +6,7 @@ use crate::issuer::Point;
 
 pub global VERIFIER: Field = 0x0e5ba9cc1cdcbaee3a8c0ca07cb9d4232390c46c0b6d05295f5005b6e56bd7ee;
 
-pub global NOW: u64 = 1801353600;
+pub global NOW: Field = 1801353600;
 
 pub global NULLIFIER: Field = 0x1c6b0e8daa838ac90ed8ab354423adb0d1db620dbcd77e09adfdabc611501680;
 

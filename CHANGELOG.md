@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2] - 2027-01-01
+
 ### Added
 
 - **HTTP and HTTPS `LOAD`** in updates is available with the opt-in `load-http` feature of
@@ -36,13 +38,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **sparq-lws-crypt:** `StreamSealer` and `StreamOpener` seal and open bytes of any length in
   constant memory, for objects that are too large for one envelope (format `s1`).
 
+- **sparq-server:** `partial=true` on a SELECT with JSON results returns the rows found before a time,
+  row or byte limit in a complete document. Its last member, `partial`, gives the reason and a token
+  for the next part. The parts joined are the complete answer (#2709). In `sparq-engine`,
+  `query_json_part_prepared_with_budget` evaluates one part.
+
 ### Changed
+
+- **sparq-reason, sparq-reason-wasm:** N3 rules in WebAssembly use the fast paths for transitive
+  properties and joins with IRIs of up to 72 bytes, as on other machines. Before, IRIs
+  longer than 36 bytes switched them off there.
 
 - **sparq-introspect:** `facets`, and with it `POST /facets` and the MCP tool, counts a whole
   graph from the POS index, and builds the text only of values that can be among the most
   frequent. The benchmark now compares it with the same counts in SPARQL (#2708).
 
+- **sparq-core:** `Graph::compact` and `Graph::vacuum` open the named graphs of a store on
+  several threads. A store opens each graph on first use, so a whole compaction has to open
+  all that were not used yet.
+
 ### Fixed
+
+- **sparq-engine:** `EXISTS` with a `MINUS` gives the answer of SPARQL 1.1 when the group also has
+  `VALUES`, `BIND`, a path, `GRAPH`, `SERVICE`, a triple term or another `EXISTS`. Before, the
+  terms of the tested solution were compared only after the `MINUS`, so it removed too much.
 
 - **sparq-engine:** `=` and `<` compare `xsd:hexBinary` and `xsd:base64Binary` values by their bytes. They compared the
   text, so `"FF"^^xsd:hexBinary` was not equal to `"ff"^^xsd:hexBinary`.
@@ -112,6 +131,104 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **sparq-lws-core (LWS):** after a change that could not be put back at once, a container listing no longer stays without
   `Last-Modified` until the next change to the container.
 
+- Live query results of `sparq-server` keep the base direction of a value (`its:dir`), and a
+  change of the direction alone is reported. A live query that fails gives the status and the
+  message of `/sparql`, also for a memory limit and for a refused `SERVICE`. Live queries no
+  longer miss updates after a restore while other clients were writing. (#2874)
+
+### Merged changes
+
+- fix(engine): apply the rule for MINUS in every EXISTS group (#8330)
+- perf(reason): use the N3 fast paths for everyday IRIs in WebAssembly too (#8418)
+- fix(client): bring the tracked wasm declarations up to date (#8485)
+- fix(reason): run OWL 2 RL in WebAssembly (#8382)
+- feat(zk): prove conclusions, single visits and unlinkable claims from hidden facts (#8142)
+- fix(engine): compare hexBinary and base64Binary by their bytes (#8204)
+- perf(wasm): leave the literal search of regex out of browser packages (#8049)
+- fix(gui): say when a proof would need limits on the facts (#8476)
+- fix(lws): delete the bytes of a replaced member behind the shared index (#8357)
+- perf(core): open a store's graphs on several threads before a whole compaction (#8232)
+- fix(server): report an update that commits while an event stream opens (#8201)
+- perf(engine): compute with small integers a block of rows at a time (#8127)
+- feat(engine): LOAD over HTTP from allowed hosts, off by default (#8154)
+- fix(lws): send an empty file when its last bytes are asked for (#8415)
+- perf(core): keep closed named graphs small in memory (#8125)
+- fix(lws): keep the date of a folder when two tasks see the same owed touch (#8219)
+- fix(engine): cast doubles to strings as XPath defines it (#8135)
+- perf(core): keep only the numbers and dates in the value caches (#8105)
+- fix(engine): compare durations and times of day by value (#8096)
+- feat(cli): answer a question in plain language with ask (#8087)
+- fix(gui): importing by address resolves short IRIs and asks for RDF (#8354)
+- fix(lws): read Link, Slug and Content\-Type of a new resource as the client meant them (#8331)
+- perf(engine): compile shared parts of the engine once (#8046)
+- fix(shaclc): indent nested shapes, escape control characters in long strings (#8391)
+- fix(reason): read constants in Datalog rules as Turtle does (#8324)
+- fix(gui): read and write queries in the builder as SPARQL defines them (#8206)
+- perf(engine): look up compatible rows with unbound cells (#8044)
+- fix(server): live queries keep text direction, errors and updates (#8355)
+- fix(wasm): repair faults in the packages for the browser (#8322)
+- perf(lws): look up a resource's record without a query (#8124)
+- perf(core): build small named graphs side by side (#8071)
+- perf(engine): compare stored nodes without building their terms (#8042)
+- fix(gui): repair faults that unusual data shows in the workbench (#8341)
+- fix(server): pass the W3C protocol tests (#8136)
+- perf(core): load large files in chunks and fix parallel Turtle and TriG cuts (#7833)
+- fix(lws): wait for a stop signal before the first connection (#8056)
+- fix(engine): answer LIMIT and ASK over a triple term with variables (#8028)
+- fix(gui): keep the views of the app true to the data (#8213)
+- fix(engine\-service): refuse broken XML answers of SERVICE (#8089)
+- feat(lws\-core): decide the Solid surface by ACP \(opt\-in\) (#7760)
+- perf(engine): use the sparse join plans on compressed stores (#8005)
+- fix(gui): keep every imported file and judge credentials by their real dates (#8205)
+- perf(reason): match the joins of an N3 premise in a better order (#8038)
+- perf(core): stop decoding a compressed block after the range ends (#8013)
+- perf(engine): start a join operand from the keys of a small one (#7979)
+- feat(server,cli): resolve V\("phrase"\) in terse queries (#7977)
+- perf(reason): skip an N3 rule while nothing it reads changes (#8037)
+- feat(sparq\-text): one ranking for keyword search over many collections (#8220)
+- feat(n3\-compat): a package with the API of N3\.js (#8153)
+- fix(gui): show an edit in every form field with the same path (#8077)
+- perf(reason): check the depth of a long N3 list once (#8034)
+- perf(reason\-dl): classify an OWL 2 DL ontology on one growing model (#8026)
+- perf(engine): choose between the spatial index and direct checks by cost (#7966)
+- fix(acbench): generate the corpus that the parameters promise (#8284)
+- fix(hdt): read headers with quotes, and keep a file when a graph is refused (#8132)
+- fix(engine\-serialize): keep every default graph slice and valid prefixes (#8221)
+- fix(shacl): find every shape that the shapes graph defines (#8170)
+- feat(comunica\-compat): a package with the API of Comunica's QueryEngine (#8147)
+- fix(reason\-el): apply domains, ranges and every property chain (#7981)
+- feat(gui): prove answers about workspace facts in the ZK tool (#7975)
+- feat(engine,server): partial answers with a token to continue (#7963)
+- fix(lws\-wasm): restore a pod that is nearly full from its snapshot (#8356)
+- fix(jsonld): bundle the published contexts instead of shortened ones (#8316)
+- fix(client): let the web app connect to a server on the same machine (#8266)
+- fix(acbench): compare query answers with something else than themselves (#8258)
+- feat(zk): read derived credentials from JSON\-LD, and notice planted faults in the crate (#8237)
+- fix(shacl): read a function call whose node has other statements (#8148)
+- fix(serve): keep the change log readable after a failed write, and end a broken NATS connection (#8139)
+- fix(substrate): compare large decimals exactly, and test the arithmetic behind it (#8115)
+- feat(fedclient): sign in to private sources such as Solid pods (#8100)
+- perf(wasm): sort lists outside the query engine through one shared sort (#8050)
+- feat(reason): a second N3 parser, generated from a grammar (#7962)
+- feat(server): complete the terms of one named graph (#7960)
+- feat(lws): keep each snapshot's key list in the object store (#7955)
+- fix(http3,lws\-blob\-fs): pass on trailers and accept only regular files (#8263)
+- fix(py): raise the errors that Python code expects and refuse stale reads (#8228)
+- fix(n3\-patch): refuse a formula as the patch resource (#8114)
+- fix(codec): read a misnamed text file that starts like bzip2 (#8112)
+- perf(spargebra): read function calls through one table (#8070)
+- fix(jsonld): accept a protected term that is defined again with the same meaning (#8008)
+
+### Package plan
+
+- `@sparq-org/eyereasoner-compat` — ship v0.2.2
+- `@sparq-org/solid-server` — ship v0.2.2
+- `@sparq-org/sparq` — ship v0.2.2
+- `ghcr.io/sparq-org/sparq-server` — ship v0.2.2
+- `sparq-rdf` — ship v0.2.2
+
+The CLI and desktop archives follow the tag. See the [release notes](https://github.com/sparq-org/sparq/releases/tag/v0.2.2) for verified registry versions.
+
 ## [0.2.1] - 2026-12-31
 
 0.2.0 was tagged, but its release build stopped, because the native Solid server did not
@@ -128,9 +245,6 @@ is not on npm or PyPI. 0.2.1 is the first complete release with the changes list
   works when the index directory is a mount point. In Rust, `Graph::compact_named_slot`
   (sparq-core) and `EmbeddedSparqClient::compact_graph` (sparq-lws-core) fold the log of one
   named graph and leave the other graphs alone. (#7189)
-- **sparq-core:** `Graph::compact` and `Graph::vacuum` open the named graphs of a store on
-  several threads. A store opens each graph on first use, so a whole compaction has to open
-  all that were not used yet.
 
 - **sparq-jsonld:** documents that name the same context by URL share the parsed and processed
   context, as long as the loader returns the same text. The loader is still asked for each
@@ -147,21 +261,10 @@ is not on npm or PyPI. 0.2.1 is the first complete release with the changes list
 
 ### Added
 
-- **sparq-server:** `partial=true` on a SELECT with JSON results returns the rows found before a time,
-  row or byte limit in a complete document. Its last member, `partial`, gives the reason and a token
-  for the next part. The parts joined are the complete answer (#2709). In `sparq-engine`,
-  `query_json_part_prepared_with_budget` evaluates one part.
 - **Which graphs a query reads.** `sparq_engine::with_read_trace` (feature `read-trace`)
   reports the graphs that queries read, across worker threads and under a `DatasetView`.
   `sparq-server --access-audit-graphs` (feature `access-audit`) writes them to the
   access-audit sink for each query on `/sparql` (#3376).
-
-### Fixed
-
-- Live query results of `sparq-server` keep the base direction of a value (`its:dir`), and a
-  change of the direction alone is reported. A live query that fails gives the status and the
-  message of `/sparql`, also for a memory limit and for a refused `SERVICE`. Live queries no
-  longer miss updates after a restore while other clients were writing. (#2874)
 
 ### Merged changes
 
@@ -3162,7 +3265,8 @@ reproduce):
   single-pattern/FILTER comparisons short-circuit via index range-counting and are excluded
   from the claims above.
 
-[Unreleased]: https://github.com/sparq-org/sparq/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/sparq-org/sparq/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/sparq-org/sparq/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/sparq-org/sparq/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/sparq-org/sparq/compare/v0.1.10...v0.2.0
 [0.1.10]: https://github.com/sparq-org/sparq/compare/v0.1.9...v0.1.10

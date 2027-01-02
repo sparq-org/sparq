@@ -78,7 +78,7 @@
       }
     },
     "filter_decimal_i3_f2": {
-      "circuit_size": 17416,
+      "circuit_size": 6397,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -116,7 +116,7 @@
       }
     },
     "filter_f64": {
-      "circuit_size": 3634,
+      "circuit_size": 202,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -135,7 +135,7 @@
       }
     },
     "filter_f64_d1": {
-      "circuit_size": 17416,
+      "circuit_size": 6844,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -154,7 +154,7 @@
       }
     },
     "filter_f64_d2": {
-      "circuit_size": 17416,
+      "circuit_size": 6859,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -173,7 +173,7 @@
       }
     },
     "filter_f64_d3": {
-      "circuit_size": 17416,
+      "circuit_size": 6877,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -192,7 +192,7 @@
       }
     },
     "filter_f64_d4": {
-      "circuit_size": 17416,
+      "circuit_size": 6907,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -211,7 +211,7 @@
       }
     },
     "filter_int_d1": {
-      "circuit_size": 17416,
+      "circuit_size": 6037,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -230,7 +230,7 @@
       }
     },
     "filter_int_d2": {
-      "circuit_size": 17416,
+      "circuit_size": 6052,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -249,7 +249,7 @@
       }
     },
     "filter_int_d3": {
-      "circuit_size": 17416,
+      "circuit_size": 6071,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -268,7 +268,7 @@
       }
     },
     "filter_int_d4": {
-      "circuit_size": 17416,
+      "circuit_size": 6099,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -287,7 +287,7 @@
       }
     },
     "filter_signed_int_d2": {
-      "circuit_size": 17416,
+      "circuit_size": 6334,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -306,7 +306,7 @@
       }
     },
     "filter_signed_int_d4": {
-      "circuit_size": 17416,
+      "circuit_size": 6373,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -325,7 +325,7 @@
       }
     },
     "filter_value_dl_bool": {
-      "circuit_size": 3032,
+      "circuit_size": 232,
       "lane": "value",
       "configs": {
         "string-canonical": {
@@ -345,7 +345,7 @@
       }
     },
     "filter_value_dl_datetime": {
-      "circuit_size": 3070,
+      "circuit_size": 315,
       "lane": "value",
       "configs": {
         "string-canonical": {
@@ -365,7 +365,7 @@
       }
     },
     "filter_value_dl_decimal": {
-      "circuit_size": 3070,
+      "circuit_size": 315,
       "lane": "value",
       "configs": {
         "string-canonical": {
@@ -385,7 +385,7 @@
       }
     },
     "filter_value_dl_f64": {
-      "circuit_size": 4502,
+      "circuit_size": 363,
       "lane": "value",
       "configs": {
         "string-canonical": {
@@ -405,7 +405,7 @@
       }
     },
     "filter_value_dl_int": {
-      "circuit_size": 3033,
+      "circuit_size": 305,
       "lane": "value",
       "configs": {
         "string-canonical": {
@@ -425,7 +425,7 @@
       }
     },
     "hidden_issuer_d10": {
-      "circuit_size": 24922,
+      "circuit_size": 4249,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -444,7 +444,7 @@
       }
     },
     "hidden_issuer_d4": {
-      "circuit_size": 24452,
+      "circuit_size": 3779,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -463,7 +463,7 @@
       }
     },
     "holder_pok": {
-      "circuit_size": 10334,
+      "circuit_size": 1669,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -482,7 +482,7 @@
       }
     },
     "holder_set_d4": {
-      "circuit_size": 10650,
+      "circuit_size": 1985,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -501,7 +501,7 @@
       }
     },
     "holder_set_once_d10": {
-      "circuit_size": 11197,
+      "circuit_size": 2532,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -520,7 +520,7 @@
       }
     },
     "holder_set_once_d4": {
-      "circuit_size": 10727,
+      "circuit_size": 2062,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -539,7 +539,7 @@
       }
     },
     "join_eq_na16_nb16": {
-      "circuit_size": 7025,
+      "circuit_size": 3684,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -559,7 +559,7 @@
       }
     },
     "join_eq_na16_nb64": {
-      "circuit_size": 12885,
+      "circuit_size": 8644,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -579,7 +579,7 @@
       }
     },
     "join_eq_na64_nb16": {
-      "circuit_size": 12885,
+      "circuit_size": 8644,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -599,7 +599,7 @@
       }
     },
     "join_eq_na64_nb64": {
-      "circuit_size": 18681,
+      "circuit_size": 13604,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -619,7 +619,7 @@
       }
     },
     "join_eq_v2dl_na16_nb16": {
-      "circuit_size": 45233,
+      "circuit_size": 44763,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -700,7 +700,7 @@
       }
     },
     "path_reach_d2_k1_n16": {
-      "circuit_size": 5156,
+      "circuit_size": 2029,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -719,7 +719,7 @@
       }
     },
     "path_reach_d4_k1_n16": {
-      "circuit_size": 5497,
+      "circuit_size": 2254,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -738,7 +738,7 @@
       }
     },
     "path_reach_d4_k2_n16": {
-      "circuit_size": 8322,
+      "circuit_size": 4385,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -757,7 +757,7 @@
       }
     },
     "path_reach_d8_k1_n16": {
-      "circuit_size": 6180,
+      "circuit_size": 2703,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -1700,7 +1700,7 @@
       }
     },
     "revoke_hidden_ref_d10_a4": {
-      "circuit_size": 4308,
+      "circuit_size": 1597,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -1778,7 +1778,7 @@
       }
     },
     "scan_k1_n16_r4": {
-      "circuit_size": 5991,
+      "circuit_size": 2302,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -1798,7 +1798,7 @@
       }
     },
     "scan_k1_n16_r8": {
-      "circuit_size": 7038,
+      "circuit_size": 2663,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -1818,7 +1818,7 @@
       }
     },
     "scan_k1_n64_r4": {
-      "circuit_size": 14923,
+      "circuit_size": 7806,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -1838,7 +1838,7 @@
       }
     },
     "scan_k1_n64_r8": {
-      "circuit_size": 18850,
+      "circuit_size": 8167,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -1858,7 +1858,7 @@
       }
     },
     "scan_k2_n16_r4": {
-      "circuit_size": 9254,
+      "circuit_size": 4423,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -1878,7 +1878,7 @@
       }
     },
     "scan_k2_n16_r8": {
-      "circuit_size": 11261,
+      "circuit_size": 4784,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -1898,7 +1898,7 @@
       }
     },
     "scan_k2_n64_r4": {
-      "circuit_size": 27054,
+      "circuit_size": 15431,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -1918,7 +1918,7 @@
       }
     },
     "scan_k2_n64_r8": {
-      "circuit_size": 34821,
+      "circuit_size": 15792,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -1938,7 +1938,7 @@
       }
     },
     "scan_v2dl_k1_n16_r4": {
-      "circuit_size": 25095,
+      "circuit_size": 24215,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -1959,7 +1959,7 @@
       }
     },
     "unlinkable_claims_n16_c4_i4_d10_a4": {
-      "circuit_size": 35045,
+      "circuit_size": 9329,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -1978,7 +1978,7 @@
       }
     },
     "unlinkable_delegated_n16_c4_i4_d10_a4": {
-      "circuit_size": 55413,
+      "circuit_size": 13083,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -2000,35 +2000,35 @@
   "comparison": {
     "integer": {
       "value_lane_member": "filter_value_dl_int",
-      "value_lane_circuit_size": 3033,
+      "value_lane_circuit_size": 305,
       "value_lane_method": "dual-leaf-v2",
       "string_lane_member": "filter_int_d2",
-      "string_lane_circuit_size": 17416,
+      "string_lane_circuit_size": 6052,
       "string_lane_method": "string-canonical",
-      "gate_reduction_x": 5.74
+      "gate_reduction_x": 19.84
     },
     "double": {
       "value_lane_member": "filter_value_dl_f64",
-      "value_lane_circuit_size": 4502,
+      "value_lane_circuit_size": 363,
       "value_lane_method": "dual-leaf-v2",
       "string_lane_member": "filter_f64_d2",
-      "string_lane_circuit_size": 17416,
+      "string_lane_circuit_size": 6859,
       "string_lane_method": "string-canonical",
-      "gate_reduction_x": 3.87
+      "gate_reduction_x": 18.9
     },
     "decimal": {
       "value_lane_member": "filter_value_dl_decimal",
-      "value_lane_circuit_size": 3070,
+      "value_lane_circuit_size": 315,
       "value_lane_method": "dual-leaf-v2"
     },
     "datetime": {
       "value_lane_member": "filter_value_dl_datetime",
-      "value_lane_circuit_size": 3070,
+      "value_lane_circuit_size": 315,
       "value_lane_method": "dual-leaf-v2"
     },
     "boolean": {
       "value_lane_member": "filter_value_dl_bool",
-      "value_lane_circuit_size": 3032,
+      "value_lane_circuit_size": 232,
       "value_lane_method": "dual-leaf-v2"
     }
   },

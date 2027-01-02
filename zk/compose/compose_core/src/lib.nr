@@ -21,6 +21,7 @@ pub mod hashes;
 // byte-unchanged. Carries the documented INV-VL downgrade; NOT externally
 // audited (sq-qhy4).
 pub mod dual_leaf_v2_leaf;
+pub mod graph;
 pub mod scan;
 pub mod filter_int;
 // Variable-length BLAKE3 opening of integer literals for the result profiles.
@@ -46,6 +47,12 @@ pub mod filter_value;
 pub mod filter_value_bool;
 pub mod revoke;
 pub mod issuer;
+// The curve arithmetic and the signature check of `issuer` with fewer gates, for the programs
+// whose compiled form is not pinned. NOT externally audited (sq-qhy4).
+pub mod digits;
+pub mod curve;
+pub mod short_literal;
+pub mod signature;
 // [OPUS-4.8] sq-xqfg (HolderPoP T5): in-circuit holder Proof-of-Possession (B2).
 pub mod holder;
 // Post-quantum issuer signature: LMS-shaped (LM-OTS w=4 + Merkle tree) over
@@ -62,6 +69,8 @@ pub mod v2_dual_leaf_relations;
 // paths `p+`/`p*` under the bounded existence-only statement of
 // research/zksparql-fragment-extension.md sec 4 (depth D a compile-time constant
 // per member, disclosed by the VK identity; mechanism (a) on #1591).
+// The comparisons of a FILTER on numbers and doubles, without a lookup table.
+pub mod order;
 pub mod path;
 // Conclusions from hidden facts, for the RDFS rules, `owl:sameAs` and N3 rules. Each has
 // compiled members, but no manifest carries their proofs and `verify_manifest` does not
