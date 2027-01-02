@@ -90,7 +90,6 @@ def check_capacity(capacity: dict, data: dict, snapshot: dict) -> None:
     expected = {
         name for name in snapshot["benchmarks"]
         if name.startswith(("result_v1_", "result_v2_"))
-        or name in {f"filter_int_d{digits}" for digits in range(1, 5)}
     }
     if set(capacity["members"]) != expected:
         raise ValueError("capacity evidence member inventory differs from the gate snapshot")

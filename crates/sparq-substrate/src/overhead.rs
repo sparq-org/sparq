@@ -16,7 +16,7 @@
 //!
 //! For each kernel the harness times two implementations over the *same* input:
 //!
-//! - the **substrate** kernel exactly as the engine (and a future reasoner) call
+//! - the **substrate** kernel as the engine and reasoners call
 //!   it — the monomorphic-over-`Id=u32`, no-`Box<dyn>`, `#[inline]` free function
 //!   from [`crate::join`] / [`crate::numeric`] / [`crate::compare`], driven through
 //!   its generalisation surface: the `JoinKeys` column descriptor, the generic
@@ -69,10 +69,8 @@
 //!   the raw substrate/hand-rolled nanoseconds alongside every ratio so a reader can
 //!   judge the signal, and it takes the **min of K reps** (the standard robust
 //!   estimator for the fastest uncontended path).
-//! - The harness is **behaviour-checked, not just timed**: each kernel's two
-//!   implementations must produce the *same* result (row count / accumulated value)
-//!   on every rep, and the joins the same rows on the last. A fast-but-wrong
-//!   hand-rolled loop cannot flatter the ratio — see [`Kernel::agree`].
+//! - [`Kernel::agree`] checks the row count or accumulated value on every repetition and the
+//!   join rows on the last. The minimum timings can come from different repetitions.
 
 use crate::compare::{compare_terms, CompareTerm, LiteralKind, TermClass};
 use crate::join::{build_table, hash_probe_serial, key_hash, merge_join, JoinKeys, NoBudget};
@@ -98,15 +96,11 @@ pub struct Kernel {
     pub substrate_ns: u64,
     /// Min-over-reps nanoseconds for the **hand-rolled** equivalent.
     pub handrolled_ns: u64,
-    /// Whether the two implementations produced the identical observable result: the same
-    /// row count or value on every rep, and for the joins the same rows on the last. A
-    /// `false` here invalidates the ratio (the loops are not equivalent) and MUST be
-    /// surfaced, never hidden.
+    /// Whether the row counts or accumulated values agree on every repetition. On the last
+    /// repetition the merge join also compares rows in order and the hash join compares
+    /// multisets. A mismatch invalidates the ratio.
     pub agree: bool,
-    /// The honest root cause of a NON-negligible overhead, if any — recorded in the
-    /// envelope so a reader (and the paper) sees WHY a kernel is not ~0, per the
-    /// "report it as measured, never bend the number to the claim" rule. `None` when
-    /// the kernel sits at zero within noise (nothing to explain).
+    /// An optional explanation supplied by the kernel, independent of the measured ratio.
     pub root_cause: Option<&'static str>,
 }
 
@@ -152,7 +146,8 @@ pub struct OverheadReport {
 
 impl OverheadReport {
     /// Run the full kernel suite at the given per-kernel `reps` (min-over-reps),
-    /// tagging the run with an `environment` and a `host_note`.
+    /// tagging the run with an `environment` and a `host_note`. A `reps` value
+    /// of zero requests one timed repetition.
     ///
     /// `environment` MUST be `"canonical"` only on a dedicated quiet host; pass
     /// `"indicative"` on a shared/dev box so the emitted envelope cannot be cited

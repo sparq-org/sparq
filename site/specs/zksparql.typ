@@ -70,8 +70,16 @@
 
 #sotd()
 
+#intro-section("archived", "Archived implementation")[
+  sparq no longer contains the manifest verifier and the scan, join, filter and path circuits that
+  this document transcribes. They are not sound, must not be used for real proofs, and are kept for
+  reference in the #link("https://github.com/sparq-org/sparq-zk-compose-archive")[archive repository]; statements
+  below about the reference implementation are about that code. New work should use _SPARQL Query
+  Answers over Verifiable Credentials_ and its proof methods.
+]
+
 #intro-section("audit-status", "Implementation and audit status")[
-  A reference implementation of everything marked *implemented* below exists in the sparq
+  A reference implementation of everything marked *implemented* below existed in the sparq
   repository #cite("SPARQ") as two opt-in, unpublished crates — `sparq-zk` (commitment and
   attestation) and `sparq-zk-compose` (circuit family, manifest, verifier) — together with an
   adversarial ("forge") test suite. However, the implementation has *not* been reviewed by an

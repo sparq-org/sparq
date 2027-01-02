@@ -32,14 +32,8 @@
 //! This is a CONSTANTS + PREDICATE library. `sparq_zk_compose_core` depends on it
 //! and `compose_core/src/dual_leaf_v2_leaf.nr` uses [`in_handle_band`],
 //! [`VALUE_NONE_V2`] and [`LANG_NONE`] to assert the band exclusion and the
-//! `LANG_NONE` separation at the witnessed component sites of the
-//! `scan_v2dl_k1_n16_r4` / `join_eq_v2dl_na16_nb16` members.
-//!
-//! Those two members are not reachable from any verifier path: no `CircuitId`
-//! names either package, so nothing here constrains a proof that is verified
-//! today. The shipped `scan_*` / `join_eq_*` members are untouched (their sources
-//! are hash-pinned by the `bench/zk-compose` measurement evidence), so adding this
-//! library changed no existing circuit.
+//! `LANG_NONE` separation at the witnessed component sites. No compiled circuit
+//! uses it, so nothing here constrains a proof that is verified today.
 //!
 //! The DECIMAL lane constant is scale-parameterised
 //! (`decimal_lane_const(fd)`, `params = "scale=<fd>"`) and so is not a single
@@ -47,8 +41,7 @@
 //!
 //! # Honesty (load-bearing)
 //!
-//! The dual-leaf value lane carries the documented INV-VL downgrade
-//! (`zk/compose/compose_core/src/filter_value.nr`): value<->lexical agreement on
+//! The dual-leaf value lane carries the documented INV-VL downgrade: value<->lexical agreement on
 //! the value-FILTER lane rests on trusted-issuer honesty, not machine
 //! enforcement. The whole ZK estate is research-grade and NOT externally
 //! audited. Nothing in this file is a soundness or privacy guarantee.
@@ -69,9 +62,7 @@ pub global HANDLE_BAND_LIMIT: Field = 0x10000000000000000;
 pub global VALUE_NONE_V2: Field =
     0x00fe2f1f6b7aca564b1ccd5dc072a739e14179b3abee2e971bd03acb54de1016;
 
-/// The "no language" tag of the value lane's `LANG_CONST` slot, unchanged from
-/// V1 -- the same reserved element
-/// `zk/compose/compose_core/src/filter_value.nr::LANG_NONE` carries.
+/// The "no language" tag of the value lane's `LANG_CONST` slot, unchanged from V1.
 pub global LANG_NONE: Field = 1;
 
 /// The V2 `xsd:integer` lane constant (`params = ""`).

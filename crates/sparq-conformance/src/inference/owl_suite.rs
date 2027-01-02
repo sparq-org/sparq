@@ -285,17 +285,18 @@ pub fn run_suite(export: &Path, out: &mut Vec<TestResult>) -> Result<(), String>
 fn run_case(case: Case, out: &mut Vec<TestResult>) {
     let ident = case.ident.clone();
     let mut push = |kind: &str, outcome: Outcome| {
-        // A fail on a documented-divergence test is reported as the divergence,
-        // with the observed reason attached. A divergence-listed test that
-        // PASSES is reported as a pass (flagging the stale entry).
         let outcome = match outcome {
-            Outcome::Fail(observed) => match DOCUMENTED_DIVERGENCES
-                .iter()
-                .find(|(name, _)| *name == ident)
+            Outcome::Fail(observed)
+                if observed == "conclusion not entailed by the RL/RDF-rules closure" =>
             {
-                Some((_, rationale)) => Outcome::Divergence(rationale, observed),
-                None => Outcome::Fail(observed),
-            },
+                match DOCUMENTED_DIVERGENCES
+                    .iter()
+                    .find(|(name, _)| *name == ident)
+                {
+                    Some((_, rationale)) => Outcome::Divergence(rationale, observed),
+                    None => Outcome::Fail(observed),
+                }
+            }
             other => other,
         };
         out.push(TestResult {
@@ -517,6 +518,24 @@ fn fix_doctype_quotes(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::DOCUMENTED_DIVERGENCES;
+
+    #[test]
+    fn documented_conclusion_does_not_excuse_a_bad_premise() {
+        let mut rows = Vec::new();
+        super::run_case(
+            super::Case {
+                ident: "chain2trans1".into(),
+                status: Some("Approved".into()),
+                checks: vec!["positive-entailment"],
+                premise: Some("<bad".into()),
+                conclusion: None,
+                nonconclusion: None,
+                imports: false,
+            },
+            &mut rows,
+        );
+        assert!(matches!(rows[0].outcome, super::Outcome::Fail(_)));
+    }
 
     /// sq-pbz04.1.3 — the per-divergence disposition pass. Every
     /// documented divergence must carry an explicit PERMANENT disposition

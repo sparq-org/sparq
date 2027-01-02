@@ -18,13 +18,13 @@ use sparq_zk::{
 };
 use sparq_zk_compose::{
     driver::CircuitProver,
-    manifest::{DisclosedTerm, StatusListSnapshot},
+    types::{DisclosedTerm, StatusListSnapshot},
     result::{
         PreparedResult, PrivateIntegerCapacity, ResultCredential, ResultError, ResultOptions,
         ResultPolicy, ResultPresentation, ResultWork, WitnessSelection,
         prepare_result_with_options, verify_result,
     },
-    verifier::{InMemorySeenNonces, VerifierNonce},
+    nonce::{InMemorySeenNonces, VerifierNonce},
 };
 use std::{
     collections::BTreeMap,

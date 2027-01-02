@@ -7,6 +7,12 @@
 
 # ZK soundness audit — GPT-5.6 (codex) STAND-IN for the external cryptographer audit (sq-qhy4)
 
+> **Partly archived code.** The manifest verifier and its circuits, which this document builds on,
+> left sparq on 2 January 2027. They are not sound and must not be used for real proofs. The code is in
+> [sparq-zk-compose-archive](https://github.com/sparq-org/sparq-zk-compose-archive).
+
+<!-- a separate note (MD028) -->
+
 > 🤖 **SPARQ agent** — audit record. This is an **AI-conducted** ZK soundness
 > audit driven by **GPT-5.6 (`codex` CLI, codex-cli 0.144.1)** as an explicit
 > **stand-in** for the accredited-human-cryptographer audit the maintainer has

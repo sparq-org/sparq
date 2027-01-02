@@ -58,6 +58,27 @@ async fn shared_embedded_delete_is_one_atomic_job_and_returns_the_overwritten_ke
     assert!(shared.list_children(parent).await.unwrap().is_empty());
 }
 
+/// The store deletes the bytes of the record that a write replaced, so it has to learn of it.
+#[tokio::test]
+async fn a_shared_index_returns_the_record_that_a_child_replaced() {
+    let shared = SharedStore::new(InMemorySparqClient::new());
+    let (parent, child) = ("https://pod.example/c/", "https://pod.example/c/item");
+    let meta = |key: &str| ResourceMeta {
+        content_type: "text/plain".into(),
+        blob_key: key.into(),
+        etag: format!("\"{key}\""),
+        last_modified: None,
+        append_seq: 0,
+    };
+    shared.put_meta(parent, meta("parent")).await.unwrap();
+    let mut replaced = Vec::new();
+    for key in ["old", "new"] {
+        let previous = shared.replace_child(parent, child, meta(key)).await;
+        replaced.push(previous.unwrap().map(|record| record.blob_key));
+    }
+    assert_eq!(replaced, [None, Some("old".into())]);
+}
+
 #[derive(Clone)]
 struct TestBlob {
     body: Bytes,

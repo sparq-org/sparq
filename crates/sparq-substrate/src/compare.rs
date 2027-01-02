@@ -97,11 +97,14 @@ pub enum LiteralKind {
     /// A language-tagged string — orders by lexical value (same-tag pairs strictly,
     /// cross-tag pairs by the same lexical value via the string fallback).
     Lang = 5,
+    /// A well-formed `xsd:time`, duration or Gregorian value such as `xsd:gYear`: orders by
+    /// value (`sparq_core::temporal::OtherTime`).
+    OtherTime = 6,
     /// Everything else — other XSD datatypes, unknown datatypes, and ILL-FORMED
     /// numeric/boolean/temporal lexicals (which must not sit in a value-ordered kind: mixing a
     /// value order with a lexical fallback inside one kind is exactly the
     /// intransitivity this rank exists to remove) — orders lexically.
-    Other = 6,
+    Other = 7,
 }
 
 /// The minimal observation surface [`compare_terms`] needs from a term to compute the
@@ -175,15 +178,14 @@ pub trait CompareTerm: Sized {
     /// tower) — the collapsed f64 tie then stands, for EVERY member of that tie class.
     /// A purely symbolic consumer with no exact numeric tier returns `None`.
     ///
-    /// The engine's relational `=`/`<` keep the XPath PROMOTED semantics (a
-    /// float/double operand promotes the pair to f64, so `2^53+1 = 2^53E0` is true
-    /// there); this total order deliberately REFINES those promoted ties — every strict
-    /// promoted verdict is preserved (rounding is monotonic), only ties are split.
-    /// sq-rikm7 / sq-wjl8i
+    /// `Num::cmp_relational` promotes to `f32` for float
+    /// pairs with integers or decimals and to `f64` for pairs with doubles.
+    /// The total order can distinguish values tied by promotion.
     fn exact_cmp(&self, other: &Self) -> Option<Ordering>;
 
     /// The **strict** value comparison for same-family typed literals the numeric arm
-    /// cannot decide — principally `xsd:dateTime` / `xsd:date` by timeline, and the
+    /// cannot decide — principally `xsd:dateTime` / `xsd:date` by timeline, other times and
+    /// durations by value, and the
     /// lenient same-tag / same-other-XSD lexical orders. `Some(ordering)` only when the
     /// operands are value-comparable; `None` when they are not (the algorithm then
     /// falls back to the string form, exactly as `compare_values` did).
@@ -194,8 +196,9 @@ pub trait CompareTerm: Sized {
     /// # Contract: TOTALITY within the temporal kinds — sq-2k5py
     ///
     /// For a pair that BOTH classify as [`DateTime`](LiteralKind::DateTime) (or both as
-    /// [`Date`](LiteralKind::Date)) this must return `Some`: the temporal kinds admit **no**
-    /// string fallback. The relational operators' comparison is deliberately PARTIAL — a
+    /// [`Date`](LiteralKind::Date), or both as [`OtherTime`](LiteralKind::OtherTime)) this must
+    /// return `Some`: the temporal kinds admit **no** string fallback. The relational
+    /// operators' comparison is deliberately PARTIAL — a
     /// tz-less dateTime against a tz-carrying one inside XPath's ±14h window is
     /// indeterminate (a type error) — but routing those pairs to the lexical fallback mixes
     /// timeline-decided and lexical-decided pairs inside ONE kind, which is the same
@@ -235,18 +238,20 @@ pub trait CompareTerm: Sized {
 /// # The kind-first literal order — sq-wjl8i
 ///
 /// Within the literal class, terms first rank by [`LiteralKind`] (numeric < boolean <
-/// dateTime < date < string < language-tagged < other); ONLY same-kind pairs compare by
+/// dateTime < date < string < language-tagged < other times < other); ONLY same-kind pairs
+/// compare by
 /// value. Same-kind: the [`Numeric`](LiteralKind::Numeric) kind orders by exact numeric
 /// value — the lenient `f64` fast path, with `NaN` totalised FIRST (before `-INF`,
 /// `NaN == NaN` — the XPath 3.1 `fn:sort` choice) and an f64 TIE rechecked exactly via
 /// [`exact_cmp`](CompareTerm::exact_cmp) (distinct integers beyond 2^53, high-precision
 /// decimals, and the mixed exact/inexact pair all order by exact rational value);
 /// every other kind orders by [`strict_cmp`](CompareTerm::strict_cmp) where it decides
-/// (dateTime/date by timeline, booleans, same-tag / same-other-XSD lexically), else by
+/// (dates, times and durations by value, booleans, same-tag / same-other-XSD lexically), else by
 /// the lexical [`value_str`](CompareTerm::value_str) fallback.
 ///
 /// That lexical fallback is only lawful for the kinds that are lexical EVERYWHERE. Inside
-/// the [`DateTime`](LiteralKind::DateTime) / [`Date`](LiteralKind::Date) kinds it is
+/// the [`DateTime`](LiteralKind::DateTime) / [`Date`](LiteralKind::Date) /
+/// [`OtherTime`](LiteralKind::OtherTime) kinds it is
 /// **not**: mixing timeline-decided and lexical-decided pairs in one kind is intransitive
 /// exactly as the cross-kind fallback was, so
 /// [`strict_cmp`](CompareTerm::strict_cmp) is contracted to be TOTAL there (its
@@ -257,9 +262,8 @@ pub trait CompareTerm: Sized {
 /// the cross-KIND ranking and the NaN / exact-tie refinements are documented
 /// extensions in the region the spec leaves undefined (see [`LiteralKind`]).
 ///
-/// Returns `None` only when (a) a within-class string fallback is needed but a term has
-/// no string form (an unbound/error reaching a literal compare), or (b) a
-/// [`TermClass::Triple`]-classed term yields no [`triple_parts`](CompareTerm::triple_parts).
+/// Returns `None` if a required string or [`triple_parts`](CompareTerm::triple_parts)
+/// is missing, including during recursive comparison.
 /// A `NaN` operand no longer yields `None` (the sq-ma9fb doc-drift, fixed with the
 /// behaviour): callers mapping `None` to `Ordering::Equal` no longer make `NaN` "equal"
 /// to every numeric.

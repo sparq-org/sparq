@@ -70,8 +70,8 @@
 //! co-binding here binds honest sparq ingest only. The §13 rule set is itself
 //! registered as an OPEN external-audit obligation (gap CR-G8 / sq-qhy4).
 //! Nothing here is a soundness or privacy guarantee. Host half ONLY — the
-//! `filter_value_dl_datetime` circuit member is the paired follow-on bead
-//! (sq-wz99x); no circuit/verifier change lands here.
+//! circuit `filter_value_dl_datetime` (sq-wz99x) is in
+//! <https://github.com/sparq-org/sparq-zk-compose-archive>.
 
 use crate::dual_leaf::{DualLeafComponents, DualLeafError};
 use crate::field::{field_from_hash_bytes, Fr};

@@ -1,11 +1,12 @@
-//! Evaluate the inner pattern of a semijoin for the solutions of the outer one.
+//! Evaluate one operand of a join for the solutions of the other one.
 //!
-//! EXISTS only reads the inner solutions that are compatible with some outer
-//! row. [`eval_restricted`] may omit every other solution, and must keep the
-//! multiplicity of those it returns. It starts index lookups from the distinct
-//! outer keys if the estimates, which include the matches of each key, make
-//! that clearly cheaper than a plan without the keys. The lookups stop if they
-//! cost much more than estimated, so a wrong estimate wastes little.
+//! EXISTS, a join, OPTIONAL and MINUS only read the solutions of an operand
+//! that are compatible with some row of the other one. [`eval_restricted`] may
+//! omit every other solution, and must keep the multiplicity of those it
+//! returns. It starts index lookups from the distinct keys of the known side if
+//! the estimates, which include the matches of each key, make that clearly
+//! cheaper than a plan without the keys. The lookups stop if they cost much
+//! more than estimated, so a wrong estimate wastes little.
 
 use super::*;
 
@@ -34,14 +35,77 @@ pub(super) fn eval_restricted(
     outer: &Bindings,
     projection: Option<&[Variable]>,
 ) -> Result<Bindings, String> {
+    if let Some(b) = try_restricted(graph, local, p, outer, 2.0)? {
+        return Ok(b);
+    }
+    eval_operator(graph, p, &[], || eval_graph_pattern_unsubstituted(graph, local, p, projection))
+}
+
+/// Can one operand be evaluated for the solutions of the other? They can come
+/// in another order, which decides the rows of an unordered LIMIT, so canonical
+/// answers keep the ordinary plan.
+pub(super) fn allowed(local: &LocalVocab) -> bool {
+    sip::enabled()
+        && local.correlation.is_empty()
+        && !local.substitute_exists_domains
+        && !budget::evaluation_capacity_active()
+        && !budget::canonical_answers()
+        && !recording()
+}
+
+/// The solutions of `p` for a join, an OPTIONAL or a MINUS with `known`, or
+/// `None` to evaluate `p` as usual.
+pub(super) fn operand(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    p: &GraphPattern,
+    known: &Bindings,
+) -> Result<Option<Bindings>, String> {
+    if !allowed(local) || !repeatable(p) {
+        return Ok(None);
+    }
+    // Two large operands are more common here than many rows for each key.
+    try_restricted(graph, local, p, known, 1.0 / BIND_PROBE_COST as f64)
+}
+
+/// A proof lists the triples that the ordinary plan reads.
+fn recording() -> bool {
+    #[cfg(feature = "zk")]
+    return crate::zk::enabled();
+    #[cfg(not(feature = "zk"))]
+    false
+}
+
+/// [`eval_restricted`], or `None` if no part of `p` should start from the keys.
+/// `most` limits the rows of `outer` that are read to find the keys, for each
+/// triple that a plan without them would read.
+fn try_restricted(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    p: &GraphPattern,
+    outer: &Bindings,
+    most: f64,
+) -> Result<Option<Bindings>, String> {
     // A bound walk records the path and its direction as a single operator.
     if matches!(p, GraphPattern::Path { .. }) {
-        if let Some(b) = path_group::try_group(graph, local, p, Some(outer))? {
+        let b = path_group::try_group(graph, local, p, Some(outer))?;
+        if let Some(b) = &b {
             budget::check_with_width(b.rows.len(), b.vars.len())?;
-            return Ok(b);
         }
+        return Ok(b);
     }
-    eval_operator(graph, p, &[], || restricted(graph, local, p, outer, projection))
+    let mark = trace::enabled().then(trace::checkpoint);
+    let mut found = true;
+    let b = eval_operator(graph, p, &[], || {
+        Ok(restricted(graph, local, p, outer, most)?.unwrap_or_else(|| {
+            found = false;
+            Bindings::unsorted(Vec::new(), Vec::new())
+        }))
+    })?;
+    if let Some(mark) = mark.filter(|_| !found) {
+        trace::rewind(mark);
+    }
+    Ok(found.then_some(b))
 }
 
 fn restricted(
@@ -49,51 +113,136 @@ fn restricted(
     local: &mut LocalVocab,
     p: &GraphPattern,
     outer: &Bindings,
-    projection: Option<&[Variable]>,
-) -> Result<Bindings, String> {
+    most: f64,
+) -> Result<Option<Bindings>, String> {
     use GraphPattern as G;
     if is_conjunctive(p) {
         budget::check(0)?;
         let mut patterns = Vec::new();
         let mut filters = Vec::new();
         flatten_conjunction(p, &mut patterns, &mut filters);
-        if let Some(mut b) = seeded(graph, &patterns, outer)? {
-            #[cfg(test)]
-            SEEDED.set(SEEDED.get() + 1);
-            for filter in &filters {
-                filter_solutions(graph, local, p, &mut b, filter)?;
+        let Some(mut b) = seeded(graph, &patterns, outer, most)? else {
+            return Ok(None);
+        };
+        #[cfg(test)]
+        SEEDED.set(SEEDED.get() + 1);
+        for filter in &filters {
+            filter_solutions(graph, local, p, &mut b, filter)?;
+        }
+        return Ok(Some(b));
+    }
+    // Within a subquery, only the variables that it returns are those outside.
+    let visible = |variables: &[Variable]| -> Option<Bindings> {
+        let columns: Vec<usize> = (0..outer.vars.len()).filter(|&c| variables.contains(&outer.vars[c])).collect();
+        let rows = || outer.rows.iter().map(|row| columns.iter().map(|&c| row[c]).collect()).collect();
+        let vars = columns.iter().map(|&c| outer.vars[c].clone()).collect();
+        (!columns.is_empty()).then(|| Bindings::unsorted(vars, rows()))
+    };
+    let b = match p {
+        G::Join { left, right } => {
+            if let Some(b) = path_group::try_group(graph, local, p, Some(outer))? {
+                return Ok(Some(b));
             }
-            return Ok(b);
+            if let Some(l) = try_restricted(graph, local, left, outer, most)? {
+                return join_operand(graph, local, l, right).map(Some);
+            }
+            let Some(r) = try_restricted(graph, local, right, outer, most)? else {
+                return Ok(None);
+            };
+            return join_operand(graph, local, r, left).map(Some);
         }
-        return eval_graph_pattern_unsubstituted(graph, local, p, projection);
-    }
-    match p {
         G::Union { left, right } => {
-            let l = eval_restricted(graph, local, left, outer, projection)?;
-            let r = eval_restricted(graph, local, right, outer, projection)?;
-            Ok(union_bindings(l, r))
+            let l = try_restricted(graph, local, left, outer, most)?;
+            let r = try_restricted(graph, local, right, outer, most)?;
+            if l.is_none() && r.is_none() {
+                return Ok(None);
+            }
+            let l = l.map_or_else(|| eval_graph_pattern(graph, local, left), Ok)?;
+            let r = r.map_or_else(|| eval_graph_pattern(graph, local, right), Ok)?;
+            return Ok(Some(union_bindings(l, r)));
         }
-        G::Filter { expr, inner }
-            if matches!(
-                inner.as_ref(),
-                G::Union { .. } | G::Join { .. } | G::Filter { .. } | G::Bgp { .. }
-            ) && can_skip_expression(expr) =>
-        {
-            let mut b = eval_restricted(graph, local, inner, outer, None)?;
-            filter_solutions(graph, local, inner, &mut b, expr)?;
-            Ok(b)
-        }
-        G::Join { .. } => match path_group::try_group(graph, local, p, Some(outer))? {
-            Some(b) => Ok(b),
-            None => eval_graph_pattern_unsubstituted(graph, local, p, projection),
+        G::Filter { inner, .. }
+        | G::LeftJoin { left: inner, .. }
+        | G::Minus { left: inner, .. }
+        | G::Extend { inner, .. }
+        | G::Distinct { inner }
+        | G::Reduced { inner } => try_restricted(graph, local, inner, outer, most)?,
+        // Every solution of a group has its key.
+        G::Project { inner, variables } | G::Group { inner, variables, .. } => match visible(variables) {
+            Some(outer) => try_restricted(graph, local, inner, &outer, most)?,
+            None => None,
         },
-        _ => eval_graph_pattern_unsubstituted(graph, local, p, projection),
+        _ => None,
+    };
+    let Some(mut b) = b else {
+        return Ok(None);
+    };
+    Ok(Some(match p {
+        G::Filter { inner, expr } => {
+            filter_solutions(graph, local, inner, &mut b, expr)?;
+            b
+        }
+        G::LeftJoin { right, expression, .. } => eval_optional_from(graph, local, b, right, expression.as_ref(), None)?,
+        G::Minus { right, .. } => {
+            let r = eval_operand(graph, local, right, &b)?;
+            minus_bindings(b, r)
+        }
+        G::Extend { variable, expression, .. } => extend_bindings(graph, local, b, variable, expression)?,
+        G::Distinct { .. } => {
+            distinct_bindings(&mut b);
+            b
+        }
+        G::Project { variables, .. } => project_bindings(b, variables),
+        G::Group { variables, aggregates, .. } => group_aggregate(graph, local, b, variables, aggregates)?,
+        _ => b,
+    }))
+}
+
+/// Join `known` to the solutions of another operand.
+pub(super) fn join_operand(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    known: Bindings,
+    p: &GraphPattern,
+) -> Result<Bindings, String> {
+    if let Some(joined) = try_sip_join(graph, local, &known, p, SipJoin::Inner)? {
+        return Ok(joined);
     }
+    let b = eval_operand(graph, local, p, &known)?;
+    Ok(join_bindings(known, b))
+}
+
+/// Can parts of `p` be evaluated for fewer solutions, and in another order? A
+/// call must not have an effect or a failure that would then be missing.
+pub(super) fn repeatable(p: &GraphPattern) -> bool {
+    struct Repeatable;
+    impl crate::algebra_walk::Visitor for Repeatable {
+        fn pattern(&mut self, p: &GraphPattern) -> bool {
+            !matches!(p, GraphPattern::Service { .. })
+        }
+        fn expression(&mut self, e: &Expression) -> bool {
+            !matches!(e, Expression::FunctionCall(f, _) if !can_skip_call(f))
+        }
+        fn aggregate(&mut self, a: &AggregateExpression) -> bool {
+            use AggregateFunction as F;
+            // SAMPLE and GROUP_CONCAT show the order of their solutions.
+            !matches!(
+                a,
+                AggregateExpression::FunctionCall { name: F::Sample | F::GroupConcat { .. } | F::Custom(_), .. }
+            )
+        }
+    }
+    crate::algebra_walk::all_pattern(p, &mut Repeatable)
 }
 
 /// Join a connected plain BGP to the distinct outer keys by index lookups, or
 /// return `None` to plan it without them.
-fn seeded(graph: &Graph, patterns: &[TriplePattern], outer: &Bindings) -> Result<Option<Bindings>, String> {
+fn seeded(
+    graph: &Graph,
+    patterns: &[TriplePattern],
+    outer: &Bindings,
+    most: f64,
+) -> Result<Option<Bindings>, String> {
     if patterns.is_empty()
         || view::default_is_empty()
         || !bgp_uses_binary(patterns)
@@ -110,7 +259,10 @@ fn seeded(graph: &Graph, patterns: &[TriplePattern], outer: &Bindings) -> Result
     let scan = prepared.iter().map(|p| p.est).min().unwrap_or(0);
     let (_, cold) = plan(graph, &prepared, None);
     // Repeated keys are common, but reading them has a cost too.
-    if (outer.rows.len() / 2) as f64 > cold {
+    let too_many = outer.rows.len() as f64 > cold * most;
+    #[cfg(test)]
+    let too_many = too_many && !ALWAYS.get();
+    if too_many {
         return Ok(None);
     }
     let columns: Vec<usize> = (0..outer.vars.len())
@@ -161,7 +313,7 @@ fn seeded(graph: &Graph, patterns: &[TriplePattern], outer: &Bindings) -> Result
             work = usize::MAX;
         }
     }
-    if !accept {
+    if !accept || budget::keep_ordinary_plan() {
         return Ok(None);
     }
     for i in order {

@@ -4,6 +4,12 @@
 
 # Cryptographic review — readiness (sparq crypto estate)
 
+> **Archived, 2 January 2027.** The manifest verifier (`verify_manifest`), its circuits and its
+> tests are no longer in this repository. They are not sound, must not be used for real proofs, and
+> are in [sparq-zk-compose-archive](https://github.com/sparq-org/sparq-zk-compose-archive).
+> What this document says about that verifier describes the archived code. The proof methods that
+> remain are research code without an external audit, so the conclusions about production use stand.
+
 **Framework:** Cryptographic review of sparq's crypto estate.
 **Bead:** `sq-toze.20` (this framework) under epic `sq-toze`; the ZK/MPC remediation it
 references lives under epic `sq-1s2`.
@@ -72,8 +78,8 @@ cryptographer's sign-off.**
 ## 2. The canonical public posture (do not contradict)
 
 `SECURITY.md` is sparq's canonical, published security posture. As reconciled with the
-post-remediation re-audit, its ZK heading is now §"`sparq-zk` and `sparq-zk-compose` — ZK
-verifier: remediated, but NOT externally audited" — it records that the **original** audit
+post-remediation re-audit, its ZK heading is now §"`sparq-zk` and `sparq-zk-compose`: research code,
+NOT externally audited" — it records that the **original** audit
 found the v1 verifier BROKEN, that the `sq-1s2` remediation has since **landed** the
 verifier-side binding layer, and that the internal re-audit found the verifier **"SOUND as
 landed for the threat model the prior audit assumed."** Crucially, it still instructs a

@@ -3,7 +3,7 @@
 //! Declining drops the entire partial dictionary, including any earlier rows.
 
 use super::{
-    is_sparql_directive_start, parse_turtle_body, scan_turtle_block, skip_ws_comments,
+    has_bare_cr, is_sparql_directive_start, parse_turtle_body, scan_turtle_block, skip_ws_comments,
     turtle_chunk_capacity, turtle_group_size, turtle_unit_end, ChunkPartials, Dict, Id,
     TurtleParser, TurtleUnit,
 };
@@ -20,77 +20,9 @@ pub(super) fn parse_document(bytes: &[u8], target: usize) -> Option<ChunkPartial
     if target < 2 {
         return None;
     }
-    let mut directives = Vec::new();
-    let mut start = skip_ws_comments(bytes, 0);
-    while start < bytes.len() {
-        let (end, directive) = turtle_unit_end(bytes, start)?;
-        if !directive {
-            if memchr::memchr(b'\n', &bytes[start..end]).is_some() {
-                return None;
-            }
-            break;
-        }
-        directives.extend_from_slice(&bytes[start..end]);
-        directives.push(b'\n');
-        start = skip_ws_comments(bytes, end);
-    }
+    let (directives, start) = leading_directives(bytes)?;
     let body = &bytes[start..];
-    // Count in fixed byte blocks. Only revisit blocks containing a cut,
-    // retaining one count per block instead of a range per statement.
-    const BLOCK: usize = 64 * 1024;
-    let counts = body
-        .par_chunks(BLOCK)
-        .enumerate()
-        .map(|(i, block)| {
-            let start = i * BLOCK;
-            // A comment ending in a dot can hide a continuation inside a
-            // triple term. Include one byte of overlap for a split opener.
-            let window = &body[start.saturating_sub(1)..start + block.len()];
-            if memchr::memmem::find(window, b"<<").is_some() {
-                return None;
-            }
-            let significant = |&b: &u8| !matches!(b, b' ' | b'\t' | b'\r');
-            // A line cut inside a long string has no lexical context. Look
-            // past the block edge for delimiters and extra units after a dot.
-            for at in memchr::memchr3_iter(b'"', b'\'', b'.', block) {
-                let next = &body[start + at + 1..];
-                let marker = block[at];
-                if marker == b'.' {
-                    if matches!(next.first(), Some(b' ' | b'\t' | b'\r'))
-                        && !matches!(
-                            next.iter().copied().find(significant),
-                            None | Some(b'\n' | b'#')
-                        )
-                    {
-                        return None;
-                    }
-                } else if next.starts_with(&[marker, marker]) {
-                    return None;
-                }
-            }
-            let mut count = 0;
-            for lf in memchr::memchr_iter(b'\n', block) {
-                count += 1;
-                // Reject continuations before any group builds a dictionary.
-                let lf = start + lf;
-                let dot = body[..lf].iter().rposition(significant)?;
-                if body[dot] != b'.' || body[..dot].ends_with(b"\\") {
-                    return None;
-                }
-                let next = &body[lf + 1..];
-                if next.is_empty() {
-                    break; // A final LF just terminates the preceding line.
-                }
-                let first = next.iter().position(significant)?;
-                if matches!(next[first], b'\n' | b'#' | b'@')
-                    || is_sparql_directive_start(next, first)
-                {
-                    return None;
-                }
-            }
-            Some(count)
-        })
-        .collect::<Option<Vec<_>>>()?;
+    let counts = count_lines(body)?;
     let lines = counts.iter().sum::<usize>() + usize::from(!body.ends_with(b"\n"));
     let per = turtle_group_size(lines, target)?;
     let mut cuts = vec![0];
@@ -118,25 +50,122 @@ pub(super) fn parse_document(bytes: &[u8], target: usize) -> Option<ChunkPartial
         .map(|(i, pair)| {
             let group = &body[pair[0]..pair[1]];
             let expected = per.min(lines - i * per);
-            // Successful simple parsing consumes one complete triple per line.
-            if let Some(partial) = parse(&directives, group, Some(expected)) {
-                return Some(partial);
-            }
-            // A language tag or escape can require the full parser in just
-            // this group. Check the proposed cut before giving it that input.
-            let block = scan_turtle_block(group, 0)?;
-            let (TurtleUnit::Statement(first), TurtleUnit::Statement(last)) =
-                (block.units.first()?, block.units.last()?)
-            else {
-                return None;
-            };
-            // Any intervening directive would add a unit without a statement.
-            if block.statements != expected || block.units.len() != expected {
-                return None;
-            }
-            parse_turtle_body(&directives, &group[first.start..last.end]).ok()
+            parse_group(&directives, group, expected)
         })
         .collect()
+}
+
+/// The directives before the first statement and the offset of that statement,
+/// or the end. `None` if the statement has several lines.
+pub(super) fn leading_directives(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
+    let mut directives = Vec::new();
+    let mut start = skip_ws_comments(bytes, 0);
+    while start < bytes.len() {
+        let (end, directive) = turtle_unit_end(bytes, start)?;
+        if !directive {
+            if memchr::memchr(b'\n', &bytes[start..end]).is_some() {
+                return None;
+            }
+            break;
+        }
+        directives.extend_from_slice(&bytes[start..end]);
+        directives.push(b'\n');
+        start = skip_ws_comments(bytes, end);
+    }
+    (!has_bare_cr(bytes, 0..start)).then_some((directives, start))
+}
+
+// Count in fixed byte blocks. Only revisit blocks containing a cut,
+// retaining one count per block instead of a range per statement.
+const BLOCK: usize = 64 * 1024;
+
+/// The LF count of each block of `body`, which starts at a line. `None` if a line
+/// does not look like one statement. [`parse_group`] detects what this overlooks.
+fn count_lines(body: &[u8]) -> Option<Vec<usize>> {
+    (0..body.len().div_ceil(BLOCK))
+        .into_par_iter()
+        .map(|i| count_block(body, i))
+        .collect()
+}
+
+/// [`count_lines`] on this thread.
+#[cfg(all(unix, feature = "mmap"))]
+pub(super) fn count_chunk(body: &[u8]) -> Option<usize> {
+    (0..body.len().div_ceil(BLOCK))
+        .map(|i| count_block(body, i))
+        .sum()
+}
+
+fn count_block(body: &[u8], i: usize) -> Option<usize> {
+    let start = i * BLOCK;
+    let block = &body[start..body.len().min(start + BLOCK)];
+    // A comment ending in a dot can hide a continuation inside a
+    // triple term. Include one byte of overlap for a split opener.
+    let window = &body[start.saturating_sub(1)..start + block.len()];
+    if memchr::memmem::find(window, b"<<").is_some() {
+        return None;
+    }
+    let significant = |&b: &u8| !matches!(b, b' ' | b'\t' | b'\r');
+    // A line cut inside a long string has no lexical context. Look
+    // past the block edge for delimiters and extra units after a dot.
+    for at in memchr::memchr3_iter(b'"', b'\'', b'.', block) {
+        let next = &body[start + at + 1..];
+        let marker = block[at];
+        if marker == b'.' {
+            if matches!(next.first(), Some(b' ' | b'\t' | b'\r'))
+                && !matches!(
+                    next.iter().copied().find(significant),
+                    None | Some(b'\n' | b'#')
+                )
+            {
+                return None;
+            }
+        } else if next.starts_with(&[marker, marker]) {
+            return None;
+        }
+    }
+    let mut count = 0;
+    for lf in memchr::memchr_iter(b'\n', block) {
+        count += 1;
+        // Reject continuations before any group builds a dictionary.
+        let lf = start + lf;
+        let dot = body[..lf].iter().rposition(significant)?;
+        if body[dot] != b'.' || body[..dot].ends_with(b"\\") {
+            return None;
+        }
+        let next = &body[lf + 1..];
+        if next.is_empty() {
+            break; // A final LF just terminates the preceding line.
+        }
+        let first = next.iter().position(significant)?;
+        if matches!(next[first], b'\n' | b'#' | b'@') || is_sparql_directive_start(next, first) {
+            return None;
+        }
+    }
+    Some(count)
+}
+
+/// Parses the `expected` lines of `group`, which were counted as in [`count_lines`].
+pub(super) fn parse_group(
+    directives: &[u8],
+    group: &[u8],
+    expected: usize,
+) -> Option<(Dict, Vec<[Id; 3]>)> {
+    // Successful simple parsing consumes one complete triple per line.
+    if let Some(partial) = parse(directives, group, Some(expected)) {
+        return Some(partial);
+    }
+    // A language tag or escape can require the full parser in just
+    // this group. Check the proposed cut before giving it that input.
+    let block = scan_turtle_block(group, 0)?;
+    let TurtleUnit::Statement(first) = block.units.first()? else {
+        return None;
+    };
+    // Any intervening directive would add a unit without a statement.
+    if block.statements != expected || block.units.len() != expected {
+        return None;
+    }
+    parse_turtle_body(directives, &group[first.start..]).ok()
 }
 
 pub(super) fn parse(
@@ -488,6 +517,7 @@ mod tests {
                 "<urn:t> a <urn:o> . @prefix x: <urn:> .\nx:t x:p x:o .",
                 "<urn:t> a <urn:o> . PREFIX x: <urn:> x:t x:p x:o .",
                 "pReFiX x: <urn:> x:t x:p x:o .",
+                "Version \"1.2\" PREFIX x: <urn:> x:t x:p x:o .",
                 "<urn:t> <urn:p> \"\"\"first .\n\\n\\nlast\"\"\" .",
                 "<urn:t> <urn:p> '''first .\n\\n\\nlast''' .",
                 &format!("{prefix}{padding}\"\"\"{value}\"\"\"@en ."),
@@ -638,6 +668,25 @@ mod tests {
                 assert_eq!(compare(&chunks, true), 2 * (body.lines().count() - 2));
             }
         }
+    }
+
+    #[test]
+    fn version_changes_decline_before_replaying_a_header() {
+        let header = b"@prefix : <http://a/> .\n";
+        for keyword in [
+            "VERSION \"1.2\"",
+            "veRSion'1.2'",
+            "Version# comment\n\"1.2\"",
+        ] {
+            let change = format!("{keyword} PREFIX : <http://b/> :s :p :o .\n");
+            assert!(leading_directives(change.as_bytes()).is_none());
+            assert!(parse_group(header, change.as_bytes(), 1).is_none());
+            let body = format!(":s :p :o .\n  {change}");
+            assert!(count_block(body.as_bytes(), 0).is_none());
+            let joined = format!(":s :p :o .{change}");
+            assert!(parse_group(header, joined.as_bytes(), 1).is_none());
+        }
+        assert_eq!(count_block(b":a :p :x .\n:version :p :y .\n", 0), Some(2));
     }
 
     #[test]

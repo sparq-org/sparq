@@ -1,7 +1,7 @@
 //! Cycle-safe JSON projection for wrapped RDF objects.
 //!
-//! [`JsonProjection`] renders a focus node, and everything reachable from it
-//! through outgoing predicates, as one JSON document. This is the Rust wrapper
+//! [`JsonProjection`] renders a focus node and follows outgoing predicates
+//! up to the configured depth in the default graph. This is the Rust wrapper
 //! slice of the still-unlanded rdfjs/wrapper JSON-mapping proposal in open PR
 //! #23: <https://github.com/rdfjs/wrapper/pull/23>. The document shape below is
 //! this crate's own; it is not a line-by-line port of that pull request.
@@ -34,8 +34,8 @@ use std::collections::{BTreeMap, HashSet};
 /// The node-expansion depth a [`JsonProjection`] uses unless told otherwise.
 ///
 /// Expansion recurses, so an unbounded depth would let a pathologically long
-/// chain of nodes exhaust the stack. Beyond this depth a node is emitted as a
-/// reference, exactly as a repeat is.
+/// chain of nodes exhaust the stack. At this depth, counting the root as zero,
+/// non-literals become references.
 pub const DEFAULT_MAX_DEPTH: usize = 64;
 
 /// What a projection emits when expansion reaches a node it has met before.
@@ -121,8 +121,8 @@ impl JsonProjection {
     ///
     /// Only outgoing predicates are followed, and only in the default graph —
     /// the same surface [`Node::out`](crate::Node::out) traverses. A focus term
-    /// absent from the graph projects to a node object with no predicates; a
-    /// literal focus projects to its value object.
+    /// absent from the graph has no predicates. At depth limit zero, even the
+    /// root is a reference unless it is a literal. Literals always become value objects.
     pub fn project(&self, node: &Node<'_>) -> String {
         let mut projector = Projector {
             projection: self,

@@ -90,8 +90,19 @@ pub struct EliasFano {
     l: u32,
     /// Number of encoded values.
     n: usize,
-    /// Significant bit count of `hi` (`n + (max >> l) + 1`).
-    hi_bits: usize,
+}
+
+/// The number of low bits per value and the length of the high-bits vector in bits, for `n`
+/// values (at least one) of which `max` is the last. `None` when the vector would be longer than
+/// the `u32` positions of the select directories can address.
+fn layout(n: usize, max: u64) -> Option<(u32, usize)> {
+    // `l = floor(log2(u / n))` balances the two halves: it makes the high-bits vector hold
+    // ~n zeros, so `hi` stays ~2n bits regardless of how large the values are.
+    let q = max.saturating_add(1) / n as u64;
+    let l = if q == 0 { 0 } else { 63 - q.leading_zeros() };
+    // +1 trailing zero so `select0(max >> l)` is always in range.
+    let hi_bits = (n as u64).checked_add(max >> l)?.checked_add(1)?;
+    Some((l, u32::try_from(hi_bits).ok()? as usize))
 }
 
 impl EliasFano {
@@ -112,24 +123,12 @@ impl EliasFano {
                 sel0: Vec::new(),
                 l: 0,
                 n: 0,
-                hi_bits: 0,
             });
         }
         if values.windows(2).any(|w| w[0] > w[1]) {
             return None;
         }
-        let max = values[n - 1];
-        // `l = floor(log2(u / n))` balances the two halves: it makes the high-bits vector hold
-        // ~n zeros, so `hi` stays ~2n bits regardless of how large the values are.
-        let q = max.saturating_add(1) / n as u64;
-        let l = if q == 0 { 0 } else { 63 - q.leading_zeros() };
-        let h_max = max >> l;
-        // +1 trailing zero so `select0(h_max)` is always in range.
-        let hi_bits = (n as u64).checked_add(h_max)?.checked_add(1)?;
-        if hi_bits > u64::from(u32::MAX) {
-            return None;
-        }
-        let hi_bits = hi_bits as usize;
+        let (l, hi_bits) = layout(n, values[n - 1])?;
 
         let mut hi = vec![0u64; hi_bits.div_ceil(64)];
         let lo_bits = n * l as usize;
@@ -166,7 +165,7 @@ impl EliasFano {
                 zeros += 1;
             }
         }
-        Some(Self { hi, lo, sel1, sel0, l, n, hi_bits })
+        Some(Self { hi, lo, sel1, sel0, l, n })
     }
 
     /// Number of encoded values.
@@ -217,23 +216,15 @@ impl EliasFano {
         }
     }
 
-    /// The `w`-th word of `hi` complemented, with any bits past `hi_bits` cleared so they are
-    /// not mistaken for real zeros by [`EliasFano::select0`].
-    #[inline]
-    fn zero_word(&self, w: usize) -> u64 {
-        let x = !self.hi[w];
-        let valid = self.hi_bits - w * 64;
-        if valid < 64 { x & (u64::MAX >> (64 - valid)) } else { x }
-    }
-
-    /// Bit position of the `j`-th zero in `hi`. `j` must be less than the zero count.
+    /// Bit position of the `j`-th zero in `hi`. `j` must be less than the zero count, so the
+    /// unused bits after the last zero are never reached.
     #[inline]
     fn select0(&self, j: usize) -> usize {
         let k = j / SAMPLE;
         let start = self.sel0[k] as usize;
         let mut rem = j - k * SAMPLE;
         let mut w = start / 64;
-        let mut word = self.zero_word(w) & (u64::MAX << (start % 64));
+        let mut word = !self.hi[w] & (u64::MAX << (start % 64));
         loop {
             let c = word.count_ones() as usize;
             if rem < c {
@@ -241,7 +232,7 @@ impl EliasFano {
             }
             rem -= c;
             w += 1;
-            word = self.zero_word(w);
+            word = !self.hi[w];
         }
     }
 
@@ -653,6 +644,52 @@ mod tests {
         let raw = values.len() * size_of::<u64>();
         assert!(ef.heap_bytes() > 0 && ef.heap_bytes() < raw, "ef {} vs raw {}", ef.heap_bytes(), raw);
         assert!(pef.heap_bytes() > 0 && pef.heap_bytes() < raw, "pef {} vs raw {}", pef.heap_bytes(), raw);
+    }
+
+    /// The select directories only choose where a seek starts, and a start that is too early
+    /// still ends at the right value. So compare the positions themselves.
+    #[test]
+    fn select_finds_every_one_and_zero() {
+        for (name, values) in shapes(3_000) {
+            let ef = EliasFano::encode(&values).unwrap();
+            let (_, bits) = layout(values.len(), *values.last().unwrap()).unwrap();
+            let is_one = |&p: &usize| ef.hi[p / 64] >> (p % 64) & 1 == 1;
+            let (ones, zeros): (Vec<_>, Vec<_>) = (0..bits).partition(is_one);
+            assert_eq!(ones.len(), values.len(), "{} ones", name);
+            for (i, &p) in ones.iter().enumerate() {
+                assert_eq!(ef.select1(i), p, "{} select1({})", name, i);
+            }
+            for (j, &p) in zeros.iter().enumerate() {
+                assert_eq!(ef.select0(j), p, "{} select0({})", name, j);
+            }
+        }
+    }
+
+    #[test]
+    fn layout_balances_the_halves_and_refuses_what_u32_cannot_address() {
+        assert_eq!(layout(1, 0), Some((0, 2)));
+        assert_eq!(layout(1_000, 7_992), Some((2, 1_000 + 1_998 + 1)));
+        assert_eq!(layout(1, u64::MAX), Some((63, 3)));
+        let n = 1usize << 31;
+        assert_eq!(layout(n, n as u64 - 2), Some((0, u32::MAX as usize)));
+        assert_eq!(layout(n, n as u64 - 1), None);
+    }
+
+    #[test]
+    fn heap_bytes_counts_every_part() {
+        // An allocation may be a little larger than asked for.
+        let close = |got: usize, want: usize| (want..=want + want / 16).contains(&got);
+        let values: Vec<u64> = (0..1_000).map(|i| i * 8).collect();
+        let ef = EliasFano::encode(&values).unwrap();
+        // 2 low bits per value, 2,999 high bits, and a sample for every `SAMPLE` ones and zeros.
+        let words = 2_000usize.div_ceil(64) + 2_999usize.div_ceil(64);
+        let samples = 1_000 / SAMPLE + 1 + 2_999 / SAMPLE + 1;
+        assert!(close(ef.heap_bytes(), 8 * words + 4 * samples), "{}", ef.heap_bytes());
+
+        let pef = PartitionedEliasFano::encode_with_partition(&values, 100).unwrap();
+        let inside: usize = pef.parts.iter().map(EliasFano::heap_bytes).sum();
+        let own = pef.heap_bytes() - pef.upper.heap_bytes() - inside;
+        assert!(close(own, 10 * (size_of::<EliasFano>() + 8)), "{own}");
     }
 
     proptest::proptest! {

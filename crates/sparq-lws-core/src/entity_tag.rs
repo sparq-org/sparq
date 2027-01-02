@@ -156,6 +156,27 @@ mod tests {
         }
     }
 
+    /// RFC 9110 section 8.8.3: every visible character but the quote, and every byte above ASCII.
+    #[test]
+    fn a_tag_holds_every_character_the_standard_allows() {
+        for c in 0..=u8::MAX {
+            let tag = [b'"', c, b'"'];
+            let allowed = c == 0x21 || (0x23..=0x7e).contains(&c) || c >= 0x80;
+            assert_eq!(single(&tag).is_some(), allowed, "{c:#x}");
+            assert_eq!(TagList::parse(&tag).is_ok(), allowed, "{c:#x}");
+        }
+    }
+
+    #[test]
+    fn a_member_ends_at_its_quote_or_at_a_comma() {
+        for list in ["\"a\" ", "\"a\"\t,", "\"a\" \t , \"b\"\t"] {
+            assert!(listed(list, "\"a\"", false), "{list:?}");
+        }
+        for list in ["\"a\"\"b\"", "\"a\" \"b\"", "\"a\" x", "\"a\"-, \"b\""] {
+            assert!(TagList::parse(list.as_bytes()).is_err(), "{list:?}");
+        }
+    }
+
     #[test]
     fn lists_wildcards_and_strength() {
         assert!(listed("\"a\", \"b\"", "\"b\"", false));

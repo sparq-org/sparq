@@ -259,7 +259,7 @@ RESOLUTION_QUANTA: dict[str, float] = {"s": 0.001, "milli": 1.0}
 # siblings (diskann ~34, pq ~22) sit ABOVE the milli floor (FLOOR_EXEMPT_UNITS) and stay
 # hard-gated as noisy metrics.
 # The anchored-name fallback only fires when a row carries no unit at all.
-DETERMINISTIC_UNITS = {"bytes", "count", "chars", "fixtures", "gates", "rows", "triples"}
+DETERMINISTIC_UNITS = {"bytes", "count", "checks", "chars", "fixtures", "gates", "rows", "triples"}
 DETERMINISTIC_NAME_RE = re.compile(r"(_bytes|_count|_chars|_deficit|_gates|_rows|_triples)$")
 
 # Exclude these exact trends from history comparisons and the missing-suite
@@ -307,7 +307,8 @@ def parse_data_js(text: str) -> dict:
     return json.loads(text)
 
 
-def history_values(series: list[dict], window: int = HISTORY_WINDOW) -> dict[str, list]:
+def history_values(series: list[dict], window: int = HISTORY_WINDOW,
+                   units: dict | None = None) -> dict[str, list]:
     """Per-metric last up-to-`window` published VALUES across the FULL retained series.
 
     `series` is entries[suite] from data.js: a list of {commit, date, benches:[{name,value,..}]}.
@@ -320,10 +321,18 @@ def history_values(series: list[dict], window: int = HISTORY_WINDOW) -> dict[str
     ordered = sorted(series, key=lambda e: e.get("date", 0))
     vals: dict[str, list] = {}
     for entry in ordered:
+        seen = set()
         for b in entry.get("benches", []):
             name = b.get("name")
             if name is not None:
-                vals.setdefault(name, []).append(b.get("value"))
+                if name in seen:
+                    vals[name][-1] = "duplicate historical measurement"
+                    continue
+                seen.add(name)
+                value = b.get("value")
+                if units and units.get(name) and b.get("unit") and b["unit"] != units[name]:
+                    value = f"unit mismatch ({b['unit']} vs {units[name]})"
+                vals.setdefault(name, []).append(value)
     return {n: v[-window:] for n, v in vals.items()}
 
 
@@ -607,8 +616,11 @@ def remeasure_via_shell(cmd: str, out_path: str):
     """
     def _fn() -> list[dict]:
         p = Path(out_path)
-        with contextlib.suppress(OSError):
-            p.unlink()
+        try:
+            p.unlink(missing_ok=True)
+        except OSError as exc:
+            log(f"cannot clear previous re-measurement ({exc})")
+            return []
         rc = subprocess.call(cmd, shell=True)
         if rc != 0:
             log(f"re-measure command exited {rc}; its readings are discarded (nothing relieved)")
@@ -696,7 +708,7 @@ def apply_baseline(report: dict, series: list[dict], baseline_fn) -> None:
         failures.update(dict.fromkeys(wanted, str(exc)))
         return
 
-    history = history_values(series, window=len(series))
+    history = history_values(series, window=len(series), units=report["units"])
     for name, row in wanted.items():
         unit, larger = report["units"][name], row[6]
         try:
@@ -764,9 +776,17 @@ def evaluate(current: list[dict], hist: dict[str, list]) -> tuple[int, dict]:
     quanta: dict[str, float] = {}
 
     current_by_name: dict[str, dict] = {}
+    if not current:
+        invalid.append(("results", "empty current run"))
     for row in current:
-        name = row.get("name")
-        if name is not None:
+        name = row.get("name") if isinstance(row, dict) else None
+        if not isinstance(name, str) or not name.strip():
+            invalid.append(("results", "missing metric name"))
+        elif name in current_by_name:
+            invalid.append((name, "duplicate current measurement"))
+        elif not isinstance(row.get("unit", ""), str):
+            invalid.append((name, "invalid unit"))
+        else:
             current_by_name[name] = row
 
     gateable = {n for n, pts in hist.items()
@@ -794,9 +814,6 @@ def evaluate(current: list[dict], hist: dict[str, list]) -> tuple[int, dict]:
         if not pts:
             new.append(name)
             continue
-        if len(pts) < MIN_HISTORY:
-            ungated.append((name, len(pts)))
-            continue
         # FAIL-CLOSED, per-window value: every value inside the median window must itself be a
         # finite non-negative number — a negative history point must not hide behind a positive
         # median. Zeros stay legal here: the stable-zero carve-out below needs all-zero windows.
@@ -805,6 +822,9 @@ def evaluate(current: list[dict], hist: dict[str, list]) -> tuple[int, dict]:
             invalid.append((name, f"history window contains non-finite/negative value(s) "
                                   f"{bad_hist!r} — fail-closed (published history is corrupt "
                                   f"for this metric)"))
+            continue
+        if len(pts) < MIN_HISTORY:
+            ungated.append((name, len(pts)))
             continue
         med = float(statistics.median(pts))
         larger_better = bool(LARGER_IS_BETTER_RE.search(name))
@@ -1247,6 +1267,12 @@ def build_parser() -> argparse.ArgumentParser:
 def run_gate(results_path: str, prev_data_path: str, suite: str,
              report_out: str | None = None, remeasure_fn=None,
              remeasure_k: int = DEFAULT_REMEASURE_K, baseline_fn=None) -> int:
+    if report_out:
+        trail = Path(report_out)
+        if trail.resolve() in (Path(results_path).resolve(), Path(prev_data_path).resolve()):
+            log("report path must differ from the inputs")
+            return 1
+        trail.unlink(missing_ok=True)
     rp = Path(results_path)
     if not rp.exists():
         print(f"::error title=bench hard zone::results file {results_path} is absent — the "
@@ -1258,21 +1284,31 @@ def run_gate(results_path: str, prev_data_path: str, suite: str,
         print(f"::error title=bench hard zone::could not parse {results_path} ({e}) — "
               f"fail-closed (this run's own artifact is corrupt).")
         return 1
+    if isinstance(current, dict):
+        current = current.get("benches")
     if not isinstance(current, list):
-        current = current.get("benches", [])
+        print("::error title=bench hard zone::expected a list of measurements")
+        return 1
+
+    def bootstrap(message):
+        code, report = evaluate(current, {})
+        if code:
+            emit_report(report)
+        else:
+            print(message)
+        return code
+
     pp = Path(prev_data_path)
     if not pp.exists():
-        print(f"::warning title=bench hard zone — no history::{prev_data_path} is absent "
-              f"(benchmark-data branch missing or empty — first run). Nothing to compare; passing.")
-        return 0
+        return bootstrap(f"::warning title=bench hard zone — no history::{prev_data_path} is absent "
+                         f"(benchmark-data branch missing or empty — first run). Nothing to compare; passing.")
     text = pp.read_text(encoding="utf-8")
     if not text.strip():
         # The fetch step creates an EMPTY prev-data.js when the branch has no data.js yet
         # (`git show ... > prev-data.js` truncates before git show fails) — bootstrap, not corrupt.
-        print(f"::warning title=bench hard zone — no history::{prev_data_path} is empty "
-              f"(benchmark-data branch has no data.js yet — bootstrap). Nothing to compare; "
-              f"passing.")
-        return 0
+        return bootstrap(f"::warning title=bench hard zone — no history::{prev_data_path} is empty "
+                         f"(benchmark-data branch has no data.js yet — bootstrap). Nothing to compare; "
+                         f"passing.")
     try:
         data = parse_data_js(text)
     except (json.JSONDecodeError, ValueError) as e:
@@ -1284,15 +1320,15 @@ def run_gate(results_path: str, prev_data_path: str, suite: str,
     # EXACT suite match only — never fall back to a different suite's series.
     series = entries.get(suite)
     if series is None:
-        print(f"::warning title=bench hard zone — suite not found::suite '{suite}' is not in "
-              f"{prev_data_path} (available: {sorted(entries)}). Refusing to compare against a "
-              f"different suite's series; nothing to compare; passing.")
-        return 0
+        return bootstrap(f"::warning title=bench hard zone — suite not found::suite '{suite}' is not in "
+                         f"{prev_data_path} (available: {sorted(entries)}). Refusing to compare against a "
+                         f"different suite's series; nothing to compare; passing.")
     if not series:
-        print(f"::warning title=bench hard zone — empty history::no published points for suite "
-              f"'{suite}' in {prev_data_path}; nothing to compare; passing.")
-        return 0
-    code, report = evaluate(current, history_values(series))
+        return bootstrap(f"::warning title=bench hard zone — empty history::no published points for suite "
+                         f"'{suite}' in {prev_data_path}; nothing to compare; passing.")
+    units = {r["name"]: r.get("unit") for r in current
+             if isinstance(r, dict) and isinstance(r.get("name"), str)}
+    code, report = evaluate(current, history_values(series, units=units))
     # CONFIRM BEFORE FAILING. Runs BEFORE emit_report so the table, the annotations and the exit
     # code all describe the SAME, final decision — a relieved row must never be ::error::'d.
     if code != 0:
@@ -1355,6 +1391,8 @@ def _test_baseline(check) -> None:
     def compare(value=216, retry=214, base=210, fresh=212, *, name="q_us", unit="us",
                 history=None, commit=sha, change=None):
         series = _series([[(name, v)] for v in (history or [100] * 5)])
+        for point in series:
+            point["benches"][0]["unit"] = unit
         series[0]["commit"] = {"id": "e" * 40}
         if commit is not None:
             series[-1]["commit"] = {"id": commit}
@@ -1901,6 +1939,21 @@ def self_test() -> int:
     check(code == 1 and rep["disappeared"] == ["c", "d"],
           "2 of 4 gateable metrics disappeared (50% > 30%) => suite breakage, hard fail")
 
+    full = {str(i): [100] * 3 for i in range(10)}
+    code, rep = evaluate(_cur([(str(i), 100) for i in range(7)]), full)
+    check(code == 0 and len(rep["disappeared"]) == 3, "exact disappearance limit passes")
+    code, rep = evaluate(_cur([(n, 400) for n in "abcd"]), history_values(series))
+    check(code == 1 and not rep["uniform_shift"], "uniform shift at the cap fails")
+    check(is_deterministic("geo_join_exact_checks", "checks"), "exact checks are deterministic")
+    check(evaluate(_cur([("a", 200), ("a", 100)]), {"a": [100] * 3})[0] == 1,
+          "duplicate results cannot hide a breach")
+    check(evaluate(_cur([("a", 100)]), {"a": [None]})[0] == 1,
+          "corrupt young history fails")
+
+    repeated = history_values(_series([[("a", 100), ("a", 200), ("a", 200)]]))
+    check(evaluate(_cur([("a", 200)]), repeated)[0] == 1,
+          "one run cannot supply three historical readings")
+
     # 7. `_per_s` direction inversion (throughput: larger is better).
     thr = history_values(_series([[("rsp_x_triples_per_s", 1000.0)]] * 5))
     code, rep = evaluate(_cur([("rsp_x_triples_per_s", 500.0)], unit="triples_per_s"), thr)
@@ -1981,7 +2034,7 @@ def self_test() -> int:
           and not is_deterministic("bsbm_query01_count_us", "us")
           and not is_deterministic("rsp_persistentdict_triples_per_s", "triples_per_s")
           and not is_deterministic("vectors_hnsw_recall_at10", "milli")
-          and is_deterministic("zk_compose_filter_f64_gates", ""),
+          and is_deterministic("zk_compose_result_v1_k1_n16_p3_r4_f0_gates", ""),
           "deterministic classification: unit-first, anchored-name fallback only when unit absent")
 
     # 14. NOISE FLOOR — sub-floor "us" timing metric at 3.0x median: watch-only, NEVER a hard
@@ -2161,6 +2214,20 @@ def self_test() -> int:
         rc, out = _quiet(run_gate, str(results), str(empty), "sparq engine")
         check(rc == 0 and "::error" not in out,
               "empty prev-data.js (bootstrap fetch artifact) warns + exits 0")
+        bad_run = Path(td) / "bad run.json"
+        for rows in ([], [{}], _cur([("new", float("nan"))])):
+            bad_run.write_text(json.dumps(rows))
+            for path in (empty, prev.with_name("absent"), prev):
+                rc, _ = _quiet(run_gate, bad_run, path, "absent")
+                check(rc == 1, f"invalid current fails without history ({rows}, {path.name})")
+        stale = Path(td) / "old.json"
+        stale.write_text('{"floor_exempt_hard":[{}]}')
+        _quiet(run_gate, results, empty, "sparq engine", stale)
+        check(not stale.exists() or not json.loads(stale.read_text())["floor_exempt_hard"],
+              "bootstrap leaves no old watch rows")
+        bad_run.write_text(json.dumps(_cur([(n, 100) for n in "abcd"], "s")))
+        rc, _ = _quiet(run_gate, bad_run, prev, "sparq engine")
+        check(rc == 1, "history in a different unit cannot supply a median")
         corrupt = Path(td) / "corrupt-prev.js"
         corrupt.write_text("window.BENCHMARK_DATA = {not json", encoding="utf-8")
         rc, out = _quiet(run_gate, str(results), str(corrupt), "sparq engine")
@@ -2182,6 +2249,12 @@ def self_test() -> int:
               and "floor-exempt hard-band" in payload["floor_exempt_hard"][0]["note"]
               and payload["floor_exempt_hard"][0]["previous"] == 4.0,
               "--report-out writes the floor-exempt hard-band rows for the soft-triage trail")
+
+        sub_results.write_text(json.dumps(_cur([("tiny_us", 12), ("bad", -1)])))
+        rc, _ = _quiet(run_gate, sub_results, sub_prev, "sparq engine", report_path)
+        check(rc == 1 and report_path.exists()
+              and json.loads(report_path.read_text())["floor_exempt_hard"][0]["name"] == "tiny_us",
+              "a bad sibling does not erase watch rows")
 
     # 19. CONFIRM-BY-RE-MEASUREMENT (sq-jxeqz). The gate may only red main on a timing breach
     #     that REPRODUCES. Every check below drives the real `evaluate` -> `apply_remeasurement`
@@ -2370,6 +2443,10 @@ def self_test() -> int:
         # The FAILING command writes a payload that WOULD relieve the row — otherwise the exit
         # code could be ignored with no observable difference and this check would be vacuous.
         bad = remeasure_via_shell(f"printf '%s' '{payload_txt}' > {out19}; exit 3", str(out19))
+        out19.write_text(payload_txt)
+        with patch.object(Path, "unlink", side_effect=PermissionError):
+            check(remeasure_via_shell("true", str(out19))() == [],
+                  "unremovable stale retry cannot relieve a breach")
         got_good, (got_bad, _txt) = good(), _quiet(bad)
         check(got_good == [{"name": "q_us", "unit": "us", "value": 1010}] and got_bad == [],
               "remeasure_via_shell reads the command's JSON, and a NON-ZERO exit discards even a "

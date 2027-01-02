@@ -1,0 +1,21 @@
+{
+  "_comment": "The counts of the archived composed zero-knowledge architecture, read from sparq at source_commit, the last commit before its removal. The code is in the archive repository. Do not edit: nothing here changes any more.",
+  "archive": "https://github.com/sparq-org/sparq-zk-compose-archive",
+  "source_commit": "5b17ccc9bee6ae74343fe5654d85957f0c8ba202",
+  "counts": {
+    "circuit_members": 53,
+    "circuit_kinds": 19,
+    "binding_obligations": 12,
+    "audit_gates": 4,
+    "gates_scan_min": 2302,
+    "gates_scan_max": 15792,
+    "gates_filter_lane": 6037,
+    "gates_filter_value_dl_int": 305,
+    "gates_join_min": 3684,
+    "gates_join_max": 13604,
+    "gates_revoke": 899,
+    "gates_hidden_issuer": 3779,
+    "gates_holder_pok": 1669,
+    "forge_findings_mapped": 12
+  }
+}

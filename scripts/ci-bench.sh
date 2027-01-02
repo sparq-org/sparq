@@ -999,8 +999,6 @@ fi
 # unset; SKIPPED on the PR tier) to keep the criterion build+run off per-PR CI. A short
 # measurement window (criterion --measurement-time) bounds the cost. NON-CANONICAL timing:
 # the values are cross-commit TREND signals, never hard-coded into docs/tests.
-# The zk-compose prove+verify suite (bench/zk-compose/scripts/prove_verify.sh) is wall-clock
-# and needs nargo+bb, so it has NO CI-runnable bench — intentionally NOT emitted here.
 ZK_GATES_JSON=bench/zk-compose/gate_counts_latest.json
 if [ -z "$SUITE" ] && [ -f "$ZK_GATES_JSON" ]; then
   # Deterministic gate counts from the committed JSON -> zk_compose_<member>_gates.

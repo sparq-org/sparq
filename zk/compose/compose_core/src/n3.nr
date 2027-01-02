@@ -73,9 +73,9 @@
 //! INCLUDED: safe, ground-deriving FORWARD rules `{p1 . p2 ...} => {c1 ...}`
 //! with universals, plus the whitelisted `math:` builtins as fixed gadgets --
 //! comparisons (`greaterThan` / `lessThan` / `notGreaterThan` / `notLessThan` /
-//! `equalTo`), which reuse `filter_signed`'s audited `signed_verdict` and its
-//! canonical-`xsd:integer` operand binding VERBATIM, and arithmetic
-//! (`sum` / `difference` / `product`) as field ops with range checks. Path
+//! `equalTo`), which reuse `filter_signed`'s `signed_verdict`, and arithmetic
+//! (`sum` / `difference` / `product`) as field ops with range checks, all over
+//! canonical `xsd:integer` literals with 64-bit magnitudes. Path
 //! syntax (`!` / `^`) is fine: `sparq-reason` desugars it into fresh-variable
 //! join triples BEFORE the proof step, so it never reaches this relation.
 //!
@@ -95,19 +95,17 @@
 //! so an out-of-subset rule never reaches `rules_root` in the first place.
 //!
 //! # Public vs private (the privacy boundary)
-//! - PUBLIC:  `commitments` (the per-graph commitments -- the SAME `C(G)` the
-//!            scan sub-proofs expose and the issuer signed), `rules_root` (WHOSE
-//!            rules), `root` (the disclosed derived triple encoding). As in
-//!            `scan.nr`, a bin-package `main` wrapper would additionally carry
-//!            the verifier nonce `challenge` (unconstrained in the relation,
+//! - PUBLIC:  `commitments` (the per-graph commitments -- the SAME `C(G)`
+//!            the issuer signed), `rules_root` (WHOSE
+//!            rules), `root` (the disclosed derived triple encoding). A
+//!            bin-package `main` wrapper also carries the verifier nonce `challenge` (unconstrained in the relation,
 //!            byte-bound verifier-side).
 //! - PRIVATE: `enc`/`counts` (the graph contents + sizes), the ENTIRE rule
 //!            table (only its ROOT is public -- so the rule TEXT stays hidden
 //!            while its authorship is proved), the derivation DAG
-//!            (`node_*`), and the builtin operand witnesses. The antecedent
+//!            (`node_*`), and the numbers of its calculations. The antecedent
 //!            base facts appear in no public input: that is the antecedent
-//!            privacy this member adds over the host-side disclosed-base
-//!            re-check.
+//!            privacy this member adds.
 //!
 //! # `owl:sameAs` (the same gate as `derivation.nr`)
 //! This relation re-checks variable sharing by ENCODING EQUALITY, which is term
@@ -117,22 +115,20 @@
 //! in-circuit `sameAs` test here as permission: this relation simply has no
 //! equality semantics at all.
 //!
-//! # Cost (NO number is claimed)
-//! The dominant terms are `M*R*P*(V + M)` (per-node instantiation + join
-//! chaining against every candidate rule) and `M*P*3` blake3 token rebuilds for
-//! the builtin operand bindings, plus `K*N` for the commitment recompute and
-//! `R*(P + C)` hashes for the rule-set recompute. Repo policy FORBIDS an
-//! unmeasured cost figure: `bb gates` over a compiled monomorphisation MUST be
-//! run before ANY cost claim, and it has NOT been run for this module.
+//! # Cost
+//! `K*N` hashes for the commitment recompute, `R*(P + C)` for the rule-set
+//! recompute, `M*R*(P + C)*V` for the lookup of the variables, and `M*P*(M + O)`
+//! to compare the premises with the earlier nodes and the numbers. By far the
+//! largest is one blake3 token per number: `O` of them, however many premises
+//! calculate. The measured gate counts are in
+//! `bench/zk-compose/CONSTRAINT_COUNTS.md`.
 //!
 //! # HONEST STATUS (sq-qhy4)
 //! Research-grade, NOT externally audited; it inherits every soundness caveat
-//! of sec 3 (`derivation.nr`). This is the in-circuit RELATION only -- the
-//! off-circuit witness generator (the `sparq-reason` `reason_n3_proof` /
-//! `n3_proof_tree` `ProofStep` -> slot mapper), a compiled
-//! `n3_k{K}_n{N}_r{R}_m{M}` bin package, its `bb gates` measurement, and the
-//! `verify_manifest` dispatch that would bind such a proof are follow-ups.
-//! Nothing here makes the composition verifier sound.
+//! of sec 3 (`derivation.nr`). This is the in-circuit RELATION only. Making
+//! the inputs from a ProofTree of `sparq-reason` is the work of
+//! `crates/sparq-zk-inference`. Real proofs with the compiled members:
+//! `crates/sparq-zk-compose/tests/inference_circuits.rs`.
 //!
 //! This relation states SOUNDNESS of derivation ("every disclosed derived row
 //! IS entailed by the committed rules"). COMPLETENESS under entailment ("no
@@ -141,9 +137,11 @@
 //! closure-sweep over the flat FULL graph PLUS a fixpoint-SATURATION proof, and
 //! the saturation half is UNBUILT anywhere in sparq and NOT claimed.
 
+use crate::blake3_literal::integer_literal_hs;
+use crate::derivation::{row_present_in, triple_eq};
 use crate::filter_int::{OP_EQ, OP_GE, OP_GT, OP_LE, OP_LT};
-use crate::filter_signed::{signed_int_encoding, signed_verdict};
-use crate::hashes::{commit_fold, h2, h3, h4};
+use crate::filter_signed::signed_verdict;
+use crate::hashes::{commit_fold, h2, h3, h4, TYPE_CODE_LITERAL};
 
 /// A pattern slot holding a CONSTANT term encoding (read from `*_konst`).
 pub global SLOT_CONST: u32 = 0;
@@ -175,24 +173,6 @@ pub global BUILTIN_PRODUCT: u32 = 8;
 /// satisfying gadget and is rejected -- the fail-closed edge of the declared
 /// subset (design sec 4.3).
 pub global BUILTIN_MAX: u32 = 8;
-
-/// Term-encoding-triple equality (an encoding equality IS a term equality over
-/// the salt-independent encoding -- the same primitive `derivation.nr` and
-/// `sameas.nr` use).
-fn triple_eq(a: [Field; 3], b: [Field; 3]) -> bool {
-    (a[0] == b[0]) & (a[1] == b[1]) & (a[2] == b[2])
-}
-
-/// `row` occurs in some active slot of the graph `(enc, count)` -- the
-/// `scan.nr` / `derivation.nr` whole-graph-in-circuit membership discipline
-/// (membership is equality against witnessed slots; no Merkle machinery).
-fn row_present_in<let N: u32>(enc: [[Field; 3]; N], count: u32, row: [Field; 3]) -> bool {
-    let mut present = false;
-    for i in 0..N {
-        present |= (i < count) & triple_eq(enc[i], row);
-    }
-    present
-}
 
 /// The canonical commitment leaf of ONE witnessed rule shape. Folding every
 /// slot (`kind`, `konst`, `var`) plus the builtin tags and the two lengths means
@@ -236,7 +216,7 @@ pub(crate) fn rule_leaf<let P: u32, let C: u32>(
 /// that variable id.
 ///
 /// The linear select (rather than a dynamic index) matches the discipline of
-/// `sameas.nr` / `path.nr`. Because the substitution is an ARRAY indexed by
+/// `sameas.nr`. Because the substitution is an ARRAY indexed by
 /// variable id, a variable occurring in several slots necessarily resolves to
 /// the SAME value -- that is where "consistent variable substitution" (design
 /// sec 4.1 move 2) comes from: it is structural, not an extra constraint that
@@ -250,55 +230,96 @@ fn instantiate<let V: u32>(kind: u32, konst: Field, var: u32, subst: [Field; V])
     out
 }
 
+/// [`instantiate`] for the three slots of an atom.
+fn instantiate_atom<let V: u32>(
+    kind: [u32; 3],
+    konst: [Field; 3],
+    var: [u32; 3],
+    subst: [Field; V],
+) -> [Field; 3] {
+    let mut atom = konst;
+    for s in 0..3 {
+        atom[s] = instantiate(kind[s], konst[s], var[s], subst);
+    }
+    atom
+}
+
+/// The numbers that the calculations of a proof use, as term encodings, signs and
+/// magnitudes. Hashing a number into its term is by far the most expensive part of a
+/// calculation. So each number is hashed once, and the operands of all calculations are
+/// looked up here.
+struct Numbers<let O: u32> {
+    enc: [Field; O],
+    neg: [bool; O],
+    mag: [u64; O],
+}
+
+impl<let O: u32> Numbers<O> {
+    /// Ties each number to its term: the canonical `xsd:integer` literal, of any length.
+    /// The lexical form is canonical, so the encoding determines the number and the number
+    /// the encoding. A prover can neither read one term as two numbers nor write one number
+    /// as two terms.
+    fn new(neg: [bool; O], mag: [u64; O]) -> Self {
+        let mut enc: [Field; O] = [0; O];
+        for o in 0..O {
+            assert(!neg[o] | (mag[o] != 0), "negative zero is not canonical");
+            enc[o] = h2(TYPE_CODE_LITERAL, integer_literal_hs(mag[o], neg[o]));
+        }
+        Numbers { enc, neg, mag }
+    }
+
+    /// Whether the term is one of the numbers, its sign and its magnitude. All entries with
+    /// the encoding of the term hold the same number.
+    fn read(self, term: Field) -> (bool, bool, u64) {
+        let mut found = false;
+        let mut neg = false;
+        let mut mag: u64 = 0;
+        for o in 0..O {
+            let hit = self.enc[o] == term;
+            found |= hit;
+            neg = if hit { self.neg[o] } else { neg };
+            mag = if hit { self.mag[o] } else { mag };
+        }
+        (found, neg, mag)
+    }
+}
+
 /// The whitelisted `math:` builtin gadgets, evaluated over the INSTANTIATED
 /// operand encodings of one premise atom.
 ///
-/// `enabled` masks every constraint that involves `inst`, so a JOIN atom (or an
-/// inactive padding atom) pays the shape but asserts nothing about it. The
-/// canonical-digit checks inside [`signed_int_encoding`] are NOT masked (they
-/// constrain only the witness, never `inst`), so the host MUST fill unused
-/// operand slots with canonical padding digits -- e.g. `1` followed by `0`s,
-/// since a magnitude of two or more digits may not lead with `0`.
+/// `enabled` masks every constraint, so a JOIN atom (or an inactive padding
+/// atom) pays the shape but asserts nothing.
 ///
 /// Operand layout, matching how `sparq-reason` presents the atom:
 /// - comparison `?a math:<cmp> ?b` -> slot 0 is `?a`, slot 2 is `?b`;
 /// - arithmetic `(?a ?b) math:<op> ?c` -> slots 0 and 1 are the list elements,
 ///   slot 2 is the output.
 ///
-/// **Soundness of the numeric lane.** Each operand's value is tied to its term
-/// ENCODING by [`signed_int_encoding`] -- the same canonical-`xsd:integer`
-/// token rebuild `filter_signed_int_check` uses. Because the lexical form is
-/// canonical, the encoding determines the value uniquely and vice versa, so a
-/// prover can neither read one encoding as two numbers nor emit a second
-/// encoding for a computed result. The comparison verdict is
-/// [`signed_verdict`] VERBATIM (design sec 4.3's "reuse the existing circuits").
+/// **Soundness of the numeric lane.** An operand is a number only if it is one
+/// of the `numbers`, and [`Numbers`] ties those to their terms. The comparison
+/// verdict is [`signed_verdict`] VERBATIM (design sec 4.3's "reuse the existing
+/// circuits").
 ///
-/// **Range checks on the arithmetic.** Every magnitude is `< 2^64` (`MD <= 19`
-/// digits), so `v0 + v1`, `v0 - v1` and `v0 * v1` are bounded by `2^128`, far
-/// below the ~`2^254` field modulus: the field equations are EXACT and no
-/// wraparound can alias a wrong answer. A true result outside the representable
-/// `MD`-digit range simply has no canonical witness, so the proof fails CLOSED
-/// rather than returning a truncated answer.
-fn builtin_gadget<let MD: u32>(
-    enabled: bool,
-    tag: u32,
-    inst: [Field; 3],
-    neg: [bool; 3],
-    digits: [[u8; MD]; 3],
-) {
-    let (e0, n0, m0) = signed_int_encoding(neg[0], digits[0]);
-    let (e1, n1, m1) = signed_int_encoding(neg[1], digits[1]);
-    let (e2, n2, m2) = signed_int_encoding(neg[2], digits[2]);
+/// **Range checks on the arithmetic.** Every magnitude is `< 2^64`, so
+/// `v0 + v1`, `v0 - v1` and `v0 * v1` are bounded by `2^128`, far below the
+/// ~`2^254` field modulus: the field equations are EXACT and no wraparound can
+/// alias a wrong answer. A true result outside the 64-bit range simply has no
+/// entry in `numbers`, so the proof fails CLOSED rather than returning a
+/// truncated answer.
+fn builtin_gadget<let O: u32>(enabled: bool, tag: u32, inst: [Field; 3], numbers: Numbers<O>) {
+    let (is0, n0, m0) = numbers.read(inst[0]);
+    let (is1, n1, m1) = numbers.read(inst[1]);
+    let (is2, n2, m2) = numbers.read(inst[2]);
 
     let is_arith = (tag == BUILTIN_SUM) | (tag == BUILTIN_DIFFERENCE) | (tag == BUILTIN_PRODUCT);
     let is_cmp = !is_arith;
 
-    // Operand binding: the witnessed value must BE the instantiated term. Slot
-    // 1 carries an operand only for arithmetic (for a comparison it is the
+    // Slot 1 carries an operand only for arithmetic (for a comparison it is the
     // atom's unused predicate slot).
-    assert(!enabled | (e0 == inst[0]), "builtin operand encoding mismatch");
-    assert(!enabled | !is_arith | (e1 == inst[1]), "builtin operand encoding mismatch");
-    assert(!enabled | (e2 == inst[2]), "builtin operand encoding mismatch");
+    assert(
+        !enabled | (is0 & (is1 | is_cmp) & is2),
+        "builtin operand is not one of the witnessed numbers",
+    );
 
     // Comparisons -- `signed_verdict` reused verbatim, value = slot 0, bound =
     // slot 2. All five map onto the existing FILTER operator selectors.
@@ -451,14 +472,15 @@ fn rule_subset_check<let R: u32, let P: u32, let C: u32, let V: u32>(
     }
 }
 
-/// The generic N3 witnessed-rule-shape derivation relation; an
-/// `n3_k{K}_n{N}_r{R}_m{M}` bin package would be one monomorphisation
+/// The generic N3 witnessed-rule-shape derivation relation; each
+/// `n3_k{K}_n{N}_r{R}_p{P}_c{C}_m{M}_v{V}[_o{O}]` bin package is one monomorphisation
 /// (`K` graphs, `N` slots/graph, `R` rules, `P` premise atoms/rule,
-/// `C` conclusion atoms/rule, `M` DAG nodes, `V` variables/rule, `MD` builtin
-/// magnitude digits). See the module docs for the full statement and the
+/// `C` conclusion atoms/rule, `M` DAG nodes, `V` variables/rule, `O` different
+/// numbers in the calculations). With `O = 0` a rule that calculates may be in the
+/// rule set, but no node can cite it. See the module docs for the full statement and the
 /// public/private split.
 ///
-/// `commitments` (PUBLIC) MUST byte-equal the scan sub-proofs' `commitments[g]`
+/// `commitments` (PUBLIC) MUST byte-equal the signed `commitments[g]`
 /// (the verifier's entailment-binding gate -- NOT enforced here; this is the
 /// in-circuit relation). `rules_root` (PUBLIC) MUST be the rule-graph root the
 /// ISSUER signed (the `issuer.nr` member binds root to key; this relation binds
@@ -470,7 +492,7 @@ fn rule_subset_check<let R: u32, let P: u32, let C: u32, let V: u32>(
 /// element of a binary arithmetic builtin (`(?a ?b) math:sum ?c`). For a
 /// comparison it is unconstrained. It is still folded into [`rule_leaf`], so
 /// the repurposing is committed like every other slot.
-pub fn n3_derivation_check<let K: u32, let N: u32, let R: u32, let P: u32, let C: u32, let M: u32, let V: u32, let MD: u32>(
+pub fn n3_derivation_check<let K: u32, let N: u32, let R: u32, let P: u32, let C: u32, let M: u32, let V: u32, let O: u32>(
     // PUBLIC
     commitments: [Field; K],
     rules_root: Field,
@@ -496,16 +518,16 @@ pub fn n3_derivation_check<let K: u32, let N: u32, let R: u32, let P: u32, let C
     node_concl: [u32; M],
     node_subst: [[Field; V]; M],
     node_out: [[Field; 3]; M],
-    // PRIVATE -- builtin operand witnesses, per node per premise atom
-    op_neg: [[[bool; 3]; P]; M],
-    op_digits: [[[[u8; MD]; 3]; P]; M],
+    // PRIVATE -- every number that a builtin of the derivation reads or writes, once
+    num_neg: [bool; O],
+    num_mag: [u64; O],
 ) {
     assert(node_count <= M, "node_count exceeds circuit bucket");
     assert(rule_count <= R, "rule_count exceeds circuit bucket");
     assert(rule_count >= 1, "empty rule set proves nothing");
 
     // 1. Commitment recompute -- binds every witnessed graph slot to the PUBLIC
-    //    commitment (identical to scan.nr / derivation.nr step 1), so leaf
+    //    commitment (identical to derivation.nr step 1), so leaf
     //    anchoring is membership in the SAME C(G) the issuer signed.
     for g in 0..K {
         assert(counts[g] <= N, "graph size exceeds circuit bucket");
@@ -551,11 +573,14 @@ pub fn n3_derivation_check<let K: u32, let N: u32, let R: u32, let P: u32, let C
         concl_var,
     );
 
+    let numbers = Numbers::new(num_neg, num_mag);
+
     // 4. Per-node soundness + root binding.
     let mut root_bound = false;
     for i in 0..M {
         let active = i < node_count;
         let is_leaf = node_is_leaf[i];
+        let fires = active & !is_leaf;
 
         // 4a. LEAF anchoring: an active leaf's fact must occur in some
         //     committed graph -- the hidden-antecedent soundness anchor. A leaf
@@ -569,77 +594,73 @@ pub fn n3_derivation_check<let K: u32, let N: u32, let R: u32, let P: u32, let C
             "n3 derivation leaf not present in committed graph",
         );
 
-        // 4b. RULE firing, checked against each CANDIDATE rule under a mask.
-        //     Exactly one `r` can be selected (the equality test is on a single
-        //     witnessed index), and `rule_selected` forces one to be.
-        let mut rule_selected = false;
+        // 4b. The rule that the node cites, under the node's substitution: its
+        //     premise atoms, and the conclusion atom that the node selects. At most
+        //     one `r` can be cited (the equality test is on a single witnessed
+        //     index), and `cited` forces one to be. Everything below is checked once
+        //     per node, for the cited rule, and not once per rule.
+        let mut cited = false;
+        let mut atoms: u32 = 0;
+        let mut conclusions: u32 = 0;
+        let mut builtin: [u32; P] = [BUILTIN_NONE; P];
+        let mut premise: [[Field; 3]; P] = [[0; 3]; P];
+        let mut conclusion: [Field; 3] = [0; 3];
         for r in 0..R {
-            let sel = active & !is_leaf & (r < rule_count) & (node_rule[i] == r);
-            rule_selected |= sel;
-
+            let cites = (r < rule_count) & (node_rule[i] == r);
+            cited |= cites;
+            atoms = if cites { prem_len[r] } else { atoms };
+            conclusions = if cites { concl_len[r] } else { conclusions };
             for a in 0..P {
-                let atom_active = sel & (a < prem_len[r]);
-                let is_join = prem_builtin[r][a] == BUILTIN_NONE;
-
-                let mut inst: [Field; 3] = [0; 3];
-                for s in 0..3 {
-                    inst[s] = instantiate(
-                        prem_kind[r][a][s],
-                        prem_konst[r][a][s],
-                        prem_var[r][a][s],
-                        node_subst[i],
-                    );
-                }
-
-                // JOIN atom: the instantiated premise must equal a STRICTLY
-                // EARLIER active node's conclusion. Chaining bottoms out at
-                // anchored leaves, so an ungrounded antecedent -- neither a
-                // committed fact nor an earlier conclusion -- fails here. This
-                // is the forge-closure.
-                let mut chained = false;
-                for j in 0..M {
-                    chained |= (j < i) & (j < node_count) & triple_eq(inst, node_out[j]);
-                }
-                assert(!atom_active | !is_join | chained, "n3 premise not grounded");
-
-                // BUILTIN atom: the whitelisted gadget must hold over the
-                // instantiated operands. Nothing else grounds it -- a builtin
-                // premise is COMPUTED, not matched.
-                builtin_gadget(
-                    atom_active & !is_join,
-                    prem_builtin[r][a],
-                    inst,
-                    op_neg[i][a],
-                    op_digits[i][a],
+                builtin[a] = if cites { prem_builtin[r][a] } else { builtin[a] };
+                let atom = instantiate_atom(
+                    prem_kind[r][a],
+                    prem_konst[r][a],
+                    prem_var[r][a],
+                    node_subst[i],
                 );
+                premise[a] = if cites { atom } else { premise[a] };
             }
-
-            // 4c. The node's triple IS the rule's selected conclusion atom under
-            //     the SAME substitution (design sec 4.1 move 2).
-            assert(
-                !sel | (node_concl[i] < concl_len[r]),
-                "node selects a conclusion atom outside the rule",
-            );
             for c in 0..C {
-                let csel = sel & (c < concl_len[r]) & (node_concl[i] == c);
-                let mut inst: [Field; 3] = [0; 3];
-                for s in 0..3 {
-                    inst[s] = instantiate(
-                        concl_kind[r][c][s],
-                        concl_konst[r][c][s],
-                        concl_var[r][c][s],
-                        node_subst[i],
-                    );
-                }
-                assert(
-                    !csel | triple_eq(inst, node_out[i]),
-                    "node conclusion is not the rule's conclusion under the substitution",
+                let atom = instantiate_atom(
+                    concl_kind[r][c],
+                    concl_konst[r][c],
+                    concl_var[r][c],
+                    node_subst[i],
                 );
+                conclusion = if cites & (node_concl[i] == c) { atom } else { conclusion };
             }
         }
+        assert(!fires | cited, "node cites a rule outside the committed rule set");
+
+        for a in 0..P {
+            let atom_active = fires & (a < atoms);
+            let is_join = builtin[a] == BUILTIN_NONE;
+
+            // JOIN atom: the instantiated premise must equal a STRICTLY EARLIER
+            // node's conclusion. Chaining bottoms out at anchored leaves, so an
+            // ungrounded antecedent -- neither a committed fact nor an earlier
+            // conclusion -- fails here. This is the forge-closure.
+            let mut chained = false;
+            for j in 0..M {
+                chained |= (j < i) & triple_eq(premise[a], node_out[j]);
+            }
+            assert(!atom_active | !is_join | chained, "n3 premise not grounded");
+
+            // BUILTIN atom: the whitelisted gadget must hold over the instantiated
+            // operands. Nothing else grounds it -- a builtin premise is COMPUTED,
+            // not matched.
+            builtin_gadget(atom_active & !is_join, builtin[a], premise[a], numbers);
+        }
+
+        // 4c. The node's triple IS the rule's selected conclusion atom under the
+        //     SAME substitution (design sec 4.1 move 2).
         assert(
-            !active | is_leaf | rule_selected,
-            "node cites a rule outside the committed rule set",
+            !fires | (node_concl[i] < conclusions),
+            "node selects a conclusion atom outside the rule",
+        );
+        assert(
+            !fires | triple_eq(conclusion, node_out[i]),
+            "node conclusion is not the rule's conclusion under the substitution",
         );
 
         // 4d. Root binding: the LAST active node is the terminal conclusion and

@@ -101,15 +101,22 @@ def wilcoxon_signed_rank(deltas: list[float]) -> dict:
     if var_w <= 0:
         return {"W": w, "z": None, "p": None, "n_nonzero": n}
     # continuity correction toward the mean
-    cc = 0.5 if w < mean_w else -0.5
-    z = (w - mean_w + cc) / math.sqrt(var_w)
-    p = 2.0 * (1.0 - _norm_cdf(abs(z)))
-    p = max(0.0, min(1.0, p))
+    z = min(w - mean_w + 0.5, 0.0) / math.sqrt(var_w)
+    p = math.erfc(abs(z) / math.sqrt(2.0))
     return {"W": w, "z": z, "p": p, "n_nonzero": n}
 
 
-def _norm_cdf(x: float) -> float:
-    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+def _finite(value) -> bool:
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _cost(value) -> float:
+    if not _finite(value) or value < 0:
+        raise ValueError("expected a finite nonnegative cost")
+    return float(value)
 
 
 # --------------------------------------------------------------------------------
@@ -131,7 +138,7 @@ def bootstrap_median_ci(
         meds.append(median(sample))
     meds.sort()
     lo_idx = int((1 - ci) / 2 * resamples)
-    hi_idx = int((1 + ci) / 2 * resamples) - 1
+    hi_idx = resamples - lo_idx - 1
     return (meds[lo_idx], meds[hi_idx])
 
 
@@ -145,6 +152,8 @@ def bootstrap_median_ci(
 def break_even_n(
     c_ingest: float, c_docread: float, c_query: float, c_maintain_per_use: float = 0.0
 ) -> dict:
+    for cost in (c_ingest, c_docread, c_query, c_maintain_per_use):
+        _cost(cost)
     denom = c_docread - c_query - c_maintain_per_use
     if denom <= 0:
         return {"break_even_N": None, "break_even_infinite": True, "denominator": denom}
@@ -183,6 +192,14 @@ def build_verdict(
     if len(arm_a) != len(arm_b):
         raise ValueError("arm_a and arm_b must be paired (equal length)")
     n = len(arm_a)
+    if (nominal_fresh_a is None) != (nominal_fresh_b is None):
+        raise ValueError("fresh inputs must be paired")
+    for series in (arm_a, arm_b, nominal_fresh_a, nominal_fresh_b):
+        if series is not None:
+            if len(series) != n:
+                raise ValueError("fresh inputs must cover the same tasks")
+            for value in series:
+                _cost(value)
     deltas = [a - b for a, b in zip(arm_a, arm_b)]
     med_delta = median(deltas) if deltas else 0.0
     med_a = median(arm_a) if arm_a else 0.0
@@ -216,16 +233,16 @@ def build_verdict(
 
     # KILL 2 (break-even).
     be = {"break_even_N": None, "break_even_infinite": True, "denominator": None}
-    if cost_model:
+    if cost_model and {"c_ingest", "c_docread", "c_query"} <= cost_model.keys():
         be = break_even_n(
-            c_ingest=cost_model.get("c_ingest", 0.0),
-            c_docread=cost_model.get("c_docread", 0.0),
-            c_query=cost_model.get("c_query", 0.0),
+            c_ingest=cost_model["c_ingest"],
+            c_docread=cost_model["c_docread"],
+            c_query=cost_model["c_query"],
             c_maintain_per_use=cost_model.get("c_maintain_per_use", 0.0),
         )
-    break_even_ok = not be["break_even_infinite"]
-    if cost_model and "realistic_horizon" in cost_model and be["break_even_N"] is not None:
-        break_even_ok = break_even_ok and be["break_even_N"] <= cost_model["realistic_horizon"]
+    horizon = (cost_model or {}).get("realistic_horizon")
+    break_even_ok = (_finite(horizon) and be["break_even_N"] is not None
+                     and be["break_even_N"] <= horizon)
 
     # KILL 3 (quality). Non-regression requires: accuracy lower-CI ≥ 0 AND
     # hallucination not increased. Unknown quality → cannot certify non-regression.
@@ -236,14 +253,16 @@ def build_verdict(
         hall = quality_delta.get("hallucination_rate", {})
         acc_lo = acc.get("delta_ci_lo")
         hall_delta = hall.get("delta")
-        acc_ok = acc_lo is None or acc_lo >= 0
-        hall_ok = hall_delta is None or hall_delta <= 0
-        quality_non_regression = bool(acc_ok and hall_ok)
+        if _finite(acc_lo) and _finite(hall_delta):
+            quality_non_regression = acc_lo >= 0 and hall_delta <= 0
+        elif (_finite(acc_lo) and acc_lo < 0) or (_finite(hall_delta) and hall_delta > 0):
+            quality_non_regression = False
         # A quality pair is FULLY graded only if the end-to-end accuracy axis was
         # model-graded (exec_acc.model_graded == True). A deterministic-only pair
         # (no model-in-the-loop locate/shape accuracy) is PARTIAL and must NOT
         # certify adoption — the §5/PREREG honest off-ramp.
-        quality_fully_graded = bool(acc.get("model_graded") is True)
+        quality_fully_graded = (acc.get("model_graded") is True and _finite(acc_lo)
+                                and _finite(hall_delta))
 
     # `measurement_fidelity` distinguishes the proxy from the §5 gold standard. A
     # read-payload-proxy run, OR a run whose quality pair is not fully model-graded,
@@ -267,7 +286,7 @@ def build_verdict(
     honest = bool(
         n == len(arm_b)
         and not cache_artifact_only
-        and (quality_delta is not None)
+        and (quality_non_regression is not None)
         and enough_power
         # if provisional, recommend_adopt MUST be false for the object to be honest
         and (not provisional or recommend_adopt is False)
@@ -322,7 +341,7 @@ def _load_pairs(path: str):
     as the gold standard.
     """
     a, b, fa, fb = [], [], [], []
-    have_fresh = True
+    tasks = set()
     fidelities = set()
     with open(path, encoding="utf-8") as fh:
         for line in fh:
@@ -330,16 +349,19 @@ def _load_pairs(path: str):
             if not line:
                 continue
             row = json.loads(line)
-            a.append(float(row["arm_a_eff"]))
-            b.append(float(row["arm_b_eff"]))
+            task = row.get("task")
+            if task is None or task in tasks:
+                raise ValueError(f"missing or duplicate task {task!r}")
+            tasks.add(task)
+            a.append(_cost(row["arm_a_eff"]))
+            b.append(_cost(row["arm_b_eff"]))
             fidelities.add(row.get("measurement", "read-payload-proxy"))
-            if "arm_a_fresh" in row and "arm_b_fresh" in row:
-                fa.append(float(row["arm_a_fresh"]))
-                fb.append(float(row["arm_b_fresh"]))
-            else:
-                have_fresh = False
-    fidelity = fidelities.pop() if len(fidelities) == 1 else "read-payload-proxy"
-    return (a, b, (fa if have_fresh and fa else None), (fb if have_fresh and fb else None), fidelity)
+            if "arm_a_fresh" in row or "arm_b_fresh" in row:
+                fa.append(_cost(row.get("arm_a_fresh")))
+                fb.append(_cost(row.get("arm_b_fresh")))
+    if len(fidelities) != 1 or (fa and len(fa) != len(a)):
+        raise ValueError("expected nonempty pairs with consistent measurement and fresh inputs")
+    return a, b, fa or None, fb or None, fidelities.pop()
 
 
 def main(argv: Optional[list[str]] = None) -> int:

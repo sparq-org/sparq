@@ -8,7 +8,7 @@ use super::*;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-const APPEND_RECORD: &str = "named-append.bin";
+pub(super) const APPEND_RECORD: &str = "named-append.bin";
 const RECORD_MAGIC: &[u8; 4] = b"NMA1";
 const HISTORY_SLACK: u64 = 4096;
 
@@ -104,7 +104,7 @@ impl Changes {
         write_named_manifest_version(dir, &base.entries, base.next_slot, VERSION)
     }
 
-    fn frame(&self) -> std::io::Result<Vec<u8>> {
+    pub(super) fn frame(&self) -> std::io::Result<Vec<u8>> {
         let count = u32::try_from(self.added.len() + self.dropped.len())
             .map_err(|_| std::io::Error::other("too many slot changes in one checkpoint"))?;
         let mut frame = Vec::new();

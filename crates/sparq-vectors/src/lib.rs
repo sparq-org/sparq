@@ -8,6 +8,7 @@ mod simd;
 // over-fetch FILTERED path — `filtered-ann` only (the approximate impl is additionally `approx-ann`).
 #[cfg(feature = "filtered-ann")]
 pub mod backend;
+pub mod collections;
 // (sq-7hx6) Filtered-ANN pre-filter vs post-filter cost model — `filtered-ann` only.
 #[cfg(feature = "filtered-ann")]
 pub mod cost;
@@ -226,6 +227,7 @@ pub use ann::{
 // searchers above.
 #[cfg(feature = "approx-ann")]
 pub use ann::{HnswConfig, VectorIndex};
+pub use collections::{merge_nearest, Nearest, QueryVector, VectorCollection};
 // (#2251) The recall-gated concept-ANN + dedup surface — `approx-ann` only (`dedup.rs`).
 #[cfg(feature = "approx-ann")]
 pub use dedup::{

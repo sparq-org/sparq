@@ -206,6 +206,57 @@ fn quoted_conclusion_existential_skolemizes_per_firing() {
 }
 
 #[test]
+fn an_existential_is_one_node_inside_and_outside_a_quoted_triple() {
+    let facts = engine_closure(
+        "@prefix : <http://ex/> .\n\
+         :a :p :b , :c .\n\
+         { :a :p ?y } => { << _:w :q ( _:w ?y ) >> :meta _:w } .",
+    );
+    let minted: HashSet<&Term> = facts
+        .iter()
+        .filter(|f| f[1] == iri("meta"))
+        .map(|f| {
+            let Term::Triple(t) = &f[0] else { panic!("expected quoted subject") };
+            let Term::List(ms) = &t[2] else { panic!("expected a list") };
+            assert_eq!((&t[0], &ms[0]), (&f[2], &f[2]), "{f:?}");
+            assert!(matches!(&f[2], Term::Blank(_)), "{f:?}");
+            &f[2]
+        })
+        .collect();
+    assert_eq!(minted.len(), 2, "one node per firing: {minted:?}");
+}
+
+#[test]
+fn a_variable_nothing_binds_derives_no_quoted_triple_or_list() {
+    for object in ["?z", "<< ?x :q ?z >>", "( ?x ?z )", "( << ?z :q ?x >> )", "<< ?x :q ( ?z ) >>"] {
+        let src = |o: &str| {
+            format!("@prefix : <http://ex/> . :a :p :b . {{ :a :p ?x }} => {{ ?x :got {o} }} .")
+        };
+        assert_eq!(engine_closure(&src(object)).len(), 1, "{object}");
+        // The same object with the bound variable is derived.
+        assert_eq!(engine_closure(&src(&object.replace("?z", "?x"))).len(), 2, "{object}");
+    }
+}
+
+#[test]
+fn a_comparison_waits_for_the_variables_inside_its_arguments() {
+    for (other, holds) in [("b", false), ("c", true)] {
+        for (left, right) in [
+            ("<< ?x :q :o >>", format!("<< :{other} :q :o >>")),
+            ("( << ?x :q :o >> )", format!("( << :{other} :q :o >> )")),
+            ("( ?x )", format!("( :{other} )")),
+        ] {
+            let facts = engine_closure(&format!(
+                "@prefix : <http://ex/> . @prefix log: <http://www.w3.org/2000/10/swap/log#> .\n\
+                 :a :p :b . {{ {left} log:notEqualTo {right} . :a :p ?x }} => {{ :r :is :different }} ."
+            ));
+            let different = facts.contains(&[iri("r"), iri("is"), iri("different")]);
+            assert_eq!(different, holds, "{left} and {right}");
+        }
+    }
+}
+
+#[test]
 fn backward_rule_proves_quoted_goal() {
     // `<=` rule whose PREMISE matches a quoted triple: the forward rule's
     // premise atom is proven goal-directed through `unify_walked`'s

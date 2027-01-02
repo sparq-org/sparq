@@ -259,6 +259,7 @@ fn store_scope_subject(subject: &Term, rule: &super::model::Rule) -> bool {
 /// the text-side loader for tests/harnesses. Production callers of the compiled path
 /// should feed `[Id; 3]` facts straight from their own store instead; this helper exists
 /// so a differential against [`crate::reason_n3`] can start both paths from one text.
+/// Returns facts in parser order, including duplicates.
 ///
 /// # Errors
 ///
@@ -948,18 +949,15 @@ impl BoundRuleSet<'_> {
         self.eval_with_limits(dict, facts, ClosureLimits::default())
     }
 
-    /// [`BoundRuleSet::eval`] under `limits`: the round, fact and term-size allowance of
-    /// the text engine's forward closure (see the module docs, "Limits"). The closure is
+    /// [`BoundRuleSet::eval`] under the supplied [`ClosureLimits`]. The closure is
     /// bounded by the same limits as the text engine's and refused with the same error;
     /// near a boundary the two engines can accept or refuse differently, since their
     /// fixpoint schedules differ.
     ///
     /// # Errors
     ///
-    /// Returns `Err` naming the limit (`"forward closure limit exceeded"`, the text
-    /// engine's error) when the closure runs past `limits.max_rounds` rounds, holds more
-    /// than `limits.max_facts` facts at the start of a round, or a builtin would build a
-    /// term past `limits.max_term_bytes`. No truncated closure is returned.
+    /// Returns `Err` if a round, fact, term-size or join-work limit is exceeded, or
+    /// the deadline expires on a native target. No truncated closure is returned.
     ///
     /// The fact allowance covers the GIVEN facts too: each one is checked against
     /// `limits.max_facts` as it is inserted, so an input set past the allowance is refused
@@ -1183,6 +1181,21 @@ mod tests {
         .unwrap();
         assert_eq!(rules.n_rules(), 2);
         assert_eq!(rules.n_facts(), 1);
+    }
+
+    /// `log:uri` reads a side that is written in the rule as well as a bound one.
+    #[test]
+    fn log_uri_of_a_constant_matches_reason_n3() {
+        let rules = "@prefix : <http://ex/> . @prefix log: <http://www.w3.org/2000/10/swap/log#> .\n\
+             { ?x :p ?y . :named log:uri ?text } => { ?x :text ?text } .\n\
+             { ?x :p ?y . ?iri log:uri \"http://ex/spelled\" } => { ?x :iri ?iri } .\n\
+             { ?x :p ?y . :named log:uri \"http://ex/named\" } => { ?x :holds ?y } .\n\
+             { ?x :p ?y . :named log:uri \"http://ex/other\" } => { ?x :wrong ?y } .";
+        let s = assert_equivalent("@prefix : <http://ex/> . :a :p :b .", rules);
+        assert!(has(&s, "http://ex/a", "http://ex/iri", "http://ex/spelled"));
+        assert!(has(&s, "http://ex/a", "http://ex/holds", "http://ex/b"));
+        assert!(s.contains("<http://ex/a> <http://ex/text> \"http://ex/named\""));
+        assert_eq!(s.len(), 4);
     }
 
     #[test]

@@ -10,9 +10,7 @@
 //   • Benchmarks: /benchmarks index (the per-family chart pages are excluded pending
 //     data-vr-mask on chart containers — adding that mask is a follow-up bead)
 //   • Surface deep pages: /surface/sparql, data-formats, javascript-wasm, shacl, inference
-//   • Showcase pages: /showcase/solid-pairs, verifiable-credentials (mpc-100k is per-PR;
-//     zk-car-hire is excluded because its ZK prover auto-starts on mount, making the
-//     pre-interaction snapshot non-deterministic without a state waiter — follow-up bead)
+//   • Showcase pages: /showcase/solid-pairs, verifiable-credentials (mpc-100k is per-PR)
 //
 // ANTI-FLAKE DISCIPLINE. Every capture inherits the full determinism harness from the shared
 // `test` (frozen clock, seeded random, animations-off, reducedMotion, hermetic network,
@@ -162,10 +160,7 @@ for (const slug of ["sparql", "data-formats", "javascript-wasm", "shacl", "infer
 }
 
 // ── Showcase pages ────────────────────────────────────────────────────────────────────────
-// mpc-100k is covered by key-layouts.spec.ts (per-PR). zk-car-hire is excluded from this
-// spec because its ZK prover auto-starts on route mount (the prewarm mechanism), making
-// the pre-interaction snapshot non-deterministic without a dedicated state waiter — add it
-// in a follow-up bead once the prover-ready state is observable (data-state attribute).
+// mpc-100k is covered by key-layouts.spec.ts (per-PR).
 
 test("showcase — solid-pairs (pre-interaction idle state)", async ({ page }) => {
   // The solid-pairs demo starts in idle state (no auto-run on mount). The pre-interaction
