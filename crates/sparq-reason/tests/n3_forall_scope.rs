@@ -1960,6 +1960,7 @@ fn a_parsed_quantified_clause_is_rejected() {
 fn says(data: &str, premise: &str) -> bool {
     let src = format!(
         "@prefix : <{EX}>.\n@prefix log: <http://www.w3.org/2000/10/swap/log#>.\n\
+         @prefix list: <http://www.w3.org/2000/10/swap/list#>.\n\
          @prefix math: <http://www.w3.org/2000/10/swap/math#>.\n\
          @prefix string: <http://www.w3.org/2000/10/swap/string#>.\n\
          {data}\n{{ ?y :k ?f. {premise} }} => {{ :c :says ?f }}.\n"
@@ -1998,6 +1999,18 @@ fn a_filter_on_an_uninstantiated_universal_is_undecided() {
         "?SCOPE log:notIncludes { ?SCOPE log:notIncludes { ?y log:equalTo :m } }.",
         "( { ?y log:equalTo :m } { :c :never :c } ) log:forAllIn ?SCOPE.",
         "( :t { ?y log:equalTo :m } () ) log:collectAllIn ?SCOPE.",
+        // The value of `?new` doesn't settle the rest.
+        "?SCOPE log:notIncludes { ( ?new ?y ) log:equalTo ( 1 :m ) }.",
+        "?SCOPE log:notIncludes { ( 1 :m ) log:equalTo ( ?new ?y ) }.",
+        // The item to remove, and the list that is cut.
+        "( ( ?y 2 ) :m ) list:remove ?l.",
+        "( ( 1 2 ) ?y ) list:remove ?l.",
+        "( ( ?y 2 ) 2 ) list:remove ( ?y ).",
+        "?SCOPE log:notIncludes { ( ( ?y 2 ) :m ) list:remove ( 2 ) }.",
+        "?SCOPE log:notIncludes { ( ( :m ) ?new ) list:append ( ?y 2 ) }.",
+        "?SCOPE log:notIncludes { ( ( ?y ) ?new ) list:append ( :m 2 ) }.",
+        "?SCOPE log:notIncludes { ( ( 1 2 ) ?new ) list:remove ( 2 ) }.",
+        "?SCOPE log:notIncludes { ( ?new ) list:append ( ?new ) }.",
     ] {
         assert!(!says(universal, filter), "{filter}");
         // A document's own quickvar is a universal of it too.
@@ -2022,9 +2035,18 @@ fn a_filter_no_value_can_change_is_decided() {
         "?f log:notEqualTo { @forAll :w. :w :p :b }.",
         "?SCOPE log:notIncludes { ( ?y :a ) log:equalTo ( :m :b ) }.",
         "( { ?y :k ?f } { ?y log:equalTo ?y } ) log:forAllIn ?SCOPE.",
+        "?SCOPE log:notIncludes { ( ?new ?new ) log:equalTo ( 1 2 ) }.",
+        "( ( ( ?y ) 2 ) :m ) list:remove ?l.",
+        "( ?new ( 2 ) ) list:append ( ?y 2 ).",
+        "?SCOPE log:notIncludes { ( ( 1 ) ?new ) list:append ( ( ?y ) 2 ) }.",
     ] {
         assert!(says(universal, filter), "{filter}");
     }
+    // A formula's own universal is not open: no value turns the formula into `:m`.
+    assert!(says(
+        ":n :k :v ; :holds { @forAll :w. :w :p :b }.",
+        "?y :holds ?g. ?SCOPE log:notIncludes { ( ?new ?g ) log:equalTo ( 1 :m ) }."
+    ));
     for filter in [
         "?y log:notEqualTo ?y.",
         "( ?y :a ) log:equalTo ( :m :b ).",

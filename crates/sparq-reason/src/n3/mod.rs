@@ -31,11 +31,13 @@
 //!     directives fail the premise rather than mis-format), `encodeForUri`
 //!     (XPath fn:encode-for-uri, see [`encode_for_uri`]) plus cwm's
 //!     `encodeForURI`/`encodeForFragID` quoting pairs;
-//!   * `list:` length/first/last/append, the member/in/iterate generators, and
-//!     virtual `rdf:first`/`rdf:rest` access over list terms;
+//!   * `list:` length/first/last/append/remove, the member/in/iterate/memberAt
+//!     generators, and virtual `rdf:first`/`rdf:rest` access over list terms.
+//!     `( ?x ?y ) list:append ( … )` gives every way to cut the list;
 //!   * `time:` year/month/day/hour(s)/minute(s)/second(s)/dayOfWeek/timeZone
 //!     and bidirectional inSeconds (epoch, deterministic — no wall-clock);
-//!   * `log:` equalTo/notEqualTo, includes/notIncludes/supports (see below),
+//!   * `log:` equalTo (which also binds the variables of one side from the
+//!     other)/notEqualTo, includes/notIncludes/supports (see below),
 //!     conjunction (true = empty formula), conclusion (a formula's own
 //!     closure), parsedAsN3, langlit, uri and dtlit (both directions),
 //!     collectAllIn (scoped aggregation — findall over a clause's solutions)
@@ -50,6 +52,8 @@
 //! an UNBOUND/non-formula subject falls back to store-scoped negation as
 //! failure (this engine's documented idiom). `log:supports` first closes the
 //! scope under its own `=>` rules.
+//!
+//! `{ … } => false` is an inference fuse, as in EYE: the run fails when the premise holds.
 //!
 //! Backward rules (`<=`, log:isImpliedBy) are GOAL-DIRECTED, matching EYE:
 //! they never fire forward; a forward-rule premise atom resolves against
@@ -116,6 +120,7 @@ pub use model::{Rule, Term};
 pub use serialize::{RuleKind, RuleVars};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::dict::{Dict, Id};
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -1023,6 +1028,19 @@ impl FactIndex {
         true
     }
 
+    /// Let a premise atom that names its predicate match `rule`, a statement such as
+    /// `{ … } => false`, as EYE does. It is no fact: a variable predicate doesn't find it,
+    /// and the closure doesn't list it.
+    fn assert_rule(&mut self, rule: [Term; 3]) {
+        if !self.states_rule(&rule) {
+            self.p.entry(rule[1].clone()).or_default().append(SharedFact::new(rule));
+        }
+    }
+
+    fn states_rule(&self, rule: &[Term; 3]) -> bool {
+        self.p.get(&rule[1]).is_some_and(|pred| pred.rows.iter().any(|row| **row == *rule))
+    }
+
     /// Preserve candidate order and stop as soon as the join runs out of work allowance.
     fn visit_candidates<'a>(
         &'a self,
@@ -1712,6 +1730,11 @@ impl BwCtx<'_> {
         self.undecided.get() != before
     }
 
+    /// Counts a row that was dropped without an answer ([`BwCtx::undecided`]).
+    fn left_undecided(&self) {
+        self.undecided.set(self.undecided.get() + 1);
+    }
+
     /// The statements `parse` makes of the document parsed at run time from `text` (under
     /// `base`), with its blanks standardized apart through the run's table
     /// ([`run_shared::RunShared::parsed_formula`]). `None` when the text does not parse,
@@ -1944,6 +1967,11 @@ pub struct ProofStep {
 /// Returns an error for unsupported quantifier placements, parse failures, closure
 /// limits, negation cycles, incomplete negation reads or terms without a dictionary
 /// representation. Use [`reason_n3_terms`] for universal or formula-valued facts.
+///
+/// A rule `{ … } => false` says what must not hold. When its premise holds in the closure,
+/// the run fails with an error that starts with `n3: inference fuse` and shows the premise
+/// with its values. The compiled subset rejects inference fuses at compile time.
+/// The text engine ignores rules inside quoted formulae and rules derived by other rules.
 pub fn reason_n3(dict: &mut Dict, src: &str) -> Result<Vec<[Id; 3]>, String> {
     reason_n3_in(dict, src, NegationCycles::Reject, &Truncation::top_level())
 }
@@ -2003,9 +2031,11 @@ fn materialize_parsed<K: KeyMode>(
     truncated: &Truncation,
     mode: StepMode,
 ) -> Result<N3ProofRun, String> {
+    // The borrowing paths take every statement for a fact.
+    let only_facts = !parsed.facts.iter().any(|f| parser::boolean_rule(f).is_some());
     // Borrow only distinct assertions. On a repeat, let the index consume the
     // original sequence and drop duplicates before list expansion and interning.
-    if parsed.rules.is_empty() && parsed.backward_rules.is_empty() {
+    if only_facts && parsed.rules.is_empty() && parsed.backward_rules.is_empty() {
         if let Some((unique, atomic)) = FactSet::unique_assertions(&parsed.facts) {
             // Even an empty document runs one closing round. Check the distinct
             // fact count and deadline before writing anything to the dictionary.
@@ -2014,6 +2044,7 @@ fn materialize_parsed<K: KeyMode>(
         }
     }
     if !K::COLLECT
+        && only_facts
         && mode == StepMode::None
         && !parsed.rules.is_empty()
         && parsed.backward_rules.is_empty()
@@ -2725,6 +2756,9 @@ pub fn reason_n3_pass_all(src: &str, vars: RuleVars) -> Result<String, String> {
     // Clone the rules BEFORE the closure runs: `run_closure` reorders each premise for
     // builtin readiness, and the echo should reflect the document, not that plan.
     let (rules, backward_rules) = (parsed.rules.clone(), parsed.backward_rules.clone());
+    // `{ … } => false` is a statement to the writer, as it is to the parser.
+    let booleans: Vec<[Term; 3]> =
+        parsed.facts.iter().filter(|f| parser::boolean_rule(f).is_some()).cloned().collect();
     let (facts, _steps, _) = run_closure(
         parsed,
         None,
@@ -2738,7 +2772,7 @@ pub fn reason_n3_pass_all(src: &str, vars: RuleVars) -> Result<String, String> {
     // Universals are written as their own IRIs under `@forAll` declarations, so the output
     // re-parses to the very same `__ua.<iri>` terms — the identity a second reasoning pass
     // produces too (GH #5391, GH #6701 review).
-    let facts: Vec<&[Term; 3]> = facts.iter().collect();
+    let facts: Vec<&[Term; 3]> = facts.iter().chain(&booleans).collect();
     let echoed: Vec<(&Rule, RuleKind)> = rules
         .iter()
         .map(|r| (r, RuleKind::Forward))
@@ -4021,6 +4055,15 @@ fn run_closure_in(
     own_universals: &str,
     escape: &Escape,
 ) -> Result<Closure, String> {
+    let mut parsed = parsed;
+    // A document's `{ … } => false` runs with its rules, after them. One that a nested run
+    // closes stays a statement of its formula.
+    let n_rules = parsed.rules.len();
+    let boolean_rules = if own_universals == serialize::UNIVERSAL_VAR {
+        take_boolean_rules(&mut parsed)
+    } else {
+        Vec::new()
+    };
     validate_rule_quantifiers(&parsed)?;
     // [SONNET-4.6] Rule existentials live in a namespace proven fresh against
     // every blank label in the parsed source, preventing a literal `_:__sk…`
@@ -4052,7 +4095,7 @@ fn run_closure_in(
     }
     // Quote before scheduling or renaming the executable rules. A conclusion's
     // binder stays local in the statement even when firing promotes it.
-    let implications = implication_evidence(&rules, &rules);
+    let implications = implication_evidence(&rules[..n_rules], &rules);
     if let Some(suffix) = own_universals.strip_prefix(LIFTED_UNIVERSAL) {
         let asserted = format!("{CLOSURE_CONCLUSION_UNIVERSAL}{suffix}");
         for r in &mut rules {
@@ -4080,6 +4123,7 @@ fn run_closure_in(
     // loop below. Rules on a cycle through negation follow `cycles`.
     let strata = strata::stratify(&rules, &backward_rules, cycles)?;
     let mut facts = FactIndex::from_iter(facts0);
+    boolean_rules.into_iter().for_each(|rule| facts.assert_rule(rule));
     let mut bw = BwCtx::new(&backward_rules, truncated.clone(), visited);
     bw.implications = implications;
     #[cfg(feature = "explain")]
@@ -4162,8 +4206,9 @@ fn run_closure_in(
         .zip(&premise_meta)
         .zip(&concl_meta)
         .map(|((r, us), (_, concl_vars))| {
-            // A recorded proof names the premises, which takes the whole binding.
-            let read = (!record_premises).then_some(&concl_vars[..]);
+            // A recorded proof names the premises, which takes the whole binding, and so does
+            // the error of a rule that concludes nothing.
+            let read = (!record_premises && !r.conclusion.is_empty()).then_some(&concl_vars[..]);
             Premise::of_rule(&r.premise, us.as_deref(), own_universals, read)
         })
         .collect();
@@ -4554,6 +4599,11 @@ fn run_closure_in(
                     }
                     bs
                 };
+                if ri >= n_rules && !bindings.is_empty() {
+                    // A run that was cut may have lost what a negation in the premise reads.
+                    let refused = bw.nested_error.take().or_else(|| truncated.refusal());
+                    return Err(refused.unwrap_or_else(|| inference_fuse(&rule.premise, bindings, truncated)));
+                }
                 let (concl_blanks, concl_vars) = &concl_meta[ri];
                 // The rule's firings, charged before any conclusion is instantiated.
                 if !bw.work.charge(bindings.len().saturating_mul(rule.conclusion.len()), truncated) {
@@ -4740,6 +4790,62 @@ fn run_closure_in(
         steps,
         warning: strata.warning,
     })
+}
+
+/// Takes the rules with a boolean side from the facts of a document. Those that conclude
+/// `false` can stop the run, so they go to its rules, after the others. The rest do
+/// nothing: `{ … } => true` says nothing, and `false => { … }` never applies.
+fn take_boolean_rules(parsed: &mut parser::Parsed) -> Vec<[Term; 3]> {
+    if !parsed.facts.iter().any(|f| parser::boolean_rule(f).is_some()) {
+        return Vec::new();
+    }
+    let is = |t: &Term, value: &str| matches!(t, Term::Lit(v, ..) if v == value);
+    let mut taken = Vec::new();
+    for fact in std::mem::take(&mut parsed.facts) {
+        match parser::boolean_rule(&fact) {
+            None => parsed.facts.push(fact),
+            Some([premise, conclusion]) => {
+                if is(conclusion, "false") && !is(premise, "false") {
+                    parsed.rules.push(parser::refuting_rule(premise));
+                }
+                taken.push(fact);
+            }
+        }
+    }
+    taken
+}
+
+/// The error for a rule `{ premise } => false` that applies with these `bindings`. It shows
+/// the premise with the values of one of them, the same one in every run.
+fn inference_fuse(premise: &[[Term; 3]], bindings: Vec<Binding>, run: &Truncation) -> String {
+    /// Characters of the premise that the message shows.
+    const SHOWN: usize = 2000;
+    let mut vars: Vec<String> = premise.iter().flat_map(variables).collect();
+    vars.sort_unstable();
+    vars.dedup();
+    let first = canonical_new_firings(
+        bindings,
+        &vars,
+        &mut FxHashSet::default(),
+        false,
+        &mut FiringScratch::default(),
+    )
+    .into_iter()
+    .min_by_key(|(rank, _)| *rank);
+    let shown = premise.iter().map(|row| {
+        let value = |t: &Term| {
+            let bound = first.as_ref().and_then(|(_, b)| bounded::substitute_deep(t, b, run));
+            serialize::display_lossy(bound.as_ref().unwrap_or(t))
+        };
+        row.each_ref().map(value).join(" ")
+    });
+    let mut shown = shown.collect::<Vec<_>>().join(" . ");
+    if let Some((at, _)) = shown.char_indices().nth(SHOWN) {
+        shown.truncate(at);
+        shown.push('…');
+    }
+    let shown = if shown.is_empty() { "{}".into() } else { format!("{{ {shown} }}") };
+    format!("n3: inference fuse: a rule concludes false, and its premise holds: {shown}")
 }
 
 /// Whether [`intern_closure`] builds `N3ProofRun::closure_keys` — a TYPE-level choice, so
@@ -5880,20 +5986,28 @@ fn match_premise_admitted(
             continue;
         }
         if let Some(gen) = list_generator(&pat[1]) {
-            // list:member / list:in / list:iterate — one binding per member.
-            let (list_pos, var_pos) = match gen {
-                ListGen::Member | ListGen::Iterate => (&pat[0], &pat[2]),
-                ListGen::In => (&pat[2], &pat[0]),
+            // list:member / list:in / list:iterate / list:memberAt — one binding per member.
+            let written = match gen {
+                ListGen::Member | ListGen::Iterate => Some((&pat[0], Cow::Borrowed(&pat[2]))),
+                ListGen::In => Some((&pat[2], Cow::Borrowed(&pat[0]))),
+                ListGen::MemberAt => member_at(&pat[0], &pat[2]),
             };
             let mut next = Vec::new();
             for b in &bindings {
+                // `?pair list:memberAt ?value`: the pair is a value of the row.
+                let bound = match &written {
+                    Some(_) => None,
+                    None => bounded::substitute(&pat[0], b, &bw.truncated),
+                };
+                let from_row = bound.as_ref().and_then(|pair| member_at(pair, &pat[2]));
+                let Some((list_pos, var_pos)) = written.as_ref().or(from_row.as_ref()) else { continue };
                 let Some(head) = bounded::substitute(list_pos, b, &bw.truncated) else { continue };
                 // A first-class `( … )` list value, hand-written rdf:first/rest
                 // rule structure, or a data list reached through a bound
                 // variable (walked from the fact store).
-                let members: Option<std::borrow::Cow<'_, [Term]>> = match &head {
-                    Term::List(ms) => Some(std::borrow::Cow::Borrowed(&ms[..])),
-                    _ => bw.settle(fact_list(&head, facts, &bw.truncated)).map(std::borrow::Cow::Owned),
+                let members: Option<Cow<'_, [Term]>> = match &head {
+                    Term::List(ms) => Some(Cow::Borrowed(&ms[..])),
+                    _ => bw.settle(fact_list(&head, facts, &bw.truncated)).map(Cow::Owned),
                 };
                 if let Some(members) = members {
                     // Only a bound list supplies stable members. An inline list can
@@ -5908,7 +6022,7 @@ fn match_premise_admitted(
                         // The term this binds, sized from the borrowed member first: the
                         // member, or for list:iterate an (index member) pair.
                         let mut bytes = bounded::resolved_bytes(m, b, false);
-                        if let ListGen::Iterate = gen {
+                        if let ListGen::Iterate | ListGen::MemberAt = gen {
                             let index = Numeral::count(ix).term_bytes();
                             bytes = bytes.saturating_add(bounded::TERM_NODE_BYTES).saturating_add(index);
                         }
@@ -5919,7 +6033,7 @@ fn match_premise_admitted(
                         let target = match gen {
                             ListGen::Member | ListGen::In => mv,
                             // (?index ?value) pairs, 0-based (EYE list:iterate).
-                            ListGen::Iterate => Term::List(vec![
+                            ListGen::Iterate | ListGen::MemberAt => Term::List(vec![
                                 Term::Lit(ix.to_string(), parser::XSD_INTEGER.into(), None),
                                 mv,
                             ]),
@@ -5940,6 +6054,19 @@ fn match_premise_admitted(
                 }
             }
             bindings = next;
+        } else if let Some(parts) = append_parts(pat) {
+            let mut next = Vec::new();
+            for b in bindings {
+                if parts.iter().any(|part| EqualitySide::read(part, &b).free) {
+                    if !split_list(parts, &pat[2], b, facts, bw, &mut next) {
+                        return Vec::new();
+                    }
+                } else if let Some(nb) = bw.settle(eval_functional(Func::Append, &pat[0], &pat[2], facts, bw, b)) {
+                    next.push(nb);
+                }
+            }
+            next.retain(|nb| within_depth(nb, bw));
+            bindings = next;
         } else if let Some(f) = functional_builtin(&pat[1]) {
             bindings = bindings
                 .into_iter()
@@ -5953,12 +6080,12 @@ fn match_premise_admitted(
                 .filter(|nb| within_depth(nb, bw))
                 .collect();
         } else if let Some(op) = builtin(&pat[1]) {
-            bindings.retain(|b| {
+            bindings.retain_mut(|b| {
                 match bw.settle(eval_builtin(op, &pat[0], &pat[2], b, &bw.truncated)) {
-                    Verdict::Holds => true,
+                    Verdict::Holds => within_depth(b, bw),
                     Verdict::Fails => false,
                     Verdict::Undecided => {
-                        bw.undecided.set(bw.undecided.get() + 1);
+                        bw.left_undecided();
                         false
                     }
                 }
@@ -6124,7 +6251,8 @@ pub(crate) fn reads_outside_joins(p: &[Term; 3]) -> bool {
 /// Stable-reorder a premise so each builtin atom comes after the atoms that
 /// can produce its input variables. Join atoms are always "ready" and keep
 /// their relative order; a builtin whose inputs are not yet available is
-/// deferred. If nothing is ready (e.g. the unbound-scope negation idiom) the
+/// deferred. If nothing is ready, a `log:equalTo` or a `list:append` runs that can give
+/// its variables their values. If there is none (e.g. the unbound-scope negation idiom) the
 /// first remaining atom runs, preserving the legacy order.
 fn order_premise(premise: &[[Term; 3]]) -> Vec<[Term; 3]> {
     fn term_vars(t: &Term, out: &mut FxHashSet<String>) {
@@ -6163,6 +6291,11 @@ fn order_premise(premise: &[[Term; 3]]) -> Vec<[Term; 3]> {
                 return match gen {
                     ListGen::Member | ListGen::Iterate => subj_ready,
                     ListGen::In => obj_ready,
+                    // The index may be an output.
+                    ListGen::MemberAt => match member_at(&pat[0], &pat[2]) {
+                        Some((list, _)) => vars_of(list).is_subset(&produced),
+                        None => subj_ready,
+                    },
                 };
             }
             // functional / binder / scope op: bidirectional ops accept either
@@ -6177,7 +6310,19 @@ fn order_premise(premise: &[[Term; 3]]) -> Vec<[Term; 3]> {
                 subj_ready
             }
         };
-        let pos = remaining.iter().position(|&i| ready(i)).unwrap_or(0);
+        // What may also bind a variable from its other side, but only once nothing else can:
+        // where another atom gives the variable its value, these stay the filters they were.
+        let can_bind = |i: usize| -> bool {
+            let pat = &premise[i];
+            let known = |t: &Term| vars_of(t).is_subset(&produced);
+            match relation(&pat[1]) {
+                Relation::Builtin(Builtin::LogEq) => known(&pat[0]) || known(&pat[2]),
+                Relation::Func(Func::Append) => known(&pat[2]),
+                _ => false,
+            }
+        };
+        let pos = remaining.iter().position(|&i| ready(i));
+        let pos = pos.or_else(|| remaining.iter().position(|&i| can_bind(i))).unwrap_or(0);
         let i = remaining.remove(pos);
         for t in &premise[i] {
             term_vars(t, &mut produced); // its outputs are now available
@@ -8189,6 +8334,10 @@ fn supporting_premises(
             } else {
                 ground_triple(p, b, &bw.truncated, escape)
             }?;
+            #[cfg(feature = "explain")]
+            if bw.record_evidence && !facts.contains(&t) && facts.states_rule(&t) {
+                return Some(Evidence::Rule(t));
+            }
             facts.contains(&t).then_some(Evidence::Fact(t))
         })
         .collect()
@@ -8327,7 +8476,8 @@ enum StoreRead {
     /// Walks the `rdf:first`/`rdf:rest` cells of one operand in the store, unless that
     /// operand is written as a `( … )` list term.
     ListCells(Operand),
-    /// Walks the `rdf:first`/`rdf:rest` cells of every member of its subject list.
+    /// Walks the `rdf:first`/`rdf:rest` cells of every member of its subject list, and
+    /// those of an object that is a list.
     MemberListCells,
     /// Matched against stored triples AND against list terms bound at its subject
     /// (virtual `rdf:first`/`rdf:rest`); the list-term matches are in no delta.
@@ -8464,6 +8614,7 @@ impl ListGen {
         match self {
             ListGen::Member | ListGen::Iterate => StoreRead::ListCells(Operand::Subject),
             ListGen::In => StoreRead::ListCells(Operand::Object),
+            ListGen::MemberAt => StoreRead::MemberListCells,
         }
     }
 }
@@ -8489,7 +8640,7 @@ impl Func {
         match self {
             // Reads its two literal members before any list walk.
             Func::Dtlit => StoreRead::Nothing,
-            Func::Append => StoreRead::MemberListCells,
+            Func::Append | Func::Remove => StoreRead::MemberListCells,
             Func::LogConclusion => StoreRead::Nested,
             // Every other functional builtin resolves a subject that is not a `( … )`
             // term as a stored data list (or a single value when it is not a list).
@@ -8729,7 +8880,67 @@ fn could_be_equal(a: &Term, b: &Term, run: &Truncation) -> bool {
 
 /// Evaluate a filter builtin. Every fallible step inside settles into a local
 /// [`bounded::Pending`], so the caller gets a [`Bounded`] it must settle on the run.
-fn eval_builtin(op: Builtin, s: &Term, o: &Term, b: &Binding, run: &Truncation) -> Bounded<Verdict> {
+/// The variables of one side of a `log:equalTo`, as the rule writes it.
+#[derive(Default)]
+struct EqualitySide {
+    /// One outside of a quoted formula has no value yet.
+    free: bool,
+    /// One inside a quoted formula has no value yet.
+    quoted: bool,
+    /// One has a value that mentions a universal, which stands for every value.
+    open: bool,
+}
+
+impl EqualitySide {
+    fn read(t: &Term, b: &Binding) -> Self {
+        fn go(t: &Term, b: &Binding, quoted: bool, side: &mut EqualitySide) {
+            match t {
+                Term::Var(v) => match b.get(v) {
+                    Some(value) => side.open |= mentions_var(value, &|v: &str| !quoted_universal(v)),
+                    None if unbindable_var(v) => {}
+                    None if quoted => side.quoted = true,
+                    None => side.free = true,
+                },
+                Term::List(ms) => ms.iter().for_each(|m| go(m, b, quoted, side)),
+                Term::Triple(tr) => tr.iter().for_each(|m| go(m, b, quoted, side)),
+                Term::Formula(ts) => ts.iter().flatten().for_each(|m| go(m, b, true, side)),
+                Term::Iri(_) | Term::Lit(..) | Term::Blank(_) => {}
+            }
+        }
+        let mut side = EqualitySide::default();
+        go(t, b, false, &mut side);
+        side
+    }
+}
+
+/// `log:equalTo` where the rule's variables on one side have no value yet: they get theirs
+/// from the other side, whose variables all have one. `None` when that is not the case.
+///
+/// A formula's statements have no order, so that a variable inside a formula could get
+/// several values from one other formula. Such a formula is compared and binds nothing.
+fn bind_equal(written: [&Term; 2], values: [&Term; 2], b: &mut Binding, run: &Truncation) -> Option<Verdict> {
+    let sides = written.map(|t| EqualitySide::read(t, b));
+    if sides.iter().any(|side| side.quoted) {
+        return None;
+    }
+    let (pattern, value) = match (sides[0].free, sides[1].free) {
+        (true, false) => (written[0], values[1]),
+        (false, true) => (written[1], values[0]),
+        _ => return None,
+    };
+    let mut bound = b.clone();
+    if unify_term(pattern, value, &mut bound, run) {
+        *b = bound;
+        return Some(Verdict::Holds);
+    }
+    // Two terms that differ may be one term for some value of a universal.
+    let decided = !sides.iter().any(|side| side.open);
+    decided.then_some(Verdict::Fails)
+}
+
+/// Evaluates the filter `op`. `log:equalTo` also binds the variables of one side that have
+/// no value yet; every other filter leaves `b` as it is.
+fn eval_builtin(op: Builtin, s: &Term, o: &Term, b: &mut Binding, run: &Truncation) -> Bounded<Verdict> {
     let pending = bounded::Pending::default();
     let v = eval_builtin_inner(op, s, o, b, run, &pending);
     pending.finish(v)
@@ -8739,13 +8950,19 @@ fn eval_builtin_inner(
     op: Builtin,
     s: &Term,
     o: &Term,
-    b: &Binding,
+    b: &mut Binding,
     run: &Truncation,
     pending: &bounded::Pending,
 ) -> Verdict {
+    let written = [s, o];
     let (Some(s), Some(o)) = (bounded::substitute(s, b, run), bounded::substitute(o, b, run)) else {
         return Verdict::Fails;
     };
+    if op == Builtin::LogEq && s != o {
+        if let Some(verdict) = bind_equal(written, [&s, &o], b, run) {
+            return verdict;
+        }
+    }
     if matches!(op, Builtin::LogEq | Builtin::LogNe) {
         return if s == o {
             Verdict::from(op == Builtin::LogEq)
@@ -8897,7 +9114,117 @@ registry_enum! {
         Member,  // ?list list:member ?x
         In,      // ?x list:in ?list
         Iterate, // ?list list:iterate (?index ?value) — 0-based, one binding per member
+        MemberAt, // (?list ?index) list:memberAt ?value — the same pairs, written otherwise
     }
+}
+
+/// `(list index) list:memberAt value` is `list list:iterate (index value)`: the list and
+/// the pair its members are matched with. `None` when `subject` is not written as a pair.
+fn member_at<'t>(subject: &'t Term, value: &Term) -> Option<(&'t Term, Cow<'t, Term>)> {
+    let Term::List(pair) = subject else { return None };
+    let [list, index] = &pair[..] else { return None };
+    Some((list, Cow::Owned(Term::List(vec![index.clone(), value.clone()]))))
+}
+
+/// The lists that `( … ) list:append ?whole` joins, when the atom `pat` is one that lists
+/// them in the rule.
+fn append_parts(pat: &[Term; 3]) -> Option<&[Term]> {
+    match (&pat[0], functional_builtin(&pat[1])) {
+        (Term::List(parts), Some(Func::Append)) => Some(parts),
+        _ => None,
+    }
+}
+
+/// `( … ) list:append whole` with variables in the parts that have no value yet: one row in
+/// `rows` for each way to cut the list `whole` into the parts. `false` when the run was
+/// refused. A variable without a value in `whole` leaves the row undecided: no list is known
+/// that could be cut.
+///
+/// The parts together grow with the square of the list. They count as one derived term
+/// ([`bounded::ClosureLimits::max_term_bytes`]), so that a long list is refused before the
+/// parts fill the memory.
+fn split_list(
+    parts: &[Term],
+    whole: &Term,
+    b: Binding,
+    facts: &FactIndex,
+    bw: &BwCtx,
+    rows: &mut Vec<Binding>,
+) -> bool {
+    /// The members of a value that is a list, written as a term or stored as cells.
+    fn members(value: Term, facts: &FactIndex, bw: &BwCtx) -> Option<Vec<Term>> {
+        match value {
+            Term::List(ms) => Some(ms),
+            other => bw.settle(fact_list(&other, facts, &bw.truncated)),
+        }
+    }
+    let run = &bw.truncated;
+    let side = EqualitySide::read(whole, &b);
+    if side.free || side.quoted {
+        bw.left_undecided();
+        return true;
+    }
+    let Some(whole) = bounded::substitute(whole, &b, run).and_then(|w| members(w, facts, bw)) else {
+        return true;
+    };
+    let mut built = 0usize;
+    // The cuts still to be continued: how many parts are done, how many members are used.
+    let mut open = vec![(0usize, 0usize, b)];
+    while let Some((done, used, b)) = open.pop() {
+        let rest = &whole[used..];
+        let Some(part) = parts.get(done) else {
+            if rest.is_empty() {
+                rows.push(b);
+            }
+            continue;
+        };
+        let last = done + 1 == parts.len();
+        match part {
+            Term::Var(v) if b.get(v).is_none() => {
+                // The last part takes all that is left. The shortest cut comes out first.
+                let shortest = if last { rest.len() } else { 0 };
+                for taken in (shortest..=rest.len()).rev() {
+                    built = rest[..taken]
+                        .iter()
+                        .map(bounded::term_bytes)
+                        .fold(built.saturating_add(bounded::TERM_NODE_BYTES), usize::saturating_add);
+                    if refused_term(run, run, Derived::Result(Func::Append), built, || built)
+                        || !bw.work.charge(1, run)
+                    {
+                        return false;
+                    }
+                    let mut nb = b.clone();
+                    if unify_term(part, &Term::List(rest[..taken].to_vec()), &mut nb, run) {
+                        open.push((done + 1, used + taken, nb));
+                    }
+                }
+            }
+            _ => {
+                let Some(known) = bounded::substitute(part, &b, run).and_then(|p| members(p, facts, bw)) else {
+                    continue;
+                };
+                if known.len() > rest.len() {
+                    continue;
+                }
+                if !bw.work.charge(1, run) {
+                    return false;
+                }
+                let mut nb = b;
+                let odd = known.iter().zip(rest).find(|(item, value)| !unify_term(item, value, &mut nb, run));
+                match odd {
+                    None => open.push((done + 1, used + known.len(), nb)),
+                    // They may be one term for some value of a universal.
+                    Some((item, value)) => {
+                        let item = bounded::substitute(item, &nb, run);
+                        if item.is_none_or(|item| could_be_equal(&item, value, run)) {
+                            bw.left_undecided();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
 }
 
 fn list_generator(p: &Term) -> Option<ListGen> {
@@ -8906,6 +9233,7 @@ fn list_generator(p: &Term) -> Option<ListGen> {
         Some("member") => Some(ListGen::Member),
         Some("in") => Some(ListGen::In),
         Some("iterate") => Some(ListGen::Iterate),
+        Some("memberAt") => Some(ListGen::MemberAt),
         _ => None,
     }
 }
@@ -9620,11 +9948,6 @@ impl CmpNum<'_> {
 /// `[+-]digits[.digits]` numeral as an exact number. An ill-typed lexical form, or a
 /// non-literal, is not numeric (`None`: the builtin does not match).
 ///
-/// The one exception is `xsd:decimal`'s `inf` / `-inf` / `NaN`: not valid decimals, but
-/// the forms `number_term` gives a non-finite f64 fallback result (`(0.5 -1024)
-/// math:exponentiation`), so they read as ±INF / NaN (doubles) and the result still
-/// matches a bound object or a later comparison.
-///
 /// Whitespace: the XSD numeric datatypes have `whiteSpace=collapse`, so leading and
 /// trailing XML whitespace (space, tab, CR, LF) of a TYPED numeric literal is collapsed
 /// before validation (`" 3"^^xsd:integer` is 3; an internal space stays ill-typed). A
@@ -9637,16 +9960,6 @@ fn cmp_num(t: &Term, trim_strings: bool) -> Option<CmpNum<'_>> {
     // XSD whiteSpace=collapse for the numeric datatypes (leading/trailing XML whitespace).
     let collapsed = v.trim_matches([' ', '\t', '\r', '\n']);
     // An integer type (with its facets, e.g. `xsd:positiveInteger`) or `xsd:decimal`.
-    if dt == parser::XSD_DECIMAL {
-        // The non-finite forms `number_term` renders for an overflowing f64 fallback
-        // (`"inf"` / `"-inf"`, Rust's `NaN`), read as ±INF / NaN as `numval` reads them.
-        match collapsed {
-            "inf" => return Some(CmpNum::Double(f64::INFINITY)),
-            "-inf" => return Some(CmpNum::Double(f64::NEG_INFINITY)),
-            "NaN" => return Some(CmpNum::Double(f64::NAN)),
-            _ => {}
-        }
-    }
     if sparq_core::is_integer_datatype(dt) || dt == parser::XSD_DECIMAL {
         // no-match: ill-typed (not of its integer or decimal type)
         return sparq_core::numeric_literal_valid(collapsed, dt)
@@ -9654,18 +9967,14 @@ fn cmp_num(t: &Term, trim_strings: bool) -> Option<CmpNum<'_>> {
     }
     match dt.as_str() {
         parser::XSD_DOUBLE => parse_xsd_f64(collapsed).map(CmpNum::Double), // no-match: ill-typed (not a double)
-        "http://www.w3.org/2001/XMLSchema#float" => parse_xsd_f32(collapsed).map(CmpNum::Float), // no-match: ill-typed (not a float)
+        parser::XSD_FLOAT => parse_xsd_f32(collapsed).map(CmpNum::Float), // no-match: ill-typed (not a float)
         _ => {
             // A string is coerced as written, or trimmed as `numval` trims (bound object).
             let v = if trim_strings { v.trim() } else { v.as_str() };
-            match v {
-                "INF" | "+INF" => Some(CmpNum::Double(f64::INFINITY)),
-                "-INF" => Some(CmpNum::Double(f64::NEG_INFINITY)),
-                "NaN" => Some(CmpNum::Double(f64::NAN)),
-                _ if !v.contains(['e', 'E']) && v.trim() == v && split_decimal(v).is_some() => {
-                    Some(CmpNum::Exact(v))
-                }
-                _ => v.parse::<f64>().ok().map(CmpNum::Double), // no-match: ill-typed (not numeric)
+            if !v.contains(['e', 'E']) && v.trim() == v && split_decimal(v).is_some() {
+                Some(CmpNum::Exact(v))
+            } else {
+                parse_xsd_f64(v).map(CmpNum::Double) // no-match: ill-typed (not numeric)
             }
         }
     }
@@ -9779,29 +10088,42 @@ fn numval_abs(v: NumVal) -> Option<NumVal> {
     }
 }
 
+/// The number that a literal is. An `xsd:double` or `xsd:float` is the IEEE value that its
+/// text names, also when the text has no exponent; every other literal is read by its text
+/// ([`written_number`]).
 fn numval(t: &Term) -> Option<NumVal> {
-    let Term::Lit(v, _, _) = t else { return None };
-    let v = v.trim();
-    match v {
-        "INF" | "+INF" => return Some(NumVal::F64(f64::INFINITY)),
-        "-INF" => return Some(NumVal::F64(f64::NEG_INFINITY)),
-        "NaN" => return Some(NumVal::F64(f64::NAN)),
-        _ => {}
+    let Term::Lit(v, datatype, _) = t else { return None };
+    match datatype.as_str() {
+        // no-match: ill-typed (not a double or a float)
+        parser::XSD_DOUBLE => sparq_core::parse_xsd_f64(v.trim()).map(NumVal::F64),
+        parser::XSD_FLOAT => {
+            let value = sparq_substrate::numeric::parse_xsd_f32(v.trim())?;
+            Some(NumVal::F64(f64::from(value)))
+        }
+        _ => written_number(v),
     }
+}
+
+/// The number that the text `v` writes, whatever the literal's datatype.
+fn written_number(v: &str) -> Option<NumVal> {
+    let v = v.trim();
+    // no-match: ill-typed (not numeric). The XSD spellings only: Rust's own parser also
+    // reads words such as `nan` and `infinity`.
+    let float = || sparq_core::parse_xsd_f64(v).map(NumVal::F64);
     if v.contains(['e', 'E']) {
-        return v.parse::<f64>().ok().map(NumVal::F64); // no-match: ill-typed (not a double lexical form)
+        return float();
     }
     if let Some((int, frac)) = v.split_once('.') {
         // not-a-cut: settled-by-caller (past i128: f64 image; `numval_in` records the cut)
         if let Some(m) = joined_i128(int, frac) {
             return Some(NumVal::Dec(m, frac.len() as u32));
         }
-        return v.parse::<f64>().ok().map(NumVal::F64); // no-match: ill-typed (not a decimal lexical form)
+        return float();
     }
     v.parse::<i128>()
         .ok() // not-a-cut: settled-by-caller (`numval_in` records the cut)
         .map(NumVal::Int)
-        .or_else(|| v.parse::<f64>().ok().map(NumVal::F64)) // no-match: ill-typed (not numeric)
+        .or_else(float)
 }
 
 /// `int` and `frac` read as one `i128` numeral, as `format!("{int}{frac}").parse::<i128>()`
@@ -9835,13 +10157,20 @@ fn digits_i128(bytes: impl Iterator<Item = u8>, neg: bool) -> Option<i128> {
     acc
 }
 
+/// Whether a literal is an `xsd:double` or an `xsd:float` by its datatype.
+fn is_ieee(t: &Term) -> bool {
+    matches!(t, Term::Lit(_, datatype, _) if datatype == parser::XSD_DOUBLE || datatype == parser::XSD_FLOAT)
+}
+
 /// [`numval`] inside a builtin: an integer or decimal numeral whose exact value is past
 /// the `i128` tower is read as its `f64` image, which is a cut (the exact value exists
 /// but cannot be represented).
 fn numval_in(t: &Term, pending: &bounded::Pending) -> Option<NumVal> {
     let v = numval(t)?;
     if let (NumVal::F64(_), Term::Lit(lex, _, _)) = (v, t) {
-        settle(pending, bounded::exact_numeral(lex.trim()));
+        if !is_ieee(t) {
+            settle(pending, bounded::exact_numeral(lex.trim()));
+        }
     }
     Some(v)
 }
@@ -10208,6 +10537,7 @@ registry_enum! {
         First,       // list:first
         Last,        // list:last
         Append,      // list:append — ( list… ) list:append ?out (first-class list result)
+        Remove,      // list:remove — ( list item ) list:remove ?out
         Conjunction, // log:conjunction — merge a list of formulae into one formula
         Dtlit,       // log:dtlit — ( "lex" xsd:dt ) ↔ "lex"^^xsd:dt (both directions)
         LogConclusion, // log:conclusion — a formula's forward closure, as a formula
@@ -10335,6 +10665,7 @@ fn functional_builtin(p: &Term) -> Option<Func> {
         (_, Some("first")) => Some(Func::First),
         (_, Some("last")) => Some(Func::Last),
         (_, Some("append")) => Some(Func::Append),
+        (_, Some("remove")) => Some(Func::Remove),
         _ => None,
     }
 }
@@ -10484,6 +10815,22 @@ fn list_member_bytes(
     }
 }
 
+/// The members of `list` (first-class, or a data list walked from the store) that are not
+/// `item`; `None` when it is no list.
+fn list_without<'a>(
+    list: &'a Term,
+    item: &Term,
+    facts: &'a FactIndex,
+    (run, pending): (&Truncation, &bounded::Pending),
+) -> Option<Vec<&'a Term>> {
+    let mut members: Vec<&Term> = match list {
+        Term::List(ms) => ms.iter().collect(),
+        other => settle(pending, fact_list_refs(other, facts, run))?,
+    };
+    members.retain(|m| *m != item);
+    Some(members)
+}
+
 /// A sink for the text a string builtin writes: the string itself, or (to size the
 /// result without building it) a byte count.
 trait TextOut {
@@ -10506,11 +10853,33 @@ impl TextOut for TextBytes {
     }
 }
 
-/// `time:timeZone`'s result: the explicit numeric offset of a dateTime's time part
-/// (`Z` or no offset yields nothing, as in cwm), borrowed from the lexical form.
+/// Splits the lexical form of a date or a dateTime into what comes before its time zone and
+/// the time zone: `Z`, `±hh:mm`, or nothing. The `-` in a date is followed by more than
+/// `hh:mm` or by less, so that the last six characters decide. An offset that XSD doesn't
+/// have, such as `+15:00` or `+ab:cd`, is no time zone.
+fn split_time_zone(s: &str) -> (&str, &str) {
+    let offset = match s.as_bytes().last_chunk::<6>() {
+        Some(&[b'+' | b'-', h1, h2, b':', m1, m2]) => {
+            matches!((h1, h2, m1, m2), (b'0', b'0'..=b'9', b'0'..=b'5', b'0'..=b'9'))
+                || matches!((h1, h2, m1, m2), (b'1', b'0'..=b'3', b'0'..=b'5', b'0'..=b'9'))
+                || [h1, h2, m1, m2] == *b"1400"
+        }
+        _ => false,
+    };
+    let zone = if s.ends_with('Z') {
+        1
+    } else if offset {
+        6
+    } else {
+        0
+    };
+    s.split_at(s.len() - zone)
+}
+
+/// `time:timeZone`'s result: the explicit numeric offset of a date or a dateTime (`Z` or no
+/// offset yields nothing, as in cwm), borrowed from the lexical form.
 fn time_zone_offset(s: &str) -> Option<&str> {
-    let t = s.split('T').nth(1)?;
-    t.find(['+', '-']).map(|i| &t[i..])
+    Some(split_time_zone(s).1).filter(|zone| zone.len() == 6)
 }
 
 /// The size of the term builtin `f` derives from `args`: with `exact`, its
@@ -10593,6 +10962,15 @@ fn output_bytes(
         // A merge of its members' lists (first-class, or data lists walked from the store).
         Func::Append => sum(&mut args.iter().map(|a| list_member_bytes(a, facts, (run, pending))))
             .saturating_add(TERM_NODE_BYTES),
+        // At most the list it is given.
+        Func::Remove => match args {
+            [list, _] if !exact => {
+                list_member_bytes(list, facts, (run, pending)).saturating_add(TERM_NODE_BYTES)
+            }
+            [list, item] => list_without(list, item, facts, (run, pending))
+                .map_or(0, |kept| sum(&mut kept.iter().map(|m| term_bytes(m))).saturating_add(TERM_NODE_BYTES)),
+            _ => 0,
+        },
         // The distinct triples of its member formulae, or the literal `true` when there are
         // none (the empty formula).
         Func::Conjunction if exact => {
@@ -10637,8 +11015,8 @@ fn output_bytes(
             _ => string_term_bytes(lex0().len()),
         },
         // The time zone offset: at most the input; exactly, the borrowed offset.
-        Func::TimeZone if exact => time_zone_offset(lex0()).map_or(0, |o| string_term_bytes(o.len())),
-        Func::TimeZone => string_term_bytes(lex0().len()),
+        // Six characters at most.
+        Func::TimeZone => time_zone_offset(lex0()).map_or(0, |o| string_term_bytes(o.len())),
         // A number, a count or a date part: sized from its value once computed, before its
         // literal is rendered ([`numeric_result`]).
         Func::Length
@@ -10793,7 +11171,7 @@ fn concat_piece(a: &Term) -> Option<std::borrow::Cow<'_, str>> {
     Some(match a {
         Term::Lit(v, dt, _) => match dt.strip_prefix("http://www.w3.org/2001/XMLSchema#") {
             Some("boolean") => Cow::Borrowed(if v == "0" || v == "false" { "false" } else { "true" }),
-            Some("integer" | "decimal" | "float" | "double") => match numval(a) {
+            Some("integer" | "decimal" | "float" | "double") => match written_number(v) {
                 // A numeral past i128: its canonical value string, exactly.
                 Some(NumVal::F64(_)) if big_numeral_canonical(v).is_some() => {
                     Cow::Owned(big_numeral_canonical(v)?)
@@ -10855,7 +11233,7 @@ fn concat_piece_len(a: &Term) -> Option<usize> {
                     4
                 }
             }
-            Some("integer" | "decimal" | "float" | "double") => match numval(a) {
+            Some("integer" | "decimal" | "float" | "double") => match written_number(v) {
                 Some(NumVal::F64(f)) => big_numeral_canonical_len(v).unwrap_or_else(|| number_lex_len(f)),
                 Some(NumVal::Int(i)) => int_lex_len(i),
                 Some(NumVal::Dec(m, sc)) => {
@@ -10991,7 +11369,11 @@ fn eval_functional_inner(
             if let Some(v) = numval_in(&o_applied, pending) {
                 let negated = rep(pending, numval_negate(v))?;
                 // Sized from the value before it is rendered.
-                let t = numeric_result(&bw.truncated, pending, f, Numeral::Num(negated))?;
+                let negated = match negated {
+                    NumVal::F64(v) => Numeral::Double(v),
+                    exact => Numeral::Num(exact),
+                };
+                let t = numeric_result(&bw.truncated, pending, f, negated)?;
                 let mut nb = b;
                 return unify_term(subj, &t, &mut nb, &bw.truncated).then_some(nb);
             }
@@ -11096,7 +11478,7 @@ fn eval_functional_inner(
         }
     };
     // The list:-namespace ops are only defined ON lists.
-    if matches!(f, Func::Length | Func::First | Func::Last | Func::Append) && !was_list {
+    if matches!(f, Func::Length | Func::First | Func::Last | Func::Append | Func::Remove) && !was_list {
         return None;
     }
     if args.is_empty()
@@ -11111,6 +11493,14 @@ fn eval_functional_inner(
                 | Func::Concat
         )
     {
+        return None;
+    }
+    // Removal needs a known item even if the list has no members to compare.
+    // Quoted universals are rigid values.
+    if matches!(f, Func::Remove)
+        && matches!(args.as_slice(), [_, item] if mentions_var(item, &|v| !quoted_universal(v)))
+    {
+        bw.left_undecided();
         return None;
     }
     // The result is sized from the arguments BEFORE it is built, so a term that grows
@@ -11262,6 +11652,19 @@ fn eval_functional_inner(
             }
             Term::List(merged)
         }
+        Func::Remove => match &args[..] {
+            // ( list item ) list:remove ?out — the list without that item, wherever it is.
+            [list, item] => {
+                let kept = list_without(list, item, facts, (run, pending))?;
+                // An unresolved member could still equal the item.
+                if kept.iter().any(|member| could_be_equal(member, item, run)) {
+                    bw.left_undecided();
+                    return None;
+                }
+                Term::List(kept.into_iter().cloned().collect())
+            }
+            _ => return None,
+        },
         Func::Replace => {
             // ( str pattern replacement ) string:replace ?out — regex replace-all.
             if args.len() != 3 {
@@ -11356,12 +11759,13 @@ fn eval_functional_inner(
                         | Func::Logarithm
                         | Func::Atan2
                 );
-                let any_double = nvals.iter().any(|v| matches!(v, NumVal::F64(_)))
-                    || args.iter().any(|a| {
-                        matches!(a, Term::Lit(_, dt, _)
-                            if dt == "http://www.w3.org/2001/XMLSchema#double"
-                                || dt == "http://www.w3.org/2001/XMLSchema#float")
-                    });
+                let any_double = nvals.iter().any(|v| matches!(v, NumVal::F64(_)));
+                // An integer or decimal past `i128` is read as a double too, but it stays a
+                // number that has no infinite result.
+                let ieee = nvals.iter().zip(&args).any(|(v, a)| {
+                    let exact = matches!(a, Term::Lit(text, ..) if bounded::is_exact_numeral(text.trim()));
+                    matches!(v, NumVal::F64(_)) && (is_ieee(a) || !exact)
+                });
                 let two = |n: &[f64]| if n.len() == 2 { Some((n[0], n[1])) } else { None };
                 let v = match f {
                     Func::Sum => nums.iter().sum(),
@@ -11374,7 +11778,7 @@ fn eval_functional_inner(
                     }
                     Func::Quotient => {
                         let (a, b) = two(&nums)?;
-                        if b == 0.0 && !any_double {
+                        if b == 0.0 && !ieee {
                             return None; // exact-arithmetic division by zero fails
                         }
                         a / b // IEEE for doubles: ±INF / NaN (cwm math/inf.n3 test5)
@@ -11409,7 +11813,12 @@ fn eval_functional_inner(
                     }
                     Func::Negation => -nums[0],
                     Func::AbsoluteValue => nums[0].abs(),
-                    Func::Rounded => (nums[0] + 0.5).floor(), // round-half-UP (suite refs)
+                    Func::Rounded => {
+                        // round-half-UP (suite refs). `(x + 0.5).floor()` would round the sum
+                        // first: 0.49999999999999994 to 1, and odd numbers past 2^52 up.
+                        let down = nums[0].floor();
+                        if nums[0] - down >= 0.5 { down + 1.0 } else { down }
+                    }
                     Func::Floor => nums[0].floor(),
                     Func::Ceiling => nums[0].ceil(),
                     Func::Sin => nums[0].sin(),
@@ -11430,10 +11839,18 @@ fn eval_functional_inner(
                 };
                 if v.is_nan()
                     && !nums.iter().any(|x| x.is_nan() || x.is_infinite())
-                    && !(matches!(f, Func::Quotient) && any_double)
+                    && !(matches!(f, Func::Quotient) && ieee)
                 {
                     return None; // domain error (asin 2, acosh 0.5, …): the premise fails
                     // (NaN/INF inputs — and IEEE 0/0 — PROPAGATE instead, cwm math/inf.n3)
+                }
+                if v.is_infinite() && !trig_family && !ieee {
+                    // No integer or decimal is infinite. 0 has no negative power; any other
+                    // power exists and is too large to be held, which is a cut.
+                    if nums[0] != 0.0 {
+                        rep::<()>(pending, None)?;
+                    }
+                    return None;
                 }
                 let n = if trig_family || any_double { Numeral::Double(v) } else { Numeral::Num(NumVal::F64(v)) };
                 numeric_result(run, pending, f, n)?
@@ -11450,6 +11867,11 @@ fn eval_functional_inner(
     if obj_applied.is_ground() {
         if let (Some(x), Some(y)) = (cmp_num(&obj_applied, true), cmp_num(&result, true)) {
             return (cmp_promoted(x, y) == Some(std::cmp::Ordering::Equal)).then_some(nb);
+        }
+        // The list that comes out may be one that the facts describe.
+        if matches!(f, Func::Append | Func::Remove) && !matches!(obj_applied, Term::List(_)) {
+            let stored = settle(pending, fact_list(&obj_applied, facts, run))?;
+            return (Term::List(stored) == result).then_some(nb);
         }
     }
     if unify_term(obj, &result, &mut nb, &bw.truncated) {
@@ -11605,7 +12027,11 @@ fn eval_exact_inner(f: Func, args: &[Term], pending: &bounded::Pending) -> Optio
             if b == 0 {
                 return None;
             }
-            NumVal::Int(rep(pending, a.checked_div_euclid(b))?)
+            // Rounded down, also for a negative divisor: 7 / -2 is -4 and -7 / -2 is 3, so
+            // that it goes with `math:remainder`. `div_euclid` rounds the second to 4.
+            let q = rep(pending, a.checked_div(b))?;
+            let down = a.wrapping_rem(b) != 0 && (a < 0) != (b < 0);
+            NumVal::Int(q - i128::from(down))
         }
         // Tier-preserving unary sign ops (i128 `checked_neg`/`checked_abs`; `i128::MIN`
         // has no i128 negation, which is a cut).
@@ -11670,7 +12096,8 @@ fn eval_exact_inner(f: Func, args: &[Term], pending: &bounded::Pending) -> Optio
 /// Extract a component of an `xsd:dateTime`/`xsd:date` lexical form for `time:` builtins.
 /// Lexical: `[-]YYYY-MM-DD[Thh:mm:ss[.sss]][Z|±hh:mm]`.
 fn datetime_part(s: &str, f: Func, pending: &bounded::Pending) -> Option<i64> {
-    let (date, time) = s.split_once('T').unwrap_or((s, ""));
+    let (body, _) = split_time_zone(s);
+    let (date, time) = body.split_once('T').unwrap_or((body, ""));
     let neg = date.starts_with('-');
     let mut dparts = date.trim_start_matches('-').split('-');
     match f {
@@ -11680,15 +12107,13 @@ fn datetime_part(s: &str, f: Func, pending: &bounded::Pending) -> Option<i64> {
         Func::Month => settle(pending, bounded::digits_i64(dparts.nth(1)?)),
         Func::Day => settle(pending, bounded::digits_i64(dparts.nth(2)?)),
         Func::Hours | Func::Minutes | Func::Seconds => {
-            // strip any timezone (Z, +hh:mm, -hh:mm) — the time itself has no +/-/Z.
-            let t = time.split(['+', '-', 'Z']).next().unwrap_or(time);
             let idx = match f {
                 Func::Hours => 0,
                 Func::Minutes => 1,
                 Func::Seconds => 2,
                 _ => unreachable!(),
             };
-            let part = t.split(':').nth(idx)?;
+            let part = time.split(':').nth(idx)?;
             settle(
                 pending,
                 bounded::digits_i64(part.split('.').next().unwrap_or(part)),
@@ -11723,22 +12148,14 @@ fn epoch_parts<'s>(s: &'s str, pending: &bounded::Pending) -> Option<(i64, i64, 
         let v = settle(pending, bounded::digits_i64(x))?;
         range.contains(&v).then_some(v)
     };
-    // Timezone suffix: `Z`, or `±hh:mm` at the very end (the `-` of a date body is
-    // followed by more than `hh:mm`, so the fixed-width tail is unambiguous).
-    let (body, offset) = if let Some(b) = s.strip_suffix('Z') {
-        (b, 0)
-    } else if s.len() >= 6
-        && s.is_char_boundary(s.len() - 6)
-        && matches!(s.as_bytes()[s.len() - 6], b'+' | b'-')
-        && s.as_bytes()[s.len() - 3] == b':'
-    {
-        let (b, tz) = s.split_at(s.len() - 6);
-        let sign = if tz.starts_with('-') { -1 } else { 1 };
-        let oh = field(&tz[1..3], 0..=14)?;
-        let om = field(&tz[4..6], 0..=59)?;
-        (b, sign * (oh * 3600 + om * 60))
+    let (body, zone) = split_time_zone(s);
+    let offset = if zone.len() == 6 {
+        let sign = if zone.starts_with('-') { -1 } else { 1 };
+        let oh = field(&zone[1..3], 0..=14)?;
+        let om = field(&zone[4..6], 0..=59)?;
+        sign * (oh * 3600 + om * 60)
     } else {
-        (s, 0)
+        0
     };
     let (date, time) = match body.split_once('T') {
         Some((d, t)) => (d, Some(t)),
@@ -11850,8 +12267,8 @@ fn double_term(v: f64) -> Term {
 }
 
 /// Render an `f64` result as an N3 numeric literal (integer when whole, else decimal).
-/// A non-finite value renders as `inf` / `-inf` / `NaN`^^xsd:decimal, which `cmp_num`
-/// reads back as ±INF / NaN.
+/// The value is finite: no integer or decimal is infinite, so that a builtin without
+/// doubles that has no finite result matches nothing.
 fn number_term(v: f64) -> Term {
     if number_is_whole(v) {
         // not-a-cut: exact-cast (whole, below 2^53)
@@ -13100,10 +13517,12 @@ mod tests {
             ("ListGen::Member", "ListCells(Subject)"),
             ("ListGen::Iterate", "ListCells(Subject)"),
             ("ListGen::In", "ListCells(Object)"),
+            ("ListGen::MemberAt", "MemberListCells"),
             ("ScopeOp", "Scoped"),
             ("CollectOp", "Scoped"),
             ("Func::Dtlit", "Nothing"),
             ("Func::Append", "MemberListCells"),
+            ("Func::Remove", "MemberListCells"),
             ("Func::LogConclusion", "Nested"),
             ("Func", "ListCells(Subject)"),
             ("VirtualRel", "VirtualList"),
@@ -17441,63 +17860,50 @@ mod tests {
         }
     }
 
-    /// GH #6745 follow-up: a functional `math:` builtin whose f64 fallback overflows renders
-    /// its non-finite result through `number_term` as `"inf"` / `"-inf"`^^xsd:decimal (the
-    /// lexical forms are unchanged). The bound-object check and the `math:` comparisons read
-    /// those exact rendered forms as ±INF / NaN, as the pre-promotion `numval` did, both
-    /// against a ground object and on a variable bound to the result.
+    /// A `math:` builtin over integers and decimals has no infinite result: a value that is
+    /// too large to be held, and a negative power of 0, bind nothing and match nothing, not
+    /// even `INF`. Neither `"inf"` nor `"NaN"` is an `xsd:decimal`.
     #[test]
-    fn math_nonfinite_fallback_results_compare_numerically() {
-        // 0.5^-1024 = 2^1024 overflows; (-0.5)^-1025 = -(2^1025) overflows negative;
-        // 0^-1 is +INF; 10^400 overflows the exact tower (a cut) and then f64; nine
-        // factors of 10^38 overflow the exact product (a cut) and then f64.
+    fn math_without_a_finite_decimal_result_matches_nothing() {
+        // 0.5^-1024 = 2^1024 passes the doubles; 10^400 the exact numbers and then the
+        // doubles; nine factors of 10^38 likewise.
         let big = "100000000000000000000000000000000000000";
-        let product = format!("({})", [big; 9].join(" "));
-        let cases: Vec<(String, bool)> = vec![
-            // A ground object.
-            ("(0.5 -1024) math:exponentiation \"INF\"^^xsd:double".into(), true),
-            ("(0.5 -1024) math:exponentiation \"inf\"^^xsd:decimal".into(), true),
-            ("(0.5 -1024) math:exponentiation \"-INF\"^^xsd:double".into(), false),
-            ("(0.5 -1024) math:exponentiation 1".into(), false),
-            ("(-0.5 -1025) math:exponentiation \"-INF\"^^xsd:double".into(), true),
-            ("(-0.5 -1025) math:exponentiation \"INF\"^^xsd:double".into(), false),
-            ("(10 400) math:exponentiation \"INF\"^^xsd:double".into(), true),
-            ("(0 -1) math:exponentiation \"INF\"^^xsd:double".into(), true),
-            (format!("{product} math:product \"INF\"^^xsd:double"), true),
-            // A variable bound to the result, compared afterwards.
-            ("(0.5 -1024) math:exponentiation ?x . ?x math:greaterThan 1".into(), true),
-            ("(0.5 -1024) math:exponentiation ?x . ?x math:lessThan 1".into(), false),
-            ("(0.5 -1024) math:exponentiation ?x . ?x math:equalTo \"INF\"^^xsd:double".into(), true),
-            ("(0.5 -1024) math:exponentiation ?x . ?x math:notLessThan ?x".into(), true),
-            ("(-0.5 -1025) math:exponentiation ?x . ?x math:lessThan -1".into(), true),
-            ("(-0.5 -1025) math:exponentiation ?x . ?x math:equalTo \"-INF\"^^xsd:double".into(), true),
-            ("(10 400) math:exponentiation ?x . ?x math:greaterThan 1".into(), true),
-            ("(0 -1) math:exponentiation ?x . ?x math:greaterThan 1".into(), true),
-            (format!("{product} math:product ?x . ?x math:greaterThan 1"), true),
-            // INF - INF is NaN (a double, since an INF operand is a double): unordered.
-            ("(0.5 -1024) math:exponentiation ?x . (?x ?x) math:difference ?n . ?n math:notEqualTo ?n".into(), true),
-            ("(0.5 -1024) math:exponentiation ?x . (?x ?x) math:difference ?n . ?n math:equalTo ?n".into(), false),
-            // The exact rendered forms read the same as written literals.
-            ("\"inf\"^^xsd:decimal math:greaterThan 1".into(), true),
-            ("\"-inf\"^^xsd:decimal math:lessThan -1".into(), true),
-            ("\"NaN\"^^xsd:decimal math:notEqualTo 1".into(), true),
-            ("\"NaN\"^^xsd:decimal math:equalTo \"NaN\"^^xsd:decimal".into(), false),
+        let product = format!("({}) math:product", [big; 9].join(" "));
+        let calls = [
+            "(0.5 -1024) math:exponentiation",
+            "(-0.5 -1025) math:exponentiation",
+            "(10 400) math:exponentiation",
+            "(0 -1) math:exponentiation",
+            product.as_str(),
         ];
+        let mut premises: Vec<String> = calls
+            .iter()
+            .flat_map(|call| {
+                ["?x", "\"INF\"^^xsd:double", "\"-INF\"^^xsd:double", "\"inf\"^^xsd:decimal", "1"]
+                    .map(|result| format!("{call} {result}"))
+            })
+            .collect();
+        premises.extend(
+            [
+                "\"inf\"^^xsd:decimal math:greaterThan 1",
+                "\"-inf\"^^xsd:decimal math:lessThan -1",
+                "\"NaN\"^^xsd:decimal math:notEqualTo 1",
+            ]
+            .map(String::from),
+        );
         let mut src = String::from(
             "@prefix : <http://ex/> .\n@prefix math: <http://www.w3.org/2000/10/swap/math#> .\n\
-             @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n",
+             @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n{ 1 math:lessThan 2 } => { :t :fired :control } .\n",
         );
-        for (i, (premise, _)) in cases.iter().enumerate() {
+        for (i, premise) in premises.iter().enumerate() {
             src += &format!("{{ {premise} }} => {{ :t :fired :c{i} }} .\n");
         }
         let (d, s) = closure(&src);
-        let wrong: Vec<_> = (cases.iter().enumerate())
-            .filter(|(i, (_, fires))| {
-                has(&d, &s, "http://ex/t", "http://ex/fired", &format!("http://ex/c{i}")) != *fires
-            })
-            .map(|(_, (premise, fires))| format!("{premise} (expected {fires})"))
-            .collect();
-        assert!(wrong.is_empty(), "{wrong:#?}");
+        assert!(has(&d, &s, "http://ex/t", "http://ex/fired", "http://ex/control"));
+        for (i, premise) in premises.iter().enumerate() {
+            let fired = has(&d, &s, "http://ex/t", "http://ex/fired", &format!("http://ex/c{i}"));
+            assert!(!fired, "{premise}");
+        }
     }
 
     #[test]

@@ -43,6 +43,7 @@ pub const OWL_SAME_AS: &str = "http://www.w3.org/2002/07/owl#sameAs";
 pub const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
 pub const XSD_DECIMAL: &str = "http://www.w3.org/2001/XMLSchema#decimal";
 pub const XSD_DOUBLE: &str = "http://www.w3.org/2001/XMLSchema#double";
+pub const XSD_FLOAT: &str = "http://www.w3.org/2001/XMLSchema#float";
 pub const XSD_BOOLEAN: &str = "http://www.w3.org/2001/XMLSchema#boolean";
 pub(super) const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
 pub(super) const RDF_LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
@@ -386,6 +387,38 @@ pub(super) fn own_universals_to(stmts: &mut [[Term; 3]], prefix: &str) {
         }
     }
     stmts.iter_mut().flatten().for_each(|t| go(t, 0, prefix));
+}
+
+/// A statement whose sides are formulae or booleans, at least one of them a boolean, such as
+/// `{ … } => false`: the sides as (premise, conclusion). It is a rule too, but [`Parsed`]
+/// keeps it with the facts, because only the statement can say what it concludes.
+pub(crate) fn boolean_rule([s, p, o]: &[Term; 3]) -> Option<[&Term; 2]> {
+    let Term::Iri(p) = p else { return None };
+    let sides = match p.as_str() {
+        LOG_IMPLIES => [s, o],
+        LOG_IMPLIED_BY | LOG_IMPLIED_BY_LEGACY => [o, s],
+        _ => return None,
+    };
+    let boolean = |t: &Term| matches!(t, Term::Lit(v, d, _) if d == XSD_BOOLEAN && (v == "true" || v == "false"));
+    let known = sides.iter().all(|t| boolean(t) || matches!(t, Term::Formula(_)));
+    (known && sides.iter().any(|t| boolean(t))).then_some(sides)
+}
+
+/// The rule that `{ premise } => false` stands for. It concludes nothing, and its premise
+/// is read as in every other rule of a document: a blank node is a variable.
+pub(super) fn refuting_rule(premise: &Term) -> Rule {
+    let mut premise = match premise {
+        Term::Formula(ts) => ts.clone(),
+        _ => Vec::new(),
+    };
+    rewrite_terms(&mut premise, false, &|t: &mut Term| {
+        if let Term::Blank(l) = t {
+            *t = Term::Var(format!("{PREMISE_BLANK_VAR}0.{l}"));
+        }
+    });
+    let mut rule = Rule { premise, conclusion: Vec::new() };
+    scope_rule(&mut rule);
+    rule
 }
 
 /// The inverse of [`own_universals_to`]: every `prefix + iri` variable in `stmts` becomes

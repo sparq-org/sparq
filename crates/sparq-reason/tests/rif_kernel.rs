@@ -549,7 +549,8 @@ fn source_sensitive_names_and_empty_conclusions_keep_their_n3_meaning() {
         vec![],
         vec![frame(iri("a"), iri("p"), iri("b"))],
     ));
-    assert!(compare(&empty).is_err());
+    // A conclusion that says nothing is `true` in N3.
+    assert_eq!(compare(&empty), Ok(Closure::default()));
 }
 
 #[test]
