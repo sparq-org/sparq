@@ -15,12 +15,12 @@ use sparq_zk::{
     sig::{self, SecretKey},
 };
 use sparq_zk_compose::{
-    manifest::StatusListSnapshot,
     planner::AdmittedIssuerQuery,
     result::{
         self, CredentialCapacity, IntegerCapacityPolicy, ResultCredential, ResultOptions,
         ResultPolicy, ResultPresentation, WitnessSelection,
     },
+    types::StatusListSnapshot,
     VerifierNonce,
 };
 use std::collections::BTreeMap;
@@ -940,15 +940,17 @@ mod tests {
                 refused_policy(&bad, &c, skeleton, "IRI");
             }
         }
-        for spelling in [
-            format!("0x{}", key.as_str().unwrap()),
-            key.as_str().unwrap().to_uppercase(),
-            format!("{}00", key.as_str().unwrap()),
+        let hex = key.as_str().unwrap();
+        for (spelling, refusal) in [
+            (format!("0x{hex}"), "noncanonical trust member key"),
+            (hex.to_uppercase(), "noncanonical trust member key"),
+            // A key of the wrong length doesn't parse at all.
+            (format!("{hex}00"), "invalid trust member key"),
         ] {
             let mut bad = valid.clone();
             bad.as_object_mut().unwrap().remove("trustedIssuers");
             bad["trustMembers"][0]["publicKey"] = json!(spelling);
-            refused_policy(&bad, &c, skeleton, "noncanonical trust member key");
+            refused_policy(&bad, &c, skeleton, refusal);
         }
         let mut bad = valid.clone();
         bad["trustMembers"][0]["publicKey"] = json!("invalid");

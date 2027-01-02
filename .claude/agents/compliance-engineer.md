@@ -42,8 +42,8 @@ load-bearing honesty item in this repo is the documented ZK-verifier posture: or
 unsound, since remediated (the `sq-1s2` binding layer landed) and internally re-audited as "sound as
 landed for the assumed threat model" — but external accredited-cryptographer sign-off is still
 PENDING (`sq-qhy4`, P0) and there is NO production security/privacy/integrity guarantee**
-(`SECURITY.md` §"`sparq-zk` and `sparq-zk-compose` — ZK verifier: remediated, but NOT externally
-audited"; `research/zk-soundness-audit.md` = original audit; `research/zk-verifier-reaudit.md`
+(`SECURITY.md` §"`sparq-zk` and `sparq-zk-compose`: research code,
+NOT externally audited"; `research/zk-soundness-audit.md` = original audit; `research/zk-verifier-reaudit.md`
 (`sq-gbp4`) = the re-audit). Any control claim that presents the ZK/MPC estate as a delivered
 *production* cryptographic guarantee, any maturity score that implies it provides a guarantee it
 disclaims, or any wording that cites the internal re-audit as an external certification or drops the

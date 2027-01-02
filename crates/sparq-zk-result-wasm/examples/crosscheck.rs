@@ -6,7 +6,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use sparq_zk::{commit::commit_graph_content, field::field_from_hex_str_strict, sig};
     use sparq_zk_compose::{
         driver::CircuitProver,
-        manifest::StatusListSnapshot,
+        types::StatusListSnapshot,
         result::{
             prepare_result, verify_result, ResultCredential, ResultPolicy, ResultPresentation,
         },

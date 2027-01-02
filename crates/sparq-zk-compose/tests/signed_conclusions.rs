@@ -7,8 +7,8 @@ use sparq_zk::commit::commit_triples;
 use sparq_zk::field::{field_to_be_bytes_32, Fr};
 use sparq_zk::sig::SecretKey;
 use sparq_zk_compose::driver::ProgramProver;
-use sparq_zk_compose::manifest::StatusListSnapshot;
-use sparq_zk_compose::verifier::InMemorySeenNonces;
+use sparq_zk_compose::types::StatusListSnapshot;
+use sparq_zk_compose::nonce::InMemorySeenNonces;
 use sparq_zk_inference::answer::{
     admit, challenge_for, Answer, Basis, Place, Policy, Refusal, SignedGraph, SignedRules,
 };

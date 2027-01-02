@@ -52,8 +52,7 @@ answer::admit(&policy, &answer, "https://shop.example", &nonce, &seen_nonces, pr
   documentation of `owl` names them.
 - `owl:sameAs` has circuits of its own (`sameas_*`), for which `sparq_zk_compose::sameas` prepares the
   table of names.
-- `verify_manifest` of `sparq-zk-compose` does not accept these proofs yet. `answer::admit` checks them,
-  one conclusion at a time and apart from the answer to a query.
+- `answer::admit` checks one conclusion at a time and apart from the answer to a query.
 - The verifier learns the commitment, the salt and the holder's key of a graph. They are the same in each
   answer, so two verifiers can see that they talked to the same holder.
 - Research code. The circuits are not externally audited (sq-qhy4).

@@ -242,22 +242,6 @@
     "result_v2_k2_n16_p3_r4_f2_i8_d20": {
       "circuit_size": 97449,
       "acir_bytecode_sha256": "1ced99e11f35c1627b8e3b1f6998a4c1b2fea5eeab2b8d2bfda494dc85fa1135"
-    },
-    "filter_int_d1": {
-      "circuit_size": 6037,
-      "acir_bytecode_sha256": "b8569b57b6e37fd0a399d82b932cd3e3d9e78539346c8af9fa23c2aa3f246a95"
-    },
-    "filter_int_d2": {
-      "circuit_size": 6052,
-      "acir_bytecode_sha256": "afc1f9ec32612ded59befb20ab6fa7a76fed4676037d56d4a9ff1f616cffca25"
-    },
-    "filter_int_d3": {
-      "circuit_size": 6071,
-      "acir_bytecode_sha256": "8173757486c5335cdda36ed57a14afd8ef65d4bef188e6b88d2972667bc11a90"
-    },
-    "filter_int_d4": {
-      "circuit_size": 6099,
-      "acir_bytecode_sha256": "6d552cbaf8cb7096cd5e343856547b9ed23b7cf25318ac2c8dd7c0657831840a"
     }
   }
 }

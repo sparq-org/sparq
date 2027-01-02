@@ -3,6 +3,12 @@
 
 # Cryptographic review — evidence pack
 
+> **Archived, 2 January 2027.** The manifest verifier (`verify_manifest`), its circuits and its
+> tests are no longer in this repository. They are not sound, must not be used for real proofs, and
+> are in [sparq-zk-compose-archive](https://github.com/sparq-org/sparq-zk-compose-archive).
+> What this document says about that verifier describes the archived code. The proof methods that
+> remain are research code without an external audit, so the conclusions about production use stand.
+
 Per-control verification for [`controls.md`](./controls.md). Every claim cites a
 repo-relative path (and, where it pins a fact, a line range or test name). Re-verifiable on
 `main` at the time of writing; line numbers may drift — the symbol names are the durable
@@ -38,7 +44,7 @@ Standard primitives inventory: see CR-11.
 Assurance statement (verbatim, line 8): *"v1 verifier soundness is BROKEN. verify_manifest
 provides NO meaningful soundness guarantee to a relying party."* 12 confirmed issues, 5
 CRITICAL. This **original** verdict is preserved as history in the `SECURITY.md` §"`sparq-zk`
-and `sparq-zk-compose` — ZK verifier: remediated, but NOT externally audited" caveat block (its
+and `sparq-zk-compose`: research code, NOT externally audited" caveat block (its
 "**Status — what changed**" paragraph records the predated-BROKEN finding, then the landed
 `sq-1s2` remediation, then the re-audit verdict). **The original verdict is on the record and
 the regression map for its now-closed findings is bead `sq-1gir`.** [OPUS-4.8]
@@ -83,7 +89,7 @@ soundness certificate — it would be dishonest to present it as one. The publis
   lines 385-398 (e.g. #1 → `PublicInputMismatch`; #2 → bb verify vs canonical vk; #3 →
   `UnattestedCommitment`/`IssuerKeyNotInKeySet`; #4 → `NonceReplay`/`NonceBindingMismatch`).
   These are *internal* closure dispositions, not external certification. The `SECURITY.md`
-  §"`sparq-zk` and `sparq-zk-compose` — ZK verifier: remediated, but NOT externally audited"
+  §"`sparq-zk` and `sparq-zk-compose`: research code, NOT externally audited"
   caveat block governs the relying-party stance: do **not** present a "verified" result as a
   production-grade guarantee until the external cryptographer audit (`sq-qhy4`) completes. [OPUS-4.8]
 - **MPC (CR-5):** `crates/sparq-mpc/Cargo.toml` header documents M0–M3 (honest-majority

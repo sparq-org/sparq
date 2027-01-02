@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- **sparq-zk-compose:** the manifest verifier and its scan, join, filter and path circuits, with
+  the car hire demo. They were a research prototype, are not sound, and were never published.
+  They live on in [sparq-zk-compose-archive](https://github.com/sparq-org/sparq-zk-compose-archive).
+  Use `sparq-zk-query`, `sparq-zk-exact` or the evaluator in `zk/sparql-evaluator` instead.
+  Circuits for a whole result, proofs of inference and unlinkable claims stay as they are.
+
 ## [0.2.2] - 2027-01-01
 
 ### Added

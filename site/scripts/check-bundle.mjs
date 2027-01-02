@@ -1,8 +1,7 @@
 // [FABLE-5] sq-vw3ax.9 — repeatable, CI-runnable BUNDLE GUARD for the wasm-free main bundle.
 //
 // Proves the two "route + prove in under one screen" surfaces — the Home REPL (`/`) and the
-// consolidated /capabilities gallery — never ship the ~2.5 MB engine wasm, the in-tab ZK prover
-// (@aztec/bb.js + @noir-lang/noir_js, ~MB), or any of the heavy demo chunks in their FIRST-LOAD
+// consolidated /capabilities gallery — never ship the ~2.5 MB engine wasm or any of the heavy demo chunks in their FIRST-LOAD
 // payload. Each of those must arrive ONLY on disclosure-expand (see components/capabilities/
 // lazy-demo.tsx + components/home/hero-runner-lazy.tsx). This is the §7-risk-2 requirement of
 // research/website-redesign.md: "Verify with a bundle check that no demo chunk loads on route
@@ -12,8 +11,7 @@
 //     npm run build && npm run check:bundle            # (also runs automatically as `postbuild`)
 //
 // It reads ONLY the build's own manifests, so there is no wall-clock / timing threshold and no
-// third-party-internal string fingerprint to drift (the honesty copy legitimately mentions
-// "UltraHonk"/"@aztec/bb.js", so a content grep would false-positive — we match CHUNK FILES).
+// third-party-internal string fingerprint to drift (we match CHUNK FILES, not their content).
 //
 // TWO invariants, plus a config-preservation guard:
 //   1. PRESENCE — every heavy module is STILL a `next/dynamic` split point (has an entry in
@@ -37,7 +35,7 @@ import { fileURLToPath } from "node:url";
  * the react-loadable-manifest KEY SUFFIX (the "-> <import specifier>" tail of each dynamic-import
  * split point), which is stable across builds — the hashed chunk FILENAMES are not, so we never
  * hard-code them. These are exactly the modules dynamic()-imported by lazy-demo.tsx /
- * hero-runner-lazy.tsx, and the two ~MB ZK prover deps dynamic-imported by lib/zk-prover.ts.
+ * hero-runner-lazy.tsx.
  */
 export const HEAVY_MODULE_SUFFIXES = [
   // /capabilities gallery demos (lazy-demo.tsx).
@@ -48,7 +46,6 @@ export const HEAVY_MODULE_SUFFIXES = [
   "-> @/components/http-server-walkthrough",
   "-> @/components/rsp-playground",
   "-> @/components/federation-playground",
-  "-> @/components/zk-car-hire",
   "-> @/components/mpc-demo",
   "-> @/components/policy-playground",
   // The Home hero's in-browser SPARQL runner — pulls the editors + @sparq/client engine wasm glue.
@@ -56,9 +53,6 @@ export const HEAVY_MODULE_SUFFIXES = [
   // [GPT-5] #3606 — the hero's optional Graph view must remain a nested split point so its SVG
   // renderer and result-graph derivation load only when the visitor invokes that view.
   "-> @/components/repl-graph-view",
-  // The in-tab ZK prover (~MB each), dynamic-imported inside lib/zk-prover.ts.
-  "-> @aztec/bb.js",
-  "-> @noir-lang/noir_js",
   // [GPT-5.6] #1046 — the zstd decoder, dynamic-imported inside @sparq/client's decompress.ts and
   // reached through the site's bytesToRdf pipeline. The maintainer's standing rule is that
   // rarely-used codecs are fetched ONLY when a user actually decodes a file of that
@@ -356,7 +350,7 @@ function main() {
   }
 
   console.log(
-    "\n[check-bundle] PASS — no engine wasm / ZK prover / demo / lazy-codec chunk in any " +
+    "\n[check-bundle] PASS — no engine wasm / demo / lazy-codec chunk in any " +
       "guarded route's first-load bundle; server-only benchmark snapshot in no client chunk; " +
       "basePath + images.unoptimized preserved.",
   );

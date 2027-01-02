@@ -4,7 +4,7 @@
 //! does not select or reveal the witness's actual digit count.
 
 use crate::blake3_literal::integer_literal_hs;
-use crate::filter_int::{filter_int_check_blackbox, OP_EQ, OP_GE, OP_GT, OP_LE, OP_LT, OP_NE};
+use crate::filter_int::{filter_int_check, OP_EQ, OP_GE, OP_GT, OP_LE, OP_LT, OP_NE};
 use crate::hashes::{h2, TYPE_CODE_LITERAL};
 
 /// Opens the exact canonical xsd:integer token for a private u64 value.
@@ -60,13 +60,13 @@ fn canonical_boundaries_bind_exact_token() {
 fn twenty_digits_cannot_overflow_u64() {
     // If accumulation wrapped, this exact token would incorrectly satisfy equality with zero.
     let digits = "18446744073709551616".as_bytes();
-    filter_int_check_blackbox::<20>(encoded_token(digits), 4, 0, true, digits);
+    filter_int_check::<20>(encoded_token(digits), 4, 0, true, digits);
 }
 
 #[test(should_fail_with = "non-canonical leading zero")]
 fn twenty_digit_leading_zero_is_not_a_shorter_token() {
     let digits = "00000000000000000000".as_bytes();
-    filter_int_check_blackbox::<20>(encoded_token(digits), 4, 0, true, digits);
+    filter_int_check::<20>(encoded_token(digits), 4, 0, true, digits);
 }
 
 #[test(should_fail_with = "operand encoding mismatch")]
