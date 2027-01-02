@@ -442,6 +442,61 @@ impl Session<'_> {
         }))
     }
 
+    /// Exact byte length of one holder's contribution for party `id` and
+    /// zero-based credential slot. This uses the approved circuit, independent
+    /// of the number of occupied rows. The slot must be within its capacity.
+    pub fn piece_bytes(&self, id: usize, slot: usize) -> Result<usize> {
+        if id > 2 || slot >= self.req.max_credentials as usize {
+            return Err(Error::Peer);
+        }
+        // Each piece contains the tag and two adjacent components. Party
+        // zero has both seeds. The other two get a seed and one field per
+        // contributed wire (including the padding of the signed table).
+        let words = if id == 0 {
+            1
+        } else {
+            self.contributed(slot).count()
+        };
+        words
+            .checked_add(2)
+            .and_then(|n| n.checked_mul(32))
+            .ok_or(Error::Capacity)
+    }
+
+    /// Run [`Self::compute`] with one finite reader per holder, in digest order.
+    /// Each reader must end exactly at the end of this party's piece. Use a
+    /// separate frame per slot, never an unframed persistent connection.
+    /// The caller supplies private authenticated transport and timeouts.
+    ///
+    /// Lengths come from the session. All pieces are buffered in zeroizing
+    /// storage before computation. I/O and framing errors return [`Error::Peer`]
+    /// before any exchange over `link`. This experimental adapter is unaudited.
+    pub fn compute_from_readers(
+        &self,
+        id: usize,
+        digests: &[Digest],
+        frames: &mut [impl std::io::Read],
+        link: &mut dyn Link,
+    ) -> Result<(Evidence, Traffic)> {
+        use std::io::Read;
+        self.messages(digests)?;
+        if id > 2 || frames.len() != digests.len() {
+            return Err(Error::Peer);
+        }
+        let mut pieces = Vec::with_capacity(frames.len());
+        for (slot, frame) in frames.iter_mut().enumerate() {
+            let mut piece = Zeroizing::new(vec![0; self.piece_bytes(id, slot)?]);
+            frame.read_exact(&mut piece).map_err(|_| Error::Peer)?;
+            if std::io::copy(&mut frame.take(1), &mut std::io::sink()).map_err(|_| Error::Peer)?
+                != 0
+            {
+                return Err(Error::Peer);
+            }
+            pieces.push(piece);
+        }
+        self.compute(id, digests, &pieces, link)
+    }
+
     /// Act as computing party `id`. `pieces` holds the piece of each slot for
     /// this party. Returns the evidence after verifying it.
     ///

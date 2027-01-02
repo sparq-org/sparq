@@ -40,6 +40,25 @@ Values are shared by replication among three parties: `x = x0 + x1 + x2`, and pa
 
 Zero tests and bit decompositions use the fact that two of the three shares are known to one party. This turns them into operations on two private inputs, computed with bit-sliced circuits. They hide the value computationally, as long as the streams are pseudorandom. Chains in which each product needs the one before run by parallel prefix, which keeps the number of rounds logarithmic in their length.
 
+## Receiving larger tables
+
+For a wide table, the issuer chooses `columns::WIDE_SCHEMA` at issuance and
+the request names that same profile for its issuers. The query and setup must
+already support that shape. A receiver can use `Session::piece_bytes(id, slot)`
+to size a transport frame before receiving the holder's bytes. The approved
+circuit fixes the number of contributed wires, including padding. Party zero
+gets the tag and two seeds. Each other party gets the tag, one seed and a
+field element per contributed wire. Occupancy does not enter the calculation.
+
+Pass one finite reader per holder in digest order to
+`Session::compute_from_readers`. Each reader carries only this party's piece
+from `Session::contribute` and must reach EOF at its frame boundary. The caller
+provides private authenticated channels, timeouts and coordination on abort.
+The adapter buffers the pieces in zeroizing storage and checks their lengths
+before calling the ordinary computation, including its tag, share and
+constraint checks. Caller-owned buffers remain the caller's responsibility.
+This opt-in, unaudited adapter adds no headers and changes no circuit limits.
+
 ## Why the witness is checked first
 
 [Garg, Goel, Jain, Roberts and Sekar](https://eprint.iacr.org/2025/1026) show that a collaborative proof over an invalid witness can reveal honest inputs. Step 5 checks every constraint that does not depend on the answer before the opening, and step 7 checks the rest before the proof. Until the first check passes, the parties open only products with a fresh random factor. Those are uniform if both holders of each share have the same one, which step 3 establishes.
