@@ -95,7 +95,7 @@ class Decisions(unittest.TestCase):
     def test_missing_and_empty(self):
         self.assertEqual(decide(replace(DUE, target=None)).action, "NOTHING")
         self.assertEqual(decide(replace(DUE, pr=None)).action, "REFRESH")
-        self.assertEqual(decide(replace(DUE, pr=None, settings=Settings("paused"))).action, "REFRESH")
+        self.assertEqual(decide(replace(DUE, pr=None, settings=Settings("paused"))).action, "PAUSED")
         refusal = decide(replace(DUE, foreign="unowned commit"))
         self.assertEqual((refusal.action, refusal.issue), ("WAIT_PENDING", "unowned commit"))
 
@@ -110,31 +110,63 @@ class Decisions(unittest.TestCase):
                 self.assertFalse(decide(early).landing)
         self.assertEqual(decide(replace(DUE, last_tag_at=None)).action, "NOTHING")
 
-    def test_daily_refresh_and_due_stale_refresh(self):
+    def test_a_version_pr_opens_only_when_a_release_is_due_and_main_is_green(self):
+        missing = replace(DUE, pr=None)
+        late = replace(missing, last_tag_at=NOW - 30 * HOUR)
+        for state, action in (
+            (missing, "REFRESH"),
+            (late, "REFRESH"),
+            (replace(missing, health="running"), "NOTHING"),
+            (replace(late, health="running"), "REFRESH"),  # busy, but each suite passed before
+            (replace(late, health="unknown"), "NOTHING"),
+            (replace(late, health="red"), "NOTHING"),
+            (replace(missing, last_tag_at=NOW - 23 * HOUR), "NOTHING"),
+            (replace(missing, last_tag_at=None), "NOTHING"),
+            (replace(missing, last_tag_at=NOW - HOUR, immediate=True), "REFRESH"),  # a person asked
+        ):
+            d = decide(state)
+            self.assertEqual((d.action, d.landing), (action, False), d)
+
+    def test_an_attempt_goes_on_while_suites_run_again(self):
+        busy = replace(DUE, health="running")
+        self.assertEqual(decide(busy).action, "MERGE")
+        stale = decide(replace(busy, pr=replace(PR, current=False)))
+        self.assertEqual((stale.action, stale.landing), ("REFRESH", True))
+        old = replace(PR, generated_at=NOW - 6 * HOUR, labelled=True)
+        for pr in (old, replace(old, current=False)):
+            d = decide(replace(busy, pr=pr))
+            self.assertEqual((d.action, d.landing), ("NOTHING", False))
+
+    def test_a_failed_check_frees_the_queue_and_is_reported(self):
+        failed = replace(PR, checks_passed=False, checks_failed=True, labelled=True)
+        d = decide(replace(DUE, pr=failed))
+        self.assertEqual((d.action, d.landing), ("NOTHING", False))
+        self.assertIn("ci-fast failed on the version PR #28", d.issue)
+        # Once main has the fix, the PR is stale and the train refreshes it.
+        self.assertEqual(decide(replace(DUE, pr=replace(failed, current=False))).action, "REFRESH")
+
+    def test_due_stale_refresh(self):
         stale = replace(PR, current=False)
         early = replace(DUE, pr=stale, last_tag_at=NOW - HOUR)
         self.assertEqual(decide(early).action, "NOTHING")
         for state in (
             replace(early, immediate=True),
-            replace(early, pr=replace(stale, generated_at=NOW - 24 * HOUR)),
             replace(DUE, target="0.5.0"),
             replace(HELD, pr=replace(HELD.pr, current=False), immediate=True),
             replace(DUE, pr=stale, immediate=True, settings=Settings("paused")),
         ):
             d = decide(state)
             self.assertEqual((d.action, d.landing), ("REFRESH", False))
-        d = decide(replace(DUE, pr=stale, health="unknown"))
+        self.assertEqual(decide(replace(early, pr=replace(stale, generated_at=NOW - 24 * HOUR))).action, "NOTHING")
+        d = decide(replace(DUE, pr=stale))
         self.assertEqual((d.action, d.landing), ("REFRESH", True))
 
     def test_red_main_never_holds_the_merge_queue(self):
         stale = replace(PR, current=False)
-        for pr, action in (
-            (PR, "NOTHING"),
-            (stale, "NOTHING"),
-            (replace(stale, generated_at=NOW - 24 * HOUR), "REFRESH"),
-        ):
-            d = decide(replace(DUE, pr=pr, health="red"))
-            self.assertEqual((d.action, d.landing), (action, False))
+        for pr in (PR, stale, replace(PR, labelled=True), replace(stale, generated_at=NOW - 24 * HOUR)):
+            for health in ("red", "unknown"):
+                d = decide(replace(DUE, pr=pr, health=health))
+                self.assertEqual((d.action, d.landing), ("NOTHING", False))
 
     def test_merge_without_review_requires_verified_app_head_and_readable_reviews(self):
         self.assertEqual(PR.reviews, ())
@@ -189,14 +221,15 @@ class Decisions(unittest.TestCase):
 
     def test_all_safety_conditions_and_label_while_waiting(self):
         self.assertEqual(decide(DUE).action, "MERGE")
+        self.assertEqual(decide(replace(DUE, health="unknown")).action, "NOTHING")
         for state in (
-            replace(DUE, health="unknown"),
             replace(DUE, interval_ok=False),
             replace(DUE, pr=replace(PR, checks_passed=False)),
             replace(DUE, pr=replace(PR, mergeable=False)),
         ):
-            d = decide(state)
-            self.assertEqual((d.action, d.landing), ("NOTHING", True))
+            for labelled in (False, True):  # waiting starts no hold, and keeps one
+                d = decide(replace(state, pr=replace(state.pr, labelled=labelled)))
+                self.assertEqual((d.action, d.landing), ("NOTHING", labelled))
 
     def test_pending_takes_priority_and_only_retries_for_passed_suites(self):
         pending = replace(DUE, pending_at=NOW - HOUR, details="Waiting for CI", health="unknown")
@@ -223,6 +256,7 @@ class Decisions(unittest.TestCase):
             DUE,
             replace(DUE, pr=None),
             replace(DUE, health="unknown"),
+            replace(DUE, pr=None, health="running"),
             replace(DUE, pr=replace(PR, checks_passed=False)),
             replace(DUE, pr=replace(PR, current=False)),
             replace(DUE, target="0.5.0"),
@@ -241,7 +275,13 @@ class Decisions(unittest.TestCase):
             replace(DUE, failed_run="publish.yml failed"),
             replace(DUE, last_tag_at=NOW - HOUR),
             replace(DUE, pr=None, last_tag_at=NOW - HOUR),
-            replace(DUE, pr=replace(PR, checks_passed=False, generated_at=NOW - old)),
+            replace(DUE, pr=replace(PR, checks_passed=False, checks_failed=True)),
+            replace(
+                DUE,
+                last_tag_at=NOW - 24 * HOUR - old,
+                pr=replace(PR, checks_passed=False, generated_at=NOW - old),
+            ),
+            replace(DUE, pr=None, health="unknown", last_tag_at=NOW - 24 * HOUR - old),
             replace(pending, pending_at=NOW - old),
         ):
             self.assertFalse(again(state), decide(state))
@@ -605,6 +645,8 @@ class GitHubBoundary(unittest.TestCase):
         ):
             with mock.patch.object(github, "listing", side_effect=[[run | changes], [job]]):
                 self.assertFalse(github.ci_fast(28, HEAD))
+            with mock.patch.object(github, "listing", return_value=[run | changes]):
+                self.assertEqual(github.ci_fast_failed(28, HEAD), changes == {"conclusion": "failure"})
         for jobs in (
             [],
             [job, job],
@@ -725,7 +767,7 @@ class GitHubBoundary(unittest.TestCase):
             body = api.call_args.kwargs["body"]
             for text in (
                 "24 hours",
-                "checks pass",
+                "all checks pass",
                 "request changes",
                 "ci/release-train.toml",
                 "RELEASE_TRAIN",
@@ -825,7 +867,15 @@ class GitHubBoundary(unittest.TestCase):
             runs.return_value = []
             self.assertEqual(github.health(HEAD)[0], "unknown")
             runs.return_value = [dict(passed, status="in_progress", conclusion=None), passed]
-            self.assertEqual(github.health()[0], "unknown")
+            self.assertEqual(github.health()[0], "running")
+            self.assertEqual(github.health(HEAD)[0], "unknown")
+            running, failed = runs.return_value[0], dict(passed, conclusion="failure")
+            with mock.patch.object(train.main_health, "run_state", side_effect=lambda r: {
+                None: "unknown", "success": "passed", "failure": "red"}[r["conclusion"]]):
+                for earlier, state in (([running, passed], "running"), ([failed, passed], "unknown"), ([], "unknown")):
+                    runs.return_value = [running, *earlier]
+                    self.assertEqual(github.health()[0], state)
+            runs.return_value = [running, passed]
             with self.assertRaises(ValueError):
                 github.health(OLD)
             runs.return_value = [dict(passed, conclusion="failure")]
@@ -1061,7 +1111,7 @@ class GitBoundary(Repository):
         # A stale but due PR reads the suites too: red main keeps the queue label off.
         calls["health"].return_value = ("red", "a suite failed")
         state, _ = train.observe(self.repo, now, Settings())
-        self.assertEqual((decide(state).action, decide(state).landing), ("REFRESH", False))
+        self.assertEqual((decide(state).action, decide(state).landing), ("NOTHING", False))
         calls["merge"].assert_not_called()
         calls["ci_fast"].assert_not_called()
 
@@ -1360,7 +1410,7 @@ class GitBoundary(Repository):
     def test_real_tag_state_and_manual_version_commit(self):
         self.assertTrue(train.local_ref(self.repo, "tags/v0.4.8"))
         self.assertFalse(train.local_ref(self.repo, "tags/v0.4.80"))
-        remote = self.mocks(ref="", failure="", proposal=None)
+        remote = self.mocks(ref="", failure="", proposal=None, health=("passed", ""))
         remote["ref"].side_effect = lambda ref: (
             self.main if ref == "heads/main" else train.local_ref(self.repo, ref)
         )
@@ -1399,7 +1449,7 @@ class GitBoundary(Repository):
             sha = self.commit("settings", **{path: value})
             config = train.settings_at(self.repo, sha, {"RELEASE_TRAIN": "on"})
             self.assertEqual(decide(replace(DUE, settings=config)).action, "PAUSED")
-            self.assertEqual(decide(replace(DUE, settings=config, pr=None)).action, "REFRESH")
+            self.assertEqual(decide(replace(DUE, settings=config, pr=None)).action, "PAUSED")
         with mock.patch.object(prepare, "git", side_effect=OSError):
             self.assertFalse(train.enabled(self.repo, self.main))
         self.assertEqual(train.settings_at(self.repo, self.main, {"RELEASE_TRAIN": "paused"}).train, "paused")

@@ -32,12 +32,15 @@ pub struct CannedQuery {
 
 impl CannedQuery {
     /// The query text with `{ARG}` substituted: `arg` when given, else the registered
-    /// default; for a non-parameterised query the text is returned unchanged. A quote or a
-    /// backslash in `arg` is escaped, so it stays inside the string of the query.
+    /// default. Non-parameterised queries are unchanged. Backslashes and double quotes
+    /// are escaped. For [`FINDINGS_ABOUT`], supply a valid absolute IRI without angle
+    /// brackets. The substitution does no IRI validation.
     pub fn render(&self, arg: Option<&str>) -> String {
         match self.param {
             Some((_, default)) => {
-                let arg = arg.unwrap_or(default).replace('\\', "\\\\").replace('"', "\\\"");
+                let arg = arg.unwrap_or(default).replace('\\', "\\\\").replace('"', "\\\"")
+                    .replace('\n', "\\n")
+                    .replace('\r', "\\r");
                 self.sparql.replace("{ARG}", &arg)
             }
             None => self.sparql.to_string(),
@@ -235,9 +238,9 @@ SELECT ?title ?status ?prio ?conf WHERE {
 
 /// GROUND — "what does task `{ARG}` depend on, and what is the status of each
 /// dependency?" The dependency edges of a task (`pkg:dependsOn`), each dependency's
-/// title + status — answers "is X unblocked / what is blocking it". `{ARG}` is the bd id
-/// (e.g. `sq-0po6`). bd's dotted child ids are projected with `_` (e.g. `sq-toze.1` →
-/// `sq-toze_1`); pass the `dcterms:identifier` exactly as it appears in the data.
+/// status and optional title, ordered by dependency identifier. Pass the exact
+/// `dcterms:identifier` as `{ARG}`. Dots in child identifiers become underscores
+/// only in the task IRI.
 pub const TASK_DEPENDS_ON: CannedQuery = CannedQuery {
     name: "task-depends-on",
     about: "GROUND: what a task (bd id) depends on, with each dependency's status",
@@ -290,9 +293,8 @@ SELECT ?title ?prio ?status WHERE {
     param: None,
 };
 
-/// GROUND — the §4.1 ready-frontier (dependency half, verified-expressible TODAY): a
-/// COUNT of open/in-progress tasks with no OPEN dependency, not human-gated, not an
-/// umbrella. Proves the bd → Task projection is queryable as a read-model.
+/// Count distinct open or in-progress tasks with no dependency known to be non-closed,
+/// no label starting with `needs:` and no child linked by `dcterms:isPartOf`.
 pub const READY_FRONTIER: CannedQuery = CannedQuery {
     name: "ready-frontier",
     about: "GROUND: §4.1 ready-frontier count (open, no open dep, not gated, not umbrella)",

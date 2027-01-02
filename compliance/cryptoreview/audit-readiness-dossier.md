@@ -6,6 +6,12 @@
 
 # ZK verifier external-audit readiness dossier
 
+> **Archived, 2 January 2027.** The manifest verifier (`verify_manifest`), its circuits and its
+> tests are no longer in this repository. They are not sound, must not be used for real proofs, and
+> are in [sparq-zk-compose-archive](https://github.com/sparq-org/sparq-zk-compose-archive).
+> What this document says about that verifier describes the archived code. The proof methods that
+> remain are research code without an external audit, so the conclusions about production use stand.
+
 > 🤖 SPARQ agent record. **Audit-readiness PREP for `sq-qhy4`** — the external
 > accredited-cryptographer audit of sparq's bespoke ZK estate. This document
 > **consolidates existing internal material into one auditor-facing package**. It
@@ -26,8 +32,8 @@ cryptographer audit is REQUIRED before any ZK/MPC security, privacy, integrity, 
 attestation property may be relied upon in production** (gap `CR-G1`, severity
 CRITICAL; `gap-register.md`).
 
-The published posture (`SECURITY.md`, §"`sparq-zk` and `sparq-zk-compose` — ZK
-verifier: remediated, but NOT externally audited") is the relying-party truth and is
+The published posture (`SECURITY.md`, §"`sparq-zk` and `sparq-zk-compose`: research code,
+NOT externally audited") is the relying-party truth and is
 **not overridden** by anything here:
 
 - The *original* internal audit (`research/zk-soundness-audit.md`, 2026-06-13) found
@@ -123,8 +129,9 @@ layout the verifier must reconstruct.
 **Deployed circuit binaries** (size buckets, each with its own `main`):
 `scan_k{1,2}_n{16,64}_r{4,8}`, `filter_int_d{1..4}`, `filter_signed_int_d{2,4}`,
 `filter_decimal_i3_f2`, `filter_f64`, `filter_f64_d{1..4}`, `join_eq_na{16,64}_nb{16,64}`,
-`holder_pok`, `holder_set_d4`, `hidden_issuer_d4`, `revoke_unset_d10`,
-`revoke_hidden_ref_d10_a4`; with the OFF-by-default `dual-leaf` feature also the
+`holder_pok`, `holder_set_d4`, `holder_set_once_d{4,10}`, `hidden_issuer_d{4,10}`,
+`revoke_unset_d10`, `revoke_hidden_ref_d10_a4`, `unlinkable_claims_n16_c4_i4_d10_a4`,
+`unlinkable_delegated_n16_c4_i4_d10_a4`; with the OFF-by-default `dual-leaf` feature also the
 `filter_value_dl_*`, `scan_v2dl_*` and `join_eq_v2dl_*` members, with
 `extended-fragment` the `path_reach_*` members. The separate `result_v*` family has its
 own statement and verifier. The complete, CI-checked list is
@@ -244,9 +251,9 @@ auditor should re-confirm by symbol.
 
 ### D. Nullifier / uniqueness / replay
 
-> **Naming note for the auditor.** The codebase has **no construction named
-> "nullifier."** The functional analogue is a **single-use verifier-nonce store**;
-> the obligation below is what an auditor would check a nullifier scheme for.
+> **Naming note for the auditor.** What `verify_manifest` enforces is a **single-use
+> verifier-nonce store** (D1). The construction named "nullifier" (D3) is a separate
+> relation that no manifest carries.
 
 - **D1 — single-use nonce, burn-on-present.** The `SeenNonces` / `record_fresh` store
   records the nonce before the crypto gate; a rejection is never a free retry. The
@@ -254,6 +261,28 @@ auditor should re-confirm by symbol.
 - **D2 — holder possession.** clear tier `bind_holder_pop`; in-circuit hidden tier
   `holder.nr` `holder_pok` (on-curve, identity rejection, `hsk < L`, `hpk == hsk*G`,
   digest binding) — **NOT-yet-sound / opt-in** (see §6.2).
+- **D3 — one use per holder and period.** `nullifier.nr` `holder_set_once`: the
+  hidden-holder-set relation, and `nullifier == Poseidon2([ZKSIG_NF, hsk, epoch])` for
+  the same `hsk`. To check: one key has one admissible `hsk` (`hsk < L`), so one number
+  per epoch; the tag is not used by any other hash; the verifier computes `epoch` itself
+  (`sparq_zk::nullifier::epoch`) and records a number only after its proof holds. The
+  number says nothing about a credential. Compiled as `holder_set_once_d{4,10}`,
+  **NOT manifest-dispatched, NOT-yet-sound**.
+- **D4 — presentations that can't be connected.** `unlinkable.nr` composes the hidden
+  issuer, D2, D3 and the hidden revocation with claims from the graph. To check: every
+  value that the parts share is computed once and used by all of them (the graph
+  commitment, the digest of the key, both status commitments, `hsk`); the public inputs
+  are the challenge, the policy, `epoch`, `nullifier` and the claims, and nothing else;
+  `sparq_zk_unlinkable::admit` uses up the challenge first and records the number last.
+  Compiled as `unlinkable_claims_n16_c4_i4_d10_a4`, **NOT manifest-dispatched,
+  NOT-yet-sound**.
+- **D5 — a delegate shows the claims.** `delegated.nr` replaces the proof of the holder's
+  key in D4 by a signature of the holder and a proof of the delegate's key. To check: the
+  signature is over the message of this very credential (`ZKSIG_DG`), and the key that made
+  it is the one in that message; the verifier, the moment and each claim are compared with
+  the terms inside the circuit; the number comes from the credential (`ZKSIG_NC`), so a
+  second delegation gives no second visit. Compiled as
+  `unlinkable_delegated_n16_c4_i4_d10_a4`, **NOT manifest-dispatched, NOT-yet-sound**.
 
 ### Reject list (constraints a mis-implemented reduction would TRADE)
 

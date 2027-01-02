@@ -11,7 +11,7 @@ use super::{
     PlanError, PlannerLimits, QueryKind, QuerySlot, MAX_DISCLOSURE_AST_NODES,
     MAX_DISCLOSURE_FILTERS,
 };
-use crate::manifest::FilterOp;
+use crate::types::FilterOp;
 use oxrdf::{Term, Triple};
 use spargebra::algebra::{Expression, GraphPattern};
 use sparq_zk::commit::GraphCommitment;

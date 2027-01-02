@@ -109,7 +109,8 @@ Use `FIXES_MAIN=1` only for the fix of a broken main. It bypasses the queue orde
 the red `ci-main` check and the local hold. Release branches starting with `release-plz`
 always need a person. Even fixes wait while an open PR carries `release:landing`
 or an untagged workspace version is missing suite starts on its version commit.
-Each release hold expires with a warning after three hours.
+A release holds the queue this way for at most 90 minutes: the label in any 24 hours, and the
+version commit after its merge. After that the queue goes on with a warning.
 
 **Dependabot.** At the start of each drain, the queue adds the Dependabot pull requests that may
 merge without a person ([`dependabot.py`](../scripts/merge/dependabot.py)). Nobody has to call it
@@ -384,6 +385,7 @@ table names changed (see "Suites on `main` run once for several merges"):
 | `ci.yml` (full workspace build/test, wasm, MSRV, all conformance ratchets, coverage, geiger, container smoke) | daily + `workflow_dispatch` |
 | `mutants.yml` (the cargo-mutants sweep) | at most once in four weeks, after a merge + `workflow_dispatch` |
 | `feature-matrix.yml` (opt-in feature legs) | daily + `workflow_dispatch` |
+| `feature-docs.yml` (the docs of each feature alone) | at most once a week, after a merge + `workflow_dispatch` |
 | `fuzz.yml` (cargo-fuzz + differential smoke), `differential.yml`, `differential-update.yml`, `metamorph.yml` | daily, and once a week without a change, because every run tries new inputs + `workflow_dispatch` |
 | `kani.yml`, `asan.yml`, `miri.yml`, `shacl-diff-fuzz.yml` | daily + `workflow_dispatch` |
 | `formal-verification.yml` (Kani `pr_gate` suites) | daily + `workflow_dispatch` |
@@ -417,8 +419,8 @@ on `main`. None of these jobs is required, so skipped runs cannot
 shadow the required `ci-fast` check.
 
 On a pull request only `ci-fast`, `docs-quality` and `site-preview` run, plus `bench` when the
-pull request carries the `bench` label, `zk-toolchain`'s forge
-suite for a change to the ZK verifier or circuits, `zk-exact-evaluator`'s harness guards and
+pull request carries the `bench` label, `zk-toolchain`'s forge suite for changes to its
+configured paths (including ACIR, query and query Wasm), `zk-exact-evaluator`'s harness guards and
 receipt verifier tests, `js`'s ZK package tests for a change to those packages, and
 `proof-methods` for a change to its own workspace. `docs-quality` is one job. The gates over
 the tree run in it on every change; the markdown tools, the suites of the CI scripts and
@@ -432,6 +434,12 @@ merging: `gui`, the rest of `js`, `python`, the site suites, `windows-store`, `l
 `lws-flip-drill`, `vectors-aarch64`, `xpath-differential`, `notation3tests`, `docs`, `vc-api-interop`, the Lean
 and native-composition lanes, the deploy lints and the proving jobs. None of them is required,
 so none can shadow `ci-fast`.
+
+The forge suite uses at most three runners across pull requests. The last digit of the
+workflow run number selects one of three queues. Each runs one job at a time with
+`queue: max`, so jobs from different pull requests can wait together. There is no single
+ordering across the queues. A new push still supersedes the previous run of the same
+pull request. Dispatches on `main` keep their post-merge lane.
 
 When the proof rules above select `sparq-zk-exact`, `ci-fast` runs a short nextest suite
 with the default prover. It keeps both whole exchanges and defers the long tests listed in
@@ -461,6 +469,7 @@ A suite starts when both conditions hold.
   failed or is still going.
 - Its interval has passed since that run started. A first failure does not wait when a path
   the table names changed, so that a fix is confirmed soon. A suite that failed twice in a row waits.
+  While a daily release is due, a red suite that the release needs waits for at most an hour.
 
 A suite whose inputs did not change does not run again, however long ago it last ran and even
 when it is red. The exception is a check that tries new random inputs in every run (`idle_hours` in

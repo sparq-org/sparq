@@ -14,11 +14,16 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import io
 import json
 import shutil
+import subprocess
 import tempfile
 import unittest
+import warnings
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 MODULE = HERE.parent / "measure_ab.py"
@@ -27,6 +32,10 @@ spec = importlib.util.spec_from_file_location("measure_ab", MODULE)
 m = importlib.util.module_from_spec(spec)
 assert spec and spec.loader
 spec.loader.exec_module(m)
+
+spec = importlib.util.spec_from_file_location("grade", HERE.parent / "grade.py")
+grade = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(grade)
 
 
 class ProxyMathTest(unittest.TestCase):
@@ -62,6 +71,57 @@ class DigestTest(unittest.TestCase):
     def test_digest_empty_on_no_hits(self):
         self.assertEqual(m._digest_hits(""), "")
         self.assertEqual(m._digest_hits("[]"), "")
+
+
+class MeasurementTest(unittest.TestCase):
+    def test_command_failure_is_not_an_empty_answer(self):
+        for cmd, status, payload in [("grep", 2, "partial"), ("ast-grep", 2, "[]"),
+                                     ("ast-grep", 1, "partial")]:
+            with self.subTest(cmd=cmd, status=status), patch.object(m.subprocess, "run") as run:
+                run.return_value = subprocess.CompletedProcess([cmd], status, payload, "error")
+                with self.assertRaises(subprocess.CalledProcessError):
+                    m._run([cmd])
+        with patch.object(m.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess(["grep"], 1, "", "")
+            self.assertEqual(m._run(["grep"]), "")
+
+    def test_incomplete_hit_list(self):
+        for raw in ("[", "{}", "[{}]"):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                m._digest_hits(raw)
+
+    def test_even_stratum_median(self):
+        rows = [{"stratum": "list", "delta_eff": d} for d in (1, 2, 4, 10)]
+        err = io.StringIO()
+        with patch.object(m, "_ast_grep_bin", return_value="stub"), \
+                patch.object(m, "verify_corpus", return_value=[]), \
+                patch.object(m, "load_tasks", return_value=rows), \
+                patch.object(m, "measure_task", side_effect=rows), \
+                redirect_stderr(err), redirect_stdout(io.StringIO()):
+            self.assertEqual(m.main([]), 0)
+        self.assertIn("median Δeff=3.0", err.getvalue())
+
+    def test_negative_answers_must_be_empty(self):
+        self.assertEqual(grade._keys_from_grep("a:b.rs:1: hit"), {("a:b.rs", 1)})
+        for value in ("a:b.rs:1: hit", "malformed hit"):
+            with self.subTest(value=value):
+                result = grade.grade_list_task(value, "", True)
+                self.assertEqual(result["missed_by_astgrep"], 1)
+
+    def test_unmeasured_quality_is_unknown(self):
+        self.assertIsNone(grade.build_quality_delta([])["exec_acc"]["delta_ci_lo"])
+
+    def test_line_range_and_fabrication(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(grade, "REPO_ROOT", Path(d)):
+            (Path(d) / "a b.rs").write_text("first\nsecond\n")
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", ResourceWarning)
+                hits = "a b.rs:1: first\na b.rs:2: second\na b.rs:3: fake"
+                result = grade.grade_list_task("", hits, False)
+            self.assertFalse([w for w in caught if w.category is ResourceWarning])
+            self.assertEqual(result["astgrep_hits"], 3)
+            self.assertEqual(result["fabricated_in_astgrep"], 1)
+            self.assertGreater(grade.build_quality_delta([result])["hallucination_rate"]["delta"], 0)
 
 
 class DriftCheckTest(unittest.TestCase):

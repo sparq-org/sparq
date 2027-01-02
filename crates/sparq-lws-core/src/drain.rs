@@ -208,7 +208,9 @@ impl Drain {
                 None
             }
         };
-        let (served, checkpoint) = tokio::join!(server, shutdown);
+        // The first poll goes in this order: the signal is waited for before a client can learn
+        // that the server is up. Until then a signal ends the process at once.
+        let (checkpoint, served) = tokio::join!(shutdown, server);
         match checkpoint {
             Some(result) => result?,
             None => compact.await?,
@@ -415,6 +417,21 @@ mod tests {
         drop(hold);
         run.await.unwrap();
         checkpoint.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_signal_is_waited_for_before_the_first_connection() {
+        let waited = std::cell::Cell::new(false);
+        let serving = async {
+            assert!(waited.get());
+            Ok::<_, ()>(())
+        };
+        let signal = async {
+            waited.set(true);
+            std::future::pending().await
+        };
+        let drain = Drain::new(None).unwrap();
+        drain.run(serving, signal, async { Ok(()) }).await.unwrap();
     }
 
     /// A `before_checkpoint` step runs once, after admitted work ends and before the checkpoint.

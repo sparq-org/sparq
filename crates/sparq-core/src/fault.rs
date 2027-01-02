@@ -121,6 +121,12 @@ pub(crate) fn observe(mut f: impl FnMut(&str, &Path) + 'static) {
     });
 }
 
+/// Whether this thread has a plan.
+#[cfg(feature = "parallel")]
+pub(crate) fn is_armed() -> bool {
+    PLAN.with(|p| p.borrow().is_some())
+}
+
 /// Disarms the plan, returning how many steps it made fail.
 pub(crate) fn disarm() -> usize {
     PLAN.with(|p| p.borrow_mut().take().map_or(0, |plan| plan.fired))

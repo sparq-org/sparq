@@ -714,3 +714,41 @@ fn a_refused_scrape_regex_keeps_the_counting_path_and_the_asserted_triple() {
         "a refused regex matches nothing"
     );
 }
+
+#[test]
+fn a_callers_blank_inside_a_value_is_not_the_rules_documents() {
+    let rules = "@prefix : <http://ex/> .\n\
+                 :doc :triple <<( _:x :p :o )>> . :doc :formula { _:x :p :o } .\n\
+                 { ?s :triple ?v } => { ?s :seen ?v } .\n";
+    let row = [Term::Blank("x".into()), ex("p"), ex("o")];
+    let base = [
+        [ex("doc"), ex("triple"), Term::Triple(Box::new(row.clone()))],
+        [ex("doc"), ex("formula"), Term::Formula(vec![row])],
+    ];
+    // Given with the rules, or added later.
+    let given = MaterializedN3Graph::new(rules, &base).unwrap();
+    let mut added = MaterializedN3Graph::new(rules, &[]).unwrap();
+    assert_eq!(added.insert(&base), 2);
+    for g in [&given, &added] {
+        // Two facts of the document, two of the caller, and one conclusion for each triple.
+        assert_eq!(g.len(), 6, "{:?}", g.closure());
+        assert!(base.iter().all(|f| g.contains(f)), "{:?}", g.closure());
+        assert!(g.contains(&[ex("doc"), ex("seen"), base[0][2].clone()]));
+    }
+    assert_eq!(added.delete(&base), 2);
+    assert_eq!(added.len(), 3);
+}
+
+#[test]
+fn a_list_builtin_under_negation_is_evaluated_as_one() {
+    // `rdf:first` reads the list value: no stored triple says it.
+    let rules = "@prefix : <http://ex/> .\n\
+                 @prefix log: <http://www.w3.org/2000/10/swap/log#> .\n\
+                 @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .\n\
+                 :i :list ( :a ) . :j :list ( :b ) .\n\
+                 { ?x :list ?l . ?S log:notIncludes { ?l rdf:first :a } } => { ?x :without :a } .\n";
+    let g = MaterializedN3Graph::new(rules, &[]).unwrap();
+    assert_equal(&g, rules, &FxHashSet::default(), "list builtin");
+    assert!(!g.contains(&[ex("i"), ex("without"), ex("a")]));
+    assert!(g.contains(&[ex("j"), ex("without"), ex("a")]));
+}

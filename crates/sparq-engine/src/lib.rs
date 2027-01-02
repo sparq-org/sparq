@@ -182,6 +182,11 @@ pub use update::{
     ApplyError, UpdateEffect, WriteAuthorizer,
 };
 
+#[cfg(all(feature = "load-http", not(target_arch = "wasm32")))]
+mod load_http;
+#[cfg(all(feature = "load-http", not(target_arch = "wasm32")))]
+pub use load_http::{with_load_http, with_loaded_documents, DocumentError, LoadHttp, LoadedDocuments};
+
 /// Test/measurement hooks for sideways information passing (SIP) — the correlated
 /// graph-pattern join optimisation (bead sq-7d3dj.30.3). SIP is a semantics-preserving
 /// perf optimisation that is always on in normal evaluation; these hooks exist so the
@@ -2007,10 +2012,9 @@ mod temporal_cache_tests {
         assert!(max.contains("08:00:00-05:00"), "MAX must keep the last of equal members, got {max}");
     }
 
-    /// xsd:time must stay on the lexical (OtherXsd) comparison path — the cache must
-    /// not pull it onto the timeline.
+    /// xsd:time is outside the date cache and compares with other times of day.
     #[test]
-    fn time_stays_lexical() {
+    fn time_compares_without_the_date_cache() {
         let data = r#"@prefix ex: <http://ex/> . @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
             ex:a ex:t "09:00:00"^^xsd:time . ex:b ex:t "13:00:00"^^xsd:time .
         "#;
@@ -2021,7 +2025,7 @@ mod temporal_cache_tests {
                SELECT ?s WHERE { ?s ex:t ?v . FILTER(?v < "12:00:00"^^xsd:time) }"#,
         )
         .unwrap();
-        assert_eq!(r.rows.len(), 1); // lexical "09:..." < "12:..." — same answer as before
+        assert_eq!(r.rows.len(), 1);
     }
 
     /// Computed (BIND) integers in the inline range resolve to inline ids without a

@@ -37,6 +37,19 @@ fn bind_probe_cost(graph: &Graph) -> usize {
     floor.max(2 * depth)
 }
 
+/// The rows of a scan that one probe of a speculative plan must save. On a
+/// compressed store a declined trial has decoded at most a quarter as many
+/// blocks as the scans that follow it.
+#[cfg(all(feature = "dp-planner", feature = "parallel"))]
+fn trial_probe_cost(graph: &Graph) -> usize {
+    let cost = bind_probe_cost(graph);
+    if graph.store().is_compressed() {
+        cost.max(4 * sparq_core::compress::BLOCK)
+    } else {
+        cost
+    }
+}
+
 impl Prepared {
     /// The bind crossover for a pattern with one shared variable.
     #[inline]
@@ -561,7 +574,7 @@ pub(super) fn eval_bgp_dp(
             Ok(eval_subtree(graph, prepared, &tree, pat_filters, projection, None, sink))
         };
         #[cfg(feature = "parallel")]
-        if single_key && budget::active() && !graph.store().is_compressed() {
+        if single_key && budget::active() {
             let trial = match (&access, plain_select) {
                 (DpAccess::Sparse(candidate), Some(vars)) => {
                     let mut projection = SparseProjection {
@@ -743,8 +756,7 @@ pub(super) fn plan_bgp_dp(
     // after pricing the smallest input's probes. Retain the original
     // splits for fallback if an actual key produces too many matches.
     #[cfg(feature = "parallel")]
-    if let Some(splits) = splits.filter(|_| probe_cost.is_none() && !graph.store().is_compressed())
-    {
+    if let Some(splits) = splits.filter(|_| probe_cost.is_none()) {
         let seed = prepared[goo_seed(prepared)].est;
         let cost = bind_probe_cost(graph);
         if prepared.iter().all(|p| p.id_pat[1].is_some())
@@ -867,8 +879,9 @@ fn try_seeded_star(
     let cost = bind_probe_cost(graph);
     // Price every intermediate row as a probe, leaving at least one
     // parallel-sized range of savings even if the trial fills its quota.
-    let limit =
-        (scan_size(tree, prepared, i).saturating_sub(PAR_THRESHOLD) / cost).min(CAPPED_SEED_BLOCK);
+    let limit = (scan_size(tree, prepared, i).saturating_sub(PAR_THRESHOLD)
+        / trial_probe_cost(graph))
+    .min(CAPPED_SEED_BLOCK);
     if seed.est >= limit {
         return Ok(None);
     }
@@ -950,7 +963,7 @@ fn try_root_leaf(
     // Otherwise require the intersection to improve on the smallest input.
     let lone_key = n == 1 && driver.vars.len() == 1;
     if (lone_key || n < prepared[goo_seed(prepared)].est)
-        && p.saves_parallel_scan(n, bind_probe_cost(graph))
+        && p.saves_parallel_scan(n, trial_probe_cost(graph))
     {
         // Probing can sort its input. Keep the completed sibling in its
         // original order for the projected join if a key fans out.
@@ -1001,7 +1014,7 @@ fn try_sparse_chain<'a>(
     budget::check(0)?;
     // A small leaf can still be worth probing to avoid a parallel scan
     // elsewhere in the chain. Bound that work by the smallest such scan.
-    let driver_limit = |p: &Prepared| (p.est.max(PAR_THRESHOLD) - 1) / bind_probe_cost(graph);
+    let driver_limit = |p: &Prepared| (p.est.max(PAR_THRESHOLD) - 1) / trial_probe_cost(graph);
     let (driver, p) = match (l.as_ref(), r.as_ref()) {
         (Leaf(i), Leaf(j)) => {
             let (seed, rhs) = leaf_pair(&prepared[*i], &prepared[*j]);
@@ -1066,7 +1079,8 @@ fn next_keys<'a>(
     // where the next leaf can cover at most half the estimated distinct keys.
     let pos = 2 - bound;
     let key = next.var_pos(p.pos_vars[pos].as_ref()?)?;
-    if p.est < PAR_THRESHOLD
+    if graph.store().is_compressed()
+        || p.est < PAR_THRESHOLD
         || next.est > PAR_THRESHOLD
         || 2.0 * next.est as f64 > pattern_var_ndv(graph, &p.id_pat, pos, p.est)
     {

@@ -980,6 +980,16 @@ mod tests {
         assert_eq!(l.spent(Dim::Bytes), 3);
         assert_eq!(l.spent(Dim::DocumentBytes), 3);
         assert_eq!(e.to_string(), "Allocation for 4 elements failed.");
+        assert_eq!(
+            Exceeded::new(Dim::Facts, 3, 4).to_string(),
+            "Work limit facts (3) exceeded by a charge reaching 4."
+        );
+        assert_eq!(
+            Exceeded::new(Dim::Deadline, 3, 4).to_string(),
+            "Work deadline elapsed."
+        );
+        assert_eq!(LoadError::from(e).to_string(), e.to_string());
+        assert_eq!(LoadError::Parse("no".into()).to_string(), "no");
         assert_eq!(Dim::TermDepth.name(), "term_depth");
     }
 

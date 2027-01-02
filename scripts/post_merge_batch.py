@@ -19,6 +19,10 @@ without any verdict is due: too many runs are better than silently none. A suite
 cannot be listed is left alone, because it may be running; the job then fails, and the next
 hourly run tries again.
 
+While a daily release is due (a day since the last tag), a red suite of the release gate waits for
+only an hour after its last start, however often it failed. A fix would otherwise hold the release
+for up to a day.
+
 Two things look past the hours and the paths:
   * a release: while the workspace version has no tag and main's newest commit is the version
     commit, every suite of the release gate (main_health.SUITES) needs a run on that commit;
@@ -55,6 +59,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # of its hours would wait another hour and lose the others it shares a commit with.
 SLACK = timedelta(minutes=10)
 DAY = 24
+RED_HOURS = 1  # for a red suite of the release gate while a release is due
 
 
 def git(*argv: str) -> str:
@@ -104,8 +109,10 @@ def release_commit() -> str | None:
 
 
 def decide(entries: list[post_merge.Entry], runs: list[dict], head: str, now: datetime,
-           release: str | None = None, everything: bool = False) -> tuple[bool, str]:
-    """(is this suite due on `head`?, why). `runs` are its runs on main, newest first."""
+           release: str | None = None, everything: bool = False,
+           longest: float | None = None) -> tuple[bool, str]:
+    """(is this suite due on `head`?, why). `runs` are its runs on main, newest first. `longest`
+    limits the hours of a red suite."""
     here = [run for run in runs if run["head_sha"] == head]
     verdict = next((age for age, run in enumerate(here) if answers(run)), None)
     by_hand = "its runs on this commit were cancelled: " + (
@@ -154,7 +161,8 @@ def decide(entries: list[post_merge.Entry], runs: list[dict], head: str, now: da
             why = f"{name!r} changed since {since}"
             if first_failure and not entry.any_change:
                 return True, f"{why}, where it failed"
-        due_at.append((started + timedelta(hours=entry.hours), why))
+        hours = entry.hours if longest is None or not failed(last) else min(entry.hours, longest)
+        due_at.append((started + timedelta(hours=hours), why))
     if not due_at:
         return False, f"nothing it reads changed since {since}"
     when, why = min(due_at)
@@ -189,6 +197,17 @@ def start(workflow: str) -> None:
        "-f", "ref=main")
 
 
+def release_due(now: datetime) -> bool:
+    """Has it been a day since the last release? A failed read only keeps the usual hours."""
+    try:
+        newest = git("for-each-ref", "--sort=-creatordate", "--count=1",
+                     "--format=%(creatordate:iso-strict)", "refs/tags/v*").strip()
+        return bool(newest) and now - datetime.fromisoformat(newest) >= timedelta(hours=DAY)
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        print(f"::warning::Cannot tell when the last release was ({error}).")
+        return False
+
+
 def disabled(workflow: str) -> bool:
     """Did somebody switch it off? `switched_off` may have failed, or have asked too early."""
     try:
@@ -214,7 +233,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"::notice::A release is pending, but its commit {release[:12]} is no longer main's "
               "newest, so no suite started here can count for it. See what is missing there: "
               f"scripts/main_health.py --commit {release}")
-    off, missed = switched_off(), []
+    off, missed, longest = switched_off(), [], RED_HOURS if release_due(now) else None
     # Every read is a separate request and the suites are independent. `map` keeps the order.
     with ThreadPoolExecutor(max_workers=8) as pool:
         listings = dict(zip(table, pool.map(runs_of, table)))
@@ -230,7 +249,8 @@ def main(argv: list[str] | None = None) -> int:
             for_release = workflow in main_health.SUITES
             due, why = decide(entries, listings[workflow], head, now,
                               release if for_release else None,
-                              args.all and (for_release or min(e.hours for e in entries) < DAY))
+                              args.all and (for_release or min(e.hours for e in entries) < DAY),
+                              longest if for_release else None)
         except (main_health.Unreadable, OSError, subprocess.SubprocessError,
                 AttributeError, KeyError, TypeError, ValueError) as error:
             print(f"::error::{workflow}: cannot tell whether it is due: {error!r}")

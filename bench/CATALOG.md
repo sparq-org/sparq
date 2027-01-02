@@ -481,8 +481,7 @@ bench/ac/run.sh --smoke                              # ACBENCH_NO_LIVE=1 selects
 # --- zk (standalone projects + Noir toolchain) ---
 ( cd bench/zk        && cargo bench )
 ( cd bench/zk-trace  && cargo bench )
-bench/zk-compose/scripts/gate_counts.sh > bench/zk-compose/gate_counts_latest.json
-bench/zk-compose/scripts/prove_verify.sh filter_int_d1
+python3 bench/zk-compose/scripts/gate_files.py --measure
 
 # --- conformance (correctness gates) ---
 scripts/fetch-conformance.sh && cargo run -p sparq-conformance

@@ -1,7 +1,5 @@
-//! The **pipeline** — wires `[connector] -> [normalise] -> [extract (replay)] ->
-//! [ground] -> [emit TTL] -> [sidecar]` over a committed fixture batch, with ZERO network
-//! and ZERO live-model calls. (§4.7, the projector that extends `ingest_pkg.py` — realised
-//! in Rust behind the `literature` feature.)
+//! The pipeline parses an OpenAlex-shaped batch, calls the supplied extractor,
+//! checks grounding and emits Turtle and a sidecar. Replay works offline.
 //!
 //! sq-2489d.5. The pipeline is the Phase-5 deliverable: it produces (a) a
 //! Turtle document of the *grounded, machine-tier* `pkg:Source` + `pkg:Finding` triples
@@ -10,9 +8,8 @@
 //! `shapes/literature.shapes.ttl`) over the emitted TTL to obtain the SHACL-conformance
 //! rate — see `tests/literature_pipeline.rs`.
 //!
-//! The committed Findings are deliberately NOT appended to `ingest/pkg-instances.ttl`:
-//! Phase 5 ships the *scaffolding* and proves it on fixtures; bulk ingestion of real
-//! literature is gated behind the Phase-6 live pilot's per-topic recommend-adopt verdict.
+//! The pipeline returns its output to the caller. It does not append findings to
+//! `ingest/pkg-instances.ttl`. The pilot handles staging and checks before live emission.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -29,15 +26,14 @@ pub const MACHINE_AGENT_IRI: &str = "https://sparq.dev/ns/pkg/agent#literature-e
 
 /// The confidence ceiling the machine tier is capped at (mirrors the
 /// `shapes/literature.shapes.ttl` RULE 2). A candidate proposing more is clamped to this
-/// at emit time so the emitted TTL is conformant by construction; the SHACL shape is the
-/// durable backstop. NOT a calibrated number (calibration is Phase 6) — a declarative
-/// "a cheap extractor is not high-confidence" guard.
+/// at emit time. Callers can check the output with the SHACL shapes. This ceiling
+/// is a policy choice, not a calibrated estimate.
 pub const MACHINE_CONFIDENCE_CEILING: f64 = 0.7;
 
 /// The named tier a KB statement is emitted into (`sq-tzars.7`). Tier separation v1 is
 /// realised as per-tier Turtle ARTIFACTS (not in-store named graphs); each variant NAMES
-/// a `pkg/graph#` IRI ([`Tier::graph_iri`]). Every emitted machine-pipeline statement
-/// belongs to EXACTLY ONE tier — the load-bearing invariant of `sq-tzars.7`.
+/// a `pkg/graph#` IRI ([`Tier::graph_iri`]). Each finding belongs to one tier.
+/// Both full documents describe the same extraction agent.
 ///
 /// The pipeline itself only ever emits [`Tier::Machine`] and [`Tier::LicenseRestricted`]
 /// (the machine-extraction tiers); [`Tier::HandAuthored`] names the `ingest_pkg.py`
@@ -119,14 +115,13 @@ fn license_status(license: Option<&str>) -> String {
 /// treated as potentially-incomplete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BatchCompleteness {
-    /// The connector exhausted the result set (an empty/under-full page arrived, or the
-    /// reported `totalHits` was reached before the cap).
+    /// The caller marked the batch complete or no positive page cap was reached.
     Complete,
-    /// The connector stopped at a hard page cap — there may be MORE unfetched results.
+    /// The batch may be incomplete because a limit was reached.
     CapTruncated {
         /// Pages actually fetched (`== max_pages` when the cap was the stop reason).
         pages_fetched: usize,
-        /// The policy page cap that was hit.
+        /// Page cap, or the page count when the pilot marks a fetch incomplete.
         max_pages: usize,
     },
 }
@@ -136,8 +131,8 @@ impl BatchCompleteness {
     /// page cap (e.g. a `connector_core::CoreSearchResult.pages_fetched` and
     /// `RetryPolicy.max_pages`). `pages_fetched >= max_pages` (for a positive cap) ⇒
     /// [`BatchCompleteness::CapTruncated`] — the run may have stopped short of the full
-    /// result set. This decouples the pipeline from the connector: the caller maps its
-    /// run into this without the pipeline importing the connector's paging types.
+    /// result set. Otherwise returns `Complete`, including when `max_pages` is zero.
+    /// This helper cannot detect truncation by request or record limits.
     pub fn from_pagination(pages_fetched: usize, max_pages: usize) -> Self {
         if max_pages > 0 && pages_fetched >= max_pages {
             BatchCompleteness::CapTruncated {
@@ -149,7 +144,7 @@ impl BatchCompleteness {
         }
     }
 
-    /// Whether the batch is known-complete.
+    /// Whether the batch is marked complete.
     pub fn is_complete(&self) -> bool {
         matches!(self, BatchCompleteness::Complete)
     }
@@ -172,7 +167,7 @@ pub struct Quarantined {
 /// rate is computed from the batch at run time.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Sidecar {
-    /// Total candidate Findings the extractor proposed across all sources.
+    /// Candidates returned by the extractor, excluding any it rejected before grounding.
     pub candidates_total: usize,
     /// Candidates that PASSED the deterministic grounding-resolver (committed to the TTL).
     pub grounded: usize,
@@ -180,9 +175,9 @@ pub struct Sidecar {
     pub quarantined: Vec<Quarantined>,
     /// Sources the connector skipped (no DOI / no title) — surfaced, not lost.
     pub sources_skipped: usize,
-    /// Distinct sources that produced ≥1 grounded Finding (flipped to `pkg:Explored`).
+    /// Source records whose DOI has a grounded finding. Repeated DOIs count separately.
     pub sources_explored: usize,
-    /// Distinct sources that produced 0 grounded Findings (`pkg:DeadEnd`).
+    /// Source records whose DOI has no grounded findings. Repeated DOIs count separately.
     pub sources_dead_end: usize,
 }
 
@@ -202,9 +197,8 @@ impl Sidecar {
 /// full PROV-O lineage) plus the [`Sidecar`].
 #[derive(Debug, Clone)]
 pub struct PipelineOutput {
-    /// The emitted Turtle document (a complete, parseable graph: prefixes + the agent +
-    /// the Sources + the grounded Findings + their extraction Activities). Conforms to
-    /// `pkg.shapes.ttl` + `shapes/literature.shapes.ttl` by construction.
+    /// Combined Turtle for all licences, including restricted sources. The caller must
+    /// validate the output against `pkg.shapes.ttl` and `shapes/literature.shapes.ttl`.
     pub turtle: String,
     /// The run sidecar (the Phase-5 metric + quarantine list).
     pub sidecar: Sidecar,
@@ -218,11 +212,9 @@ pub struct PipelineOutput {
 /// The output of one TIERED pipeline run ([`run_tiered`], `sq-tzars.7`): the per-tier
 /// Turtle ARTIFACTS (tier separation v1 = separate documents, not in-store named graphs).
 ///
-/// The three payload artifacts partition every emitted machine-pipeline statement into
-/// EXACTLY ONE tier by the source's captured licence ([`source_tier`], fail-closed). The
-/// [`restricted_public_projection`](Self::restricted_public_projection) is a metadata-only
-/// VIEW of the restricted tier — it is NOT a fourth tier and carries NO abstract-derived
-/// text.
+/// The two full documents partition findings by source licence ([`source_tier`]).
+/// The [`restricted_public_projection`](Self::restricted_public_projection) repeats
+/// only metadata from the restricted tier.
 #[derive(Debug, Clone)]
 pub struct TieredOutput {
     /// The MACHINE-tier artifact: full findings + PROV-O lineage for sources whose licence
@@ -231,8 +223,8 @@ pub struct TieredOutput {
     /// The LICENSE-RESTRICTED artifact: full findings for unknown/absent/non-redistributable
     /// sources. Stamped with `pkg/graph#license-restricted`. PRIVATE — never published as-is.
     pub license_restricted_tier: String,
-    /// The metadata-only PUBLIC projection of the restricted tier: only the source IRI
-    /// (DOI), title, year, and licence status. The load-bearing invariant is that it carries
+    /// The public projection lists the restricted sources' IRIs, titles, exploration
+    /// status, publication year when known and licence status. It carries
     /// NO abstract-derived text (no `sigimpl:justification`, no `dcterms:abstract`, no
     /// `pkg:Finding`) — all a public dump may carry for a restricted source.
     pub restricted_public_projection: String,
@@ -298,18 +290,20 @@ pub(crate) fn current_generated_at_time() -> String {
     )
 }
 
-/// Run the full pipeline over a recorded connector batch + a pluggable [`Extractor`]
-/// (in CI, the replay [`super::extract::RecordedExtractor`]). Pure + deterministic; the
-/// ONLY non-determinism a real run would have is inside the extractor, which is exactly
-/// why it is a trait. NO network.
+/// Run the pipeline with a supplied [`Extractor`]. Each input stub emits its DOI's
+/// grounded findings in candidate order, so repeated DOIs repeat those findings.
+/// Use [`run_tiered`] to separate restricted content.
 ///
 /// # Arguments
 ///
 /// * `connector_json` - The OpenAlex batch JSON fixture (string)
-/// * `extractor` - A trait object implementing [`Extractor`]
+/// * `extractor` - The extractor to run on the batch.
 /// * `generated_at_time` - Optional override for the `prov:generatedAtTime` timestamp.
-///   If `None`, uses the current UTC time. CI tests pass a fixed instant for determinism.
-///   (sq-tzars.2)
+///   If `None`, uses the current UTC time. A supplied string is inserted verbatim.
+///
+/// # Errors
+///
+/// Returns an error if batch parsing, extraction or Turtle emission fails.
 pub fn run_with_time<E: Extractor>(
     connector_json: &str,
     extractor: &E,
@@ -341,14 +335,15 @@ pub fn run<E: Extractor>(connector_json: &str, extractor: &E) -> Result<Pipeline
 /// Run the full pipeline and partition the emission into the per-tier ARTIFACTS
 /// (`sq-tzars.7`): a machine-tier document, a license-restricted document, and a
 /// metadata-only public projection of the restricted tier. Every grounded finding is
-/// routed to EXACTLY ONE tier by its source's captured licence ([`source_tier`],
-/// fail-closed: unknown ⇒ restricted).
+/// routed to one tier by [`source_tier`]. Each DOI appears once in first-seen order.
+/// The first stub supplies metadata. A restricted licence on any stub restricts the DOI.
 ///
-/// `completeness` records whether the input batch was the whole result set: pass
-/// [`BatchCompleteness::from_pagination`] mapped from a paged connector run so a
-/// cap-truncated batch is stamped with an explicit incompleteness marker in every artifact
-/// (never presented as complete — the #1527 consumer note). For a single-shot fixture
-/// batch the caller passes [`BatchCompleteness::Complete`].
+/// `completeness` controls the incompleteness marker in all three documents. Check
+/// request and record limits separately from [`BatchCompleteness::from_pagination`].
+///
+/// # Errors
+///
+/// Returns an error if batch parsing, extraction or Turtle emission fails.
 pub fn run_tiered<E: Extractor>(
     connector_json: &str,
     extractor: &E,
@@ -411,13 +406,8 @@ fn prepare<E: Extractor>(connector_json: &str, extractor: &E) -> Result<Prepared
     }
 
     // exploredStatus per source: Explored iff it produced >=1 grounded Finding, else DeadEnd.
-    for stub in &stubs {
-        if grounded_by_doi.get(&stub.doi).is_some_and(|v| !v.is_empty()) {
-            sidecar.sources_explored += 1;
-        } else {
-            sidecar.sources_dead_end += 1;
-        }
-    }
+    sidecar.sources_explored = grounded_by_doi.len();
+    sidecar.sources_dead_end = source_dois.len() - sidecar.sources_explored;
 
     Ok(Prepared {
         stubs,
@@ -545,7 +535,7 @@ fn write_finding_node(
          <{act}> a prov:Activity ;\n  \
          prov:used <{src}> ;\n  \
          prov:wasAssociatedWith <{agent}> ;\n  \
-         prov:generatedAtTime \"{generated_at_time}\"^^xsd:dateTime .\n",
+         prov:endedAtTime \"{generated_at_time}\"^^xsd:dateTime .\n",
         f = f,
         verdict = ttl_escape(&c.verdict),
         just = ttl_escape(&c.justification),
@@ -573,7 +563,11 @@ fn emit_turtle(
     write_agent_node(&mut t)?;
 
     let mut finding_n = 0usize;
+    let mut seen = HashSet::new();
     for stub in stubs {
+        if !seen.insert(&stub.doi) {
+            continue;
+        }
         let grounded = grounded_by_doi.get(&stub.doi);
         let explored = grounded.is_some_and(|v| !v.is_empty());
         write_source_node(&mut t, stub, explored)?;
@@ -794,6 +788,8 @@ mod tests {
         // the current epoch to year -4656. Expected values are independent calendar
         // facts (days since 1970-01-01), including leap days + a century leap year.
         assert_eq!(civil_from_epoch_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_epoch_days(59), (1970, 3, 1));
+        assert_eq!(civil_from_epoch_days(47_541), (2100, 3, 1));
         assert_eq!(civil_from_epoch_days(20_640), (2026, 7, 6));
         assert_eq!(civil_from_epoch_days(11_016), (2000, 2, 29));
         assert_eq!(civil_from_epoch_days(11_017), (2000, 3, 1));
@@ -861,7 +857,7 @@ mod tests {
         assert!(out.turtle.contains("prov:wasAttributedTo"));
         assert!(out.turtle.contains("prov:wasGeneratedBy"));
         assert!(out.turtle.contains("a pkg:MachineAgent"));
-        // sq-tzars.2: prov:generatedAtTime stamped on Findings + Activities.
+        // sq-tzars.2: prov:generatedAtTime stamped on Findings.
         assert!(
             out.turtle.contains("prov:generatedAtTime"),
             "emitted Findings must carry prov:generatedAtTime for SHACL conformance"
