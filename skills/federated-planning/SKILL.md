@@ -53,7 +53,10 @@ let parsed = SourceDescriptor::from_void_nt(SourceId::new("https://b.example/spa
 
 `from_void_nt` takes the counts from the dataset's own partitions. Partitions of a class, of a
 `void:subset` or of a characteristic set count a part of the triples; they are read only for a
-property or class that the dataset's own partitions leave out. Nodes may be blank or have IRIs.
+property or class that the dataset's own partitions leave out. A partition linked from both the
+dataset and a subset keeps its dataset count. Nodes may be blank or have IRIs. For a blank
+dataset, a type declaration, a partition link or an outgoing `void:subset` identifies the
+dataset whose `void:triples` gives the total.
 
 For `/.well-known/void`, build `sparq-server` with `--features federation-descriptors`
 and start it with `--federation-descriptors` (both off by default). Request

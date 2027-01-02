@@ -36,7 +36,6 @@ import {
 export type Tier =
   | "live" // (a) shipped wasm, in your tab today
   | "live-new-wasm" // (b) a new wasm bundle (portability spike first)
-  | "live-bbjs" // (c) 3rd-party WASM (bb.js UltraHonk proving)
   | "live-sim" // (d) faithful in-tab JS simulation
   | "hosted" // (e) hosted sparq-server
   | "native" // built, opt-in native Rust crate; linked from the static site
@@ -75,7 +74,6 @@ export interface SurfaceGroup {
 export const TIER_LABEL: Record<Tier, string> = {
   live: "Live in your tab",
   "live-new-wasm": "Live (new wasm)",
-  "live-bbjs": "Live via bb.js",
   "live-sim": "Live simulation",
   hosted: "Hosted",
   native: "Native crate",
@@ -89,7 +87,6 @@ export const TIER_VARIANT: Record<
 > = {
   live: "success",
   "live-new-wasm": "success",
-  "live-bbjs": "success",
   "live-sim": "default",
   hosted: "warning",
   native: "muted",
@@ -98,16 +95,6 @@ export const TIER_VARIANT: Record<
 };
 
 export const FLAGSHIPS: Surface[] = [
-  {
-    slug: "zk-car-hire",
-    href: "/showcase/zk-car-hire",
-    title: "ZK cross-credential car-hire",
-    blurb:
-      "Prove you may hire a car — age ≥ 25, valid non-revoked licence, same holder across two credentials — a research demo of a live proof.",
-    tier: "live-bbjs",
-    icon: ShieldCheck,
-    built: true,
-  },
   {
     slug: "mpc-100k",
     href: "/showcase/mpc-100k",
@@ -328,16 +315,21 @@ export const GROUPS: SurfaceGroup[] = [
     id: "privacy",
     label: "Privacy (ZK / MPC)",
     description:
-      "Answer queries without revealing the data — zero-knowledge query proofs and threshold MPC federation. Research-grade: the v1 verifier is not externally audited.",
+      "Answer queries without revealing the data — zero-knowledge query proofs and threshold MPC federation. Research-grade, and not externally audited.",
     surfaces: [
       {
         slug: "zk",
         href: "/surface/zk",
         title: "ZK query proofs",
-        blurb: "Commitments, BGP + FILTER, issuer attestation, revocation.",
-        tier: "live-bbjs",
+        blurb: "Prove a SPARQL answer over signed credentials without showing the rest of them.",
+        tier: "native",
         icon: Lock,
         built: true,
+        native: {
+          snippet: "verify_result(query, &proof, &policy, &nonce, &seen, &prover, &dir)?;",
+          readme: "https://github.com/sparq-org/sparq/tree/main/crates/sparq-zk-compose",
+          skill: "https://github.com/sparq-org/sparq/blob/main/skills/zk-query-proofs/SKILL.md",
+        },
       },
       {
         slug: "mpc",

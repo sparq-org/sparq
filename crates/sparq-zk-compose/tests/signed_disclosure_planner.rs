@@ -3,7 +3,7 @@
 use oxrdf::{Literal, NamedNode, Term, Triple};
 use sparq_zk::commit::commit_triples;
 use sparq_zk::field::Fr;
-use sparq_zk_compose::manifest::FilterOp;
+use sparq_zk_compose::types::FilterOp;
 use sparq_zk_compose::planner::signed::{
     canonical_signed_integer, optimize_signed_disclosure, plan_signed_disclosure,
     plan_signed_disclosure_admitted, SignedDisclosureQuery,

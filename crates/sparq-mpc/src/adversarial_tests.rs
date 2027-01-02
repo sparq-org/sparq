@@ -33,8 +33,8 @@
 //!    for the prime (the crate is deliberately `num-bigint`-free; a `u128`
 //!    reference is sound here, not a compromise — see `field.rs` "Choice of p").
 //!
-//! 4. **'No fake crypto' table** ([`no_fake_crypto`]). Modelled on
-//!    `sparq-zk-compose/tests/forge_gates.rs`: a gate-indexed map enumerating
+//! 4. **'No fake crypto' table** ([`no_fake_crypto`]). A gate-indexed
+//!    map enumerating
 //!    every deferred / `NotYetImplemented` entry point and asserting each STAYS a
 //!    typed error that names its gate — never `Ok` with a fabricated/plaintext
 //!    value. This is what stops the scaffold being mistaken for finished crypto.
@@ -1216,7 +1216,7 @@ mod field_fuzz {
 
 // =====================================================================
 // PART 4 — 'No fake crypto' table: every deferred entry point STAYS typed.
-// Modelled on sparq-zk-compose/tests/forge_gates.rs (one gate per row).
+// One gate per row.
 // =====================================================================
 mod no_fake_crypto {
     use super::*;

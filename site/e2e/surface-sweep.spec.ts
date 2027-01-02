@@ -21,7 +21,7 @@
 // DETERMINISM.  Uses the shared `test` from ./support which auto-wires the hermetic-network
 // fixture (blocks external fetches; fixture-routes the one external call this site makes)
 // and the determinism fixture (frozen clock, seeded random, animations-off). gotoAppReady
-// waits for the app shell to hydrate (and for the prover page's one reload to settle).
+// waits for the app shell to hydrate.
 //
 // CONSOLE ERROR POLICY.  Every route must produce zero console.error / pageerror. The one
 // allowlisted pattern is the benign "Failed to load resource: 404" that arises when the
@@ -52,7 +52,7 @@
 //
 // SHACL GUARD.  The __wbg_ptr regression guard lives in shacl-validator.spec.ts; this
 // sweep does not duplicate it.
-import { test, expect, gotoAppReady, type HermeticController } from "./support";
+import { test, expect, gotoAppReady } from "./support";
 import type { Page, ConsoleMessage } from "@playwright/test";
 import { PAPERS } from "../src/data/papers";
 import { SPECS } from "../src/data/specs";
@@ -81,23 +81,13 @@ const __specdir = path.dirname(fileURLToPath(import.meta.url));
 // home-smoke.spec.ts). All other errors fail the sweep immediately.
 const BENIGN_RESOURCE_404 = /Failed to load resource:.*\b404\b/i;
 
-// The ZK prover warms up by downloading its proving parameters from these hosts, which the hermetic
-// layer blocks (a request the service worker re-issues escapes it: see hermetic-net.ts). That abort
-// is the harness's own; zk-prewarm.spec.ts covers the prover with the network open. Only the page
-// that runs the prover may start that download, so anywhere else the abort is still reported.
-const PROVER_ROUTE = "showcase/zk-car-hire/";
-const PROVER_DOWNLOAD = /^https:\/\/crs\.aztec-(cdn\.foundation|labs\.com)\//;
-
-function trackErrors(page: Page, hermetic: HermeticController, route: string): string[] {
+function trackErrors(page: Page): string[] {
   const errors: string[] = [];
   page.on("console", (msg: ConsoleMessage) => {
     if (msg.type() !== "error") return;
     const text = msg.text();
     if (BENIGN_RESOURCE_404.test(text)) return;
-    const { url } = msg.location();
-    const blockedByHarness = PROVER_DOWNLOAD.test(url) && hermetic.externalRequests.includes(url);
-    if (blockedByHarness && route === PROVER_ROUTE) return;
-    errors.push(`${text} ${url}`);
+    errors.push(`${text} ${msg.location().url}`);
   });
   page.on("pageerror", (err: Error) => errors.push(String(err)));
   return errors;
@@ -182,17 +172,18 @@ test.describe("surface-sweep route guards", () => {
     }
   });
 
-  test("showcase app directory: every subfolder is in SHOWCASE_SLUGS", () => {
+  test("showcase app directory: every subfolder is in SHOWCASE_SLUGS or REDIRECTS", () => {
     const allDirs = fs
       .readdirSync(SHOWCASE_APP_DIR, { withFileTypes: true })
       .filter((d) => d.isDirectory())
       .map((d) => d.name);
 
-    const knownSlugs: Set<string> = new Set(SHOWCASE_SLUGS);
+    const redirected = REDIRECTS.flatMap((route) => route.match(/^showcase\/([^/]+)\/$/)?.[1] ?? []);
+    const knownSlugs: Set<string> = new Set([...SHOWCASE_SLUGS, ...redirected]);
     for (const dir of allDirs) {
       expect(
         knownSlugs.has(dir),
-        `src/app/showcase/${dir}/ is not in SHOWCASE_SLUGS — add it to the sweep inventory`,
+        `src/app/showcase/${dir}/ is not in SHOWCASE_SLUGS or REDIRECTS — add it to the sweep inventory`,
       ).toBe(true);
     }
   });
@@ -262,18 +253,10 @@ test("non-vacuity: injected console.error is caught by the sweep error tracker",
   expect(errors).toContain("__sq-ymr2e-8-non-vacuity-sentinel__");
 });
 
-test("non-vacuity: a request that fails while the page loads is caught by the sweep", async ({
-  page,
-  hermetic,
-}) => {
-  const errors = trackErrors(page, hermetic, "");
+test("non-vacuity: a request that fails while the page loads is caught by the sweep", async ({ page }) => {
+  const errors = trackErrors(page);
   // Nothing listens on the first; the hermetic layer or the missing host fails the second.
-  // The last is the prover download, which only the prover's own page may start.
-  const failing = [
-    "http://127.0.0.1:1/",
-    "https://sweep.invalid/",
-    "https://crs.aztec-cdn.foundation/sweep",
-  ];
+  const failing = ["http://127.0.0.1:1/", "https://sweep.invalid/"];
   await page.addInitScript((urls) => {
     for (const url of urls) void fetch(url).catch(() => {});
   }, failing);
@@ -286,8 +269,8 @@ test("non-vacuity: a request that fails while the page loads is caught by the sw
 // ── Parametrized render sweep ──────────────────────────────────────────────────────────
 
 for (const entry of ALL_ROUTES) {
-  test(`[sweep] ${entry.name} — zero console errors + main + artifact`, async ({ page, hermetic }) => {
-    const errors = trackErrors(page, hermetic, entry.path);
+  test(`[sweep] ${entry.name} — zero console errors + main + artifact`, async ({ page }) => {
+    const errors = trackErrors(page);
 
     await gotoAppReady(page, entry.path);
 

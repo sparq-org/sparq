@@ -1,6 +1,10 @@
 <!-- [OPUS-4.8] ZK verifier RE-AUDIT (post-remediation, AS LANDED) run + consolidated by Opus 4.8 (Fable 5 unavailable) — re-review when Fable returns. -->
 # ZK verifier re-audit — post-remediation, AS LANDED
 
+> **Archived code.** This document is about the manifest verifier and its circuits, which left sparq
+> on 2 January 2027. They are not sound and must not be used for real proofs. The code is in
+> [sparq-zk-compose-archive](https://github.com/sparq-org/sparq-zk-compose-archive).
+
 Independent adversarial re-audit of the merged sparq ZK verifier (`crates/sparq-zk`,
 `crates/sparq-zk-compose`, `zk/compose`) on `main` **after** all 17 sq-1s2 remediation
 commits, run for bead **sq-gbp4**. The only prior soundness audit

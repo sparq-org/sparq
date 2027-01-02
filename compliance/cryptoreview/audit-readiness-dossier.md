@@ -6,6 +6,12 @@
 
 # ZK verifier external-audit readiness dossier
 
+> **Archived, 2 January 2027.** The manifest verifier (`verify_manifest`), its circuits and its
+> tests are no longer in this repository. They are not sound, must not be used for real proofs, and
+> are in [sparq-zk-compose-archive](https://github.com/sparq-org/sparq-zk-compose-archive).
+> What this document says about that verifier describes the archived code. The proof methods that
+> remain are research code without an external audit, so the conclusions about production use stand.
+
 > 🤖 SPARQ agent record. **Audit-readiness PREP for `sq-qhy4`** — the external
 > accredited-cryptographer audit of sparq's bespoke ZK estate. This document
 > **consolidates existing internal material into one auditor-facing package**. It
@@ -26,8 +32,8 @@ cryptographer audit is REQUIRED before any ZK/MPC security, privacy, integrity, 
 attestation property may be relied upon in production** (gap `CR-G1`, severity
 CRITICAL; `gap-register.md`).
 
-The published posture (`SECURITY.md`, §"`sparq-zk` and `sparq-zk-compose` — ZK
-verifier: remediated, but NOT externally audited") is the relying-party truth and is
+The published posture (`SECURITY.md`, §"`sparq-zk` and `sparq-zk-compose`: research code,
+NOT externally audited") is the relying-party truth and is
 **not overridden** by anything here:
 
 - The *original* internal audit (`research/zk-soundness-audit.md`, 2026-06-13) found

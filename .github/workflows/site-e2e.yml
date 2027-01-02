@@ -1,14 +1,7 @@
 # sq-5q63 — site CI lane: lint + unit + the headless Playwright smoke test.
 #
-# WHY: the ZK car-hire prover pre-warms on route mount so the FIRST "Generate ZK proof"
-# pays no cold start (prewarmProver() in site/src/lib/zk-prover.ts). That was previously
-# argued only by code reasoning — no browser driver. site/e2e/zk-prewarm.spec.ts now
-# proves it in a real headless Chromium: it awaits the "Prover ready" pill, then asserts
-# the first proof does NOT re-pay the dynamic-import + Barretenberg.new cold start (the
-# prover's `window.__zkProverColdStarts` counter stays at 1).
-#
 # SCOPE: main, after merges that touch the site or what its build bundles
-# (ci/post-merge.toml), so the heavy browser-download + real-proving cost is paid only when
+# (ci/post-merge.toml), so the heavy browser-download cost is paid only when
 # those change.
 #
 # What the browser drives is the site's STATIC EXPORT (SPARQ_E2E_EXPORT, site/playwright.config.ts),
@@ -33,7 +26,7 @@ concurrency:
 
 jobs:
   site-e2e:
-    name: lint + unit + zk-prewarm smoke
+    name: lint + unit + e2e
     runs-on: ubuntu-latest
     concurrency:
       group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-8' || format('{0}-site-e2e', github.run_id) }}
@@ -129,7 +122,7 @@ jobs:
       # bench/a11y-baseline.json) and the shared-harness smoke
       # (e2e/support/foundation.smoke.spec.ts). Both used to run a second time in a workflow
       # of their own on the same paths.
-      - name: ZK prover pre-warm smoke test + site e2e (headless Chromium)
+      - name: Site e2e (headless Chromium)
         env:
           SPARQ_E2E_EXPORT: "1"
         run: npm run test:e2e

@@ -484,23 +484,30 @@ impl SourceDescriptor {
             .values()
             .flat_map(|props| linked(props, &[v("subset")]))
             .collect();
-        // Partitions of a partition or a subset, and the statistics of a characteristic set.
-        let parts: DescriptorSet<String> = nodes
-            .iter()
-            .flat_map(|(node, props)| {
-                let mut parts = linked(props, &[cs("predicateStat")]);
-                if partitions.contains(node) || subsets.contains(node) {
-                    parts.extend(linked(props, &partition_links));
-                }
-                parts
-            })
-            .collect();
-        // The void:triples of a dataset, not of a partition. A blank node has to say that it
-        // is a dataset.
+        // A partition can be linked from both the dataset and a subset. A direct
+        // dataset link takes precedence regardless of the order we visit the nodes.
+        let mut direct = DescriptorSet::default();
+        let mut parts = subsets.clone();
+        for (node, props) in &nodes {
+            parts.extend(linked(props, &[cs("predicateStat")]));
+            let children = linked(props, &partition_links);
+            if partitions.contains(node) || subsets.contains(node) {
+                parts.extend(children);
+            } else {
+                direct.extend(children);
+            }
+        }
+        parts.retain(|node| !direct.contains(node));
+
+        // A blank dataset can identify itself by its type or its outgoing links.
         let total_triples = nodes
             .iter()
             .filter(|(node, props)| {
-                let dataset = !linked(props, &partition_links).is_empty()
+                if partitions.contains(*node) || subsets.contains(*node) {
+                    return false;
+                }
+                let dataset = props.contains_key(&v("subset"))
+                    || partition_links.iter().any(|link| props.contains_key(link))
                     || props
                         .get(RDF_TYPE)
                         .is_some_and(|o| o.iter().any(|t| iri_eq(t, &v("Dataset"))));
@@ -526,10 +533,7 @@ impl SourceDescriptor {
         let mut classes: Vec<(bool, ClassPartition)> = Vec::new();
 
         for (node, props) in &nodes {
-            // A subset can carry void:property or void:class directly. Only an explicit
-            // partition link can also make that subset a partition of the dataset.
-            let part =
-                parts.contains(node) || (subsets.contains(node) && !partitions.contains(node));
+            let part = parts.contains(node);
             // --- void:propertyPartition: keyed by void:property.
             if let Some(p) = props.get(&v("property")).and_then(|o| first_iri(o)) {
                 let partition = PredPartition {
@@ -1215,6 +1219,48 @@ _:st2 <http://sparq.dev/ns/cs#avgMultiplicity> "2.0"^^<http://www.w3.org/2001/XM
              ex:part void:triples 90",
         );
         assert_eq!(counts(&d, "http://ex/p"), Some((20, 0, 0)));
+    }
+
+    #[test]
+    fn dataset_links_take_precedence_when_a_subset_shares_the_partition() {
+        let shared = "ex:data void:subset ex:part
+                      ex:data void:propertyPartition _:p
+                      ex:part void:propertyPartition _:p
+                      _:p void:property ex:p
+                      _:p void:triples 20
+                      ex:data void:classPartition ex:people
+                      ex:part void:classPartition ex:people
+                      ex:people void:class ex:C
+                      ex:people void:entities 7";
+        let other = "ex:data void:propertyPartition _:q
+                     _:q void:property ex:q
+                     ex:part void:propertyPartition _:inner
+                     _:inner void:property ex:p
+                     _:inner void:triples 90
+                     ex:data void:classPartition _:d
+                     _:d void:class ex:D
+                     ex:part void:classPartition _:nested
+                     _:nested void:class ex:C
+                     _:nested void:entities 80";
+        for text in [shared.to_owned(), format!("{other}\n{shared}")] {
+            let d = parse_short(&text);
+            assert_eq!(counts(&d, "http://ex/p"), Some((20, 0, 0)));
+            assert_eq!(d.class("http://ex/C").unwrap().entities, 7);
+        }
+    }
+
+    #[test]
+    fn subset_links_identify_blank_datasets_without_promoting_subset_totals() {
+        let d = parse_short("_:d void:triples 100\n_:d void:subset ex:part");
+        assert_eq!(d.total_triples, 100);
+        let d = parse_short(
+            "_:d void:triples 100
+             _:d void:subset ex:part
+             ex:part void:triples 200
+             ex:part void:subset _:inner
+             _:inner void:triples 300",
+        );
+        assert_eq!(d.total_triples, 100);
     }
 
     #[test]

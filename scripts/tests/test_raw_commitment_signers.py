@@ -106,6 +106,8 @@ class TestInventory(unittest.TestCase):
         self.write("sparq-trust/examples/admission_cost.rs",
                    "fn f() { key.sign_commitment(&certification_message(&cert)); "
                    "key.sign_commitment(&certification_message(&cert)); }")
+        self.write("sparq-zk-compose/examples/hidden_issuer_inputs.rs",
+                   "fn main() { key.sign_commitment(&commitment); }")
 
     def write(self, path, source):
         file = self.root / "crates" / path

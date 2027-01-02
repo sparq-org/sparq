@@ -1,7 +1,0 @@
-[package]
-name = "filter_value_dl_decimal"
-type = "bin"
-authors = ["sparq"]
-
-[dependencies]
-sparq_zk_compose_core = { path = "../compose_core" }

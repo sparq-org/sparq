@@ -47,7 +47,7 @@ use crate::curve::public_key;
 use crate::issuer::assert_on_curve;
 use poseidon::poseidon2::Poseidon2;
 
-// Re-export the affine point type so the `holder_pok` member imports it from this
+// Re-export the affine point type, so users of `holder_pok` import it from this
 // module (the same `Point` `issuer.nr` defines -- one source of truth for the
 // curve coordinate pair).
 pub use crate::issuer::Point;
@@ -74,7 +74,7 @@ pub fn holder_key_digest(hpk: Point) -> Field {
 /// PUBLIC (caller-bound, via the member `main`):
 ///   - `holder_pk_digest` -- the issuer-attested holder-key digest.
 ///   - (`challenge` is bound by the proof's public inputs at the `main` level;
-///     it carries no relation constraint, exactly as in `hidden_issuer_d4`.)
+///     it carries no relation constraint.)
 /// PRIVATE:
 ///   - `hsk` -- the holder secret scalar (canonical, `< L`).
 ///   - `hpk` -- the holder public key affine point (HIDDEN in the hidden-holder
@@ -105,8 +105,7 @@ pub fn holder_pok(holder_pk_digest: Field, hsk: Field, hpk: Point) {
 
 // [OPUS-4.8] sq-3c00 (HolderPoP hidden-holder-SET tier): prove the holder is a
 // member of a holder SET committed as a Poseidon2 Merkle root, WITHOUT revealing
-// WHICH holder. The analogue of `issuer.nr::key_set_membership` / the
-// `hidden_issuer_d{D}` member, reusing the SAME `h2`-folded Merkle gadget pattern
+// WHICH holder. The analogue of `issuer.nr::key_set_membership`, reusing the SAME `h2`-folded Merkle gadget pattern
 // (one source of truth for the tree shape: `hashes::h2` internal nodes, the
 // revocation/key-set tree). Re-review when Fable returns.
 //
