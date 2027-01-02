@@ -1,5 +1,9 @@
 # Hiding the status-list IRI + version on the committed-index revocation path (sq-6qe)
 
+> **Partly archived code.** The manifest verifier and its circuits, which this document builds on,
+> left sparq on 2 January 2027. They are not sound and must not be used for real proofs. The code is in
+> [sparq-zk-compose-archive](https://github.com/sparq-org/sparq-zk-compose-archive).
+
 Status: **IMPLEMENTED end-to-end (sq-kndw, #2992) — the leak this record describes
 is CLOSED on the fully-hidden path.** The cryptographic primitives
 (`sparq-zk::sig`), the host-side accepted-set anchor, the compiled Noir member

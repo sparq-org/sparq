@@ -6,8 +6,7 @@
 // asserts it visible with one generous timeout for WASM instantiate (never a timing ASSERTION —
 // §1.7: the timeout is a bound, not a measured value).
 //
-// The maps are keyed on the anchors that already ship today (the ZK prover `data-prover` pill, the
-// SHACL "Engine ready" pill, the home hero's preview pill + `data-hero-results-table`). Where a
+// The maps are keyed on the anchors that already ship today (the SHACL "Engine ready" pill, the home hero's preview pill + `data-hero-results-table`). Where a
 // component does not yet expose a state, a sibling journey bead adds a `data-testid`/`data-*` hook
 // + a map entry here — that is the ONE shared extension point this foundation deliberately leaves
 // open (test hooks, not behaviour changes; per the design §8).
@@ -15,7 +14,7 @@
 import { expect, type Locator, type Page } from "@playwright/test";
 
 /** A surface that hosts a WASM runner with observable UI states. */
-export type RunnerSurface = "home" | "zk" | "shacl";
+export type RunnerSurface = "home" | "shacl";
 
 /** The canonical runner lifecycle states (superset across surfaces; each map is partial). */
 export type RunnerState =
@@ -38,13 +37,6 @@ const SURFACE_MAPS: Record<RunnerSurface, Partial<Record<RunnerState, StateResol
     running: (p) => p.getByText(/^Running…/),
     results: (p) => p.locator("[data-hero-results-table]"),
     error: (p) => p.getByRole("alert"),
-  },
-  // ZK car-hire prover (src/components/zk-car-hire.tsx) — explicit data-* states already ship.
-  zk: {
-    "starting-engine": (p) => p.locator('[data-prover="warming"]'),
-    "engine-ready": (p) => p.locator('[data-prover="ready"]'),
-    error: (p) => p.locator('[data-prover="error"]'),
-    results: (p) => p.locator("[data-proof-result]"),
   },
   // SHACL playground (src/components/shacl-playground.tsx).
   shacl: {

@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-30T22:53:35.046Z",
+  "generatedAt": "2027-01-02T08:11:07.871Z",
   "source": "benchmark-data branch (dev/bench/data.js)",
   "latest": {
     "commit": "ae643ae7cc09eb3349c4d42cf59e532c43f1535b",
@@ -49783,64 +49783,64 @@
       "mode": "commit",
       "unit": "µs"
     },
-    "zk_compose_filter_f64_gates": {
-      "label": "zk/compose filter_f64 — ultra_honk circuit gate count",
+    "zk_compose_derivation_k1_n16_m4_gates": {
+      "label": "zk/compose derivation_k1_n16_m4 — ultra_honk circuit gate count",
       "suite": "Zero-knowledge",
       "dataset": "compiled Noir circuits (zk/compose, nargo compile --workspace); bb gates -s ultra_honk",
       "query": "deterministic circuit_size (bb gates); smaller is better",
       "mode": "gates",
       "unit": "gates"
     },
-    "zk_compose_filter_int_d1_gates": {
-      "label": "zk/compose filter_int_d1 — ultra_honk circuit gate count",
+    "zk_compose_holder_set_once_d10_gates": {
+      "label": "zk/compose holder_set_once_d10 — ultra_honk circuit gate count",
       "suite": "Zero-knowledge",
       "dataset": "compiled Noir circuits (zk/compose, nargo compile --workspace); bb gates -s ultra_honk",
       "query": "deterministic circuit_size (bb gates); smaller is better",
       "mode": "gates",
       "unit": "gates"
     },
-    "zk_compose_filter_int_d2_gates": {
-      "label": "zk/compose filter_int_d2 — ultra_honk circuit gate count",
+    "zk_compose_n3_k1_n16_r4_p3_c1_m8_v4_gates": {
+      "label": "zk/compose n3_k1_n16_r4_p3_c1_m8_v4 — ultra_honk circuit gate count",
       "suite": "Zero-knowledge",
       "dataset": "compiled Noir circuits (zk/compose, nargo compile --workspace); bb gates -s ultra_honk",
       "query": "deterministic circuit_size (bb gates); smaller is better",
       "mode": "gates",
       "unit": "gates"
     },
-    "zk_compose_filter_int_d4_gates": {
-      "label": "zk/compose filter_int_d4 — ultra_honk circuit gate count",
+    "zk_compose_result_v1_k1_n16_p3_r4_f0_gates": {
+      "label": "zk/compose result_v1_k1_n16_p3_r4_f0 — ultra_honk circuit gate count",
       "suite": "Zero-knowledge",
       "dataset": "compiled Noir circuits (zk/compose, nargo compile --workspace); bb gates -s ultra_honk",
       "query": "deterministic circuit_size (bb gates); smaller is better",
       "mode": "gates",
       "unit": "gates"
     },
-    "zk_compose_join_eq_na16_nb16_gates": {
-      "label": "zk/compose join_eq_na16_nb16 — ultra_honk circuit gate count",
+    "zk_compose_result_v2_k1_n16_p3_r4_f2_i64_d20_gates": {
+      "label": "zk/compose result_v2_k1_n16_p3_r4_f2_i64_d20 — ultra_honk circuit gate count",
       "suite": "Zero-knowledge",
       "dataset": "compiled Noir circuits (zk/compose, nargo compile --workspace); bb gates -s ultra_honk",
       "query": "deterministic circuit_size (bb gates); smaller is better",
       "mode": "gates",
       "unit": "gates"
     },
-    "zk_compose_scan_k1_n16_r4_gates": {
-      "label": "zk/compose scan_k1_n16_r4 — ultra_honk circuit gate count",
+    "zk_compose_sameas_k1_n16_u8_gates": {
+      "label": "zk/compose sameas_k1_n16_u8 — ultra_honk circuit gate count",
       "suite": "Zero-knowledge",
       "dataset": "compiled Noir circuits (zk/compose, nargo compile --workspace); bb gates -s ultra_honk",
       "query": "deterministic circuit_size (bb gates); smaller is better",
       "mode": "gates",
       "unit": "gates"
     },
-    "zk_compose_scan_k2_n16_r8_gates": {
-      "label": "zk/compose scan_k2_n16_r8 — ultra_honk circuit gate count",
+    "zk_compose_unlinkable_claims_n16_c4_i4_d10_a4_gates": {
+      "label": "zk/compose unlinkable_claims_n16_c4_i4_d10_a4 — ultra_honk circuit gate count",
       "suite": "Zero-knowledge",
       "dataset": "compiled Noir circuits (zk/compose, nargo compile --workspace); bb gates -s ultra_honk",
       "query": "deterministic circuit_size (bb gates); smaller is better",
       "mode": "gates",
       "unit": "gates"
     },
-    "zk_compose_scan_k2_n64_r8_gates": {
-      "label": "zk/compose scan_k2_n64_r8 — ultra_honk circuit gate count",
+    "zk_compose_unlinkable_delegated_n16_c4_i4_d10_a4_gates": {
+      "label": "zk/compose unlinkable_delegated_n16_c4_i4_d10_a4 — ultra_honk circuit gate count",
       "suite": "Zero-knowledge",
       "dataset": "compiled Noir circuits (zk/compose, nargo compile --workspace); bb gates -s ultra_honk",
       "query": "deterministic circuit_size (bb gates); smaller is better",

@@ -1,7 +1,7 @@
 //! Real proofs of the circuits that derive a new triple from the hidden facts of a committed
 //! graph: `derivation_*` (the RDFS rules), `sameas_*` (`owl:sameAs`) and `n3_*` (N3 rules).
 //!
-//! No manifest carries these proofs yet. Most tests here build the inputs themselves, from
+//! Most tests here build the inputs themselves, from
 //! real terms, because they also try inputs that no honest prover makes. They show that the
 //! compiled programs work with the commitments and terms of this repository: a proof
 //! verifies, its public inputs are the expected ones, and a wrong conclusion has no proof.
@@ -15,7 +15,7 @@ use sparq_zk::commit::{commit_triples, GraphCommitment};
 use sparq_zk::encode::encode_term;
 use sparq_zk::field::{field_to_be_bytes_32, field_to_hex, Fr};
 use sparq_zk_compose::driver::{DriverError, ProgramProver};
-use sparq_zk_compose::manifest::FieldHex;
+use sparq_zk_compose::types::FieldHex;
 use sparq_zk_compose::n3::{N3Premise, N3Rule, N3RuleSet, N3Slot, MATH_NS};
 use sparq_zk_compose::sameas::{CanonTable, OWL_SAME_AS};
 use sparq_zk_inference::{encode, n3, owl, rdfs, ProgramInputs};

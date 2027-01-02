@@ -634,7 +634,7 @@ pub use self::entry::*;
 pub(crate) mod answer_part;
 #[path = "stream_pipeline.rs"]
 pub(crate) mod stream_pipeline;
-use self::stream_pipeline::{JoinSink, Sink};
+use self::stream_pipeline::{JoinSink, Probe, Sink};
 
 mod dispatch;
 pub(crate) use self::dispatch::*;
@@ -895,8 +895,7 @@ mod builtin_memo_tests;
 /// behaviour; a row that the engine cannot yet satisfy correctly would be `#[ignore]`d
 /// with a comment + a filed bead rather than asserting the wrong value as "expected".
 ///
-/// The table shape (a variant-indexed list of probes, driven once) mirrors
-/// `sparq-zk-compose/tests/forge_gates.rs`'s gate-indexed map.
+/// The table is a variant-indexed list of probes, driven once.
 #[cfg(test)]
 mod builtin_error_paths;
 #[cfg(test)]

@@ -3,8 +3,9 @@
 use sparq_zk::commit::CommitmentMethod;
 use sparq_zk::sig::{self, MethodCommitment, SecretKey};
 use sparq_zk::Fr;
-use sparq_zk_compose::method_auth::{candidate_messages, classify, CommitmentMessageInputs};
-use sparq_zk_compose::AuthenticatedMethod;
+use sparq_zk_compose::method_auth::{
+    candidate_messages, classify, AuthenticatedMethod, CommitmentMessageInputs,
+};
 
 #[test]
 fn attest_authenticates_as_the_bound_method_for_bearer_and_holder() {

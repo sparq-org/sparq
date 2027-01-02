@@ -48,7 +48,7 @@ pub global SIG_DOMAIN_COMMITMENT_HOLDER_SCHEME: Field = 0x5a4b5349475f4d34;
 /// "ZKSIG_FC", the tag of `status_ref_fully_committed_digest`.
 pub global SIG_DOMAIN_STATUS_REF_FULL_COMMIT: Field = 0x5a4b5349475f4643;
 
-/// The graph of the credential, as in `scan.nr`.
+/// The graph of the credential.
 pub struct Graph<let N: u32> {
     pub triples: [[Field; 3]; N],
     pub count: Field,

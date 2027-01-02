@@ -1,15 +1,12 @@
 # zk-toolchain — toolchain-gated lane for the ZK forge/anchor suite (sq-f9tl, re-audit NEW-1).
 #
-# WHY: the repo's STRONGEST correctness claim is ZK *verifier soundness* — the
-# forge-and-verify negative suite (forge_pubinput_* in forge_gates.rs, the real
-# bb prove/verify e2e cases) that proves a forged proof/manifest is REJECTED. Those
-# tests need a real `nargo execute` + `bb prove`/`verify`, so they are `#[ignore]`d
-# and DO NOT run in the default `cargo test` lane (ci.yml). That left the soundness
-# claim with NO standing CI coverage: a regression in the hand-serialized public-input
-# reconstruction (`verifier.rs::reconstruct_public_inputs`) — a field-order / endianness
-# / arity slip — could re-open the whole estate without a single red check. This lane
-# installs the PINNED Noir toolchain and runs those `#[ignore]`d tests, so a forge that
-# verifies (or a serialization drift that breaks an empirical bb anchor) fails visibly.
+# WHY: the ZK crates have tests that make real proofs and check that changed ones are
+# REJECTED. Those tests need a real `nargo execute` + `bb prove`/`verify`, so they are
+# `#[ignore]`d and DO NOT run in the default `cargo test` lane (ci.yml). Without this lane,
+# a regression in the public-input encoders of sparq-zk-compose (a field-order, endianness
+# or arity slip) could land without a single red check. This lane installs the PINNED Noir
+# toolchain and runs those tests, so a changed proof that verifies, or a serialization
+# drift, fails visibly.
 #
 # sq-5reoy (#1599): the zk/ieee754 and zk/xpath in-tree Noir trees were
 # externalized to the sparq-org/noir_IEEE754 (v0.10.0) and sparq-org/noir_XPath (v0.2.0)
@@ -40,7 +37,7 @@
 # which re-fetch the actual tool from a floating "latest"/`next` (see the env: block for
 # why that silently defeats a pin). The tool versions are then pinned to the exact versions
 # this repo's circuits were authored + anchored against (NARGO_VERSION / BB_VERSION below)
-# — matching the box that captured the empirical bb anchors in verifier.rs. A toolchain
+# — matching the box that captured the empirical bb anchors in the tests. A toolchain
 # bump is therefore an explicit edit here (and re-captures the anchors), never a silent
 # floating "latest".
 #
@@ -108,9 +105,8 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
   # Pinned Noir toolchain — the versions the circuits were authored against and the
-  # empirical bb public-input anchors in verifier.rs were captured from. Bump these
-  # deliberately (and re-run the e2e `probe_*_public_inputs_hex` tests to re-capture
-  # the anchors) — never float to "latest".
+  # empirical bb public-input anchors in the tests were captured from. Bump these
+  # deliberately, and capture the anchors again — never float to "latest".
   NARGO_VERSION: "1.0.0-beta.21"
   BB_VERSION: "5.0.0-nightly.20260324"
   # Pinned bootstrap sources (supply-chain: avoid an unpinned `curl | bash` of a moving
@@ -659,45 +655,6 @@ jobs:
           path: ${{ runner.temp }}/proof-binding-evidence
           if-no-files-found: error
           retention-days: 30
-      # sq-kep2 — recurrence guard for the STANDALONE family_curve harness.
-      # `bench/zk-compose/family_curve` is a detached cargo project (own `[workspace]`,
-      # `lto = "fat"` release profile) deliberately kept OUT of the root workspace so it
-      # never taxes the fast `cargo build --workspace`/clippy/wasm gate. That isolation
-      # means it is NOT covered by ci.yml — so when a `CircuitId`/`ProofInputs`/
-      # `prover_toml_for` signature changes in sparq-zk-compose (e.g. FilterF64 going
-      # unit→struct in sq-q7e/sq-tat), family_curve breaks SILENTLY. This zk-touching
-      # lane already rebuilds on every sparq-zk-compose change and the deps are already
-      # compiled above, so a plain `cargo build` of the harness here is near-free and
-      # makes that schema drift a visible RED check on the PR that introduces it. (Build
-      # only — no `cargo run`: catching the compile/API break needs no real bb proving.)
-      #
-      # sq-q134e — deliberately NOT `--locked`. The harness path-deps on
-      # in-repo crates (sparq-zk → … → sparq-substrate) whose manifests bump
-      # dependencies on lanes that do NOT trigger this zk lane, so the committed
-      # harness Cargo.lock drifts SILENTLY on main and `--locked` then spuriously
-      # failed the NEXT zk-touching PR (bit #1962 via a main-side hashbrown bump the
-      # ZK PR never made). A plain `cargo build` keeps every still-compatible pin
-      # from the committed lock (cargo re-resolves MINIMALLY) and only absorbs the
-      # in-repo manifest bumps — so the guard still goes RED on a real schema/API
-      # break in the harness, while pure lock drift becomes an advisory notice (with
-      # the lock diff in the step summary) asking for a refresh commit instead of a
-      # spurious failure on an innocent PR. sq-q134e
-      - name: Build the standalone family_curve harness (schema-drift guard)
-        if: steps.changes.outputs.zk == 'true'
-        working-directory: bench/zk-compose/family_curve
-        run: |
-          set -euo pipefail
-          cargo build
-          if ! git diff --quiet -- Cargo.lock; then
-            echo "::notice file=bench/zk-compose/family_curve/Cargo.lock::family_curve Cargo.lock drifted from an in-repo dep bump that landed on a lane which does not run this guard. The build used the minimally refreshed lock; commit the refreshed Cargo.lock to re-pin (sq-q134e)."
-            {
-              echo '### family_curve Cargo.lock drift (sq-q134e) — commit this refresh to re-pin'
-              echo '```diff'
-              git diff -- Cargo.lock
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
-          fi
-
       # sq-7pifo — run the NON-`#[ignore]`d, toolchain-gated regression gates.
       # The sq-c5f gate-count regression test (`gate_count::gate_count_regression`) is
       # deliberately NOT `#[ignore]`d — gate counts are cheap (compile + `bb gates`, no
@@ -705,44 +662,20 @@ jobs:
       # normal ci.yml lanes have no nargo/bb, so it skips there (declared, see below), and the ignored-suite
       # step below runs `-- --ignored`, which SKIPS every non-ignored test. Net result before
       # this step: `gate_count_regression` ran in NO CI lane, so its baselines went silently
-      # stale (the sq-25mgo deep-underflow fix grew filter_f64 and filter_value_dl_f64 well
-      # past the checked-in regression tolerance and nothing tripped, sq-3kd2g.2). This step runs
-      # the non-ignored tests in the `gate_count` and `sparql_catalog` binaries WITH the
-      # toolchain on PATH, so an intentional circuit change must re-baseline in the SAME PR.
-      # Cheap: compile + `bb gates` only, no proving. (`sparql_catalog` needs no toolchain but
-      # co-lives here as the snapshot-consistency guard; running it is near-free.)
-      - name: Run the non-ignored gate-count + catalog regression gates (real bb gates)
+      # stale and nothing tripped (sq-3kd2g.2). This step runs the non-ignored tests of the
+      # `gate_count` binary WITH the toolchain on PATH, so an intentional circuit change must
+      # re-baseline in the SAME PR. Cheap: compile + `bb gates` only, no proving.
+      - name: Run the non-ignored gate-count regression gate (real bb gates)
         if: steps.changes.outputs.zk == 'true'
         run: |
-          cargo test -p sparq-zk-compose --test gate_count --test sparql_catalog -- --test-threads=1
+          cargo test -p sparq-zk-compose --test gate_count -- --test-threads=1
 
-      # sq-j506 follow-up: the `dual-leaf` feature is OFF by default, so the lane
-      # suites in crates/sparq-zk-compose/tests/ and crates/sparq-zk/tests/
-      # (`#![cfg(feature = "dual-leaf")]`)
-      # compile to NOTHING in every other lane — a lane test could regress with no red
-      # check anywhere. Two further binaries (`method_auth_binding`,
-      # `bb_gates_matrix`) are only PARTIALLY gated: they compile without the feature,
-      # but their `#[cfg(feature = "dual-leaf")]` cases (the resolver cross-check of the
-      # committed legality matrix among them) drop out, so they are listed here too.
-      # `--features sparq-zk-compose/dual-leaf` is what turns on `sparq-zk/dual-leaf`
-      # (the compose feature forwards it), which is what makes the two sparq-zk
-      # binaries non-empty.
-      # They are cheap (no proving; the in-circuit cases shell out to
-      # `nargo execute` only, and the toolchain is on PATH here), so run them in this
-      # lane, which already builds these crates. They run
-      # ONLY when this workflow runs at all — the pull_request / push `paths:` filter
-      # above restricts that to crates/sparq-zk*/**, zk/compose/** (and this file), so
-      # these steps add NO runner load to an unrelated PR.
-      - name: Run the dual-leaf lane suites (default-off feature, toolchain on PATH)
+      # The `dual-leaf` feature of sparq-zk is off by default, so these two suites compile
+      # to nothing in the steps below. They are cheap: no proving.
+      - name: Run the dual-leaf suites of sparq-zk (default-off feature)
         if: steps.changes.outputs.zk == 'true'
         run: |
-          cargo test -p sparq-zk -p sparq-zk-compose --features sparq-zk-compose/dual-leaf \
-            --test dual_leaf_v2_lanes \
-            --test dual_leaf_boolean_lane \
-            --test dual_leaf_datetime_lane \
-            --test value_lane_pin \
-            --test method_auth_binding \
-            --test bb_gates_matrix \
+          cargo test -p sparq-zk --features dual-leaf \
             --test dual_leaf_v2_noir_pin \
             --test dual_leaf_identity_guard \
             -- --test-threads=1
@@ -752,10 +685,6 @@ jobs:
       # the WHOLE `sparq_zk_compose_core` package, so a member's own `#[test]`s (the
       # bit-domain boolean member's among them) cannot sit unrun. Compile + execute
       # only — no `bb prove`.
-      #
-      # The two V2 dual-leaf member packages carry their own `#[test]`s (honest-component
-      # accept + a refusal case each) and are NOT part of `sparq_zk_compose_core`, so
-      # they are run here as well — `nargo test` takes one `--package` per invocation.
       - name: Run the Noir unit tests of the compose member crate (nargo test)
         if: steps.changes.outputs.zk == 'true'
         working-directory: zk/compose
@@ -763,8 +692,6 @@ jobs:
           set -euo pipefail
           nargo test --package sparq_zk_compose_core
           nargo test --package result_in_core
-          nargo test --package scan_v2dl_k1_n16_r4
-          nargo test --package join_eq_v2dl_na16_nb16
 
       - name: Run credential suite native, live witness and Noir unit checks
         if: steps.changes.outputs.zk == 'true'
@@ -789,185 +716,12 @@ jobs:
       # from contending for the runner; nextest is NOT used here because these are slow,
       # serialized, toolchain-bound cases (the retry/process-isolation nextest buys us on
       # the fast lane is not what this lane needs).
-      #
-      # sq-5reoy: compiling zk/compose here now transitively fetches the
-      # released sparq_ieee754 git dependency (sparq-org/noir_IEEE754 @ v0.11.0) from
-      # GitHub, exactly as it already fetches the poseidon v0.3.0 git dep — so this lane
-      # needs network access to github.com on a cold ~/.nargo cache (the rust-cache above
-      # does not cache ~/.nargo; nargo's own per-machine cache warms after the first fetch).
       - name: Run the ignored ZK forge + anchor + e2e suite (real bb)
         if: steps.changes.outputs.zk == 'true'
         run: |
           cargo test -p sparq-zk-compose -p sparq-zk -- --ignored --test-threads=1
 
-      # The step above passes NO `--features`, so an `#[ignore]`d case that is also
-      # `#[cfg(feature = "dual-leaf")]` compiles to nothing there, and the
-      # feature-matrix `dual-leaf` leg has no toolchain and does not run ignored
-      # cases — so such a case would execute in NO lane. This step is the executor
-      # for that intersection: the ignored dual-leaf cases of `tests/e2e.rs`.
-      #
-      # The cases, by name:
-      #   * the DEFERRED member resolution over a hidden-only commitment (a real
-      #     `scan_k2` proof AND a real hidden-issuer proof) — the NEGATIVE case;
-      #   * `hidden_issuer_in_set_*` / `hidden_issuer_only_*` — the POSITIVE
-      #     controls for the deferred post-pass: an honest hidden-issuer
-      #     presentation must still VERIFY with `dual-leaf` on, so the post-pass is
-      #     not refusing everything it defers. Without `--features dual-leaf` the
-      #     positive controls run in the step above with the whole resolution
-      #     compiled out, which says nothing about it.
-      #
-      # `--exact` with one invocation per name, and the per-test result line is
-      # CHECKED: a libtest name filter that matches nothing exits 0, so a renamed
-      # or `cfg`-ed-out case would otherwise report PASS having run nothing.
-      #
-      # The log is ALSO checked for a declared SKIP: the shared toolchain gate
-      # (`tests/support/mod.rs`) prints `SKIP <test>: ...` and RETURNS when a tool
-      # is missing and skipping is allowed, so the case still reports `1 passed`
-      # having proved nothing. In THIS lane a skip is a failure. The gate writes
-      # that line straight to the terminal to escape libtest's output capture, so
-      # it lands INTERLEAVED after libtest's `test <name> ... ` prefix rather than
-      # at the start of a line — hence the alternation. (The job also errors out
-      # earlier if `SPARQ_ZK_ALLOW_MISSING_TOOLCHAIN` is set at all, which is what
-      # makes the gate panic instead of skip here; this check is the backstop for
-      # a skip arriving by any other route.)
-      - name: Run the ignored dual-leaf e2e cases (real bb, default-off feature)
-        if: steps.changes.outputs.zk == 'true'
-        run: |
-          set -euo pipefail
-          for t in \
-            a_deferred_member_resolution_is_refused_after_the_hidden_issuer_gate \
-            hidden_issuer_in_set_verifies_and_key_is_private \
-            hidden_issuer_only_verifies_with_clear_key_absent \
-            hidden_issuer_only_message_is_held_to_the_method_policy \
-            v2_members_live::live_v2_scan_verifies_end_to_end \
-            v2_members_live::live_v2_join_verifies_end_to_end \
-            v2_members_live::live_v2_scan_cross_vk_is_refused \
-            v2_members_live::live_v2_join_cross_vk_is_refused \
-            v2_members_live::live_opaque_scan_cross_v2_vk_is_refused \
-            value_filters_live::live_v2_integer_filter_verifies_end_to_end \
-            value_filters_live::live_v2_decimal_filter_verifies_end_to_end \
-            value_filters_live::live_v2_datetime_filter_verifies_end_to_end \
-            value_filters_live::live_v2_double_filter_verifies_end_to_end \
-            value_filters_live::live_v2_boolean_filter_verifies_end_to_end \
-            value_filters_live::live_v2_value_filter_wrong_row_is_refused \
-            value_filters_live::live_v2_value_filter_false_verdict_is_refused \
-            value_filters_live::live_v2_value_filter_different_constant_is_refused \
-            value_filters_live::live_v2_value_filter_crypto_is_reached; do
-            echo "::group::$t"
-            cargo test -p sparq-zk-compose --features dual-leaf --test e2e \
-              -- --ignored --exact --test-threads=1 "$t" 2>&1 | tee "/tmp/dl-e2e-$t.log"
-            echo "::endgroup::"
-            if ! grep -qE '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured;' "/tmp/dl-e2e-$t.log"; then
-              echo "FAIL: $t did not run as exactly one passing test under --features dual-leaf" >&2
-              exit 1
-            fi
-            if grep -qE '(^|\.\.\. )SKIP [A-Za-z0-9_]+: ' "/tmp/dl-e2e-$t.log"; then
-              echo "FAIL: $t declared a SKIP in the toolchain lane — it reported a pass without proving anything" >&2
-              exit 1
-            fi
-          done
-
-      - name: Reject the value-proof verification skip mutation (real bb)
-        if: steps.changes.outputs.zk == 'true'
-        run: |
-          set -euo pipefail
-          cp crates/sparq-zk-compose/src/verifier.rs /tmp/value-gate-verifier.rs
-          trap 'cp /tmp/value-gate-verifier.rs crates/sparq-zk-compose/src/verifier.rs' EXIT
-          python3 - <<'PYMUTATION'
-          from pathlib import Path
-          path = Path("crates/sparq-zk-compose/src/verifier.rs")
-          source = path.read_text()
-          marker = "    for (i, sp) in manifest.sub_proofs.iter().enumerate() {\n        if sp.proof_hex.is_empty() {"
-          if source.count(marker) != 1:
-              raise SystemExit("value verification mutation must match exactly one crypto loop")
-          mutant = marker.replace("        if sp.proof_hex.is_empty() {", "        if crate::dispatch::value_lane_fields(&sp.inputs).is_some() { continue; }\n        if sp.proof_hex.is_empty() {")
-          path.write_text(source.replace(marker, mutant, 1))
-          PYMUTATION
-          set +e
-          cargo test -p sparq-zk-compose --features dual-leaf --test e2e \
-            -- --ignored --exact --test-threads=1 value_filters_live::live_v2_value_filter_crypto_is_reached \
-            2>&1 | tee /tmp/value-gate-bb-skip-mutation.log
-          mutation_status=${PIPESTATUS[0]}
-          set -e
-          if [ "$mutation_status" -eq 0 ]; then
-            echo "FAIL: value-proof verification skip mutation survived" >&2
-            exit 1
-          fi
-          if ! grep -qE '^test result: FAILED\. 0 passed; 1 failed; 0 ignored; 0 measured;' /tmp/value-gate-bb-skip-mutation.log; then
-            echo "FAIL: value-proof mutation did not reach the selected live test" >&2
-            exit 1
-          fi
-          if ! grep -Fq 'bb must reject changed value proof bytes after public input equality passes' /tmp/value-gate-bb-skip-mutation.log; then
-            echo "FAIL: value-proof mutation failed outside the intended assertion" >&2
-            exit 1
-          fi
-
-      - name: Run the ignored dual-leaf method-authentication suite (real bb)
-        if: steps.changes.outputs.zk == 'true'
-        run: |
-          set -euo pipefail
-          site='^complete crates/sparq-zk-compose/tests/method_auth_binding\.rs:[0-9]+$'
-          before=$(grep -cE "$site" "$SPARQ_ZK_LIVE_LEDGER" 2>/dev/null || true)
-          cargo test -p sparq-zk-compose --features dual-leaf --test method_auth_binding \
-            -- --ignored --test-threads=1 2>&1 | tee /tmp/dl-method-auth.log
-          if ! grep -qE '^test result: ok\. 4 passed; 0 failed; 0 ignored; 0 measured;' /tmp/dl-method-auth.log; then
-            echo "FAIL: the dual-leaf method-authentication suite did not run all four live tests" >&2
-            exit 1
-          fi
-          if grep -qE '(^|\.\.\. )SKIP [A-Za-z0-9_]+: ' /tmp/dl-method-auth.log; then
-            echo "FAIL: the dual-leaf method-authentication suite declared a SKIP" >&2
-            exit 1
-          fi
-          after=$(grep -cE "$site" "$SPARQ_ZK_LIVE_LEDGER" 2>/dev/null || true)
-          if [[ $(( ${after:-0} - ${before:-0} )) -ne 4 ]]; then
-            echo "FAIL: the dual-leaf method-authentication suite did not complete all four live tests" >&2
-            exit 1
-          fi
-
-      # The OFF-by-default `extended-fragment` lane's regression cases live INLINE
-      # in `src/verifier.rs` (`verifier::fragment_dispatch_tests`), so
-      # the workspace lane compiles them to nothing, and the
-      # step above passes no `--features`. The feature-matrix leg
-      # `opt-in sparq-zk-compose (extended-fragment + dual-leaf ...)` builds and
-      # runs the module; THIS step additionally asserts, by name, that the lane's
-      # load-bearing cases each ran as exactly one passing test — so a rename or a
-      # `cfg` change cannot silently retire one of them (a libtest filter that
-      # matches nothing exits 0).
-      #
-      # No toolchain is needed for these (they refuse before any bb subprocess);
-      # they are here because this is the workflow that owns the ZK lanes.
-      - name: Assert the extended-fragment regression cases ran (default-off feature)
-        if: steps.changes.outputs.zk == 'true'
-        run: |
-          set -euo pipefail
-          for t in \
-            verifier::fragment_dispatch_tests::a_disclosed_binding_the_attributed_branch_does_not_bind_is_refused \
-            verifier::fragment_dispatch_tests::a_duplicate_disclosed_binding_is_refused \
-            verifier::fragment_dispatch_tests::a_non_projected_disclosed_binding_is_refused \
-            verifier::fragment_dispatch_tests::a_sliced_query_is_refused_end_to_end \
-            verifier::fragment_dispatch_tests::an_extended_presentation_over_a_non_string_canonical_commitment_is_refused \
-            verifier::fragment_dispatch_tests::a_v2_member_is_refused_by_the_extended_entry_point \
-            verifier::fragment_dispatch_tests::an_honest_extended_presentation_passes_every_binding_layer \
-            verifier::fragment_dispatch_tests::the_filter_sweep_runs_even_with_no_branch_witness \
-            verifier::fragment_dispatch_tests::a_values_only_branch_carrying_a_filter_is_refused \
-            verifier::fragment_dispatch_tests::a_path_only_branch_carrying_a_filter_is_refused \
-            verifier::fragment_dispatch_tests::two_values_blocks_pinning_one_variable_to_different_cells_are_refused \
-            verifier::fragment_dispatch_tests::the_selected_values_row_is_the_one_that_constrains \
-            verifier::fragment_dispatch_tests::every_values_block_is_read_not_only_the_first \
-            verifier::fragment_dispatch_tests::every_values_column_is_read_not_only_the_first \
-            verifier::fragment_dispatch_tests::a_values_cell_is_encoded_under_the_scans_authenticated_method; do
-            echo "::group::$t"
-            cargo test -p sparq-zk-compose --features extended-fragment,dual-leaf --lib \
-              -- --exact --test-threads=1 "$t" 2>&1 | tee "/tmp/ef-$t.log"
-            echo "::endgroup::"
-            if ! grep -qE '^test result: ok\. 1 passed' "/tmp/ef-$t.log"; then
-              echo "FAIL: $t did not run as exactly one passing test under --features extended-fragment,dual-leaf" >&2
-              exit 1
-            fi
-          done
-
-      # The live tests that are NOT `#[ignore]`d (e2e forge-reject cases, the signed
-      # filter bindings, the family members, the differential fuzz, the car-hire capture)
+      # The live tests that are NOT `#[ignore]`d
       # run in the default lanes only as declared skips, because those lanes have no
       # toolchain. This is the lane that has it, so run them here too.
       #

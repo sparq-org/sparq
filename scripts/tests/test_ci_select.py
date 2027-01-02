@@ -746,13 +746,13 @@ class MapSafeChangeClassTests(unittest.TestCase):
         self.assertEqual(cs.classify_change(["site/index.tsx"], []), "engine")
 
     def test_first_match_wins_keeps_the_zk_anchor_engine(self):
-        # The entry for the site's age encodings sits BEFORE the `site/**` safe entry. A
+        # The entry for the recorded CLI sessions sits BEFORE the `site/**` safe entry. A
         # `crates = [...]` first match is not a safe verdict, so a change of the file
-        # still classifies engine and re-runs sparq-zk-compose's drift test.
-        anchor = "site/src/data/zk-age-operand-enc.generated.json"
+        # still classifies engine and re-runs sparq-cli's walkthrough test.
+        anchor = "site/src/data/terminal-walkthroughs.json"
         self.assertEqual(cs.classify_change([anchor], self.real_map), "engine")
         self.assertEqual(
-            cs.classify_change(["site/src/lib/zk-prover.ts"], self.real_map), "map-safe"
+            cs.classify_change(["site/src/lib/surfaces.ts"], self.real_map), "map-safe"
         )
 
     def test_a_safe_entry_cannot_rescue_a_full_run_trigger(self):

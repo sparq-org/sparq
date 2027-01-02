@@ -189,8 +189,8 @@ minimisation (the embedding app's own handling is its responsibility).
 <!-- [OPUS-4.8] reconciled with post-remediation re-audit (sq-gbp4); see ZK-verdict cross-ref sweep -->
 ## ZK/MPC exclusion (carve-out evidence)
 
-`SECURITY.md` §"`sparq-zk` and `sparq-zk-compose` — ZK verifier: remediated, but NOT externally
-audited" and §"`sparq-mpc` — cryptography deferred", plus `research/zk-soundness-audit.md` (the
+`SECURITY.md` §"`sparq-zk` and `sparq-zk-compose`: research code,
+NOT externally audited" and §"`sparq-mpc` — cryptography deferred", plus `research/zk-soundness-audit.md` (the
 original 12-finding / 5-CRITICAL audit) and the post-remediation `research/zk-verifier-reaudit.md`
 (`sq-gbp4`), are the design-of-record. The ZK verifier was originally found unsound, has since
 been remediated (`sq-1s2` binding layer landed) and internally re-audited as "sound as landed for

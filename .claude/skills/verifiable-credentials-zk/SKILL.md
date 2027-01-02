@@ -104,12 +104,11 @@ You need both checks. Design rules:
 
 In this repository the issuer side is `sparq_zk::sig::holder_key_digest`,
 `commitment_message_with_holder` and `SecretKey::sign_commitment_with_holder`. The
-presenter signs `holder_pop_message(challenge)`. In `sparq_zk_compose::verifier`,
-`verify_manifest` takes a `HolderBindingPolicy` and runs `bind_holder_pop` (clear key) and
-`bind_holder_pok` (possession proved in the circuit). The default policy
-`allow_bearer()` accepts credentials without a binding; use `require_binding()` to refuse
-them and add `.require_in_circuit_pok()` to demand the second tier. The clear-key check
-still runs with it, so that verifier learns the key either way. The threat model and the
+presenter signs `holder_pop_message(challenge)`. In the archived manifest verifier
+([sparq-zk-compose-archive](https://github.com/sparq-org/sparq-zk-compose-archive)),
+`verify_manifest` took a `HolderBindingPolicy` and ran `bind_holder_pop` (clear key) and
+`bind_holder_pok` (possession proved in the circuit). The methods that remain in
+`sparq-zk-query` prove the holder check inside their circuit. The threat model and the
 reasons are in `research/zk-holder-pop-design.md`.
 
 This code is research grade and not externally audited (sq-qhy4). Nothing here is a claim
