@@ -157,6 +157,17 @@ jobs:
         run: |
           python3 scripts/unsafe-gate.py --self-test
           python3 scripts/unsafe-gate.py --check
+      - name: Check source file line limits
+        env:
+          REFRESHED_MERGE: ${{ steps.refresh.outputs.merge }}
+          GROUP_BASE: ${{ github.event.merge_group.base_sha }}
+        run: |
+          # A depth-two checkout may lack the base of a multi-PR group.
+          if [ "$GITHUB_EVENT_NAME" = merge_group ] && ! git cat-file -e "$GROUP_BASE^{commit}"; then
+            git fetch --no-tags --depth=1 origin "$GROUP_BASE"
+          fi
+          python3 scripts/tests/test_source_lines.py
+          python3 scripts/source_lines.py
       # THE GUARDS ON THIS SELECTION, inside the required check rather than beside it:
       # the planner's own suite, the ownership map's, the wiring test for the detached
       # evaluator's own path list, and the slow list's checker. They are Python only
