@@ -79,8 +79,9 @@ fn exact_topk(query_norm: &[f32], base_norm: &[Vec<f32>], k: usize) -> Vec<usize
 
 fn p99(mut us: Vec<f64>) -> f64 {
     us.sort_by(|a, b| a.total_cmp(b));
-    let idx = ((0.99 * us.len() as f64) as usize).min(us.len().saturating_sub(1));
-    us[idx]
+    // Nearest rank: ceil(0.99 * n) = n - floor(n / 100).
+    let rank = us.len() - us.len() / 100;
+    us[rank - 1]
 }
 
 fn main() {
@@ -217,4 +218,10 @@ fn main() {
         "# n_base={n_base_actual} dim={dim} k={k} n_query={n_query_raw} n_reps={n_reps} \
          metric=cosine_on_normalised_vectors"
     );
+}
+
+#[test]
+fn p99_matches_nearest_rank_at_one_hundred_samples() {
+    let samples = (1..=100).map(f64::from).collect();
+    assert_eq!(p99(samples), 99.0);
 }
