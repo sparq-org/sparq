@@ -79,6 +79,9 @@ const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
 /// matching `Dict::term`'s canonical reconstruction).
 const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
 
+/// The class that hdt-cpp and hdt-java give the dataset in the header.
+const HDT_DATASET: &str = "http://purl.org/HDT/hdt#Dataset";
+
 /// Renders a sparq dictionary term as its HDT dictionary string — the exact inverse
 /// of [`crate::intern_hdt_term`], so the round trip is the identity on sparq ids.
 ///
@@ -181,7 +184,15 @@ fn build_dict_and_triples(graph: &Graph) -> Result<(FourSectDict, Vec<TripleId>)
     // Resolve (and memoise) the HDT string for a term id, rendering it at most once.
     let render = |dict: &Dict, cache: &mut BTreeMap<Id, String>, id: Id| -> Result<(), Error> {
         if let std::collections::btree_map::Entry::Vacant(e) = cache.entry(id) {
-            e.insert(hdt_term_string(dict, id)?);
+            let term = hdt_term_string(dict, id)?;
+            // The sections end every string with a zero byte, so a term can't contain one.
+            if term.contains('\0') {
+                return Err(Error::Term(format!(
+                    "cannot write a term with the character U+0000 to HDT, which ends every \
+                     term with it: {term:?}"
+                )));
+            }
+            e.insert(term);
         }
         Ok(())
     };
@@ -244,13 +255,14 @@ fn build_dict_and_triples(graph: &Graph) -> Result<(FourSectDict, Vec<TripleId>)
         let sid = dict.string_to_id(sr, IdKind::Subject);
         let pid = dict.string_to_id(pr, IdKind::Predicate);
         let oid = dict.string_to_id(or, IdKind::Object);
-        if sid == 0 || pid == 0 || oid == 0 {
+        let ids = [sid, pid, oid];
+        if ids.contains(&0) {
             // Should be unreachable: every term was just compressed into the dict.
             return Err(Error::Term(format!(
                 "term not found in freshly-built HDT dictionary ({sr}, {pr}, {or})",
             )));
         }
-        encoded.push([sid, pid, oid]);
+        encoded.push(ids);
     }
 
     Ok((dict, encoded))
@@ -269,17 +281,18 @@ fn build_header(dict: &FourSectDict, num_triples: usize) -> Header {
     let base = HId::Named("http://purl.org/HDT/sparq#dataset".to_owned());
     let mut body = BTreeSet::<HTriple>::new();
 
-    // One closure, two object shapes (literal / id), so `body` is borrowed once.
+    // One closure, three object shapes (literal / IRI / id), so `body` is borrowed once.
     let mut add = |s: &HId, p: &str, o: HTerm| {
         body.insert(HTriple::new(s.clone(), p.to_owned(), o));
     };
     let lit = |o: String| HTerm::Literal(HLiteral::new(o));
+    let iri = |o: &str| HTerm::Id(HId::Named(o.to_owned()));
 
     let d_s = dict.subjects.num_strings + dict.shared.num_strings;
     let d_o = dict.objects.num_strings + dict.shared.num_strings;
 
-    add(&base, RDF_TYPE, lit(HDT_CONTAINER.to_owned()));
-    add(&base, RDF_TYPE, lit(VOID_DATASET.to_owned()));
+    add(&base, RDF_TYPE, iri(HDT_DATASET));
+    add(&base, RDF_TYPE, iri(VOID_DATASET));
     add(&base, VOID_TRIPLES, lit(num_triples.to_string()));
     add(
         &base,
@@ -295,6 +308,7 @@ fn build_header(dict: &FourSectDict, num_triples: usize) -> Header {
     add(&base, HDT_FORMAT_INFORMATION, HTerm::Id(format_id.clone()));
     add(&format_id, HDT_DICTIONARY, HTerm::Id(dict_id.clone()));
     add(&format_id, HDT_TRIPLES, HTerm::Id(triples_id.clone()));
+    add(&dict_id, DC_TERMS_FORMAT, iri(HDT_DICTIONARY_TYPE_FOUR));
     add(
         &dict_id,
         HDT_DICT_SHARED_SO,
@@ -302,11 +316,7 @@ fn build_header(dict: &FourSectDict, num_triples: usize) -> Header {
     );
     add(&dict_id, HDT_DICT_MAPPING, lit("1".to_owned()));
     add(&dict_id, HDT_DICT_BLOCK_SIZE, lit(BLOCK_SIZE.to_string()));
-    add(
-        &triples_id,
-        DC_TERMS_FORMAT,
-        lit(HDT_TYPE_BITMAP.to_owned()),
-    );
+    add(&triples_id, DC_TERMS_FORMAT, iri(HDT_TYPE_BITMAP));
     add(&triples_id, HDT_NUM_TRIPLES, lit(num_triples.to_string()));
     add(&triples_id, HDT_TRIPLES_ORDER, lit("SPO".to_owned()));
 
@@ -324,35 +334,51 @@ fn build_header(dict: &FourSectDict, num_triples: usize) -> Header {
     }
 }
 
-/// Writes `graph` to `w` as a bare (uncompressed) HDT archive, encoding the sections
-/// DIRECTLY from sparq's in-memory dictionary + triples — no temporary N-Triples file
-/// and no text parse. Section order + byte layout match [`hdt::Hdt::write`] exactly.
-///
-/// HDT carries a SINGLE default graph, so only the default graph's triples are
-/// written; any named graphs are ignored (HDT has no place for them).
-pub(crate) fn write_hdt<W: Write>(graph: &Graph, w: &mut W) -> Result<(), Error> {
-    let (dict, mut encoded) = build_dict_and_triples(graph)?;
+/// The sections of an HDT archive, ready to be written.
+pub(crate) struct Archive {
+    header: Header,
+    dict: FourSectDict,
+    triples: TriplesBitmap,
+}
 
-    // BitmapTriples requires SPO-sorted, deduped triple ids (the same shape
-    // `Hdt::read_nt` feeds `from_triples`): the id ordering is the section ordering,
-    // so sorting by id == sorting by (S,P,O) term order.
-    encoded.sort_unstable();
-    encoded.dedup();
-    let num_triples = encoded.len();
-    let triples = TriplesBitmap::from_triples(&encoded);
+impl Archive {
+    /// Encodes the sections DIRECTLY from sparq's in-memory dictionary + triples — no
+    /// temporary N-Triples file and no text parse.
+    ///
+    /// HDT carries a SINGLE default graph, so only the default graph's triples are
+    /// encoded; any named graphs are ignored (HDT has no place for them).
+    ///
+    /// Every term that HDT can't hold is refused here, before anything is written.
+    pub(crate) fn encode(graph: &Graph) -> Result<Self, Error> {
+        let (dict, mut encoded) = build_dict_and_triples(graph)?;
 
-    let header = build_header(&dict, num_triples);
+        // BitmapTriples requires SPO-sorted, deduped triple ids (the same shape
+        // `Hdt::read_nt` feeds `from_triples`): the id ordering is the section ordering,
+        // so sorting by id == sorting by (S,P,O) term order.
+        encoded.sort_unstable();
+        encoded.dedup();
+        let header = build_header(&dict, encoded.len());
+        Ok(Self {
+            header,
+            dict,
+            triples: TriplesBitmap::from_triples(&encoded),
+        })
+    }
 
-    // Replay `Hdt::write`'s four steps with the public section writers (the `Hdt`
-    // struct's fields are private, so we cannot build one and call `Hdt::write`).
-    // Every section writer returns a module-local error that is a `#[from]` variant
-    // of `hdt::hdt::Error`, which `crate::Error` converts via its existing `From`.
-    ControlInfo::global()
-        .write(w)
-        .map_err(hdt::hdt::Error::from)?;
-    header.write(w).map_err(hdt::hdt::Error::from)?;
-    dict.write(w).map_err(hdt::hdt::Error::from)?;
-    triples.write(w).map_err(hdt::hdt::Error::from)?;
-    w.flush()?;
-    Ok(())
+    /// Writes the archive to `w`, bare (uncompressed). Section order + byte layout match
+    /// [`hdt::Hdt::write`] exactly.
+    pub(crate) fn write<W: Write>(&self, w: &mut W) -> Result<(), Error> {
+        // Replay `Hdt::write`'s four steps with the public section writers (the `Hdt`
+        // struct's fields are private, so we cannot build one and call `Hdt::write`).
+        // Every section writer returns a module-local error that is a `#[from]` variant
+        // of `hdt::hdt::Error`, which `crate::Error` converts via its existing `From`.
+        ControlInfo::global()
+            .write(w)
+            .map_err(hdt::hdt::Error::from)?;
+        self.header.write(w).map_err(hdt::hdt::Error::from)?;
+        self.dict.write(w).map_err(hdt::hdt::Error::from)?;
+        self.triples.write(w).map_err(hdt::hdt::Error::from)?;
+        w.flush()?;
+        Ok(())
+    }
 }

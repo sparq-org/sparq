@@ -949,6 +949,23 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
+    /// Only a place that cannot be written may go without its lock file.
+    #[test]
+    fn a_lock_file_that_fails_to_open_for_another_reason_is_an_error() {
+        let root = scratch("open-errors");
+        let orphan = root.join("missing").join("g.lock");
+        assert_eq!(open_lock_file(&orphan, true).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(open_lock_file(&orphan, false).unwrap().is_none());
+        // Longer than any file system allows.
+        let refused = root.join("g".repeat(5_000));
+        assert!(check_regular_lock_file(&refused).is_err());
+        for create in [false, true] {
+            assert!(open_lock_file(&refused, create).is_err());
+        }
+        assert!(check_regular_lock_file(&root.join("g.lock")).is_ok(), "a missing one is fine");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn is_shared_reports_the_acquired_lock_mode() {
         let root = scratch("mode");

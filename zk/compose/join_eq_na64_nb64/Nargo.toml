@@ -1,7 +1,0 @@
-[package]
-name = "join_eq_na64_nb64"
-type = "bin"
-authors = ["sparq"]
-
-[dependencies]
-sparq_zk_compose_core = { path = "../compose_core" }

@@ -134,8 +134,7 @@ where
 
 /// Creates a live mapped set over `(focus, predicate, ?object)` in `store`.
 ///
-/// Every read re-streams the store and every mutation is awaited against it,
-/// so the view never caches a stale result set.
+/// `values` streams the store again and `contains` queries membership directly.
 pub fn live_set<'s, B, T, Decode, Encode>(
     store: &'s AsyncStore<B>,
     focus: impl Into<Term>,
@@ -158,8 +157,8 @@ pub fn live_set<'s, B, T, Decode, Encode>(
 /// The decoder maps streamed nodes to application values; the encoder maps an
 /// application value back to its RDF object term. Encoding completes before
 /// any store call, so a failed conversion never reaches the backend.
-/// `insert` and `remove` check presence, then write: the pair is not atomic
-/// against other writers to the same backend.
+/// `insert` and `remove` pass on what the backend's write reports, so `true`
+/// means that this write made the change, also with other writers to the store.
 pub struct AsyncLiveSet<'s, B, T, Decode, Encode> {
     store: &'s AsyncStore<B>,
     focus: Term,
@@ -174,7 +173,7 @@ where
     B: AsyncStoreBackend,
     B::Stream: Unpin,
 {
-    /// Streams and maps the set's current RDF terms.
+    /// Collects the current mapped terms in stream order, keeping equal results.
     pub async fn values<E>(&self) -> Result<Vec<T>, AsyncMapError<E>>
     where
         Decode: Fn(AsyncNode<'s, B>) -> Result<T, E>,

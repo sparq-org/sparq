@@ -194,17 +194,12 @@ pub enum ImportError {
     /// Malformed or invalid XML that quick-xml could not parse, or structural
     /// violations (duplicate single-cardinality wrappers, missing required children).
     MalformedXml(String),
-    /// An `Import` directive was found — remote imports are not supported (fail-closed).
+    /// No resolver was supplied or it returned `None` for this import.
     ImportDirective {
         /// The location IRI of the import.
         location: String,
     },
-    /// sq-wbql1 — the imports-closure consistency check detected a
-    /// GENUINE incompatibility in an `<Import>` directive: the imported document's
-    /// `profile` designates a non-Core dialect, or the combined imports-closure fails
-    /// RIF-Core validation. This is a NON-VACUOUS rejection: it demonstrates detecting
-    /// the specific import invalidity (a profile mismatch or rule-set inconsistency)
-    /// rather than blanket-refusing any `<Import>`.
+    /// The import specifies a nonempty profile other than RIF-Core.
     InconsistentImport {
         /// The location IRI of the offending import.
         location: String,

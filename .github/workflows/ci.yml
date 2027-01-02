@@ -449,7 +449,7 @@ jobs:
           done
 
   wasm:
-    name: wasm build (sparq-wasm + sparq-reason-wasm + sparq-rsp-wasm + sparq-text-wasm + sparq-fedplan-wasm + sparq-fedclient-wasm + sparq-prov-wasm + sparq-forms-wasm + sparq-geo-wasm + sparq-vectors-wasm + sparq-shacl-wasm + sparq-solid)
+    name: wasm build (sparq-wasm + sparq-reason-wasm + sparq-rsp-wasm + sparq-text-wasm + sparq-fedplan-wasm + sparq-fedclient-wasm + sparq-prov-wasm + sparq-mpc-wasm + sparq-forms-wasm + sparq-geo-wasm + sparq-vectors-wasm + sparq-shacl-wasm + sparq-solid)
     runs-on: ubuntu-latest
     concurrency:
       group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-9' || format('{0}-wasm', github.run_id) }}
@@ -653,11 +653,21 @@ jobs:
         run: cargo build -p sparq-zk-exact-wasm --target wasm32-unknown-unknown
       - name: clippy (wasm32 target, sparq-zk-exact-wasm, deny warnings)
         run: cargo clippy -p sparq-zk-exact-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
+      # The three-party engine on one thread. Not in wasm-deps-guard.sh for the same reason.
+      - name: Build sparq-mpc-wasm for the browser target
+        run: cargo build -p sparq-mpc-wasm --target wasm32-unknown-unknown
+      - name: clippy (wasm32 target, sparq-mpc-wasm, deny warnings)
+        run: cargo clippy -p sparq-mpc-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
       # The ODRL evaluator bundle behind the site's usage-control demo. One feature state.
       - name: Build sparq-policy-wasm for the browser target
         run: cargo build -p sparq-policy-wasm --target wasm32-unknown-unknown
       - name: clippy (wasm32 target, sparq-policy-wasm, deny warnings)
         run: cargo clippy -p sparq-policy-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
+      # The lexer and parser behind packages/n3-compat. One feature state.
+      - name: Build sparq-n3js-wasm for the browser target
+        run: cargo build -p sparq-n3js-wasm --target wasm32-unknown-unknown
+      - name: clippy (wasm32 target, sparq-n3js-wasm, deny warnings)
+        run: cargo clippy -p sparq-n3js-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
       - name: Guard the wasm dependency graph (no native-only deps)
         # sq-9qz6: enforce the "flate2/zstd/rayon/sparq-parse must never
         # enter the wasm graph" invariant (was comment-only) — fails if a native-only
@@ -779,6 +789,9 @@ jobs:
         run: wasm-pack test --node
       - name: Headless wasm tests (sparq-prov-wasm, wasm-pack test --node)
         working-directory: crates/sparq-prov-wasm
+        run: wasm-pack test --node
+      - name: Headless wasm tests (sparq-mpc-wasm, wasm-pack test --node)
+        working-directory: crates/sparq-mpc-wasm
         run: wasm-pack test --node
       - name: Headless wasm tests (sparq-geo-wasm, wasm-pack test --node)
         working-directory: crates/sparq-geo-wasm
@@ -2429,6 +2442,15 @@ jobs:
           PASS=$(grep -E '^TOTAL d-entail ' d-entail-conformance.out | awk '{print $3}' | head -1)
           echo "D-entailment pass: ${PASS:-unknown} (floor: $FLOOR)"
           [ -n "$PASS" ] && [ "$PASS" -ge "$FLOOR" ] || { echo "::error::D-entailment regressed below the ratchet ($PASS < $FLOOR)"; exit 1; }
+      - name: Compare the two N3 parsers on the N3 suites (n3-shuttle feature ON)
+        # #3041: the parser generated from a grammar must read every file of the fetched
+        # suites like the hand-written one. The test skips itself without the suites, so
+        # its TOTAL line is required here.
+        run: |
+          set -euo pipefail
+          cargo test -p sparq-conformance --features n3-shuttle --test n3_shuttle_suite -- --nocapture \
+            | tee n3-shuttle.out
+          grep -qE '^TOTAL n3-shuttle ' n3-shuttle.out || { echo "::error::the N3 suites were not compared"; exit 1; }
       - name: Run RIF WG Core conformance lane (rif-wg-core feature ON) + enforce floor
         # sq-pbz04.5.5 (epic sq-pbz04.5) — the OPT-IN W3C RIF WG test-suite
         # CONFORMANCE arm, Core subset. SEPARATE from the binary ratchet above and from the

@@ -259,7 +259,15 @@ def _telemetry_from_transcript(transcript_path: str) -> Optional[dict]:
     spec = importlib.util.spec_from_file_location("agent_telemetry", harness)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    previous = sys.modules.get(spec.name)
+    sys.modules[spec.name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        if previous is None:
+            del sys.modules[spec.name]
+        else:
+            sys.modules[spec.name] = previous
     report = mod.parse_transcript(transcript_path)
     return mod.build_json(report, None)
 
@@ -296,23 +304,7 @@ def derive_rework(pr: int, repo: Optional[str], pr_data: dict) -> dict:
     """
     slug = repo or _default_slug()
     timeline = _gh_timeline(pr, slug)
-    force_push_count = sum(
-        1 for e in timeline if e.get("event") == "head_ref_force_pushed"
-    )
-    created = _parse_ts(pr_data.get("createdAt"))
-    commits = pr_data.get("commits") or []
-    post_commits = 0
-    if created is not None:
-        for c in commits:
-            cdate = _parse_ts(c.get("committedDate"))
-            if cdate is not None and cdate > created:
-                post_commits += 1
-    no_rework = (force_push_count == 0) and (post_commits == 0)
-    return {
-        "force_push_count": force_push_count,
-        "post_first_push_commits": post_commits,
-        "no_rework": no_rework,
-    }
+    return derive_rework_from_data(pr, repo, dict(pr_data, _timeline=timeline))
 
 
 def _default_slug() -> str:
@@ -324,17 +316,20 @@ def _default_slug() -> str:
 
 def _gh_timeline(pr: int, slug: str) -> list[dict]:
     """Fetch the issue/PR timeline (PRs are issues; pulls/N/timeline 404s here)."""
-    out = _run(
-        ["gh", "api", f"repos/{slug}/issues/{pr}/timeline?per_page=100"],
-        allow_fail=True,
-    )
-    if not out:
-        return []
-    try:
-        data = json.loads(out)
-    except json.JSONDecodeError:
-        return []
-    return data if isinstance(data, list) else []
+    timeline = []
+    page = 1
+    while True:
+        out = _run(["gh", "api", f"repos/{slug}/issues/{pr}/timeline?per_page=100&page={page}"])
+        try:
+            data = json.loads(out)
+        except json.JSONDecodeError as exc:
+            raise CollectorError("invalid timeline response") from exc
+        if not isinstance(data, list):
+            raise CollectorError("expected a list of timeline events")
+        timeline.extend(data)
+        if len(data) < 100:
+            return timeline
+        page += 1
 
 
 # A check whose name marks it advisory is non-blocking by the repo's gate policy
@@ -372,15 +367,17 @@ def derive_ci_first_pass(pr_data: dict) -> dict:
             "ci_checks_failing": 0,
             "ci_advisory_failing": 0,
         }
-    ok_states = {"SUCCESS", "NEUTRAL", "SKIPPED", "EXPECTED"}
+    ok_states = {"SUCCESS", "NEUTRAL", "SKIPPED"}
+    pending = False
     failing = 0
     advisory_failing = 0
     for c in checks:
         # CheckRun uses .conclusion/.status; StatusContext uses .state.
         concl = (c.get("conclusion") or c.get("state") or "").upper()
         status = (c.get("status") or "").upper()
-        if status and status != "COMPLETED" and not concl:
-            # still running / queued -> not a pass, not yet a fail
+        if not concl or concl in {"PENDING", "EXPECTED"} or (status and status != "COMPLETED"):
+            if not _ADVISORY_RE.search(_check_name(c)):
+                pending = True
             continue
         if concl and concl not in ok_states:
             if _ADVISORY_RE.search(_check_name(c)):
@@ -388,7 +385,7 @@ def derive_ci_first_pass(pr_data: dict) -> dict:
             else:
                 failing += 1
     return {
-        "ci_first_green": failing == 0,
+        "ci_first_green": None if pending and not failing else failing == 0,
         "ci_checks_total": len(checks),
         "ci_checks_failing": failing,
         "ci_advisory_failing": advisory_failing,
@@ -396,7 +393,9 @@ def derive_ci_first_pass(pr_data: dict) -> dict:
 
 
 def derive_reviews(pr_data: dict) -> dict:
-    reviews = pr_data.get("reviews") or []
+    reviews = pr_data.get("reviews")
+    if reviews is None:
+        return {"review_changes_requested": None}
     changes_requested = sum(
         1 for r in reviews if (r.get("state") or "").upper() == "CHANGES_REQUESTED"
     )
@@ -424,7 +423,7 @@ def collect_roborev(shas: list[str]) -> dict:
     total = {"high": 0, "med": 0, "low": 0}
     verdicts: list[str] = []
     found = 0
-    for sha in shas:
+    for sha in dict.fromkeys(shas):
         if not sha:
             continue
         out = _run(["roborev", "show", sha, "--json"], allow_fail=True)
@@ -617,10 +616,8 @@ def build_row(
     ci = derive_ci_first_pass(pr_data)
     reviews = derive_reviews(pr_data)
 
-    token_block = (
-        tokens_from_telemetry(telemetry) if telemetry else _empty_token_block()
-    )
-    tokens_attributed = telemetry is not None
+    tokens_attributed = bool(telemetry and telemetry.get("rollup") and telemetry.get("records_parsed", 1))
+    token_block = tokens_from_telemetry(telemetry) if tokens_attributed else _empty_token_block()
 
     row: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
@@ -684,27 +681,27 @@ def build_row(
     return row
 
 
-# A pure variant of derive_rework that does not re-fetch the timeline when the bundle
-# already carries it (used by --from-json for hermetic tests).
 def derive_rework_from_data(pr: int, repo: Optional[str], pr_data: dict) -> dict:
-    if "_timeline" in pr_data:
-        timeline = pr_data.get("_timeline") or []
-        force_push_count = sum(
-            1 for e in timeline if e.get("event") == "head_ref_force_pushed"
-        )
-        created = _parse_ts(pr_data.get("createdAt"))
-        post_commits = 0
-        if created is not None:
-            for c in pr_data.get("commits") or []:
-                cdate = _parse_ts(c.get("committedDate"))
-                if cdate is not None and cdate > created:
-                    post_commits += 1
-        return {
-            "force_push_count": force_push_count,
-            "post_first_push_commits": post_commits,
-            "no_rework": (force_push_count == 0) and (post_commits == 0),
-        }
-    return derive_rework(pr, repo, pr_data)
+    """Keep missing evidence unknown unless a known event already proves rework."""
+    timeline = pr_data.get("_timeline")
+    force_push_count = None
+    if isinstance(timeline, list):
+        force_push_count = sum(e.get("event") == "head_ref_force_pushed" for e in timeline)
+    created = _parse_ts(pr_data.get("createdAt"))
+    commits = pr_data.get("commits")
+    dates = [_parse_ts(c.get("committedDate")) for c in commits or []]
+    post = sum(1 for date in dates if date and created and date > created)
+    complete = commits is not None and created is not None and None not in dates
+    no_rework = None
+    if force_push_count or post:
+        no_rework = False
+    elif force_push_count == 0 and complete:
+        no_rework = True
+    return {
+        "force_push_count": force_push_count,
+        "post_first_push_commits": post if complete else None,
+        "no_rework": no_rework,
+    }
 
 
 # --------------------------------------------------------------------------------
@@ -714,6 +711,7 @@ def collect_row(args: argparse.Namespace) -> dict:
     if not _have("gh"):
         raise CollectorError("gh CLI not found -- required to collect a PR row")
     github = collect_github(args.pr, args.repo)
+    github["_timeline"] = _gh_timeline(args.pr, args.repo or _default_slug())
     merge = github.get("mergeCommit") or {}
     commits = github.get("commits") or []
     shas = ([merge.get("oid")] if merge.get("oid") else []) + [

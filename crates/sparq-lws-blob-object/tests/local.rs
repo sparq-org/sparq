@@ -104,6 +104,7 @@ async fn create_only_pool_layout_and_foreign_objects() {
     store.delete(KEY).await.unwrap();
     store.delete(KEY).await.unwrap();
     assert!(!store.exists(KEY).await.unwrap());
+    assert_eq!(store.get(KEY).await, Err(Error::NotFound));
     assert!(store.exists(&pooled).await.unwrap());
 }
 
@@ -130,7 +131,7 @@ async fn file_url_and_invalid_configuration_are_opaque() {
     }
     let bad = ObjectBlobStore::new(Arc::new(LocalFileSystem::new()), "../secret").unwrap_err();
     assert_eq!(bad, Error::Configuration);
-    assert!(!format!("{store:?}").contains(dir.path().to_str().unwrap()));
+    assert_eq!(format!("{store:?}"), "ObjectBlobStore { .. }");
 }
 
 #[tokio::test]
@@ -185,15 +186,21 @@ fn provider_features_control_url_construction() {
         );
     }
     #[cfg(feature = "aws")]
-    assert!(ObjectBlobStore::from_url(
-        "s3://bucket/prefix",
-        [
+    for (url, accepted) in [
+        ("s3://bucket/prefix", true),
+        ("s3://secret@bucket/prefix", false),
+        ("s3://:secret@bucket/prefix", false),
+        ("s3://bucket/prefix?secret", false),
+        ("s3://bucket/prefix#secret", false),
+    ] {
+        let options = [
             ("aws_region", "us-east-1"),
             ("aws_access_key_id", "fixture"),
             ("aws_secret_access_key", "fixture"),
-        ]
-    )
-    .is_ok());
+        ];
+        let opened = ObjectBlobStore::from_url(url, options);
+        assert_eq!(opened.err(), (!accepted).then_some(Error::Configuration));
+    }
     #[cfg(feature = "azure")]
     assert!(ObjectBlobStore::from_url(
         "az://container/prefix",

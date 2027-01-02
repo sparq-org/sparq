@@ -92,10 +92,12 @@ tested by `multi_op_one_unauthorized_denies_whole_body_no_partial_apply`
 QLever's `--persist-updates`): updates are made **WAL-durable to DIR before ack** and **replayed**
 on restart. There is **no engine-side encryption** of that WAL — it is plaintext on the
 operator's filesystem. **The erasure caveat (P-9 / sq-toze.33):** because the WAL is an
-append/replay log, a triple removed by a later `DELETE` may still exist in an earlier WAL
-segment until the operator compacts/rotates the persist directory. A complete Art. 17 erasure
-must therefore also purge/rotate the WAL — captured in the retention/erasure operator runbook
-bead **sq-toze.33**.
+append/replay log, a triple removed by a later `DELETE` may still be on disk until the operator
+compacts the persist directory. A complete Art. 17 erasure therefore also needs
+`POST /admin/compact` or `sparq-cli compact` (bead **sq-x32t**), which rewrites the store with
+only the live triples and a fresh dictionary. `admin_compact_physically_erases_deleted_data` in
+`crates/sparq-server/tests/persist.rs` checks that the deleted value is gone from the files. The
+operator steps are in [`retention-erasure-runbook.md`](./retention-erasure-runbook.md) §7.
 
 ## P-10 — Access control (Bearer auth + sparq-solid graph-level authz)
 
@@ -131,42 +133,31 @@ graph and asserts only `install_auth_view` may create `urn:sparq:*` terms;
 `reserved_session_values_fail_closed` (`:63`) rejects a spoofed `urn:sparq:pair?agent=…` session
 value.
 
-## P-12 — Error/log hygiene (PARTIAL — corrected per audit F-1/F-2)
+## P-12 — Error/log hygiene
 
-> **Correction (audit F-1, HIGH).** An earlier draft of this section claimed "no query text /
-> RDF content echoed" and called the UPDATE path "the one exception." **That was an overclaim.**
-> Several parse/validation error bodies echo caller input — including, on the RDF-body load path,
-> **fragments of the loaded RDF data** to an **unauthenticated** caller. This section now states
-> exactly which bodies are hygienic and which echo caller input. The code fix is bead **sq-cz89**;
-> the regression test (audit F-3) is **sq-zg0u**.
+Error bodies carry a generic class. The parser or engine message can quote the query, the loaded
+data or a path, so `crates/sparq-server/src/http.rs` sends it to the server log instead:
 
-**Hygienic (verified) — these `crates/sparq-server/src/http.rs` bodies echo no caller input:**
-- `:1429` `"internal server error (panic)"`; `:1776` `"update worker panicked"`;
-  `:1963` `"query worker panicked"`; `:1374` `"not found"`;
-  `:1435` `"server is at its concurrent-request limit, retry later"`.
-- Budget errors name **limits**, not data: `engine_error_response` (`:2076`) maps a max-rows hit
-  to `"result exceeds the server's working-set row limit (N rows, --max-query-rows …)"` — no
-  query text, no rows.
-- `json_error_bodies` middleware (`:2828`) normalises extractor rejections (e.g. the 413
-  body-size reject) into the same structured shape.
+- `sanitized_error` logs the detail and returns the generic message. `content_error` does the same
+  for a detail that comes from the request or the data, and logs only its length and fingerprint
+  unless the operator sets `--log-full-requests`.
+- `rdf_error` names a limit that refused an RDF body, and otherwise returns `"malformed RDF body"`.
+- Budget errors name **limits**, not data (`engine_error_response`).
+- The `json_error_bodies` middleware brings extractor rejections (e.g. the 413 body-size reject)
+  into the same structured shape.
 - Metrics (`crates/sparq-server/src/metrics.rs`) carry no PII (P-2).
 
-**NOT hygienic (the overclaim — these bodies echo caller input via the parser diagnostic):**
-- `:1812` `bad_request(&format!("malformed query: {msg}"))` — echoes **SPARQL query text** on a
-  query-parse failure.
-- `:2293` `bad_request(&format!("malformed RDF body: {e}"))` and `:2302` `"malformed RDF/XML body:
-  {e}"` — echo **fragments of the loaded RDF data** (the diagnostic comes from
-  `Graph::load_str`→`e.to_string()`, `crates/sparq-core/src/lib.rs:632`). **Because the bare
-  server has no auth (boundary B3), this returns loaded-data fragments to an unauthenticated
-  caller** — the load-bearing reason F-2 raised PR-G1 from Low to Medium.
-- `:2116` `bad_request(&format!("update failed: {e}"))` — echoes UPDATE parse/semantic text.
-- `:2860` `"query execution error: {msg}"` — echoes the engine's execution diagnostic.
+**Regression tests** (`crates/sparq-server/tests/hardening.rs`): `no_echo_query_parse_error`,
+`no_echo_update_parse_error`, `no_echo_rdf_body_parse_error`, `no_echo_malformed_gzip_body` and
+`no_echo_gsp_write_rejection_stays_clean` put a marker into the bad input and check that the
+response does not contain it. The same file also checks that no absolute path or internal type name
+appears.
 
-**Mechanism.** Each site wraps an underlying parser/engine error string verbatim into the 400/500
-body. The fix (sq-cz89) is to return a **generic** body by default (parity with the panic/budget
-path) and gate the verbose diagnostic behind `--verbose` (opt-in, like request logging), with a
-regression test (sq-zg0u) asserting the default-mode body contains no echoed query/RDF fragment.
-Tracked in [`gap-register.md`](./gap-register.md) **PR-G1** (Medium).
+> **History (audit F-1, HIGH; F-2; F-3).** An early draft of this section claimed that nothing was
+> echoed. That was an overclaim: five parse and validation bodies repeated caller input, on the
+> RDF-body path also fragments of the loaded data, and no test covered it. The fix (**sq-cz89**)
+> and the tests (**sq-zg0u**) landed in PR #241. See PR-G1 and PR-G5 in
+> [`gap-register.md`](./gap-register.md).
 
 ## P-13 — SSRF / exfiltration guard (default-deny SERVICE allowlist)
 
@@ -174,6 +165,8 @@ Tracked in [`gap-register.md`](./gap-register.md) **PR-G1** (Medium).
 `SERVICE <iri>` reaches nothing unless its host is allowlisted via `--service-allow` (repeatable),
 `--service-allow-file`, or `SPARQ_SERVICE_ALLOW`. The header comment names this an SSRF guard:
 "a `SERVICE` clause turns attacker-controlled query text into an outbound request from this host."
+`LOAD <http://…>` in an update (feature `load-http`, off by default) is refused in the same way unless its host is in
+`--load-allow` or `SPARQ_LOAD_ALLOW`, a separate list.
 Maps to threat-model boundary **B4** (`research/threat-model.md`).
 
 ## P-14 — Availability limits (QueryBudget + body/concurrency caps)
@@ -196,8 +189,8 @@ minimisation (the embedding app's own handling is its responsibility).
 <!-- [OPUS-4.8] reconciled with post-remediation re-audit (sq-gbp4); see ZK-verdict cross-ref sweep -->
 ## ZK/MPC exclusion (carve-out evidence)
 
-`SECURITY.md` §"`sparq-zk` and `sparq-zk-compose` — ZK verifier: remediated, but NOT externally
-audited" and §"`sparq-mpc` — cryptography deferred", plus `research/zk-soundness-audit.md` (the
+`SECURITY.md` §"`sparq-zk` and `sparq-zk-compose`: research code,
+NOT externally audited" and §"`sparq-mpc` — cryptography deferred", plus `research/zk-soundness-audit.md` (the
 original 12-finding / 5-CRITICAL audit) and the post-remediation `research/zk-verifier-reaudit.md`
 (`sq-gbp4`), are the design-of-record. The ZK verifier was originally found unsound, has since
 been remediated (`sq-1s2` binding layer landed) and internally re-audited as "sound as landed for

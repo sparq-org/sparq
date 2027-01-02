@@ -16,7 +16,7 @@ pub const MAX_IDENTIFIER_LEN: usize = 256;
 
 /// An exact, case-sensitive `scheme:rest` identifier.
 ///
-/// Accepted values are 1 to [`MAX_IDENTIFIER_LEN`] bytes of printable,
+/// Accepted values are 3 to [`MAX_IDENTIFIER_LEN`] bytes of printable,
 /// non-space ASCII with a scheme (a letter, then letters, digits, `+`, `-` or
 /// `.`), a `:` and a non-empty remainder. `*` and `?` are rejected so that no
 /// identifier can read as a wildcard.

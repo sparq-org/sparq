@@ -1,12 +1,11 @@
 import type { Metadata } from "next";
 import * as React from "react";
-import Link from "next/link";
 import { ArrowRight } from "lucide-react";
 
 // [OPUS-4.8] sq-vw3ax.6 — /examples: the curated "show me it working" gallery.
 //
-// A one-line lede + a 2-col grid of LARGE demo cards = the 3 flagships (zk-car-hire,
-// mpc-100k, solid-pairs) + a "Live SPARQL workbench" card (research/website-redesign.md §4). Each
+// A one-line lede + a 2-col grid of LARGE demo cards = the 2 flagships (mpc-100k,
+// solid-pairs) + a "Live SPARQL workbench" card (research/website-redesign.md §4). Each
 // card: title, one-line OUTCOME, tier badge, a decorative still, [Open demo]. No prose walls — the
 // /showcase/* pages (rebuilt demo-first) and /app (the workbench, sq-4hiqe) are the detail targets
 // the cards open. A card whose destination is the separate overlaid /app is a hard anchor.
@@ -23,6 +22,7 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import Link from "next/link";
 import { Badge } from "@/components/ui/badge";
 import { EXAMPLE_CARDS, type ExampleCard } from "@/data/examples";
 import { withBasePath } from "@/lib/base-path";
@@ -31,7 +31,7 @@ import { TIER_LABEL, TIER_VARIANT } from "@/data/surfaces";
 export const metadata: Metadata = {
   title: "Examples",
   description:
-    "The curated 'show me it working' gallery — three end-to-end flagship demos (ZK car-hire, MPC £100k threshold, Solid per-pair result sets) plus the live SPARQL REPL, each runnable in your browser tab.",
+    "The curated 'show me it working' gallery — two end-to-end flagship demos (MPC £100k threshold, Solid per-pair result sets) plus the live SPARQL REPL, each runnable in your browser tab.",
 };
 
 export default function ExamplesPage() {
@@ -40,7 +40,7 @@ export default function ExamplesPage() {
       <header className="space-y-3">
         <h1 className="text-3xl font-semibold tracking-tight">Examples</h1>
         <p className="measure text-muted-foreground">
-          See sparq working: three end-to-end privacy flagships, the live SPARQL workbench
+          See sparq working: two end-to-end privacy flagships, the live SPARQL workbench
           and a credential import. Each opens into a hands-on page.
         </p>
       </header>

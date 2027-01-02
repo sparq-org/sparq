@@ -5,6 +5,7 @@
 
 use crate::rdf::{as_node, iri_to_path, MiniGraph};
 use oxrdf::{NamedOrBlankNode, Term};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 pub const MF: &str = "http://www.w3.org/2001/sw/DataAccess/tests/test-manifest#";
@@ -86,11 +87,61 @@ pub fn collect(
     suite_root: &Path,
     out: &mut Vec<TestEntry>,
 ) -> Result<(), String> {
-    let manifest_path = manifest_path
-        .canonicalize()
-        .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
-    let g = MiniGraph::load(&manifest_path)?;
+    let root = suite_root.canonicalize().map_err(|e| e.to_string())?;
+    let mut entries = Vec::new();
+    for (path, graph) in documents(manifest_path)? {
+        collect_file(&path, &graph, &root, &mut entries)?;
+    }
+    let mut ids: HashSet<String> = out.iter().map(|e| e.id.clone()).collect();
+    out.extend(entries.into_iter().filter(|e| ids.insert(e.id.clone())));
+    Ok(())
+}
+
+/// Load each included document once, keeping blank node labels local.
+pub(crate) fn documents(path: &Path) -> Result<Vec<(PathBuf, MiniGraph)>, String> {
+    let mut seen = HashSet::new();
+    let mut stack = vec![path.to_path_buf()];
+    let mut docs = Vec::new();
+    while let Some(path) = stack.pop() {
+        let path = path
+            .canonicalize()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let g = MiniGraph::load(&path)?;
+        let mut children = Vec::new();
+        for t in &g.triples {
+            if t.predicate.as_str() != format!("{MF}include") {
+                continue;
+            }
+            match &t.object {
+                Term::NamedNode(n) if n.as_str().starts_with("file:") => {
+                    children.push(local_file(&t.object)?)
+                }
+                head => {
+                    for item in g.checked_list(head)? {
+                        children.push(local_file(&item)?);
+                    }
+                }
+            }
+        }
+        stack.extend(children.into_iter().rev());
+        docs.push((path, g));
+    }
+    Ok(docs)
+}
+
+fn collect_file(
+    manifest_path: &Path,
+    g: &MiniGraph,
+    suite_root: &Path,
+    out: &mut Vec<TestEntry>,
+) -> Result<(), String> {
     let manifests = g.subjects_with_type(&format!("{MF}Manifest"));
+    if manifests.is_empty() {
+        return Err(format!("{} has no mf:Manifest", manifest_path.display()));
+    }
     let suite = manifest_path
         .parent()
         .and_then(|d| d.strip_prefix(suite_root).ok())
@@ -98,29 +149,26 @@ pub fn collect(
         .unwrap_or_else(|| manifest_path.display().to_string());
 
     for m in &manifests {
-        // mf:include ( <sub/manifest.ttl> … )
-        if let Some(inc) = g.object(m, &format!("{MF}include")) {
-            for item in g.list(inc) {
-                if let Term::NamedNode(n) = &item {
-                    if let Some(p) = iri_to_path(n.as_str()) {
-                        collect(&p, suite_root, out)?;
-                    }
-                }
-            }
-        }
-        // mf:entries ( :test1 :test2 … )
-        if let Some(entries) = g.object(m, &format!("{MF}entries")) {
-            for item in g.list(entries) {
-                if let Some(node) = as_node(&item) {
-                    out.push(parse_entry(&g, &node, &suite));
-                }
+        for head in g.objects(m, &format!("{MF}entries")) {
+            for item in g.checked_list(head)? {
+                let node = as_node(&item).ok_or("manifest entry is not a resource")?;
+                out.push(parse_entry(g, &node, &suite)?);
             }
         }
     }
     Ok(())
 }
 
-fn parse_entry(g: &MiniGraph, node: &NamedOrBlankNode, suite: &str) -> TestEntry {
+fn local_file(term: &Term) -> Result<PathBuf, String> {
+    if let Term::NamedNode(n) = term {
+        if let Some(path) = iri_to_path(n.as_str()) {
+            return Ok(path);
+        }
+    }
+    Err(format!("expected a local document, got {term}"))
+}
+
+fn parse_entry(g: &MiniGraph, node: &NamedOrBlankNode, suite: &str) -> Result<TestEntry, String> {
     let id = match node {
         NamedOrBlankNode::NamedNode(n) => n.as_str().to_string(),
         NamedOrBlankNode::BlankNode(b) => format!("_:{}", b.as_str()),
@@ -177,65 +225,45 @@ fn parse_entry(g: &MiniGraph, node: &NamedOrBlankNode, suite: &str) -> TestEntry
 
     if let Some(action_t) = g.object(node, &format!("{MF}action")) {
         if let Some(action) = as_node(action_t) {
-            entry.action = parse_query_action(g, &action, action_t);
-            if let Some(Term::NamedNode(n)) = g.object(&action, &format!("{UT}request")) {
-                entry.update_request = iri_to_path(n.as_str());
-            }
-            entry.update_pre = parse_update_state(g, &action);
-        }
-    }
-    if let Some(result_t) = g.object(node, &format!("{MF}result")) {
-        match result_t {
-            Term::NamedNode(n) => entry.result_file = iri_to_path(n.as_str()),
-            _ => {
-                if let Some(result) = as_node(result_t) {
-                    entry.update_post = parse_update_state(g, &result);
+            if entry.kind == EntryKind::UpdateEval {
+                if let Some(request) = g.object(&action, &format!("{UT}request")) {
+                    entry.update_request = Some(local_file(request)?);
                 }
+                entry.update_pre = parse_state(g, &action, UT)?;
+            } else if !matches!(entry.kind, EntryKind::Other(_)) {
+                entry.action = parse_query_action(g, &action, action_t)?;
             }
         }
     }
-    entry
+    let result = g.object(node, &format!("{MF}result"));
+    if entry.kind == EntryKind::UpdateEval && !withdrawn {
+        let state = result
+            .and_then(as_node)
+            .ok_or_else(|| format!("{id}: missing update result", id = entry.id))?;
+        entry.update_post = parse_state(g, &state, UT)?;
+    } else if let Some(Term::NamedNode(n)) = result {
+        entry.result_file = iri_to_path(n.as_str());
+    }
+    Ok(entry)
 }
 
-fn parse_query_action(g: &MiniGraph, action: &NamedOrBlankNode, action_term: &Term) -> QueryAction {
-    let mut qa = QueryAction::default();
+fn parse_query_action(
+    g: &MiniGraph,
+    action: &NamedOrBlankNode,
+    action_term: &Term,
+) -> Result<QueryAction, String> {
+    let state = parse_state(g, action, QT)?;
+    let mut qa = QueryAction {
+        data: state.data,
+        graph_data: state.graph_data,
+        ..Default::default()
+    };
     match g.object(action, &format!("{QT}query")) {
-        Some(Term::NamedNode(n)) => qa.query = iri_to_path(n.as_str()),
-        // Syntax tests put the query file directly as mf:action.
-        _ => {
+        Some(query) => qa.query = Some(local_file(query)?),
+        None => {
             if let Term::NamedNode(n) = action_term {
                 qa.query = iri_to_path(n.as_str());
             }
-        }
-    }
-    for d in g.objects(action, &format!("{QT}data")) {
-        if let Term::NamedNode(n) = d {
-            if let Some(p) = iri_to_path(n.as_str()) {
-                qa.data.push(p);
-            }
-        }
-    }
-    for gd in g.objects(action, &format!("{QT}graphData")) {
-        match gd {
-            Term::NamedNode(n) => {
-                if let Some(p) = iri_to_path(n.as_str()) {
-                    qa.graph_data.push((n.as_str().to_string(), p));
-                }
-            }
-            // [ qt:graph <file> ; rdfs:label "iri" ]
-            Term::BlankNode(_) => {
-                if let Some(b) = as_node(gd) {
-                    if let (Some(Term::NamedNode(f)), Some(label)) = (
-                        g.object(&b, &format!("{QT}graph")),
-                        g.str_object(&b, RDFS_LABEL),
-                    ) {
-                        if let Some(p) = iri_to_path(f.as_str()) {
-                            qa.graph_data.push((label, p));
-                        }
-                    }
-                }
-            }
-            _ => {}
         }
     }
     for (pred, feat) in [
@@ -249,66 +277,45 @@ fn parse_query_action(g: &MiniGraph, action: &NamedOrBlankNode, action_term: &Te
             qa.unsupported_feature = Some(feat.to_string());
         }
     }
-    for r in g.objects(
-        action,
-        "http://www.w3.org/ns/sparql-service-description#entailmentRegime",
-    ) {
-        match r {
-            Term::NamedNode(n) => qa.entailment_regimes.push(n.as_str().to_string()),
-            // The suite writes a LIST of regimes: ( ent:RDF ent:RDFS … ).
-            Term::BlankNode(_) => {
-                for item in g.list(r) {
-                    if let Term::NamedNode(n) = item {
-                        qa.entailment_regimes.push(n.as_str().to_string());
-                    }
+    for (property, values) in [
+        ("entailmentRegime", &mut qa.entailment_regimes),
+        ("EntailmentProfile", &mut qa.entailment_profiles),
+    ] {
+        let predicate = format!("http://www.w3.org/ns/sparql-service-description#{property}");
+        for term in g.objects(action, &predicate) {
+            if let Term::NamedNode(n) = term {
+                values.push(n.as_str().to_string());
+            } else {
+                for item in g.checked_list(term)? {
+                    let Term::NamedNode(n) = item else {
+                        return Err(format!("{property} must contain IRIs"));
+                    };
+                    values.push(n.into_string());
                 }
             }
-            _ => {}
         }
     }
-    // sq-kuvu3 — `sd:EntailmentProfile` (the OWL 2 profile set a
-    // test's expected answers are sanctioned under: `pr:DL`/`pr:EL`/`pr:QL`/
-    // `pr:RL`/`pr:Full`). Same single-IRI-or-list shape as the regimes above.
-    for p in g.objects(
-        action,
-        "http://www.w3.org/ns/sparql-service-description#EntailmentProfile",
-    ) {
-        match p {
-            Term::NamedNode(n) => qa.entailment_profiles.push(n.as_str().to_string()),
-            Term::BlankNode(_) => {
-                for item in g.list(p) {
-                    if let Term::NamedNode(n) = item {
-                        qa.entailment_profiles.push(n.as_str().to_string());
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    qa
+    Ok(qa)
 }
 
-fn parse_update_state(g: &MiniGraph, node: &NamedOrBlankNode) -> UpdateState {
+fn parse_state(g: &MiniGraph, node: &NamedOrBlankNode, ns: &str) -> Result<UpdateState, String> {
     let mut st = UpdateState::default();
-    for d in g.objects(node, &format!("{UT}data")) {
-        if let Term::NamedNode(n) = d {
-            if let Some(p) = iri_to_path(n.as_str()) {
-                st.data.push(p);
-            }
+    for d in g.objects(node, &format!("{ns}data")) {
+        st.data.push(local_file(d)?);
+    }
+    for gd in g.objects(node, &format!("{ns}graphData")) {
+        let graph = as_node(gd).ok_or("invalid graphData")?;
+        if let Some(file) = g.object(&graph, &format!("{ns}graph")) {
+            let label = g
+                .str_object(&graph, RDFS_LABEL)
+                .ok_or("missing graph label")?;
+            st.graph_data.push((label, local_file(file)?));
+        } else if let Term::NamedNode(n) = gd {
+            st.graph_data
+                .push((n.as_str().to_string(), local_file(gd)?));
+        } else {
+            return Err("missing graph document".into());
         }
     }
-    for gd in g.objects(node, &format!("{UT}graphData")) {
-        if let Some(b) = as_node(gd) {
-            // [ ut:graph <file> ; rdfs:label "graph-iri" ]
-            if let (Some(Term::NamedNode(f)), Some(label)) = (
-                g.object(&b, &format!("{UT}graph")),
-                g.str_object(&b, RDFS_LABEL),
-            ) {
-                if let Some(p) = iri_to_path(f.as_str()) {
-                    st.graph_data.push((label, p));
-                }
-            }
-        }
-    }
-    st
+    Ok(st)
 }

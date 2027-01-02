@@ -165,8 +165,8 @@ class Order(unittest.TestCase):
     def add(self, n, at=0):
         return q.add(self.gh, n, sha(n), "t", "m", T0 + at * MIN)
 
-    def drain(self, at):
-        d = q.Queue(self.gh, T0 + at * MIN)
+    def drain(self, at, asked=None):
+        d = q.Queue(self.gh, T0 + at * MIN, asked)
         with contextlib.redirect_stdout(io.StringIO()):
             d.drain()
         return " | ".join(d.say)
@@ -329,6 +329,38 @@ class Order(unittest.TestCase):
         self.assertEqual(self.gh.landed, [])
         self.drain(101)
         self.assertEqual((self.gh.landed, self.left()), ([2], [1]))
+
+    def test_a_drain_on_hold_checks_only_the_fix_and_the_callers_entry(self):
+        for n in (1, 2, 3):
+            self.gh.pr(n, [f"crates/{n}/x.rs"])
+            self.add(n, n)
+        with patch.dict(os.environ, {"FIXES_MAIN": "1"}):
+            self.add(3, 3)
+        self.gh.codes[2] = q.WAITS
+        self.state.change(lambda files: {q.MAIN_HOLD: "fix #3\n"})
+        self.assertIn("Every merge waits: fix #3", self.drain(4, asked=2))
+        self.assertEqual(self.gh.docs_reads, [sha(2), sha(3)])
+        self.assertEqual((self.gh.landed, self.left()), ([3], [1, 2]))
+
+    def test_time_on_hold_does_not_count(self):
+        self.gh.pr(1, ["crates/a/x.rs"])
+        self.add(1)
+        self.state.change(lambda files: {q.MAIN_HOLD: "fix #3\n"})
+        self.drain(13 * 60)
+        self.assertEqual(self.left(), [1])
+        q.resume(T0 + 14 * 60 * MIN)
+        self.assertEqual(q.held(), "")
+        e = q.read_queue()[0]
+        self.assertEqual((e["joined"], e["hold_from"]),
+                         (T0.isoformat(), (T0 + 14 * 60 * MIN).isoformat()))
+        self.drain(15 * 60)
+        self.assertEqual(self.gh.landed, [1])
+
+    def test_resume_without_a_hold_changes_no_entry(self):
+        self.gh.pr(1, ["crates/a/x.rs"])
+        before = self.add(1)
+        q.resume(T0 + 5 * MIN)
+        self.assertEqual(q.read_queue(), [before])
 
     def test_calling_again_earns_no_new_time_but_a_new_head_does(self):
         self.gh.pr(1, ["crates/a/x.rs"], "running")
@@ -742,7 +774,7 @@ FAKE_GH = r"""#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
 
-assert sys.argv[1] == "api" and sys.argv[2].startswith("repos/sparq-org/sparq/"), sys.argv
+assert sys.argv[1] == "api" and (sys.argv[2] == "graphql" or sys.argv[2].startswith("repos/sparq-org/sparq/")), sys.argv
 path = sys.argv[2].removeprefix("repos/sparq-org/sparq/")
 key = path.split("?")[0]
 log = Path(os.environ["CALLS"])
@@ -755,6 +787,24 @@ if isinstance(result, dict) and "then" in result:
     result = result["then"][min(previous, len(result["then"]) - 1)]
 if result == "ERROR":
     sys.exit(f"cannot read {path}")
+if path == "graphql" and isinstance(result, dict) and "raw" in result:
+    print(result["raw"])
+    sys.exit(0)
+if "--include" in sys.argv:
+    if isinstance(result, int):
+        print(f"HTTP/2.0 {result} Error\n")
+        sys.exit("gh: request failed (HTTP 404)")
+    if isinstance(result, dict) and "headers" in result:
+        print(result.get("status", "HTTP/2.0 200 OK"))
+        for header in result["headers"]:
+            print(header)
+        print()
+        if "raw" in result:
+            print(result["raw"])
+            sys.exit(0)
+        result = result["body"]
+    else:
+        print("HTTP/2.0 200 OK\n")
 if result is not None:
     print(json.dumps(result))
 """
@@ -1235,6 +1285,138 @@ class Guard(unittest.TestCase):
         self.job(2)
         self.run_info["run_started_at"] = self.when(-90)
         self.assertIn("invalid time", self.invoke(1))
+
+    def thread_page(self, ids=(), total=0, more=False, cursor=None):
+        page = {"totalCount": total, "nodes": [{"id": i, "isResolved": True} for i in ids],
+                "pageInfo": {"hasNextPage": more, "endCursor": cursor}}
+        pull = {"number": 7, "headRefOid": self.head, "reviewThreads": page}
+        return {"data": {"repository": {"nameWithOwner": "sparq-org/sparq", "pullRequest": pull}}}
+
+    def test_duplicate_graphql_resolution_is_unreadable(self):
+        self.data[REVIEWS] = 404
+        raw = json.dumps(self.thread_page(["a"], 1, False, "end"))
+        self.data["graphql"] = {"raw": raw.replace(
+            '"isResolved": true', '"isResolved": false, "isResolved": true')}
+        self.assertIn("duplicate review response field", self.invoke(1))
+        self.assertEqual(self.requests[-1][0], "graphql")
+
+    def test_repeated_full_ccr_pages_are_bounded(self):
+        self.data[REVIEWS] = [{"resolved": True}] * 100
+        # Identical anonymous pages can be genuine. A short probe proves completion.
+        third = f"{REVIEWS}?per_page=100&page=3"
+        self.data[third] = []
+        self.invoke(0, put=True)
+        del self.data[third]
+        # Stop a broken implementation in the fixture instead of timing out.
+        self.data[f"{REVIEWS}?per_page=100&page=101"] = []
+        self.assertIn("CCR pagination limit", self.invoke(1))
+        self.assertEqual(self.requests[-1][0], f"{REVIEWS}?per_page=100&page=100")
+
+    def test_short_ccr_page_advertising_next_is_incomplete(self):
+        self.data[REVIEWS] = {
+            "headers": ['Link: <https://api.github.com/repos/sparq-org/sparq/pulls/7/ccr/'
+                        'review_threads?per_page=100&page=2>; rel="next"'],
+            "body": [{"resolved": True}],
+        }
+        self.assertIn("incomplete CCR", self.invoke(1))
+        self.assertEqual(self.requests[-1][0], f"{REVIEWS}?per_page=100&page=1")
+
+    def test_ccr_rejects_partial_or_ambiguous_success(self):
+        for response in (
+            {"headers": ['lInK: <https://example.invalid/?page=2>; REL=NEXT']},
+            {"headers": ['Link: <url?page=3>; rel="last"']},
+            {"headers": ["Link: malformed"]},
+            {"headers": ["Content-Range: items 0-0/2"]},
+            {"headers": ["X-Total-Count: 2"]},
+            {"status": "HTTP/2.0 206 Partial Content"},
+            {"status": "HTTP/2.0 201 Created"},
+            {"raw": '[{"resolved":false,"resolved":true}]'},
+            {"body": [None]},
+            {"body": [{"resolved": True, "id": 1}] * 2},
+        ):
+            with self.subTest(response=response):
+                self.data[REVIEWS] = {"headers": [], "body": [{"resolved": True}], **response}
+                self.invoke(1)
+                self.assertEqual(self.requests[-1][0], f"{REVIEWS}?per_page=100&page=1")
+
+    def test_ccr_advertised_page_must_exist_and_use_local_path(self):
+        second = f"{REVIEWS}?per_page=100&page=2"
+        self.data[REVIEWS] = {
+            "headers": ['Link: <https://example.invalid/?page=2>; rel="next", '
+                        '<https://example.invalid/?page=2>; rel="last"'],
+            "body": [{"resolved": True, "id": i} for i in range(1, 101)],
+        }
+        self.data[second] = []
+        self.assertIn("incomplete CCR", self.invoke(1))
+        self.assertEqual(self.requests[-1][0], second)
+        self.data[second] = {"headers": ['Link: <url?page=1>; rel="prev"'],
+                             "body": [{"resolved": True, "id": 101}]}
+        self.invoke(0, put=True)
+        self.assertIn(second, [r[0] for r in self.requests])
+
+    def test_ccr_exact_multiple_allows_only_an_unadvertised_empty_probe(self):
+        second = f"{REVIEWS}?per_page=100&page=2"
+        self.data[REVIEWS] = [{"resolved": True} for _ in range(100)]
+        self.data[second] = {"headers": ['Link: <url?page=2>; rel="last"'], "body": []}
+        self.assertIn("incomplete CCR", self.invoke(1))
+        self.data[second] = []
+        self.invoke(0, put=True)
+
+    def test_later_ccr_404_cannot_restart_with_empty_graphql(self):
+        second = f"{REVIEWS}?per_page=100&page=2"
+        self.data[REVIEWS] = [{"resolved": True} for _ in range(100)]
+        self.data[second] = 404
+        self.data["graphql"] = self.thread_page()
+        self.invoke(1)
+        paths = [request[0] for request in self.requests]
+        self.assertIn(second, paths)
+        self.assertNotIn("graphql", paths)
+        self.assertNotIn(MERGE_PR, paths)
+
+    def test_only_ccr_http_404_uses_graphql(self):
+        self.data["graphql"] = self.thread_page()
+        for failure in (401, 403, 500, "ERROR", {"status": 404}, None):
+            with self.subTest(failure=failure):
+                self.data[REVIEWS] = failure
+                self.invoke(1)
+                self.assertFalse(any(r[0] == "graphql" for r in self.requests))
+        self.data[REVIEWS] = 404
+        self.invoke(0, put=True)
+        self.assertEqual(sum(r[0] == "graphql" for r in self.requests), 1)
+
+    def test_graphql_checks_every_page_at_the_reviewed_head(self):
+        self.data[REVIEWS] = 404
+        first = self.thread_page(["a"], 2, True, "next")
+        last = self.thread_page(["b"], 2, False, "end")
+        self.data["graphql"] = {"then": [first, last]}
+        self.invoke(0, put=True)
+        one, two = [r for r in self.requests if r[0] == "graphql"]
+        for field in ("owner=sparq-org", "name=sparq", "pr=7"):
+            self.assertIn(field, one)
+        self.assertEqual(two, one + ["-f", "after=next"])
+        pull = last["data"]["repository"]["pullRequest"]
+        page = pull["reviewThreads"]
+        for obj, change in (
+            (last, {"errors": [{"message": "partial"}]}),
+            (last["data"]["repository"], {"nameWithOwner": "other/repo"}),
+            (pull, {"number": 8}), (pull, {"headRefOid": sha(95)}),
+            (page, {"totalCount": 3}), (page, {"nodes": []}),
+            (page, {"pageInfo": {}}), (page, {"pageInfo": None}),
+            (page["pageInfo"], {"endCursor": "next"}),
+            (page["pageInfo"], {"hasNextPage": 0}),
+            (page["nodes"][0], {"id": "a"}),
+            (page["nodes"][0], {"isResolved": False}),
+            (page["nodes"][0], {"isResolved": 1}),
+        ):
+            with self.subTest(change=change), patch.dict(obj, change):
+                self.invoke(1)
+        for bad in ("ERROR", None, {}, {"data": None}, self.thread_page()):
+            with self.subTest(bad=bad):
+                self.data["graphql"] = {"then": [first, bad]}
+                self.invoke(1)
+        first["data"]["repository"]["pullRequest"]["reviewThreads"]["pageInfo"]["hasNextPage"] = False
+        self.data["graphql"] = first
+        self.assertIn("incomplete", self.invoke(1))
 
     def test_rename_chain_and_late_review_threads_cannot_be_truncated(self):
         self.data[REVIEWS] = [{"resolved": True} for _ in range(100)]
@@ -1738,19 +1920,24 @@ class Guard(unittest.TestCase):
         (self.copy / "cancel-stale-runs.py").write_text("raise SystemExit(1)\n")
         self.assertIn("Could not cancel", self.invoke(0, put=True))
 
-    def test_release_label_uses_the_last_application_and_expires_loudly(self):
+    def test_release_label_has_a_daily_limit_that_a_new_label_does_not_restart(self):
         self.data["issues"] = [{"number": 123}, {"number": 88, "pull_request": {}, "state": "open"}]
 
-        def label(age):
-            return {"event": "labeled", "label": {"name": "release:landing"}, "created_at": self.when(age)}
+        def label(age, event="labeled", name="release:landing"):
+            return {"event": event, "label": {"name": name}, "created_at": self.when(age)}
 
-        self.data["issues/88/events"] = [label(400), label(120)]
+        self.data["issues/88/events"] = [label(400), label(330, "unlabeled"), label(10)]
         self.assertIn("release:landing", self.invoke(5, FIXES_MAIN="1"))
         self.assertIn(["issues?state=open&labels=release%3Alanding&per_page=100&page=1"], self.requests)
         self.data["issues/88/events"] = []
         self.invoke(1)
-        self.data["issues/88/events"] = [label(181)]
+        self.data["issues/88/events"] = [label(95), label(90, "unlabeled", "other")]
         self.assertIn("WARNING", self.invoke(0, put=True))
+        self.data["issues/88/events"] = [label(400), label(330, "unlabeled"), label(25)]
+        self.assertIn("WARNING", self.invoke(0, put=True))
+        # Only the last day counts.
+        self.data["issues/88/events"] = [label(3000), label(1380, "unlabeled"), label(25)]
+        self.invoke(5)
 
     def test_untagged_version_needs_every_release_suite_on_the_version_commit(self):
         self.data[TAG] = [{"ref": "refs/tags/v0.1.10"}]
@@ -1785,7 +1972,7 @@ class Guard(unittest.TestCase):
         self.data["actions/runs"] = listing()
         output = self.invoke(0, put=True)
         self.assertIn("WARNING", output)
-        self.assertIn("3 HOURS", output)
+        self.assertIn("90 MINUTES", output)
 
 
 HOLD_LIST = """
@@ -2038,6 +2225,15 @@ class Dependabot(unittest.TestCase):
                 self.assertEqual((entry["title"], entry["message"]),
                                  ("chore(deps): bump 7", f"This updates {says}.\n"))
                 self.assertEqual((self.gh.writes, self.shown()), ([], ""))
+
+    def test_a_drain_on_hold_does_not_look_for_updates(self):
+        self.update(7, self.ITERTOOLS)
+        self.state.change(lambda files: {q.MAIN_HOLD: "fix #3\n"})
+        self.assertIn("Every merge waits: fix #3", self.drain())
+        self.assertEqual((self.landed, q.read_queue(), self.gh.calls), ([], [], []))
+        q.resume(T0)
+        self.drain()
+        self.assertEqual(self.landed, [7])
 
     def test_what_the_caller_says_about_its_own_pull_request_is_not_used(self):
         self.update(7, self.ITERTOOLS)

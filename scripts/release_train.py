@@ -13,7 +13,7 @@ import re
 import subprocess
 import sys
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import tomllib
@@ -28,6 +28,8 @@ from lib.release_files import guard
 INTERVAL = guard.MIN_RELEASE_INTERVAL
 CONTROL = "ci/release-train.toml"
 ATTEMPTS = 3
+FOLLOW = timedelta(hours=12)  # then the ordinary schedule takes over
+PATIENCE = timedelta(hours=6)  # for an unfinished suite on main, and for one attempt to land
 ADVANCED = "main advanced, the next run continues"
 VETO = "The release maintainer requested changes on this PR. The scheduled release is on hold."
 ROOT = Path(__file__).resolve().parents[1]
@@ -79,6 +81,7 @@ class Pull:
     reviews: tuple[github.Review, ...] | None
     # The regenerated train commit must match both the observed head and version.
     history: tuple[tuple[str, str], ...]
+    checks_failed: bool = False
 
 
 @dataclass(frozen=True)
@@ -108,6 +111,24 @@ class Decision:
     issue: str = ""
 
 
+def ongoing(state: State) -> bool:
+    """Was the version PR prepared a short time ago?"""
+    return state.pr is not None and state.now - state.pr.generated_at < PATIENCE
+
+
+def ready(state: State) -> bool:
+    """May a due release start, or go on, from this main?
+
+    It starts on a green main. Merges go on meanwhile, so suites that start again after that do
+    not stop it, and after PATIENCE they cannot keep it from starting. Each of them must have
+    passed the last time. Every suite has to pass on the version commit in any case.
+    """
+    if state.health == main_health.PASSED:
+        return True
+    late = state.last_tag_at is not None and state.now - state.last_tag_at >= INTERVAL + PATIENCE
+    return state.health == github.RUNNING and (late or ongoing(state))
+
+
 def decide(state: State) -> Decision:
     """Pure policy. Unknown inputs never authorize a side effect."""
     if state.settings is None:
@@ -129,41 +150,74 @@ def decide(state: State) -> Decision:
         return Decision("WAIT_PENDING", state.foreign, issue=state.foreign)
     config, pr = state.settings, state.pr
     paused = config.train not in ("", "on")
+    slot = state.last_tag_at is not None and state.now - state.last_tag_at >= INTERVAL
     if not pr:
-        return Decision("REFRESH", f"Prepare v{state.target} from main.")
+        if state.immediate or slot and not paused and ready(state):
+            return Decision("REFRESH", f"Prepare v{state.target} from main.")
+        if paused:
+            return Decision("PAUSED", "The release train configuration holds the scheduled release.")
+        if not slot:
+            return Decision("NOTHING", "Waiting for the daily release interval.")
+        return Decision("NOTHING", f"Waiting for green main. {state.details}")
     if pr.author != branch.APP or not pr.history or pr.history[0] != (pr.head, pr.version):
         return Decision("NOTHING", "No verified App proposal at the exact head.")
     if pr.reviews is None or state.last_tag_at is None:
         return Decision("NOTHING", "Cannot read the reviews or release date.")
-    slot = state.now - state.last_tag_at >= INTERVAL
     veto = github.vetoed(pr.reviews, config.maintainer)
-    # Red main cannot release, so its fix must not wait behind the queue label.
-    red = state.health == main_health.RED
-    due = slot and not paused and not veto and not red
-    if not pr.current or pr.version != state.target:
-        if due or state.immediate or state.now - pr.generated_at >= INTERVAL:
-            return Decision(
-                "REFRESH",
-                "Regenerate the proposal on current main." + (f" {VETO}" if veto else ""),
-                landing=due and pr.version == state.target,
-            )
-        if not paused and not veto and not red:
-            return Decision("NOTHING", "Accumulating changes until the next daily refresh.")
+    stale = not pr.current or pr.version != state.target
+    # A main that cannot release must not make its own fix wait behind the queue label.
+    due = slot and not paused and not veto and ready(state)
+    if stale and (due or state.immediate):
+        # The PR was overtaken once. Hold the queue, or a busy main overtakes every refresh.
+        return Decision(
+            "REFRESH",
+            "Regenerate the proposal on current main." + (f" {VETO}" if veto else ""),
+            landing=due and pr.version == state.target,
+        )
     if veto:
         return Decision("NOTHING", VETO)
     if paused:
         return Decision("PAUSED", "The release train configuration holds the scheduled release.")
     if not slot:
         return Decision("NOTHING", "Waiting for the daily release interval.")
-    if state.health != main_health.PASSED:
-        return Decision("NOTHING", f"Waiting for green main. {state.details}", landing=due)
+    if not ready(state):
+        return Decision("NOTHING", f"Waiting for green main. {state.details}")
+    if pr.checks_failed:
+        reason = f"ci-fast failed on the version PR #{pr.number}. Fix main, then the train refreshes the PR."
+        return Decision("NOTHING", reason, issue=reason)
+    # Waiting alone never starts a hold. One from a refresh stays until the PR lands.
+    hold = pr.labelled and ongoing(state)
     if not pr.checks_passed:
-        return Decision("NOTHING", "Waiting for ci-fast on the exact PR head.", landing=True)
+        return Decision("NOTHING", "Waiting for ci-fast on the exact PR head.", landing=hold)
     if not pr.mergeable:
-        return Decision("NOTHING", "Waiting for GitHub to confirm a conflict-free merge.", landing=True)
+        return Decision("NOTHING", "Waiting for GitHub to confirm a conflict-free merge.", landing=hold)
     if not state.interval_ok:
-        return Decision("NOTHING", "The 24-hour release interval guard has not passed.", landing=True)
+        return Decision("NOTHING", "The 24-hour release interval guard has not passed.", landing=hold)
     return Decision("MERGE", "Regenerated content, checks and cadence verified.", landing=True)
+
+
+def again(state: State, decision: Decision) -> bool:
+    """Whether to look again within minutes, because a release is on its way."""
+    if state.settings is None:
+        return False
+    if state.pending_at is not None:
+        return state.now - state.pending_at < FOLLOW
+    pr, last = state.pr, state.last_tag_at
+    if (
+        state.settings.train not in ("", "on")
+        or not state.target
+        or state.failed_run
+        or state.foreign
+        or state.health == main_health.RED
+        or last is None
+        or state.now - last < INTERVAL
+    ):
+        return False
+    if decision.action in ("REFRESH", "MERGE"):
+        return True
+    if pr and (pr.checks_failed or pr.reviews is None or github.vetoed(pr.reviews, state.settings.maintainer)):
+        return False
+    return state.now - max(last + INTERVAL, pr.generated_at if pr else last) < FOLLOW
 
 
 def local_ref(repo, name):
@@ -243,6 +297,8 @@ def inspect_pr(repo, pr, head, main, plan, settings):
     if pr["title"] != branch.title(info.version):
         raise branch.Foreign("Unexpected version PR title.")
     current = branch.current(repo, head, original, main, plan)
+    wanted = current and settings.train in ("", "on")
+    passed = wanted and github.ci_fast(number, head)
     return Pull(
         number,
         head,
@@ -250,11 +306,12 @@ def inspect_pr(repo, pr, head, main, plan, settings):
         info.when,
         author,
         current,
-        current and settings.train in ("", "on") and github.ci_fast(number, head),
+        passed,
         pr["mergeable"] is True,
         any(x["name"] == github.LABEL for x in pr["labels"]),
         reviews,
         history,
+        checks_failed=wanted and not passed and github.ci_fast_failed(number, head),
     )
 
 
@@ -321,19 +378,22 @@ def observe(repo, now, settings, version=None, immediate=False, *, main=None):
     health, note = main_health.UNKNOWN, ""
     ok = False
     if (
-        proposal
-        and proposal.version == target
-        and settings.train in ("", "on")
+        settings.train in ("", "on")
         and now - last >= INTERVAL
-        and proposal.reviews is not None
-        and not github.vetoed(proposal.reviews, settings.maintainer)
+        and (
+            proposal is None
+            or proposal.reviews is not None
+            and not github.vetoed(proposal.reviews, settings.maintainer)
+        )
     ):
         health, note = github.health()
         if (
-            proposal.current
+            proposal
+            and proposal.version == target
+            and proposal.current
             and proposal.mergeable
             and proposal.checks_passed
-            and health == main_health.PASSED
+            and health in (main_health.PASSED, github.RUNNING)
         ):
             if target != plan.version:
                 plan = prepare.prepare(repo, main, target, now.date())
@@ -449,10 +509,13 @@ def propose(repo, info, patch, artifact):
     github.check_app()
     main = live_main(repo, info.base)
     commit = branch.create_commit(repo, info, tree)
-    if not branch.current(repo, commit, plan, main):
-        raise Advanced
     head = github.ref(f"heads/{branch.BRANCH}")
     pr = github.proposal(head)
+    # The queue keeps merging while the first PR for a version is built. So open it even if main moved.
+    # It cannot land before a refresh, and only an open PR can hold the queue for that.
+    opened = pr and pr["title"] == branch.title(info.version)
+    if opened and not branch.current(repo, commit, plan, main):
+        raise Advanced
     if head:
         # The decision job detects foreign proposals. Only the merge job files issues.
         verified(repo, head, info.base)
@@ -494,7 +557,7 @@ def restart(repo, attempt):
     )
 
 
-def record(env, main, state, previous, decision):
+def record(env, main, state, previous, decision, follow):
     line = f"{decision.action} — {decision.reason}"
     print(line)
     with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as stream:
@@ -517,6 +580,7 @@ def record(env, main, state, previous, decision):
         base=main,
         dry_run=env["DRY_RUN"],
         act=str(bool(act_needed)).lower(),
+        again=str(follow).lower(),
     )
 
 
@@ -580,6 +644,7 @@ def execute(job, env, repo, base):
     )
     decision = decide(state)
     if job == "decide":
+        follow = again(state, decision)
         if tip() != main:
             attempt = int(env.get("DECISION_ATTEMPT", "1"))
             if attempt < ATTEMPTS:
@@ -591,7 +656,7 @@ def execute(job, env, repo, base):
                 f"main advanced during {ATTEMPTS} attempts. The next run continues.",
                 landing=decision.landing,
             )
-        record(env, main, state, previous, decision)
+        record(env, main, state, previous, decision, follow)
         return
 
     same_pr = previous == env["PREVIOUS"] and (state.target or "") == env["VERSION"]

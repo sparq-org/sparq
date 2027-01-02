@@ -152,22 +152,18 @@ impl CorsAllowlist {
     /// keyword (we never reflect `null`).
     fn normalize_origin(raw: &str) -> Option<String> {
         let s = raw.trim().strip_suffix('/').unwrap_or(raw.trim());
-        if s.is_empty() || s.eq_ignore_ascii_case("null") {
-            return None;
-        }
+        // The opaque origin `null` ends here too: it has no scheme.
         let (scheme, rest) = s.split_once("://")?;
-        if scheme.is_empty()
+        if !scheme.starts_with(|c: char| c.is_ascii_alphabetic())
             || !scheme
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.')
-            || !scheme.as_bytes()[0].is_ascii_alphabetic()
         {
             return None;
         }
         // `rest` must be exactly the authority: host[:port]. No path/query/fragment,
         // no userinfo (`@`), no embedded slash, no whitespace.
-        if rest.is_empty()
-            || rest.contains('/')
+        if rest.contains('/')
             || rest.contains('?')
             || rest.contains('#')
             || rest.contains('@')
@@ -176,6 +172,7 @@ impl CorsAllowlist {
             return None;
         }
         let scheme_lc = scheme.to_ascii_lowercase();
+        let is_port = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
         // Split off an optional :port. Bracketed IPv6 (`[::1]` / `[::1]:8080`) is
         // handled so the colon inside the address is not mistaken for the port sep.
         let (host, port) = if let Some(after_bracket) = rest.strip_prefix('[') {
@@ -185,14 +182,14 @@ impl CorsAllowlist {
             }
             let port = match tail {
                 "" => None,
-                t => Some(t.strip_prefix(':')?),
+                t => Some(t.strip_prefix(':').filter(|p| is_port(p))?),
             };
             (format!("[{}]", inner.to_ascii_lowercase()), port)
         } else if let Some((h, p)) = rest.rsplit_once(':') {
             // Only treat the trailing colon group as a port when it is all digits;
             // otherwise it is part of an (unbracketed, so invalid) IPv6 literal, which
             // the host check below rejects via its stray-colon test.
-            if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) {
+            if is_port(p) {
                 (h.to_ascii_lowercase(), Some(p))
             } else {
                 (rest.to_ascii_lowercase(), None)
@@ -304,6 +301,47 @@ mod tests {
         assert!(a.add("https://app.example.org:notaport").is_err()); // bad port
         assert!(a.add("ht tps://app.example.org").is_err()); // space in scheme
         assert!(a.is_empty());
+    }
+
+    /// What an origin is compared as, or `None` for what is no origin.
+    #[test]
+    fn origins_are_normalised_or_refused() {
+        for (raw, kept) in [
+            ("http://a", Some("http://a")),
+            (" HTTP://A.Example/ ", Some("http://a.example")),
+            ("app+x-1.y://A", Some("app+x-1.y://a")),
+            ("https://a:8443", Some("https://a:8443")),
+            ("https://A:443/", Some("https://a:443")),
+            ("http://[2001:DB8::1]", Some("http://[2001:db8::1]")),
+            ("http://[::1]:80", Some("http://[::1]:80")),
+            ("", None),
+            ("/", None),
+            ("null", None),
+            ("a", None),
+            ("://a", None),
+            ("1http://a", None),
+            ("ht_tp://a", None),
+            ("http://", None),
+            ("http://:80", None),
+            ("http://a//", None),
+            ("http://a/b", None),
+            ("http://a?b", None),
+            ("http://a#b", None),
+            ("http://u@a", None),
+            ("http://a b", None),
+            ("http://a:", None),
+            ("http://a:80x", None),
+            ("http://::1", None),
+            ("http://::1:80", None),
+            ("http://[]", None),
+            ("http://[]:80", None),
+            ("http://[::1", None),
+            ("http://[::1]80", None),
+            ("http://[::1]:", None),
+            ("http://[::1]:80x", None),
+        ] {
+            assert_eq!(CorsAllowlist::normalize_origin(raw).as_deref(), kept, "{raw:?}");
+        }
     }
 
     #[test]

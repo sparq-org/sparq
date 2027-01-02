@@ -486,11 +486,27 @@
     font-weight: 600;
   }
 
-  /* Code blocks and tables scroll by themselves, so a wide one does not widen the page on a
-     phone. scripts/scrollable-html.mjs adds the wrapper and makes both focusable. */
+  /* Code blocks, tables and long formulas scroll by themselves, so a wide one does not widen the
+     page on a phone. scripts/scrollable-html.mjs adds the wrappers and makes them focusable. */
   .paper-prose pre,
-  .table-scroll {
+  .table-scroll,
+  .math-scroll {
     overflow-x: auto;
+  }
+  .math-scroll {
+    /* Unlike a scrolling inline block, a flex box keeps the formula on the line of the text. */
+    display: inline-flex;
+    max-width: 100%;
+    overflow-y: hidden;
+    /* Room for indices and brackets that reach out of the line, without moving the text. */
+    margin-block: -0.4em;
+    padding-block: 0.4em;
+  }
+  div.math-scroll {
+    display: block;
+  }
+  .math-scroll > math {
+    flex: none;
   }
   .table-scroll {
     margin: 1rem 0;
@@ -500,7 +516,8 @@
   }
   .spec-prose pre:focus-visible,
   .paper-prose pre:focus-visible,
-  .table-scroll:focus-visible {
+  .table-scroll:focus-visible,
+  .math-scroll:focus-visible {
     outline: 2px solid var(--ring);
     outline-offset: 2px;
   }
@@ -616,7 +633,12 @@
     color: var(--primary);
     text-decoration: underline;
     text-underline-offset: 2px;
-    white-space: nowrap;
+  }
+  /* A long reference name is wider than a phone, so there it may break. */
+  @media (width >= 40rem) {
+    .spec-prose a.spec-ref {
+      white-space: nowrap;
+    }
   }
 
   /* Informative note asides. */

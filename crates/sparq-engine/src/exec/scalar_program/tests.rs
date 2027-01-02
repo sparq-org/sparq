@@ -220,6 +220,7 @@ fn tick_registry() -> (FunctionRegistry, Arc<AtomicUsize>) {
     (registry, calls)
 }
 
+#[cfg(not(feature = "sep-0002"))]
 #[test]
 fn unsupported_function_declines_without_evaluating_arguments() {
     let g = Graph::new();

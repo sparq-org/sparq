@@ -287,3 +287,44 @@ impl Link for WebSocket {
         self.send(OpCode::Data(Data::Binary), frame, timeout)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    /// A message takes no more room than it may, and is seldom moved while it grows.
+    #[test]
+    fn a_long_message_grows_in_few_steps() {
+        const LEN: usize = 4_000_000;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        let sender = std::thread::spawn(move || {
+            let header = FrameHeader {
+                opcode: OpCode::Data(Data::Binary),
+                mask: Some([0; 4]),
+                ..Default::default()
+            };
+            let mut frame = Vec::new();
+            header.format(LEN as u64, &mut frame).unwrap();
+            frame.resize(frame.len() + LEN, 7);
+            client.write_all(&frame).unwrap();
+        });
+        let mut link = WebSocket::new(stream, Duration::from_secs(20));
+        let mut sizes = BTreeSet::new();
+        let message = loop {
+            match link.next_frame(LEN as u64, MayRead::Wait).unwrap() {
+                Received::Frame(message) => break message,
+                Received::Nothing => sizes.insert(link.message.capacity()),
+                _ => panic!("not refused"),
+            };
+        };
+        sender.join().unwrap();
+        assert_eq!(message, vec![7; LEN]);
+        assert_eq!(message.capacity(), LEN);
+        let steps = LEN.ilog2() as usize;
+        assert!(sizes.len() <= steps, "{sizes:?}");
+        assert!(sizes.iter().all(|size| *size <= LEN), "{sizes:?}");
+    }
+}

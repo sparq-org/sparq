@@ -1,12 +1,11 @@
 //! A focused Notation3 parser — the subset needed for rule reasoning (EYE-style).
 //!
-//! oxttl parses Turtle/N-Triples but NOT N3's rule/formula extensions, so we hand-roll a
-//! recursive-descent parser over the common N3 surface:
+//! This recursive-descent parser supports the following N3 constructs.
 //! - `@prefix`/`@base`, prefixed names, `<iri>`, `a` (= rdf:type)
 //! - literals: `"s"`, `"s"^^<dt>`, `"s"@lang`, integers, decimals, doubles, `true`/`false`
 //! - `_:blank`, `?var` (universally-quantified N3 variables)
 //! - `{ … }` formulae (graph terms), `( … )` collections (RDF lists)
-//! - `<< s p o >>` / `<<( s p o )>>` RDF-star quoted-triple TERMS (nested,
+//! - `<< s p o >>` / `<<( s p o )>>` triple terms in N3 (nested,
 //!   variables anywhere; both spellings are one [`Term::Triple`] value)
 //! - predicate sugar `=>` (log:implies), `<=` (reverse implies), `=` (owl:sameAs),
 //!   `is EXPR of` (inverse predicate) and `has EXPR`
@@ -45,18 +44,20 @@ pub const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
 pub const XSD_DECIMAL: &str = "http://www.w3.org/2001/XMLSchema#decimal";
 pub const XSD_DOUBLE: &str = "http://www.w3.org/2001/XMLSchema#double";
 pub const XSD_BOOLEAN: &str = "http://www.w3.org/2001/XMLSchema#boolean";
+pub(super) const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
+pub(super) const RDF_LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
 
-/// A parsed N3 document: ground/rule statements separated by the caller.
+/// An N3 document split by the parser into facts and rules.
 pub struct Parsed {
-    /// Top-level ground triples (facts).
+    /// Top-level statements other than rules, including duplicates and universal facts.
     pub facts: Vec<[Term; 3]>,
     /// `{ premise } => { conclusion }` forward rules.
     pub rules: Vec<Rule>,
     /// `{ conclusion } <= { premise }` BACKWARD rules — goal-directed, never fired forward.
     /// `{ conclusion } <= true.` is a backward rule with an empty (always-provable) premise.
     pub backward_rules: Vec<Rule>,
-    /// The document's base IRI ("" when none) — log:parsedAsN3/log:semantics
-    /// resolve relative IRIs against it.
+    /// The base supplied by the caller (empty by default). A local `@base` directive
+    /// affects parsing but does not change this field.
     pub base: String,
 }
 
@@ -78,7 +79,7 @@ pub fn parse_turtle_with_base(src: &str, base: &str) -> Result<Parsed, String> {
 
 /// As [`parse`], but resolves relative IRIs (in IRIREFs and `@prefix`/`@base`
 /// directives) against `base` — the document's own location, RFC 3986-style.
-/// An empty `base` keeps relative IRIs as written (the historical behavior).
+/// An empty `base` leaves relative IRIs unchanged until a base is declared.
 pub fn parse_with_base(src: &str, base: &str) -> Result<Parsed, String> {
     parse_with_base_checked(src, base).map_err(|e| match e {
         ParseFailure::Syntax(m) => m,
@@ -194,11 +195,11 @@ fn parse_charged(
             // The document's own quantifier scope is a formula's: charged like one, and
             // given back once the parse is done.
             p.charge(frame)?;
-            p.quants.push(Default::default());
+            p.open_scope();
         }
         let parsed = parse_document(&mut p, base, extra, replace_facts);
         if quoted {
-            p.quants.pop();
+            p.close_scope();
             p.release(frame);
         }
         parsed
@@ -217,7 +218,18 @@ fn parse_document(
     extra: impl IntoIterator<Item = [Term; 3]>,
     replace_facts: bool,
 ) -> Result<Parsed, String> {
-    let mut facts = p.document()?;
+    let facts = p.document()?;
+    classify(p, base, facts, extra, replace_facts)
+}
+
+/// The document's statements `facts` split into facts, forward rules and backward rules.
+pub(super) fn classify(
+    p: &mut Parser<'_>,
+    base: &str,
+    mut facts: Vec<[Term; 3]>,
+    extra: impl IntoIterator<Item = [Term; 3]>,
+    replace_facts: bool,
+) -> Result<Parsed, String> {
     // The document's own statements come first; with `replace_facts`, those left facts
     // once the rules are taken out are dropped.
     let own = if replace_facts { facts.len() } else { 0 };
@@ -494,12 +506,12 @@ fn rewrite_term(t: &mut Term, into_formulae: bool, f: &impl Fn(&mut Term)) {
     }
 }
 
-struct Parser<'a> {
+pub(super) struct Parser<'a> {
     // Keep the validated text for slicing spans and the byte view for scanning.
     source: &'a str,
     s: &'a [u8],
     i: usize,
-    base: String,
+    pub(super) base: String,
     // Prefix names are unescaped spans of the source. Resolve the first
     // directly and use the table only for additional declarations.
     first_prefix: Option<(&'a str, String)>,
@@ -542,7 +554,7 @@ enum Shared {
 }
 
 impl<'a> Parser<'a> {
-    fn new(src: &'a str) -> Parser<'a> {
+    pub(super) fn new(src: &'a str) -> Parser<'a> {
         Parser {
             source: src,
             s: src.as_bytes(),
@@ -659,7 +671,7 @@ impl<'a> Parser<'a> {
 
     /// `iri` resolved against the base, charged: its bound before it is resolved, settled
     /// to its length after.
-    fn resolved(&mut self, iri: &str) -> Result<String, String> {
+    pub(super) fn resolved(&mut self, iri: &str) -> Result<String, String> {
         let bound = if self.base.is_empty() || has_scheme(iri) {
             iri.len()
         } else {
@@ -717,6 +729,16 @@ impl<'a> Parser<'a> {
             false
         }
     }
+    /// Is the byte at `at` the dot that ends a statement, and not the start of a number
+    /// such as `.5`, the longer token?
+    fn dot_at(&self, at: usize) -> bool {
+        self.s.get(at) == Some(&b'.') && !self.s.get(at + 1).is_some_and(u8::is_ascii_digit)
+    }
+    fn eat_dot(&mut self) -> bool {
+        let dot = self.dot_at(self.i);
+        self.i += usize::from(dot);
+        dot
+    }
     fn starts_with(&self, kw: &str) -> bool {
         self.s[self.i..].starts_with(kw.as_bytes())
     }
@@ -728,7 +750,7 @@ impl<'a> Parser<'a> {
             return false;
         }
         self.s[self.i..end].eq_ignore_ascii_case(kw.as_bytes())
-            && self.s.get(end).is_none_or(|c| is_ws_byte(*c) || *c == b'<' || *c == b':')
+            && self.word_ends(end)
     }
 
     // ---- top level -----------------------------------------------------------
@@ -786,29 +808,35 @@ impl<'a> Parser<'a> {
                 Some(b'<') => self.read_iriref()?,
                 _ => self.read_prefixed_name()?,
             };
-            // A universal is keyed by its FULL IRI under an unforgeable prefix (GH #5391):
-            // two `@forAll` IRIs sharing a local name stay two variables, and no source
-            // quickvar can spell it (a `.` cannot occur in a VARNAME), so none can collide
-            // with or capture it. A formula-level one is named per mention ([`Self::quantified`]).
-            let term = if universal && self.quants.len() > 1 {
-                let name = self.new_string(&[FORMULA_UNIVERSAL])?;
-                self.node(Term::Var(name))?
-            } else if universal {
-                let name = self.new_string(&[UNIVERSAL_VAR, &iri])?;
-                self.node(Term::Var(name))?
-            } else {
-                let local = iri.rsplit(['#', '/']).next().unwrap_or(&iri);
-                let name = self.new_string(&["__ex_", local])?;
-                self.node(Term::Blank(name))?
-            };
-            self.charge(std::mem::size_of::<(String, Term)>())?; // the map entry
-            self.quants.last_mut().expect("scope stack").insert(iri, term);
+            self.quantify(universal, iri)?;
             self.ws();
             if !self.eat(b',') {
                 break;
             }
         }
-        self.eat(b'.');
+        self.eat_dot();
+        Ok(())
+    }
+
+    /// Declare `iri` universal or existential in the innermost open scope.
+    pub(super) fn quantify(&mut self, universal: bool, iri: String) -> Result<(), String> {
+        // A universal is keyed by its FULL IRI under an unforgeable prefix (GH #5391):
+        // two `@forAll` IRIs sharing a local name stay two variables, and no source
+        // quickvar can spell it (a `.` cannot occur in a VARNAME), so none can collide
+        // with or capture it. A formula-level one is named per mention ([`Self::quantified`]).
+        let term = if universal && self.quants.len() > 1 {
+            let name = self.new_string(&[FORMULA_UNIVERSAL])?;
+            self.node(Term::Var(name))?
+        } else if universal {
+            let name = self.new_string(&[UNIVERSAL_VAR, &iri])?;
+            self.node(Term::Var(name))?
+        } else {
+            let local = iri.rsplit(['#', '/']).next().unwrap_or(&iri);
+            let name = self.new_string(&["__ex_", local])?;
+            self.node(Term::Blank(name))?
+        };
+        self.charge(std::mem::size_of::<(String, Term)>())?; // the map entry
+        self.quants.last_mut().expect("scope stack").insert(iri, term);
         Ok(())
     }
 
@@ -835,7 +863,7 @@ impl<'a> Parser<'a> {
 
     /// The term the IRI `iri` (charged) reads as: its quantified stand-in, the empty list
     /// for `rdf:nil`, or the IRI.
-    fn iri_term(&mut self, iri: String) -> Result<Term, String> {
+    pub(super) fn iri_term(&mut self, iri: String) -> Result<Term, String> {
         if let Some(q) = self.quantified(&iri)? {
             self.release(iri.len());
             return Ok(q);
@@ -865,7 +893,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.ws();
-        let dotted = self.eat(b'.');
+        let dotted = self.eat_dot();
         if self.strict && at_form != dotted {
             return Err("'@prefix' needs a final '.'; SPARQL-style PREFIX must not have one".into());
         }
@@ -878,7 +906,7 @@ impl<'a> Parser<'a> {
         // read_iriref already resolves the new base against the current one.
         self.base = self.read_iriref()?;
         self.ws();
-        let dotted = self.eat(b'.');
+        let dotted = self.eat_dot();
         if self.strict && at_form != dotted {
             return Err("'@base' needs a final '.'; SPARQL-style BASE must not have one".into());
         }
@@ -906,7 +934,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        self.eat(b'.');
+        self.eat_dot();
         if kws.is_empty() {
             // `@keywords .` (no keywords at all) is rejected — the N3 CG
             // suite marks the empty form invalid (cwm_syntax keywords1/2)
@@ -929,14 +957,14 @@ impl<'a> Parser<'a> {
         {
             return Err(format!("invalid Turtle subject {subj:?}"));
         }
-        if matches!(self.peek(), Some(b'.') | Some(b'}') | None)
+        if (self.dot_at(self.i) || matches!(self.peek(), Some(b'}') | None))
             && (if self.strict {
                 bracket_subject
             } else {
                 true // N3: zero-predicate statements are legal
             })
         {
-            if !self.eat(b'.') && self.strict {
+            if !self.eat_dot() && self.strict {
                 return Err("statement must end with '.'".into());
             }
             // a bare subject is kept by no statement
@@ -944,7 +972,7 @@ impl<'a> Parser<'a> {
             return Ok(());
         }
         self.predicate_object_list(subj, out)?;
-        if !self.eat(b'.') && self.strict {
+        if !self.eat_dot() && self.strict {
             return Err("statement must end with '.'".into());
         }
         Ok(())
@@ -978,7 +1006,7 @@ impl<'a> Parser<'a> {
             while self.eat(b';') {
                 self.ws(); // `;;` is legal (empty list items)
             }
-            if matches!(self.peek(), Some(b'.') | Some(b']') | Some(b'}') | None) {
+            if self.dot_at(self.i) || matches!(self.peek(), Some(b']') | Some(b'}') | None) {
                 break; // trailing `;`
             }
         }
@@ -995,15 +1023,13 @@ impl<'a> Parser<'a> {
                 self.i += 2;
                 return Ok((self.fixed_iri(LOG_IMPLIES)?, false));
             }
-            if self.starts_with("<=") {
+            if self.starts_with("<=") && !self.iri_ahead() {
                 self.i += 2;
                 // `conclusion <= premise` — log:isImpliedBy; `parse` routes it into
                 // the backward-rule set (goal-directed resolution, see module doc).
                 return Ok((self.fixed_iri(LOG_IMPLIED_BY)?, false));
             }
             // `<- expr` — inverted predicate (N3 2023): `:s <- :p :o` ≡ `:o :p :s`.
-            // Disambiguate from an IRIREF `<-s>`: an IRI closes with '>' before
-            // any whitespace.
             if self.starts_with("<-") && !self.iri_ahead() {
                 self.i += 2;
                 let pred = self.term(_out)?;
@@ -1020,19 +1046,13 @@ impl<'a> Parser<'a> {
             Some(kws) => kws.contains("a"),
             None => true,
         };
-        if a_allowed && self.starts_with("a") {
-            let j = self.i + 1;
-            if j >= self.s.len() || is_ws_byte(self.s[j]) || self.s[j] == b'<' {
-                self.i += 1;
-                return Ok((self.fixed_iri(RDF_TYPE)?, false));
-            }
+        if a_allowed && self.starts_with("a") && self.word_ends(self.i + 1) {
+            self.i += 1;
+            return Ok((self.fixed_iri(RDF_TYPE)?, false));
         }
-        if !self.strict && self.starts_with("@a") {
-            let j = self.i + 2;
-            if j >= self.s.len() || is_ws_byte(self.s[j]) {
-                self.i += 2;
-                return Ok((self.fixed_iri(RDF_TYPE)?, false));
-            }
+        if !self.strict && self.starts_with("@a") && self.word_ends(self.i + 2) {
+            self.i += 2;
+            return Ok((self.fixed_iri(RDF_TYPE)?, false));
         }
         // `is EXPR of` — inverse predicate; `has EXPR` — explicit forward.
         if !self.strict {
@@ -1054,18 +1074,36 @@ impl<'a> Parser<'a> {
         Ok((pred, false))
     }
 
-    /// After `<`, does an IRIREF close (a '>' before any whitespace)?
+    /// Is the `<` at the cursor the start of an IRIREF (`<-s>`, `<=s>`), and not of an
+    /// arrow? An IRIREF is the longer token, so it wins where both can be read.
     fn iri_ahead(&self) -> bool {
         let mut j = self.i + 1;
-        while let Some(&c) = self.s.get(j) {
-            match c {
-                b'>' => return true,
-                b'<' => return false, // a second '<' — not inside any IRIREF
-                c if is_ws_byte(c) => return false,
-                _ => j += 1,
+        loop {
+            j += iriref_span(&self.s[j..]);
+            match self.s.get(j) {
+                Some(b'>') => return true,
+                Some(b'\\') => j += 1,
+                _ => return false,
             }
         }
-        false
+    }
+
+    /// Does the word that ends at `end` stand alone, and not start a longer name?
+    /// `a[` and `true.` hold a word, `ab`, `a:b` and `a.b:c` don't.
+    fn word_ends(&self, end: usize) -> bool {
+        let name = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-') || c >= 0x80;
+        match self.s.get(end) {
+            None => true,
+            Some(b'.') => {
+                // A prefix may hold dots, but not end with one.
+                let rest = &self.s[end..];
+                match rest.iter().position(|&c| !name(c) && c != b'.') {
+                    Some(n) => rest[n] != b':' || rest[n - 1] == b'.',
+                    None => true,
+                }
+            }
+            Some(&c) => !name(c) && c != b':',
+        }
     }
 
     /// Consume a whole keyword at the cursor, including N3's explicit `@kw` form.
@@ -1073,11 +1111,7 @@ impl<'a> Parser<'a> {
         let at = !self.strict && self.peek() == Some(b'@');
         let start = self.i + usize::from(at);
         let end = start + kw.len();
-        if self.s[start..].starts_with(kw.as_bytes())
-            && self.s.get(end).is_none_or(|c| {
-                is_ws_byte(*c) || matches!(c, b'.' | b';' | b',' | b')' | b']' | b'}')
-            })
-        {
+        if self.s[start..].starts_with(kw.as_bytes()) && self.word_ends(end) {
             self.i = end;
             true
         } else {
@@ -1131,13 +1165,9 @@ impl<'a> Parser<'a> {
         }
         let mut at = self.i;
         let sub = self.plain_iri(&mut at)?;
-        // In verb position, <= takes priority even if a closing '>' follows.
-        if self.s[at..].starts_with(b"<=") {
-            return None;
-        }
         let pred = self.plain_iri(&mut at)?;
         let obj = self.plain_iri(&mut at)?;
-        if self.s.get(at) != Some(&b'.') {
+        if !self.dot_at(at) {
             return None;
         }
         let row = [sub, pred, obj].map(|(ns, local)| iri_or_nil(expand_name(ns, local)));
@@ -1170,6 +1200,9 @@ impl<'a> Parser<'a> {
                     return None;
                 }
                 let local = colon + 1;
+                if probe.get(local) == Some(&b'-') {
+                    return None;
+                }
                 let end = local
                     + probe[local..].iter().position(|&c| {
                         !c.is_ascii_alphanumeric() && !matches!(c, b'_' | b'-' | b':')
@@ -1207,6 +1240,9 @@ impl<'a> Parser<'a> {
                 Some(b'^') if self.s.get(self.i + 1) == Some(&b'^') => {
                     // a `^^dt` cast on a non-literal term (old euler/N3QL
                     // surface): consume and ignore the datatype.
+                    if matches!(base, Term::Lit(..)) {
+                        return Err(format!("a second datatype at byte {}", self.i));
+                    }
                     self.i += 2;
                     let dt = self.read_iri_or_prefixed()?;
                     self.release(dt.len());
@@ -1226,7 +1262,7 @@ impl<'a> Parser<'a> {
         Ok(base)
     }
 
-    fn fresh_pathvar(&mut self) -> Result<Term, String> {
+    pub(super) fn fresh_pathvar(&mut self) -> Result<Term, String> {
         // Path steps mint EXISTENTIALS (cwm prints them as bnodes); inside a
         // rule premise the blank→variable rewrite turns them into join vars.
         self.pathvar += 1;
@@ -1268,10 +1304,13 @@ impl<'a> Parser<'a> {
                 }
                 self.i += 1;
                 let v = self.read_name()?;
-                if self.peek() == Some(b'@') {
+                let verb = |kw: &str| {
+                    self.s[self.i + 1..].starts_with(kw.as_bytes()) && self.word_ends(self.i + 1 + kw.len())
+                };
+                if self.peek() == Some(b'@') && !["a", "is", "has", "of", "true", "false"].into_iter().any(verb) {
                     // `?D@de` (euler-era language cast on a variable): ignore.
-                    self.i += 1;
-                    self.scan_name();
+                    let tag = self.language_tag()?;
+                    self.release(tag.len());
                 }
                 self.node(Term::Var(v))
             }
@@ -1420,12 +1459,15 @@ impl<'a> Parser<'a> {
         let start = self.i;
         let mut span = start;
         let mut tok = String::new();
+        // Where the local name starts, once the prefix's ':' is read.
+        let mut local = usize::MAX;
         while self.i < self.s.len() {
             let c = self.s[self.i];
             if is_ws_byte(c)
                 || matches!(c, b';' | b',' | b']' | b'}' | b')' | b'(' | b'[' | b'{' | b'!' | b'^' | b'#')
+                || matches!(c, b'"' | b'\'' | b'<' | b'>' | b'=' | b'@' | b'?' | b'+')
             {
-                break; // '#' starts a comment — never part of an (unescaped) pname
+                break; // the next token, or a comment: never part of an (unescaped) pname
             }
             if c == b'\\' {
                 // PN_LOCAL_ESC: the escaped punctuation char, literally.
@@ -1440,37 +1482,38 @@ impl<'a> Parser<'a> {
                 span = self.i;
                 continue;
             }
-            // A colon cannot be escaped in PN_LOCAL_ESC.
-            let after_colon = self.strict && self.i > start && self.s[self.i - 1] == b':';
+            if c == b':' && local == usize::MAX {
+                self.i += 1;
+                local = self.i;
+                continue;
+            }
             if c == b'.' {
-                // a dot is part of the name only when followed by another
-                // name character (`:a.b` yes; `:a. ` no — statement dot).
-                let cont = self.s.get(self.i + 1).is_some_and(|&n| {
-                    (n as char).is_alphanumeric()
-                        || matches!(n, b'_' | b'-' | b'.' | b'%' | b'\\' | b':')
-                        || n >= 0x80
-                });
+                // Dots are part of the name only between its characters (`:a.b` yes;
+                // `:a. ` and `:.` no — the statement's dot).
+                let dots = self.dots();
+                let cont = self.i != local
+                    && self.s.get(self.i + dots).is_some_and(|&n| {
+                        n.is_ascii_alphanumeric() || matches!(n, b'_' | b'-' | b'%' | b'\\' | b':') || n >= 0x80
+                    });
                 if !cont {
                     break;
                 }
-                if after_colon {
-                    return Err("local name cannot start with '.'".into());
-                }
-                self.i += 1;
+                self.i += dots;
                 continue;
+            }
+            if c == b'-' && self.i == local {
+                break; // a local name can't start with '-', a number can
             }
             if self.strict {
                 // W3C Turtle PN rules on the RAW characters (escapes were
                 // handled above): '%' needs two hex digits; other ASCII
-                // punctuation must be escaped; locals cannot start with '-'.
+                // punctuation must be escaped.
                 if c == b'%' {
                     let ok = self.s.get(self.i + 1).is_some_and(u8::is_ascii_hexdigit)
                         && self.s.get(self.i + 2).is_some_and(u8::is_ascii_hexdigit);
                     if !ok {
                         return Err("bad %-sequence in prefixed name".into());
                     }
-                } else if c == b'-' && after_colon {
-                    return Err("local name cannot start with '-'".into());
                 } else if c.is_ascii()
                     && !c.is_ascii_alphanumeric()
                     && !matches!(c, b'_' | b'-' | b'.' | b':' | b'%')
@@ -1509,21 +1552,7 @@ impl<'a> Parser<'a> {
             None => return Err(format!("bad token '{tok}' at {start}")),
         };
         let Some(mut ns) = self.namespace(pfx) else {
-            if self.strict {
-                return Err(format!("unknown prefix '{pfx}:'"));
-            }
-            // cwm resolves the well-known SWAP/RDF prefixes without declaration.
-            if let Some(ns) = well_known_prefix(pfx) {
-                return self.new_string(&[ns, local]);
-            }
-            if !pfx.is_empty() {
-                return Err(format!("unknown prefix '{pfx}:'"));
-            }
-            // An undeclared default prefix reads as @prefix : <#>.
-            let ns = self.resolved("#")?;
-            let out = self.new_string(&[&ns, local]);
-            self.release(ns.len());
-            return out;
+            return self.undeclared_name(pfx, local);
         };
         // Only a charged parse needs to reborrow the namespace after mutating the parser.
         if self.left.is_some() {
@@ -1531,6 +1560,43 @@ impl<'a> Parser<'a> {
             ns = self.namespace(pfx).expect("declared prefix");
         }
         Ok(expand_name(ns, local))
+    }
+
+    /// Expand a prefixed name whose prefix the document has not declared.
+    pub(super) fn undeclared_name(&mut self, pfx: &str, local: &str) -> Result<String, String> {
+        if self.strict {
+            return Err(format!("unknown prefix '{pfx}:'"));
+        }
+        // cwm resolves the well-known SWAP/RDF prefixes without declaration.
+        if let Some(ns) = well_known_prefix(pfx) {
+            return self.new_string(&[ns, local]);
+        }
+        if !pfx.is_empty() {
+            return Err(format!("unknown prefix '{pfx}:'"));
+        }
+        // An undeclared default prefix reads as @prefix : <#>.
+        let ns = self.resolved("#")?;
+        let out = self.new_string(&[&ns, local]);
+        self.release(ns.len());
+        out
+    }
+
+    /// LANGTAG: `@[a-zA-Z]+('-'[a-zA-Z0-9]+)*`. The canonical form is lowercase.
+    fn language_tag(&mut self) -> Result<String, String> {
+        self.i += 1;
+        let mut lang = self.read_name()?;
+        let valid = !lang.is_empty()
+            && lang.split('-').enumerate().all(|(k, part)| {
+                !part.is_empty()
+                    && part.bytes().all(|c| {
+                        c.is_ascii_alphabetic() || (k > 0 && c.is_ascii_digit())
+                    })
+            });
+        if !valid {
+            return Err(format!("invalid language tag '@{lang}'"));
+        }
+        lang.make_ascii_lowercase();
+        Ok(lang)
     }
 
     /// Skip a name.
@@ -1560,19 +1626,27 @@ impl<'a> Parser<'a> {
         self.read_span(start)
     }
 
+    /// How many dots stand at the cursor.
+    fn dots(&self) -> usize {
+        self.s[self.i..].iter().take_while(|&&c| c == b'.').count()
+    }
+
     /// A blank-node label: like a name, but dots are allowed INSIDE
-    /// (`_:b.0` — Turtle BLANK_NODE_LABEL).
+    /// (`_:b.0` — Turtle BLANK_NODE_LABEL), and it does not start with `-`.
     fn read_blank_label(&mut self) -> Result<String, String> {
         let start = self.i;
-        self.scan_name();
-        while self.peek() == Some(b'.') {
-            let cont = self.s.get(self.i + 1).is_some_and(|&n| {
+        if self.peek() != Some(b'-') {
+            self.scan_name();
+        }
+        while self.i > start && self.peek() == Some(b'.') {
+            let dots = self.dots();
+            let cont = self.s.get(self.i + dots).is_some_and(|&n| {
                 n.is_ascii_alphanumeric() || matches!(n, b'_' | b'-') || n >= 0x80
             });
             if !cont {
                 break;
             }
-            self.i += 1;
+            self.i += dots;
             self.scan_name();
         }
         self.read_span(start)
@@ -1633,30 +1707,18 @@ impl<'a> Parser<'a> {
             self.append(&mut val, ch)?;
             self.i += ch_len;
         }
-        // datatype / lang
+        // datatype / lang, which are tokens of their own: white space may stand before them
+        self.ws();
         if self.s[self.i..].starts_with(b"^^") {
             self.i += 2;
             let dt = self.read_iri_or_prefixed()?;
             self.node(Term::Lit(val, dt, None))
         } else if self.peek() == Some(b'@') {
-            self.i += 1;
-            let mut lang = self.read_name()?;
-            // LANGTAG: [a-zA-Z]+('-'[a-zA-Z0-9]+)*; canonical form is lowercase.
-            let valid = !lang.is_empty()
-                && lang.split('-').enumerate().all(|(k, part)| {
-                    !part.is_empty()
-                        && part.bytes().all(|c| {
-                            c.is_ascii_alphabetic() || (k > 0 && c.is_ascii_digit())
-                        })
-                });
-            if !valid {
-                return Err(format!("invalid language tag '@{lang}'"));
-            }
-            lang.make_ascii_lowercase();
-            let dt = self.new_string(&["http://www.w3.org/1999/02/22-rdf-syntax-ns#langString"])?;
+            let lang = self.language_tag()?;
+            let dt = self.new_string(&[RDF_LANG_STRING])?;
             self.node(Term::Lit(val, dt, Some(lang)))
         } else {
-            let dt = self.new_string(&["http://www.w3.org/2001/XMLSchema#string"])?;
+            let dt = self.new_string(&[XSD_STRING])?;
             self.node(Term::Lit(val, dt, None))
         }
     }
@@ -1720,7 +1782,7 @@ impl<'a> Parser<'a> {
         self.node(Term::Lit(txt, dt, None))
     }
 
-    fn enter(&mut self) -> Result<(), String> {
+    pub(super) fn enter(&mut self) -> Result<(), String> {
         self.depth += 1;
         if let Err(e) = super::bounded::enter_nesting(self.depth) {
             let message = e.message().to_string();
@@ -1735,7 +1797,7 @@ impl<'a> Parser<'a> {
         self.eat(b'{');
         // formula-local quantifier scope (released when the formula closes)
         self.charge(std::mem::size_of::<std::collections::HashMap<String, Term>>())?;
-        self.quants.push(Default::default());
+        self.open_scope();
         let mut triples = Vec::new();
         loop {
             self.ws();
@@ -1747,17 +1809,17 @@ impl<'a> Parser<'a> {
             }
             if self.starts_with("@forAll") || self.starts_with("@forSome") {
                 self.directive_quantifier()?;
-            } else if self.starts_with("@prefix") {
+            } else if self.starts_with("@prefix") || self.starts_with_ci("PREFIX") {
                 self.directive_prefix()?;
-            } else if self.starts_with("@base") {
+            } else if self.starts_with("@base") || self.starts_with_ci("BASE") {
                 self.directive_base()?;
             } else {
                 self.statement(&mut triples)?;
             }
         }
-        self.quants.pop();
+        self.close_scope();
         self.release(std::mem::size_of::<std::collections::HashMap<String, Term>>());
-        self.depth -= 1;
+        self.leave();
         if triples.is_empty() {
             // `{}` IS the literal true (N3 CG: the empty graph holds vacuously).
             return self.fixed_lit("true", XSD_BOOLEAN);
@@ -1792,7 +1854,7 @@ impl<'a> Parser<'a> {
             return Err(format!("expected '>>' closing a quoted triple at byte {}", self.i));
         }
         self.i += 2;
-        self.depth -= 1;
+        self.leave();
         self.charge(super::bounded::TERM_NODE_BYTES)?;
         Ok(Term::Triple(Box::new([s, p, o])))
     }
@@ -1811,7 +1873,7 @@ impl<'a> Parser<'a> {
             }
             items.push(self.term(out)?);
         }
-        self.depth -= 1;
+        self.leave();
         // A collection is a FIRST-CLASS list term (N3 semantics); `()` = rdf:nil
         // = the empty list.
         self.node(Term::List(items))
@@ -1843,11 +1905,26 @@ impl<'a> Parser<'a> {
             let named = &out[i][j];
             self.copy(named)?
         };
-        self.depth -= 1;
+        self.leave();
         Ok(node)
     }
 
-    fn fresh_bnode(&mut self) -> Result<Term, String> {
+    /// A nested construct closes.
+    pub(super) fn leave(&mut self) {
+        self.depth -= 1;
+    }
+
+    /// A formula opens its quantifier scope.
+    pub(super) fn open_scope(&mut self) {
+        self.quants.push(Default::default());
+    }
+
+    /// A formula closes its quantifier scope.
+    pub(super) fn close_scope(&mut self) {
+        self.quants.pop();
+    }
+
+    pub(super) fn fresh_bnode(&mut self) -> Result<Term, String> {
         self.bnode += 1;
         self.numbered_blank("_b", self.bnode)
     }
@@ -1913,7 +1990,7 @@ fn iri_or_nil(iri: String) -> Term {
     }
 }
 
-fn expand_name(ns: &str, local: &str) -> String {
+pub(super) fn expand_name(ns: &str, local: &str) -> String {
     let mut out = String::with_capacity(ns.len().saturating_add(local.len()));
     out.push_str(ns);
     out.push_str(local);
@@ -2383,7 +2460,7 @@ pub(super) mod parse_surface_tests {
                 false,
                 2,
             ),
-            ("<s> <=> <o> .", false, 0),
+            ("<s> <=> <o> .", false, 1),
             ("<s> <- <p> <o> .", false, 0),
             ("<s> <p> <o>!<q> .", false, 0),
             ("<s> <p> <o>, <b> ; <q> <c> .", false, 0),

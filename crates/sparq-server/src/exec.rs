@@ -142,6 +142,7 @@ pub fn prepare_with_dataset(
 /// classification needs the syntax outcome before dataset selection.
 pub(crate) struct ParsedQuery<'a> {
     pub(crate) text: &'a str,
+    base: Option<&'a str>,
     result: Result<(Query, Vec<String>), sparq_engine::VersionedParseError>,
 }
 
@@ -153,11 +154,25 @@ thread_local! {
 
 impl<'a> ParsedQuery<'a> {
     pub(crate) fn parse(text: &'a str) -> Self {
+        Self::parse_with(SparqlParser::new(), text, None)
+    }
+
+    /// Like [`parse`](Self::parse). A query without a BASE of its own gets `base`.
+    #[cfg(feature = "server")]
+    pub(crate) fn parse_at(text: &'a str, base: &'a str) -> Self {
+        match SparqlParser::new().with_base_iri(base) {
+            Ok(parser) => Self::parse_with(parser, text, Some(base)),
+            Err(_) => Self::parse(text),
+        }
+    }
+
+    fn parse_with(parser: SparqlParser, text: &'a str, base: Option<&'a str>) -> Self {
         #[cfg(all(test, feature = "server"))]
         QUERY_PARSES.set(QUERY_PARSES.get() + 1);
         Self {
             text,
-            result: sparq_engine::parse_versioned_query(SparqlParser::new(), text),
+            base,
+            result: sparq_engine::parse_versioned_query(parser, text),
         }
     }
 
@@ -172,6 +187,7 @@ pub(crate) struct PreparedRequest<'a> {
     pub(crate) form: QueryForm,
     pub(crate) query: sparq_engine::PreparedQuery,
     original: Option<&'a str>,
+    base: Option<&'a str>,
 }
 
 impl PreparedRequest<'_> {
@@ -179,7 +195,10 @@ impl PreparedRequest<'_> {
         #[cfg(all(test, feature = "server"))]
         RUNNABLE_BUILDS.set(RUNNABLE_BUILDS.get() + 1);
         if let Some(text) = self.original {
-            return text.to_owned();
+            return match self.base {
+                Some(base) => format!("BASE <{base}> {text}"),
+                None => text.to_owned(),
+            };
         }
 
         // Display includes the rewritten dataset. VERSION labels live separately.
@@ -218,6 +237,7 @@ pub(crate) fn prepare_parsed<'a>(
         form,
         query,
         original,
+        base: input.base,
     })
 }
 
@@ -261,13 +281,9 @@ impl UsingOverride {
                 })
                 .collect::<Result<Vec<_>, _>>()
         };
-        let default = map(&self.default)?;
-        let named = if self.named.is_empty() {
-            None
-        } else {
-            Some(map(&self.named)?)
-        };
-        Ok(QueryDataset { default, named })
+        // An empty list says that the WHERE clause sees no named graph, as after `USING <g>`.
+        // `None` would mean `WITH <g>`, which leaves every named graph visible.
+        Ok(QueryDataset { default: map(&self.default)?, named: Some(map(&self.named)?) })
     }
 }
 
@@ -629,6 +645,21 @@ mod tests {
         assert!(apply_update_dataset(insert, &over)
             .unwrap()
             .contains("USING <http://e/g>"));
+    }
+
+    #[test]
+    fn using_override_without_named_graphs_hides_them() {
+        let over = UsingOverride { default: vec!["http://e/g".into()], named: vec![] };
+        let text = "INSERT { GRAPH <urn:out> { ?s ?p ?o } } WHERE { { ?s ?p ?o } UNION { GRAPH ?h { ?s ?p ?o } } }";
+        let rewritten = apply_update_dataset(text, &over).unwrap();
+        let mut graph = Graph::load_dataset(
+            "<http://e/g> { <urn:s> <urn:p> 1 } <http://e/h> { <urn:s> <urn:p> 2 }",
+            "trig",
+        )
+        .unwrap();
+        sparq_engine::update_in_place(&mut graph, &rewritten).unwrap();
+        let out = sparq_engine::query(&graph, "SELECT ?o { GRAPH <urn:out> { ?s ?p ?o } }").unwrap();
+        assert_eq!(out.rows.len(), 1, "{rewritten}");
     }
 
     #[test]

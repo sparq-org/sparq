@@ -16,7 +16,7 @@ probes require a node shape, indexed targets and no pending updates. Only engine
 Like `sparq-reason`, this crate is **isolated**: `sparq-core` / `sparq-engine` never depend on
 it, so the core engine and the default wasm bundle carry zero SHACL code. The browser/JS
 consumer opts in through `sparq-wasm`'s non-default `shacl` feature
-(`Store.validate(data, shapes, format)`, a drop-in for `rdf-validate-shacl`).
+(`store.validate(data, shapes, format)` takes RDF strings and returns a JSON string).
 
 ## 🚀 Quickstart
 
@@ -42,7 +42,7 @@ let report = sparq_shacl::validate(&data, &shapes);
 if !report.conforms {
     eprintln!("{}", report.to_text());   // or report.to_turtle() for the report graph
 }
-// SHACL-1.2 default `conforms` fails on {Violation,Warning,Info}; the stricter toggle:
+// SHACL 1.2 disallows Violation, Warning and Info by default. This check is less restrictive.
 if report.conforms_violations_only() { /* fails on sh:Violation only */ }
 # assert!(!report.conforms);
 # Ok(()) }
@@ -65,7 +65,7 @@ Run `cargo run -p sparq-shacl --example validate -- data.ttl shapes.ttl [--turtl
   lenient diagnostics. Only conforming candidates qualify for `sh:targetWhere`.
   A conforming `sh:someValue` candidate resolves the check even if another failed.
 - **SHACL-SPARQL and custom components** — `sh:sparql` (§5.2) reports `sh:sourceConstraint`.
-  Pre-binding `$this` and `$value` reaches UNION branches, sibling joins and projecting sub-SELECTs.
+  Pre-bound variables reach every part of a query, also in validators, targets and SPARQL rules.
   The W3C `sparql/*` suites cover `sh:ConstraintComponent`, `sh:parameter` and `sh:validator` (§6),
   including syntax and constraints on parameter values.
 - **SHACL 1.2 node expressions** — with or without `shacl-af`, `eval_node_expression_result`
@@ -78,8 +78,8 @@ Run `cargo run -p sparq-shacl --example validate -- data.ttl shapes.ttl [--turtl
 - **SHACL Advanced Features (opt-in `shacl-af`)** — `sh:TripleRule`, `sh:SPARQLRule`, value rules,
   `sh:expression` and `sh:nodeByExpression`. `apply_rules` and standalone `conforms` use SHACL 1.0
   result semantics. Use `conforms_shacl12` for SHACL 1.2 standalone shape checks.
-  `validate_with_domain` (and its model variant) selects asserted facts or `data ∪ inferred`. `apply_rules_in_scope` /
-  `expand_dataset` take a `GraphScope` and a `Destination`, keeping asserted named graphs (gh-6614). Off ⇒ none compiles.
+  `validate_with_domain` (and its model variant) selects asserted facts or `data ∪ inferred`.
+  `apply_rules_in_scope` takes a `GraphScope`. `expand_dataset` also takes a `Destination` for inferred facts.
 - **Differential fuzzing** — a deterministic SplitMix64 fuzzer (`tests/diff_fuzz.rs`)
   cross-checks reports against pluggable reference engines (pySHACL, Jena SHACL, the
   Zazuko / `rdf-validate-shacl` Node engines); `#[ignore]`d, a nightly CI lane.
@@ -111,7 +111,7 @@ Run `cargo run -p sparq-shacl --example validate -- data.ttl shapes.ttl [--turtl
 rule failures. `validate` reports diagnostics. Neither fully validates SHACL itself. Admission follows
 SHACL 1.2 by default. `validate_strict_shacl10` uses Appendix A, counts nested results at any severity
 and ignores shape-owned `sh:condition`. SHACL 1.2 rule entailment uses `rules12` with `shacl-af`.
-Constraints can query `$shapesGraph` and SPARQL rules can query the asserted `<urn:graph:base>`.
+Constraints and validators can query `$shapesGraph` and SPARQL rules can query the asserted `<urn:graph:base>`.
 Nested shapes report once per parent route. Re-entrant recursion conforms. Paths and node expressions
 nest up to 64 levels (`path::MAX_DEPTH`).
 

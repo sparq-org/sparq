@@ -1,0 +1,102 @@
+{
+  "skippedFiles": {
+    "Mediators-test.ts": "Tests the mediators of Comunica, which this engine doesn't have.",
+    "QuerySparqlExplainPhysical-test.ts": "Compares the text of Comunica's physical plans.",
+    "QuerySparql-browser.spec.ts": "Needs a browser and the bundle of Comunica.",
+    "QuerySparql-solid-test.ts": "Comunica doesn't run it either: its packages don't work with current versions of Node."
+  },
+  "failures": [
+    {
+      "reason": "There are no actors and no physical plans here: the engine plans and runs the query itself, and `explain` gives its own text.",
+      "tests": [
+        "QuerySparqlFile-test.ts: System test: QuerySparqlFile query joins over a union whose inputs share a term order should merge-join the union",
+        "QuerySparqlFile-test.ts: System test: QuerySparqlFile query joins over a union whose inputs share a term order should merge-join a filtered union",
+        "QuerySparqlFile-test.ts: System test: QuerySparqlFile query joins over a union whose inputs share a term order should multi-merge-join the union with other patterns",
+        "QuerySparql-count-fallback-test.ts: System test: QuerySparql over SPARQL endpoints that fail COUNT queries when all endpoints fail COUNT queries with an error orders joins by the selectivity of their patterns",
+        "QuerySparql-count-fallback-test.ts: System test: QuerySparql over SPARQL endpoints that fail COUNT queries when all endpoints time out on COUNT queries orders joins by the selectivity of their patterns",
+        "QuerySparql-count-fallback-test.ts: System test: QuerySparql over SPARQL endpoints that fail COUNT queries when only the endpoint of the most selective pattern fails COUNT queries orders joins by the selectivity of their patterns",
+        "QuerySparql-test.ts: System test: QuerySparql instantiated multiple times should contain different actors",
+        "QuerySparql-test.ts: System test: QuerySparql query compositefile source should internally use a single compositefile source when grouping file sources",
+        "QuerySparql-test.ts: System test: QuerySparql explain unions created by optimizers annotates unions of alternative paths",
+        "QuerySparql-test.ts: System test: QuerySparql explain unions created by optimizers annotates unions over multiple sources",
+        "QuerySparql-test.ts: System test: QuerySparql explain a simple SPO on a raw RDF document explaining logical plan",
+        "QuerySparql-test.ts: System test: QuerySparql explain a simple SPO on a raw RDF document explaining physical plan",
+        "QuerySparql-test.ts: System test: QuerySparql explain a simple SPO on a raw RDF document explaining physical-json plan"
+      ]
+    },
+    {
+      "reason": "Gives the same solutions in another order. The query has no ORDER BY.",
+      "tests": [
+        "QuerySparql-test.ts: System test: QuerySparql query property paths should handle zero-or-more over links should correctly terminate for an n3.js store",
+        "QuerySparql-test.ts: System test: QuerySparql query property paths should handle zero-or-more over links should correctly terminate for an rdf-stores store",
+        "QuerySparql-test.ts: System test: QuerySparql query property paths should handle zero-or-more over links should correctly terminate for an rdf-stores store with nodes index",
+        "QuerySparql-test.ts: System test: QuerySparql query property paths should handle zero-or-one path with variable subject and object",
+        "QuerySparql-test.ts: System test: QuerySparql query property paths should handle zero-or-one path with variable subject and object with nodes index",
+        "QuerySparql-test.ts: System test: QuerySparql query property paths should handle zero-or-one and link path with variable subject and object"
+      ]
+    },
+    {
+      "reason": "Two sources hold the same triple. Here a query sees the sources as one graph, which has that triple once.",
+      "tests": [
+        "QuerySparql-test.ts: System test: QuerySparql query on multiple sources with a FILTER NOT EXISTS over a pattern that none of the sources has results for",
+        "QuerySparql-test.ts: System test: QuerySparql query on multiple sources with a BIND NOT EXISTS over a pattern that none of the sources has results for",
+        "QuerySparql-test.ts: System test: QuerySparql query on multiple sources with a MINUS over a pattern that none of the sources has results for"
+      ]
+    },
+    {
+      "reason": "With several sources, function calls run here and are not sent to an endpoint. So a function that only an endpoint knows is an error.",
+      "tests": [
+        "QuerySparql-test.ts: System test: QuerySparql query simple SPO on a raw RDF document extension function filter pushdown behaviour with extension functions do filter pushdown if both endpoints supports the extension function",
+        "QuerySparql-test.ts: System test: QuerySparql query simple SPO on a raw RDF document extension function filter pushdown behaviour with extension functions do filter pushdown if one endpoint doesn't support the extension function",
+        "QuerySparql-test.ts: System test: QuerySparql query simple SPO on a raw RDF document extension function filter pushdown behaviour with extension functions should evaluate extension functions client side for the endpoint that doesn't support it",
+        "QuerySparql-test.ts: System test: QuerySparql query simple SPO on a raw RDF document extension function filter pushdown behaviour with extension functions do filter pushdown if comunica doesn't define extension functions",
+        "QuerySparql-test.ts: System test: QuerySparql query simple SPO on a raw RDF document extension function pushes down an undeclared extension function only into the patterns binding its arguments"
+      ]
+    },
+    {
+      "reason": "Options that change how the evaluator of Comunica compares and caches values.",
+      "tests": [
+        "QuerySparql-test.ts: System test: QuerySparql query simple SPO on a raw RDF document functionArgumentsCache is used when provided",
+        "QuerySparql-test.ts: System test: QuerySparql query non-lexical and full term comparison nonLexicalComparison set to true",
+        "QuerySparql-test.ts: System test: QuerySparql query non-lexical and full term comparison fullTermComparison set to true",
+        "QuerySparql-test.ts: System test: QuerySparql query non-lexical and full term comparison both set to true"
+      ]
+    },
+    {
+      "reason": "The engine leaves out a solution when its FILTER gives an error, as SPARQL says, but writes no warning about it.",
+      "tests": [
+        "QuerySparql-test.ts: System test: QuerySparql query logger warning grouping should group repeated warnings"
+      ]
+    },
+    {
+      "reason": "An address that ends in /sparql is used as an endpoint at once, without asking it for a description of itself first.",
+      "tests": [
+        "QuerySparql-test.ts: System test: QuerySparql query on a remote source should time out slow SPARQL service description requests and continue processing"
+      ]
+    },
+    {
+      "reason": "Asks the endpoint for the whole CONSTRUCT and leaves out repeated triples here. The recorded responses only have the query that Comunica sends.",
+      "tests": [
+        "QuerySparql-test.ts: System test: QuerySparql query on a remote source should not push distinct construct into a SPARQL endpoint"
+      ]
+    },
+    {
+      "reason": "Reads all pages of the first service, although the query has a LIMIT. The recorded responses end before the last page.",
+      "tests": [
+        "QuerySparql-test.ts: System test: QuerySparql query on multiple sources with explicit SERVICE clauses without sources in context"
+      ]
+    },
+    {
+      "reason": "SPARQL says that a failed SERVICE SILENT gives one solution without variables. Comunica does that for endpoints too, but not for files.",
+      "tests": [
+        "QuerySparqlFile-test.ts: System test: QuerySparqlFile query SERVICE clauses targeting files should produce no results by default when silent"
+      ]
+    },
+    {
+      "reason": "Sends a PATCH request in one piece, so that it can be sent again if the connection breaks.",
+      "tests": [
+        "QuerySparql-test.ts: System test: QuerySparql update with updateQuads streams the quads to insert into the body of a PATCH request"
+      ]
+    }
+  ]
+}

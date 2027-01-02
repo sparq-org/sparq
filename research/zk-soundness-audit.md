@@ -1,6 +1,10 @@
 <!-- [OPUS-4.8] ZK soundness audit run + report consolidated by Opus 4.8 (Fable 5 unavailable) — re-review when Fable returns. -->
 # ZK prover/verifier soundness audit
 
+> **Archived code.** This document is about the manifest verifier and its circuits, which left sparq
+> on 2 January 2027. They are not sound and must not be used for real proofs. The code is in
+> [sparq-zk-compose-archive](https://github.com/sparq-org/sparq-zk-compose-archive).
+
 Adversarial soundness audit of the merged sparq ZK proof system (crates/sparq-zk, crates/sparq-zk-compose, zk/compose), run 2026-06-13 as a multi-agent workflow: threat map + 7 attack lenses + 2 independent verifiers per finding + synthesis (59 agents).
 
 ## Assurance statement

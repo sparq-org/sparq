@@ -14,6 +14,8 @@
 // the tokenizer still fails CLOSED: a line it cannot split cleanly is reported (`malformed`)
 // rather than silently skipped, so a serialiser change can never silently starve the feed.
 
+import { isLangTag, isTurtleBlankNodeLabel, isWritableIri } from "@sparq/client";
+
 /** One folded triple as three Turtle-syntax term strings, ready for `Rsp.push(s, p, o, ts)`. */
 export type FeedTriple = [s: string, p: string, o: string];
 
@@ -27,20 +29,34 @@ export interface FeedDiff {
   malformed: number;
 }
 
+function iriEnd(line: string, start: number): number {
+  const end = line.indexOf(">", start + 1);
+  if (end < 0) return -1;
+  const body = line.slice(start + 1, end).replace(/\\(?:u[\da-fA-F]{4}|U[\da-fA-F]{8})/g, "");
+  return isWritableIri(body) ? end : -1;
+}
+
 /** Read one N-Quads term starting at `i` (caller must have skipped whitespace). */
 function readTerm(line: string, i: number): { term: string; next: number } | null {
   const c = line[i];
+  if (line.startsWith("<<(", i)) {
+    const inner = readTriple(line, i + 3);
+    if (!inner || !line.startsWith(")>>", inner.next)) return null;
+    const next = inner.next + 3;
+    return { term: line.slice(i, next), next };
+  }
   if (c === "<") {
     // IRI — N-Triples/N-Quads IRIREF cannot contain an unescaped '>'.
-    const end = line.indexOf(">", i + 1);
+    const end = iriEnd(line, i);
     if (end === -1) return null;
     return { term: line.slice(i, end + 1), next: end + 1 };
   }
   if (c === "_" && line[i + 1] === ":") {
-    // Blank node label — runs to the next whitespace.
+    // A dot can occur inside the label, but never at its end.
     let j = i + 2;
-    while (j < line.length && !/\s/.test(line[j])) j++;
-    if (j === i + 2) return null;
+    while (j < line.length && !/[\s<")#]/.test(line[j])) j++;
+    while (line[j - 1] === ".") j--;
+    if (!isTurtleBlankNodeLabel(line.slice(i + 2, j))) return null;
     return { term: line.slice(i, j), next: j };
   }
   if (c === '"') {
@@ -48,7 +64,9 @@ function readTerm(line: string, i: number): { term: string; next: number } | nul
     let j = i + 1;
     while (j < line.length) {
       if (line[j] === "\\") {
-        j += 2;
+        const escape = /^\\(?:[tbnrf"'\\]|u[\da-fA-F]{4}|U[\da-fA-F]{8})/.exec(line.slice(j, j + 10));
+        if (!escape) return null;
+        j += escape[0].length;
         continue;
       }
       if (line[j] === '"') break;
@@ -60,11 +78,12 @@ function readTerm(line: string, i: number): { term: string; next: number } | nul
     if (line[end] === "@") {
       let k = end + 1;
       while (k < line.length && /[A-Za-z0-9-]/.test(line[k])) k++;
-      if (k === end + 1) return null;
+      const tag = line.slice(end + 1, k).replace(/--(?:ltr|rtl)$/, "");
+      if (!isLangTag(tag)) return null;
       end = k;
     } else if (line[end] === "^" && line[end + 1] === "^") {
       if (line[end + 2] !== "<") return null;
-      const dtEnd = line.indexOf(">", end + 3);
+      const dtEnd = iriEnd(line, end + 2);
       if (dtEnd === -1) return null;
       end = dtEnd + 1;
     }
@@ -78,32 +97,36 @@ function skipWs(line: string, i: number): number {
   return i;
 }
 
+function readTriple(line: string, at: number) {
+  const s = readTerm(line, skipWs(line, at));
+  if (!s || s.term.startsWith('"') || s.term.startsWith("<<")) return null;
+  const p = readTerm(line, skipWs(line, s.next));
+  if (!p || !p.term.startsWith("<") || p.term.startsWith("<<")) return null;
+  const o = readTerm(line, skipWs(line, p.next));
+  if (!o) return null;
+  const triple: FeedTriple = [s.term, p.term, o.term];
+  return { triple, next: skipWs(line, o.next) };
+}
+
 /**
  * Split one N-Quads line into its subject / predicate / object terms, FOLDING any graph label
  * (4th term) away. Returns `null` for a line that is not a well-formed N-Quads statement
  * (callers count these as `malformed`). Blank and comment lines must be filtered by the caller.
  */
 export function parseNQuadsLine(line: string): FeedTriple | null {
-  let i = skipWs(line, 0);
-  const s = readTerm(line, i);
-  if (!s || s.term.startsWith('"')) return null; // a literal subject is not N-Quads
-  i = skipWs(line, s.next);
-  const p = readTerm(line, i);
-  if (!p || !p.term.startsWith("<")) return null; // predicate must be an IRI
-  i = skipWs(line, p.next);
-  const o = readTerm(line, i);
-  if (!o) return null;
-  i = skipWs(line, o.next);
+  const result = readTriple(line, 0);
+  if (!result) return null;
+  let i = result.next;
   // Optional graph label (IRI or blank node) — folded away.
   if (line[i] === "<" || (line[i] === "_" && line[i + 1] === ":")) {
     const g = readTerm(line, i);
-    if (!g) return null;
+    if (!g || g.term.startsWith("<<")) return null;
     i = skipWs(line, g.next);
   }
-  // The statement terminator, then nothing but whitespace.
+  // A comment can follow the terminator.
   if (line[i] !== ".") return null;
-  if (skipWs(line, i + 1) !== line.length) return null;
-  return [s.term, p.term, o.term];
+  i = skipWs(line, i + 1);
+  return i === line.length || line[i] === "#" ? result.triple : null;
 }
 
 /** The dedup/diff key for one folded triple. `\u0000` cannot occur in an N-Quads term. */
@@ -138,11 +161,12 @@ export class SnapshotDiff implements FeedDiff {
   /** Compare up to `maxLines` more lines; `true` once the whole snapshot has been read. */
   step(maxLines: number): boolean {
     const { nquads, prevKeys } = this;
+    const eol = /\r\n?|\n/g;
     for (let n = 0; n < maxLines && this.at < nquads.length; n++) {
-      const newline = nquads.indexOf("\n", this.at);
-      const end = newline === -1 ? nquads.length : newline;
+      eol.lastIndex = this.at;
+      const end = eol.exec(nquads)?.index ?? nquads.length;
       const line = nquads.slice(this.at, end).trim();
-      this.at = end + 1;
+      this.at = eol.lastIndex || nquads.length;
       if (line === "" || line.startsWith("#")) continue;
       const triple = parseNQuadsLine(line);
       if (triple === null) {

@@ -75,3 +75,8 @@ test("packHierarchy: area follows the count, and rings hold their subclasses", (
   }
   assert.deepEqual(packHierarchy([leaf("None", 0)], 400), []);
 });
+
+test("zero-area siblings keep finite positions and leave the requested gap", () => {
+  const circles = packSiblings([0, 0, 1], 1);
+  assertApart(circles, 1);
+});

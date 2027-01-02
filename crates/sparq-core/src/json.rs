@@ -207,5 +207,10 @@ mod tests {
             let want = reference_escape(&input);
             assert_eq!(got, format!("\"{want}\""), "U+{:04X}", c as u32);
         }
+        for (input, want) in [("", r#""""#), ("a", r#""a""#)] {
+            let mut got = String::new();
+            push_string(&mut got, input);
+            assert_eq!(got, want);
+        }
     }
 }

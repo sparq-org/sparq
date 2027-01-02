@@ -307,8 +307,10 @@ impl Service {
     }
 
     fn canonicalize(&self, value: &Value) -> Result<String, ApiError> {
-        let mut value = value.clone();
+        let submitted = value;
+        let mut value = submitted.clone();
         inline_context_documents(&mut value)?;
+        let unwrapped = &value != submitted;
         // Before anything here follows the contexts, which can make much of a small document.
         sparq_jsonld::untrusted::check_untrusted_jsonld_with_contexts(
             value.to_string().as_bytes(),
@@ -323,6 +325,10 @@ impl Service {
             .map_err(|e| ApiError::new(e.to_string()))?;
         let mut expanded: Value = serde_json::from_str(&expanded)
             .map_err(|_| ApiError::new("invalid expanded JSON-LD"))?;
+        require(
+            !unwrapped || !json_literal_names_context(&expanded),
+            "a JSON literal with @context cannot stand beside a wrapped context",
+        )?;
         model::expanded_types(&expanded)?;
         i18n_datatypes(&mut expanded);
         let expanded = expanded.to_string();
@@ -402,10 +408,28 @@ fn inline_context_documents(value: &mut Value) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Whether an expanded value is a JSON literal. Its content is data, not JSON-LD.
+fn is_json_literal(expanded: &Value) -> bool {
+    expanded.get("@type").is_some_and(|kind| kind == "@json")
+}
+
+/// Whether a JSON literal in `expanded` has a member `@context`. Nothing else keeps one.
+/// `inline_context_documents` runs before the terms are known, so it unwraps those too.
+fn json_literal_names_context(expanded: &Value) -> bool {
+    match expanded {
+        Value::Object(object) => {
+            object.contains_key("@context") || object.values().any(json_literal_names_context)
+        }
+        Value::Array(values) => values.iter().any(json_literal_names_context),
+        _ => false,
+    }
+}
+
 // JSON-LD 1.1 rdfDirection = i18n-datatype, retaining direction in RDF 1.1
 // rather than passing RDF 1.2 directional literals to standard RDFC-1.0.
 fn i18n_datatypes(value: &mut Value) {
     match value {
+        value if is_json_literal(value) => (),
         Value::Object(object) => {
             if let Some(Value::String(direction)) = object.remove("@direction") {
                 let language = object
@@ -610,9 +634,10 @@ async fn did(State(service): State<Arc<Service>>) -> Json<Value> {
 }
 
 /// POST `/credentials/issue` (201), POST `/credentials/verify` (200), and
-/// POST `/presentations/verify` (200), and GET `/did.json`. Rejections return 400
-/// with a readable `message`, `errors`, and
-/// `verified: false`. Request bodies are limited to 256 KiB.
+/// POST `/presentations/verify` (200), and GET `/did.json`. Invalid requests return
+/// 400, unknown routes 404 and unsupported methods 405. Errors include `message`,
+/// `errors` and `verified: false`. Bodies are limited to 256 KiB and JSON values
+/// to depth 64, counting the root as zero.
 pub fn router(service: Service) -> Router {
     Router::new()
         .route("/credentials/issue", post(issue))

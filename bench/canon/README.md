@@ -12,10 +12,11 @@ the vendored W3C rdf-canon suite snapshot
 
 Per engine, PHASE A canonicalizes every **non-pathological** eval fixture
 (the 61 sane evals, incl. the SHA-384-parameterized case) and requires the
-output to equal the vendored expected file **byte-for-byte**. A mismatch is
-red: that engine's timing is skipped and the panel exits non-zero. Only the
-pathological fixtures are allowed to produce non-`ok` outcomes — there they
-are the *result* (PHASE B), never a harness failure:
+output to equal the vendored expected file **byte-for-byte**. A mismatch skips that
+engine's PHASE C timing and fails the panel. PHASE B records poison outcomes
+for all engines.
+For sparq, `wrong` or `accepted` also fails the panel. Smoke mode requires
+`guard` or `capped` on the negative fixture.
 
 | outcome | meaning |
 |---|---|
@@ -23,7 +24,8 @@ are the *result* (PHASE B), never a harness failure:
 | `guard` | engine refused fail-closed (its own complexity limit) — bounded, DoS-resistant |
 | `capped` | blew the HARD wall-clock cap (`CANON_CAP_S`, default 10 s) — the DoS exposure |
 | `wrong` | answered under the cap with non-matching bytes (soundness failure) |
-| `accepted` | computed a must-fail (`RDFC10NegativeEvalTest`) case at default limits |
+| `accepted` | returned output for a negative fixture or generated clique |
+| `error(rc)` | exited with another error code |
 
 Poison fixtures: the suite's `poison – evil` evals (computable given defined
 limits) + the negative 10-node blank-node clique, plus generated `gen-clique`
@@ -59,6 +61,7 @@ bash bench/canon/run.sh --smoke   # sparq only: 61-fixture byte-equality gate +
                                   # the vendored negative poison fixture under the cap
 
 # full panel (peers are gather-time installs, never committed deps):
+mkdir -p bench/competitor-results
 npm install rdf-canonize --prefix /tmp/canon-js
 CANON_NODE_MODULES=/tmp/canon-js CANON_RDF_CANON_BIN=auto \
 CANON_JSON_OUT=bench/competitor-results/canon-$(date -u +%Y%m%dT%H%M%SZ).json \
@@ -67,7 +70,8 @@ bash bench/canon/run.sh
 
 Tunables: `CANON_CAP_S` (hard cap, s), `CANON_ITERS`, `CANON_CLIQUE_SIZES`,
 `CANON_JS_MAX_WORK_FACTOR`, `CANON_RDF_CANON_VERSION`, `CANON_BENCH_BIN`.
-Results land git-ignored under `bench/competitor-results/`. First-read gap
+The full run takes separate minima for wall and engine time over `CANON_ITERS`
+(default 3). Set `CANON_JSON_OUT` to write JSON to an existing directory. First-read gap
 record: `research/gap-canon-2026-07.md`. Conformance itself is CI-gated by the
 crate suite (`cargo test -p sparq-canon`); this panel adds the cross-engine and
 DoS axes.

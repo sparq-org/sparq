@@ -25,8 +25,6 @@ const wasmAvailable = existsSync(fileURLToPath(
 
 test.describe("compiler-compatible demo state", () => {
   test.skip(!wasmAvailable, "requires the lean wasm bundle in public/wasm");
-  // Keep engine-loading interception under the test's control.
-  test.use({ serviceWorkers: "block" });
 
   test("WASM panels refresh on deltas and reset, while input edits wait for a run", async ({ page }) => {
     await gotoAppReady(page, "surface/javascript-wasm/");
@@ -181,8 +179,6 @@ Store.loadDataset = function(text, format) {
 });
 
 test.describe("hydrated site navigation", () => {
-  test.use({ serviceWorkers: "block" });
-
   test("theme selection persists across reloads and navigation", async ({ page }) => {
     await gotoAppReady(page, "examples/");
     await expect(page.locator("html")).toHaveClass(/\bdark\b/);
@@ -249,16 +245,15 @@ test.describe("hydrated site navigation", () => {
     }));
     await gotoAppReady(page, "examples/");
     const cards = page.locator("main [data-slot=card] a");
-    await expect(cards).toHaveCount(5);
+    await expect(cards).toHaveCount(4);
     expect((await cards.evaluateAll((links) => links.map((link) => link.getAttribute("href")))).sort()).toEqual([
       "/sparq/app/",
       "/sparq/showcase/mpc-100k/",
       "/sparq/showcase/solid-pairs/",
       "/sparq/showcase/verifiable-credentials/",
-      "/sparq/showcase/zk-car-hire/",
     ]);
     // A click anywhere on the card opens the demo, not only one on its title.
-    await page.locator("main [data-slot=card]").filter({ hasText: "One query, one Pod" }).click();
+    await page.locator("main [data-slot=card]").filter({ hasText: "Solid (user, app)-pair result sets" }).click();
     await expect(page).toHaveURL(/\/sparq\/showcase\/solid-pairs\/$/);
     await gotoAppReady(page, "examples/");
     await page.getByRole("link", { name: "Live SPARQL workbench", exact: true }).click();
@@ -281,9 +276,6 @@ test("subscription transcript finishes, replays and resets", async ({ page }) =>
 });
 
 test.describe("external stream registration", () => {
-  // Service-worker fetches bypass Playwright's module interception.
-  test.use({ serviceWorkers: "block" });
-
   test.beforeEach(async ({ page }) => {
     // Each handle returns its configuration and its own push counter through the UI.
     // This exercises the React lifecycle without requiring the optional RSP wasm build.

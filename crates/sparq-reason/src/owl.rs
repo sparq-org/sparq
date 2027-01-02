@@ -358,8 +358,6 @@ fn commit_candidates(
         }
         return merged;
     }
-    let prof = std::env::var("SPARQ_OWL_PROF").is_ok(); // TEMP PROFILING (removed before merge)
-    let t0 = std::time::Instant::now();
     let main_parts: Vec<&Vec<[Id; 3]>> = std::iter::once(&cand).chain(chunks.iter()).collect();
     let trp_parts: Vec<&Vec<[Id; 3]>> =
         std::iter::once(&trp_cand).chain(trp_chunks.iter()).collect();
@@ -376,7 +374,6 @@ fn commit_candidates(
             merged = true;
         }
     }
-    let t1 = std::time::Instant::now();
     // 2. canonicalize + prefilter against `all` in parallel — separately per stream, so the
     //    insert pass below knows which new facts are prp-trp-derived (→ not generators).
     let prefilter = |parts: &[&Vec<[Id; 3]>]| -> Vec<[Id; 3]> {
@@ -396,8 +393,6 @@ fn commit_candidates(
     };
     let surv_main = prefilter(&main_parts);
     let surv_trp = prefilter(&trp_parts);
-    let t3 = std::time::Instant::now();
-    let ns = surv_main.len() + surv_trp.len();
     // 4. serial insert pass. A fact surviving in BOTH streams keeps whichever marking inserts
     //    first — facts with a prp-trp derivation may be generator or not, both are correct
     //    (see [`TrpGen`]); only facts with NO prp-trp derivation must be marked, and those
@@ -416,14 +411,6 @@ fn commit_candidates(
                 new_delta.push(c);
             }
         }
-    }
-    if prof {
-        eprintln!(
-            "OWL-PROF-COMMIT cand={total} surv={ns} union={:.3} prefilter+sort={:.3} insert={:.3}",
-            (t1 - t0).as_secs_f64(),
-            (t3 - t1).as_secs_f64(),
-            t3.elapsed().as_secs_f64()
-        );
     }
     merged
 }
@@ -454,7 +441,6 @@ struct ClassFeatureIdx {
     type_subj: FxHashMap<Id, Vec<Id>>, // class -> subjects
     subj_types: FxHashMap<Id, Vec<Id>>, // subject -> classes
     lists_dirty: bool,
-    lists: FxHashMap<Id, Vec<Id>>, // decoded list head -> members
     keys: FxHashMap<Id, Vec<Id>>,  // class -> hasKey property list
     chains: FxHashMap<Id, Vec<Id>>, // property -> chain property list
     inters: FxHashMap<Id, Vec<Id>>, // class -> intersection members
@@ -518,22 +504,7 @@ impl ClassFeatureIdx {
             return;
         }
         self.lists_dirty = false;
-        self.lists.clear();
-        for &head in self.first.keys() {
-            let mut members = Vec::new();
-            let mut cur = head;
-            for _ in 0..self.first.len() + 1 {
-                match self.first.get(&cur) {
-                    Some(&m) => members.push(m),
-                    None => break,
-                }
-                match self.rest.get(&cur) {
-                    Some(&n) if n != o.rdf_nil => cur = n,
-                    _ => break,
-                }
-            }
-            self.lists.insert(head, members);
-        }
+        let (first, rest) = (&self.first, &self.rest);
         for (dst, heads) in [
             (&mut self.keys, &self.key_head),
             (&mut self.chains, &self.chain_head),
@@ -543,12 +514,44 @@ impl ClassFeatureIdx {
         ] {
             dst.clear();
             for (&s, head) in heads {
-                if let Some(l) = self.lists.get(head) {
-                    dst.insert(s, l.clone());
+                let members = read_list(
+                    *head,
+                    o.rdf_nil,
+                    |cell| first.get(&cell).copied(),
+                    |cell| rest.get(&cell).copied(),
+                );
+                // The empty list states nothing that a rule here can use.
+                if let Some(members) = members.filter(|m| !m.is_empty()) {
+                    dst.insert(s, members);
                 }
             }
         }
     }
+}
+
+/// The members of the RDF list at `head`, or `None` where the cells are not a list: one has
+/// no `rdf:first` or no `rdf:rest`, or comes twice, so that `rdf:nil` is never reached.
+///
+/// The OWL 2 RL rules take a whole list, `LIST[?h, ?e1, …, ?en]`. Part of one can prove what
+/// the ontology does not say: an `owl:intersectionOf` that lost a member has more instances,
+/// and in an endless `owl:AllDifferent` every member would differ from itself.
+fn read_list(
+    head: Id,
+    nil: Id,
+    first: impl Fn(Id) -> Option<Id>,
+    rest: impl Fn(Id) -> Option<Id>,
+) -> Option<Vec<Id>> {
+    let mut members = Vec::new();
+    let mut seen = FxHashSet::default();
+    let mut cell = head;
+    while cell != nil {
+        if !seen.insert(cell) {
+            return None;
+        }
+        members.push(first(cell)?);
+        cell = rest(cell)?;
+    }
+    Some(members)
 }
 
 /// Conservative detection of OWL feature predicates/classes that are reachable through
@@ -729,6 +732,8 @@ fn monotone_only(triples: &[[Id; 3]], v: &Vocab, o: &Owl) -> Option<crate::rdfs:
 }
 
 /// Expand `triples` in place with the OWL 2 RL (+ RDFS) closure. Returns NEW triple count.
+/// Duplicate inputs are removed and order can change. With `quoted-triples`, this also
+/// runs both reification bridge rules.
 pub fn materialize_owl_rl(dict: &mut Dict, triples: &mut Vec<[Id; 3]>) -> usize {
     materialize_owl_rl_traced(dict, triples, &mut Trace::off())
 }
@@ -760,9 +765,8 @@ pub(crate) fn materialize_owl_rl_traced(
     pre + added
 }
 
-/// sq-afun3 (second increment of kern/quoted-triple-infer): the OWL 2 RL
-/// (+ RDFS) closure with the quoted-triple reify layer driven in an explicit
-/// [`ReifyMode`](crate::reify::ReifyMode). [`materialize_owl_rl`] is exactly
+/// Compute the OWL 2 RL (+ RDFS) closure with an explicit reification bridge mode
+/// [`ReifyMode`](crate::ReifyMode). [`materialize_owl_rl`] is exactly
 /// `ReifyMode::Bridge`; `ReifyMode::DestructureOnly` is the STRICT-OPACITY variant —
 /// reif-dtr recovers the classic vocabulary from as-written quotations, but reif-ctr
 /// never runs, so inference never mints a triple term (in particular the documented
@@ -1059,17 +1063,9 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>, trace: &mut Trace
     let mut schema = Schema::default();
     let mut schema_stale = true;
 
-    // TEMP PROFILING (dev only, removed before merge): SPARQ_OWL_PROF=1 prints phase totals.
-    let prof = std::env::var("SPARQ_OWL_PROF").is_ok();
-    let (mut t_schema, mut t_gen, mut t_scm, mut t_fpifp, mut t_class, mut t_commit, mut t_merge) =
-        (0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
-    let mut rounds = 0usize;
     let mut committed = 0usize;
-    let now = std::time::Instant::now;
 
     loop {
-        rounds += 1;
-        let __t = now();
         let schema_dirty = schema_stale
             || delta.iter().any(|t| {
                 let p = t[1];
@@ -1079,10 +1075,8 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>, trace: &mut Trace
             schema = Schema::build(&all, &v);
             schema_stale = false;
         }
-        t_schema += __t.elapsed().as_secs_f64();
         let mut cand: Vec<[Id; 3]> = Vec::new();
         let mut trp_cand: Vec<[Id; 3]> = Vec::new();
-        let __t = now();
 
         // Delta-driven rules, fused into ONE per-fact emitter so the sweep over `delta` can fan
         // out over rayon (every index it joins against is read-only here):
@@ -1235,8 +1229,6 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>, trace: &mut Trace
         for &t in fused {
             emit_delta(t, None, &mut cand, &mut trp_cand);
         }
-        t_gen += __t.elapsed().as_secs_f64();
-        let __t = now();
 
         // --- scm-dom1/2, scm-rng1/2: domain/range propagate UP subClassOf and DOWN
         // subPropertyOf (makes the schema-level domain/range closure explicit). Re-fired only
@@ -1278,12 +1270,8 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>, trace: &mut Trace
             trace.mark(SCM_DOM_RNG, cand.len());
         }
 
-        t_scm += __t.elapsed().as_secs_f64();
-        let __t = now();
         // (prp-fp / prp-ifp / prp-trp are fused into the delta sweep above — all delta-driven
         // against the incrementally-maintained `out`/`inc`/`gen` adjacency.)
-        t_fpifp += __t.elapsed().as_secs_f64();
-        let __t = now();
         // --- list/restriction rules (prp-spo2, cls-svf/avf/hv, cls-int, scm-uni) ------
         // Decode RDF lists + restrictions + class lists once, plus the adjacency / type
         // indexes the rules join over. Skipped wholesale when the ontology uses none of these
@@ -1594,8 +1582,6 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>, trace: &mut Trace
             }
             trace.mark("scm-hv, scm-svf1/2, scm-avf1/2", cand.len());
         } // uses_class_features
-        t_class += __t.elapsed().as_secs_f64();
-        let __t = now();
 
         let mut new_delta: Vec<[Id; 3]> = Vec::new();
         // A traced run commits each rule's conclusions separately, to credit the new facts.
@@ -1678,7 +1664,6 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>, trace: &mut Trace
         let merged = merged | traced_merge;
         committed += new_delta.len();
         trace.round(new_delta.len());
-        t_commit += __t.elapsed().as_secs_f64();
         // sq-qonbz.2 — extend DeltaAdj with the newly-committed facts whose
         // predicate is in `need`. This mirrors the `or_default().push()` updates that
         // `commit_serial`/`commit_candidates` apply to `out`/`inc` above. Per-round cost is
@@ -1689,7 +1674,6 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>, trace: &mut Trace
                 adj.extend_one(s, p, obj);
             }
         }
-        let __t = now();
         if merged {
             // A merge rewrites representatives across `all`; recanonicalize, rebuild the
             // incremental indexes, and run a full (naive) round next so nothing is missed. Merges
@@ -1714,7 +1698,6 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>, trace: &mut Trace
             // (delta = the whole rewritten `all`) reseeds it.
             cf = ClassFeatureIdx::default();
             delta = all.iter().copied().collect();
-            t_merge += __t.elapsed().as_secs_f64();
         } else if new_delta.is_empty() {
             break;
         } else {
@@ -1761,13 +1744,6 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>, trace: &mut Trace
             }
         }
     }
-    if prof {
-        eprintln!(
-            "OWL-PROF rounds={rounds} schema={t_schema:.3} gen={t_gen:.3} scm={t_scm:.3} \
-             fpifp={t_fpifp:.3} class={t_class:.3} commit={t_commit:.3} merge={t_merge:.3}"
-        );
-    }
-    let __t = now();
 
     trace.start();
     // EXPAND the owl:sameAs equivalence classes back into the full closure: every canonical
@@ -1848,10 +1824,6 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>, trace: &mut Trace
         expanded
     };
 
-    if prof {
-        eprintln!("OWL-PROF expand={:.3}", __t.elapsed().as_secs_f64());
-    }
-    let __t = now();
 
     // Final ordering: original (sorted) then the genuinely-new facts (sorted + deduplicated —
     // set semantics). The filter and both sorts parallelize (the `rdfs::dedup_derived` pattern).
@@ -1887,9 +1859,6 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>, trace: &mut Trace
     triples.clear();
     triples.append(&mut base);
     triples.extend(derived);
-    if prof {
-        eprintln!("OWL-PROF finalsort={:.3}", __t.elapsed().as_secs_f64());
-    }
     if !classes.is_empty() {
         // Every committed fact is in the closure; the expansion derived the rest.
         let expanded = added.saturating_sub(committed);
@@ -1979,21 +1948,11 @@ pub fn inconsistencies(dict: &Dict, triples: &[[Id; 3]]) -> Vec<String> {
         first_obj.entry((s, p)).or_insert(ob);
     }
     let list = |head: Id| -> Vec<Id> {
-        let mut items = Vec::new();
-        let mut cur = head;
-        let mut guard = 0;
-        while cur != rdf_nil && guard < 10_000 {
-            guard += 1;
-            match first_obj.get(&(cur, rdf_first)) {
-                Some(&f) => items.push(f),
-                None => break,
-            }
-            match first_obj.get(&(cur, rdf_rest)) {
-                Some(&r) => cur = r,
-                None => break,
-            }
-        }
-        items
+        let object = |p: Id| {
+            let first_obj = &first_obj;
+            move |cell: Id| first_obj.get(&(cell, p)).copied()
+        };
+        read_list(head, rdf_nil, object(rdf_first), object(rdf_rest)).unwrap_or_default()
     };
 
     // prp-asyp: an asymmetric property holding in both directions.
@@ -3399,6 +3358,145 @@ mod tests {
             "with no prp-rfx there is no self-loop for prp-irp to clash on, so RL reports \
              consistent where full OWL would not"
         );
+    }
+
+    /// Only a chain of cells that ends in `rdf:nil` is a list, whatever `rdf:nil` itself is
+    /// said to hold. The rules draw nothing from a chain that breaks off or runs in a circle,
+    /// and the consistency check reports no clash for it.
+    #[test]
+    fn cells_that_are_no_list_prove_nothing() {
+        let mut dict = Dict::new();
+        let mut e = |l: &str| ex(&mut dict, l);
+        let (k, l, m) = (e("K"), e("L"), e("M"));
+        let (x, y, z) = (e("x"), e("y"), e("z"));
+        let (named, axiom) = (e("Named"), e("axiom"));
+        let (one, two) = (e("one"), e("two"));
+        let ty = dict.intern_iri(rdf::TYPE.as_str());
+        let [first, rest, nil] =
+            ["first", "rest", "nil"].map(|l| dict.intern_iri(&format!("{RDF}{l}")));
+        let mut o = |frag: &str| owl(&mut dict, frag);
+        let (union, inter, members) = (o("unionOf"), o("intersectionOf"), o("members"));
+        let (disjoint, different) = (o("AllDisjointClasses"), o("AllDifferent"));
+
+        // `one` holds K, `two` holds L; `x` is a K, `y` a K and an L, `z` an M.
+        let cells = [[one, first, k], [one, rest, two], [two, first, l]];
+        let types = [[x, ty, k], [y, ty, k], [y, ty, l], [z, ty, m]];
+        // The consequences of `:Named p (K L)` and the clashes of an axiom about it.
+        let mut run = |last: &[[Id; 3]]| {
+            let with = |axiom: &[[Id; 3]]| {
+                [&cells[..], &types[..], last, axiom].concat()
+            };
+            let mut typed = Vec::new();
+            for p in [union, inter] {
+                let mut triples = with(&[[named, p, one]]);
+                materialize_owl_rl(&mut dict, &mut triples);
+                typed.push([x, y, z].map(|i| triples.contains(&[i, ty, named])));
+            }
+            let clashes = [disjoint, different].map(|class| {
+                inconsistencies(&dict, &with(&[[axiom, ty, class], [axiom, members, one]])).len()
+            });
+            (typed, clashes)
+        };
+
+        // A list: y is in both classes, so they are not disjoint.
+        let whole = run(&[[two, rest, nil]]);
+        assert_eq!(whole, (vec![[true, true, false], [false, true, false]], [1, 0]));
+        // A member of `rdf:nil` does not make the list any longer.
+        assert_eq!(run(&[[two, rest, nil], [nil, first, m], [nil, rest, one]]), whole);
+
+        let nothing = (vec![[false; 3]; 2], [0, 0]);
+        for last in [
+            vec![],                               // the last cell has no rest
+            vec![[two, rest, m]],                 // the rest is no cell
+            vec![[two, rest, one]],               // back to the start
+            vec![[two, rest, two]],               // the last cell for ever
+            vec![[two, rest, m], [m, rest, nil]], // a cell without a member
+        ] {
+            assert_eq!(run(&last), nothing, "{last:?}");
+        }
+    }
+
+    /// Random cells, whole, broken and circular, against the definition: a list of `n`
+    /// members reaches `rdf:nil` in `n` steps, and no list has more members than cells.
+    #[test]
+    fn random_cells_prove_what_their_lists_prove() {
+        fn members(cells: &[(Option<usize>, Option<usize>)], at: usize) -> Option<Vec<usize>> {
+            let (mut found, mut at) = (Vec::new(), at);
+            for _ in 0..=cells.len() {
+                if at == cells.len() {
+                    return Some(found); // rdf:nil
+                }
+                found.push(cells[at].0?);
+                at = cells[at].1?;
+            }
+            None
+        }
+        let mut seed = 0x5EED_u64;
+        let mut below = |n: usize| {
+            seed = seed.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(0x1405_7B7E_F767_814F);
+            (seed >> 33) as usize % n
+        };
+        let mut dict = Dict::new();
+        let ty = dict.intern_iri(rdf::TYPE.as_str());
+        let [first, rest, nil] =
+            ["first", "rest", "nil"].map(|l| dict.intern_iri(&format!("{RDF}{l}")));
+        let mut ids = |l: &str| [0, 1, 2, 3].map(|i| ex(&mut dict, &format!("{l}{i}")));
+        let (cell, class, individual) = (ids("cell"), ids("C"), ids("i"));
+        let (union, inter) = (ex(&mut dict, "Union"), ex(&mut dict, "Inter"));
+        let (union_of, inter_of) = (owl(&mut dict, "unionOf"), owl(&mut dict, "intersectionOf"));
+        let mut whole = 0;
+        for _ in 0..4_000 {
+            // `cells[c] = (member, next)`, where the next cell 4 is `rdf:nil`.
+            let cells: Vec<_> = (0..4)
+                .map(|_| {
+                    let member = (below(12) > 0).then(|| below(4));
+                    (member, (below(12) > 0).then(|| below(5)))
+                })
+                .collect();
+            let typed = [0; 4].map(|_| [0; 4].map(|_| below(2) == 0));
+            let mut triples = vec![[union, union_of, cell[0]], [inter, inter_of, cell[0]]];
+            for (c, &(member, next)) in cells.iter().enumerate() {
+                triples.extend(member.map(|m| [cell[c], first, class[m]]));
+                triples.extend(next.map(|n| [cell[c], rest, *cell.get(n).unwrap_or(&nil)]));
+            }
+            for (i, classes) in typed.iter().enumerate() {
+                let of = (0..4).filter(|&c| classes[c]);
+                triples.extend(of.map(|c| [individual[i], ty, class[c]]));
+            }
+            materialize_owl_rl(&mut dict, &mut triples);
+            let list = members(&cells, 0);
+            whole += usize::from(list.is_some());
+            for (i, classes) in typed.iter().enumerate() {
+                let any = list.as_ref().is_some_and(|l| l.iter().any(|&c| classes[c]));
+                let all = list.as_ref().is_some_and(|l| l.iter().all(|&c| classes[c]));
+                assert_eq!(triples.contains(&[individual[i], ty, union]), any, "{cells:?} {i}");
+                assert_eq!(triples.contains(&[individual[i], ty, inter]), all, "{cells:?} {i}");
+            }
+        }
+        assert!((500..3_500).contains(&whole), "{whole} of 4,000 are lists");
+    }
+
+    /// A long list is read to its end.
+    #[test]
+    fn a_long_list_is_read_whole() {
+        let mut dict = Dict::new();
+        let ty = dict.intern_iri(rdf::TYPE.as_str());
+        let [first, rest, nil] =
+            ["first", "rest", "nil"].map(|l| dict.intern_iri(&format!("{RDF}{l}")));
+        let (axiom, x) = (ex(&mut dict, "axiom"), ex(&mut dict, "x"));
+        let classes: Vec<Id> = (0..12_000).map(|i| ex(&mut dict, &format!("K{i}"))).collect();
+        let cells: Vec<Id> = (0..12_000).map(|i| ex(&mut dict, &format!("cell{i}"))).collect();
+        let mut triples = vec![
+            [axiom, ty, owl(&mut dict, "AllDisjointClasses")],
+            [axiom, owl(&mut dict, "members"), cells[0]],
+            [x, ty, classes[0]],
+            [x, ty, classes[11_999]],
+        ];
+        for (i, &cell) in cells.iter().enumerate() {
+            let next = cells.get(i + 1).copied().unwrap_or(nil);
+            triples.extend([[cell, first, classes[i]], [cell, rest, next]]);
+        }
+        assert_eq!(inconsistencies(&dict, &triples).len(), 1);
     }
 
     // Regression for review 1402: an OWL feature predicate introduced via RDFS

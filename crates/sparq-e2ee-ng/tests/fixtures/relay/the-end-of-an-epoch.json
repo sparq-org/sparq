@@ -1,0 +1,99 @@
+{
+  "id": "relay/the-end-of-an-epoch",
+  "requirements": ["RL-3"],
+  "why": "The administrator removes Bob, who still listens on the old topic t0. The relay takes no further announcement there, tells Bob and whoever asks later which commit ended the epoch, and names the new topic t1 to neither. Only the administrator can do this. The old blocks stay available, because the administrator did not ask to delete them.",
+  "topics": {"t0": 3, "t1": 4},
+  "admissions": [
+    {"of": "alice", "to": "t0"},
+    {"of": "bob", "to": "t0"},
+    {"of": "alice", "to": "t1"}
+  ],
+  "blocks": [
+    {"name": "a", "text": "a"},
+    {"name": "b", "text": "b"},
+    {"name": "late", "text": "late"},
+    {"name": "c", "text": "c"},
+    {"name": "transition", "text": "transition"}
+  ],
+  "steps": [
+    {
+      "store": {
+        "by": "alice",
+        "in": "t0",
+        "blocks": ["a", "b", "late"],
+        "expect": "accepted"
+      }
+    },
+    {"subscribe": {"as": "bob", "to": "t0"}},
+    {"announce": {"by": "alice", "in": "t0", "commit": "a", "expect": "accepted"}},
+    {"hears": {"as": "bob", "announced": ["a"]}},
+    {
+      "endEpoch": {
+        "by": "mallory",
+        "of": "t0",
+        "next": "t1",
+        "with": "b",
+        "expect": "refused"
+      }
+    },
+    {
+      "endEpoch": {
+        "by": "alice",
+        "of": "t0",
+        "next": "t1",
+        "with": "b",
+        "expect": "refused"
+      }
+    },
+    {"announce": {"by": "alice", "in": "t0", "commit": "b", "expect": "accepted"}},
+    {"hears": {"as": "bob", "announced": ["b"]}},
+    {
+      "endEpoch": {
+        "by": "admin",
+        "of": "t0",
+        "next": "t1",
+        "with": "transition",
+        "expect": "accepted"
+      }
+    },
+    {
+      "hears": {
+        "as": "bob",
+        "announced": [],
+        "retiredBy": "transition",
+        "doesNotName": ["t1"]
+      }
+    },
+    {"announce": {"by": "alice", "in": "t0", "commit": "late", "expect": "refused"}},
+    {"announce": {"by": "bob", "in": "t0", "commit": "late", "expect": "refused"}},
+    {
+      "list": {
+        "in": "t0",
+        "announced": ["a", "b"],
+        "retiredBy": "transition",
+        "doesNotName": ["t1"]
+      }
+    },
+    {
+      "store": {
+        "by": "alice",
+        "in": "t1",
+        "blocks": ["transition", "c"],
+        "expect": "accepted"
+      }
+    },
+    {
+      "announce": {
+        "by": "alice",
+        "in": "t1",
+        "commit": "transition",
+        "expect": "accepted"
+      }
+    },
+    {"announce": {"by": "alice", "in": "t1", "commit": "c", "expect": "accepted"}},
+    {"announce": {"by": "bob", "in": "t1", "commit": "c", "expect": "refused"}},
+    {"hears": {"as": "bob", "announced": []}},
+    {"list": {"in": "t1", "announced": ["transition", "c"]}},
+    {"fetch": {"in": "t0", "identifiers": ["a", "b"], "expect": ["a", "b"]}}
+  ]
+}

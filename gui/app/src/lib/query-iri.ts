@@ -9,14 +9,19 @@ const UCS =
 const PCT = "%[0-9A-Fa-f]{2}";
 const REG = `[A-Za-z0-9\\-._~!$&'()*+,;=${UCS}]|${PCT}`;
 const PCHAR = `[A-Za-z0-9\\-._~!$&'()*+,;=:@${UCS}]|${PCT}`;
+const IP_LITERAL = String.raw`\[(?:([0-9a-fA-F:.]+)|[vV][0-9a-fA-F]+\.[A-Za-z0-9._~!$&'()*+,;=:-]+)\]`;
+const PRIVATE = String.raw`[\uE000-\uF8FF\u{F0000}-\u{FFFFD}\u{100000}-\u{10FFFD}]`;
 const ABSOLUTE_IRI = new RegExp(
   `^[A-Za-z][A-Za-z0-9+\\-.]*:` +
-    `(?://(?:(?:${REG}|:)*@)?(?:${REG})*(?::[0-9]*)?(?:/(?:${PCHAR}|/)*)?|(?!//)(?:${PCHAR}|/)*)` +
-    `(?:\\?(?:${PCHAR}|[/?])*)?(?:#(?:${PCHAR}|[/?])*)?$`,
+    `(?://(?:(?:${REG}|:)*@)?(?:(?:${REG})*|${IP_LITERAL})(?::[0-9]*)?(?:/(?:${PCHAR}|/)*)?|(?!//)(?:${PCHAR}|/)*)` +
+    `(?:\\?(?:${PCHAR}|${PRIVATE}|[/?])*)?(?:#(?:${PCHAR}|[/?])*)?$`,
   "u",
 );
 
 /** Whether a query can name this IRI. Only full IRIs: a query here has no base to resolve one. */
 export function isQueryIri(iri: string): boolean {
-  return isWritableIri(iri) && ABSOLUTE_IRI.test(iri);
+  if (!isWritableIri(iri)) return false;
+  const match = ABSOLUTE_IRI.exec(iri);
+  // Use the URL parser for IPv6 only. Other IRI components have different rules.
+  return match !== null && (match[1] === undefined || URL.canParse(`http://[${match[1]}]/`));
 }

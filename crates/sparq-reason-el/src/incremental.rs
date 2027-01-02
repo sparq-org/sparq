@@ -41,8 +41,7 @@ use sparq_core::dict::{Dict, Id};
 /// whether the edit was actually handled incrementally.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditDisposition {
-    /// The edit changed nothing: every added triple was already present and every removed one
-    /// absent. No re-classification of any kind ran.
+    /// The net change was empty. No reclassification ran.
     NoOp,
     /// The live saturation was repaired: extended with the axioms the edit added, and recomputed
     /// where an axiom it dropped may have contributed.
@@ -63,15 +62,15 @@ impl EditDisposition {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FullReason {
     /// (`rbox` only) the edit added or removed a role axiom (`rdfs:subPropertyOf`,
-    /// `owl:propertyChainAxiom` or `owl:TransitiveProperty`) or edited the list of a property
+    /// `owl:equivalentProperty`, `owl:propertyChainAxiom` or `owl:TransitiveProperty`) or edited the list of a property
     /// chain, which changes the automaton every existing link is closed under.
     RoleAxiom,
     /// (`cdomain` only) the graph or the edit carries concrete-domain vocabulary. Those datatype
     /// concepts are minted by a whole-graph pre-pass whose node-to-concept map the delta path
     /// cannot reconstruct, so every edit on such a graph takes the full path.
     ConcreteDomain,
-    /// Earlier edits left so many concepts behind that the concept index has more than doubled
-    /// since it was last built, so it was rebuilt without them.
+    /// During repair the concept count exceeded twice its size at the last full build
+    /// plus 1024, so the classifier rebuilt the index.
     Compaction,
 }
 
@@ -82,7 +81,7 @@ pub struct IncrementalReport {
     pub disposition: EditDisposition,
     /// Triples in `added` that were genuinely new (already-present ones are ignored).
     pub added_triples: usize,
-    /// Triples in `removed` that were genuinely present (absent ones are ignored).
+    /// Distinct present triples removed, excluding any also in `added`.
     pub removed_triples: usize,
     /// Normal-form axioms the edit contributed. `0` on a full re-classification (which re-derives
     /// the whole axiom set rather than a delta) and on a no-op.
@@ -206,8 +205,8 @@ impl IncrementalClassifier {
     /// yields the post-edit lattice, which equals a full re-classification of the edited graph on
     /// either path.
     ///
-    /// Already-present additions and absent removals are ignored (they change nothing), so a
-    /// re-applied edit is a [`EditDisposition::NoOp`] rather than a duplicated axiom.
+    /// Removals precede additions, so a triple in both lists stays present. Repeated
+    /// entries count once. Reapplying the edit yields [`EditDisposition::NoOp`].
     pub fn apply_edits(
         &mut self,
         dict: &Dict,
@@ -284,8 +283,15 @@ impl IncrementalClassifier {
         let self_before = self.ex.names.self_concepts().collect();
         let added = extract::extract_added(dict, &self.triples, new_triples, &mut self.ex.names);
         self.ex.report.skipped_axioms += added.skipped;
+        self.set_skipped_property_axioms(added.skipped_property_axioms);
         self.ex.axioms.extend_from_slice(&added.axioms);
         self.resume(Vec::new(), added.axioms, &self_before, report);
+    }
+
+    /// A class expression that uses one more property can make an axiom about it count.
+    fn set_skipped_property_axioms(&mut self, now: usize) {
+        let before = std::mem::replace(&mut self.ex.skipped_property_axioms, now);
+        self.ex.report.skipped_axioms = self.ex.report.skipped_axioms - before + now;
     }
 
     /// Applies any other edit: re-extracts the class axioms and repairs the saturation for the
@@ -306,7 +312,8 @@ impl IncrementalClassifier {
         let removed = missing_from(&self.ex.axioms, &after.axioms);
         let added = missing_from(&after.axioms, &self.ex.axioms);
         self.ex.axioms = after.axioms;
-        self.ex.report.skipped_axioms = after.skipped;
+        self.ex.report.skipped_axioms = after.skipped + after.skipped_property_axioms;
+        self.ex.skipped_property_axioms = after.skipped_property_axioms;
         self.resume(removed, added, &self_before, report);
         Ok(())
     }

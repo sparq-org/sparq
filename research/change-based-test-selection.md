@@ -1,7 +1,10 @@
 # Change-based test + benchmark selection for CI (sq-fmx4u)
 
-**Status:** design record (provisional — graduates into the AGENTS.md gate table +
-`.github/` docs once implemented). Authored under the proceed-and-document rule.
+**Status:** built. `scripts/ci_select.py`, `scripts/ci_fast_scope.py` and `ci/path-ownership.toml`
+choose what runs, and they are the source of truth. [`AGENTS.md`](../AGENTS.md) and
+[`docs/branch-protection.md`](../docs/branch-protection.md) describe the checks of today, which are
+no longer the ones that §1 and §5 name.
+
 **Author:** Claude Fable 5 (SPARQ architect tier), 2026-07-02. [FABLE-5]
 **Implementation:** decomposed into disjoint child beads under `sq-fmx4u` (§8).
 
