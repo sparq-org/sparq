@@ -34,6 +34,7 @@ fn parse(rdf: &str, format: &str) -> Result<Policy, String> {
 }
 
 /// Apply the desktop preview's default-graph semantics to a query on an already filtered store.
+/// Throws if the query exceeds 64 KiB or the rewrite fails.
 #[wasm_bindgen(js_name = wrapForView)]
 pub fn wrap_for_view(query: &str) -> Result<String, JsError> {
     if query.len() > MAX_QUERY_BYTES {
@@ -51,8 +52,10 @@ pub struct Policy(PolicyPreview);
 #[wasm_bindgen]
 impl Policy {
     /// Parses an ODRL policy from an RDF document. `format` is `"turtle"`, `"ntriples"`,
-    /// `"nquads"` or `"trig"`. Throws if the RDF does not parse or the policy is refused as
-    /// ambiguous or malformed. A document without ODRL rules is a policy that denies everything.
+    /// `"nquads"` or `"trig"`. Named graphs are folded into the default graph. Throws on
+    /// invalid RDF, ambiguous or malformed policies, or exceeded limits. Limits include
+    /// 256 KiB of RDF, 64 bytes for `format`, 96 rules and 4096 bytes per rule ID, action
+    /// or target. A policy without rules denies everything.
     #[wasm_bindgen(constructor)]
     pub fn new(rdf: &str, format: &str) -> Result<Policy, JsError> {
         parse(rdf, format).map_err(|e| JsError::new(&e))
@@ -108,7 +111,8 @@ impl Policy {
         sparq_policy::conflict_admissibility(self.0.policy()).err()
     }
 
-    /// Does this policy allow everything the other allows?
+    /// Returns `"contains"` if this policy allows everything the other allows, `"notContained"`
+    /// if it does not, or `"unknown"` if the comparison is inconclusive.
     pub fn contains(&self, other: &Policy) -> String {
         match sparq_policy::contains(self.0.policy(), other.0.policy()) {
             Containment::Contains => "contains",
@@ -123,15 +127,16 @@ impl Policy {
         sparq_policy::evaluate(self.0.policy(), &request.0).into()
     }
 
-    /// Decides `action` on `target` for `party` with the collection memberships that the policy
-    /// document states. Denies where the outcome depends on an unknown membership of `party`,
-    /// and where the document has rules for part of a graph.
+    /// Decides `action` on `target` for `party` using the stated asset memberships.
+    /// Denies if the result depends on party membership, the policy names more than four
+    /// party collections or the graph mentions a pattern asset.
     pub fn preview(&self, action: &str, target: &str, party: &str) -> Decision {
         self.0.decide(action, target, party).into()
     }
 
     /// Decides whether `party` may see the named graph `graph`: as `preview` for `odrl:read`,
-    /// and no prohibition applies to another action that shows the graph.
+    /// with additional checks for prohibitions on display, present, print and play.
+    /// Always denies graph names ending in `.acl` or `.acr`.
     #[wasm_bindgen(js_name = previewGraph)]
     pub fn preview_graph(&self, graph: &str, party: &str) -> Decision {
         self.0.decide_graph(graph, party).into()
@@ -162,7 +167,8 @@ impl Request {
 
     /// States a value for a constraint's left operand (an IRI such as
     /// `http://www.w3.org/ns/odrl/2/purpose`). `kind` says what `value` is: `"iri"`, `"string"`,
-    /// `"number"` or `"dateTime"`. Throws on any other kind, and on a number that is not one.
+    /// `"number"` or `"dateTime"`. Throws on unknown kinds or numbers that do not parse
+    /// as finite `f64` values. Replaces any earlier value for the same operand.
     pub fn with(&mut self, left_operand: &str, kind: &str, value: &str) -> Result<(), JsError> {
         let value = evidence(kind, value).map_err(|e| JsError::new(&e))?;
         self.update(|r| r.with(left_operand, value));
@@ -202,7 +208,8 @@ pub struct Decision {
     /// Whether the request is allowed.
     #[wasm_bindgen(readonly)]
     pub allow: bool,
-    /// The rules behind the outcome: the granting permission, or the prohibitions that apply.
+    /// IDs of matched rules. A denial can have no IDs, even for a graph preview
+    /// blocked by a prohibition on another action.
     #[wasm_bindgen(readonly, js_name = matchedRules)]
     pub matched_rules: Vec<String>,
     /// Why the request was denied. Empty when it is allowed.

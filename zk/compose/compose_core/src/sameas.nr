@@ -75,8 +75,8 @@
 //!   THEOREM is false by construction: a prover may simply OMIT entries or
 //!   edges, and `canon` is then a strict REFINEMENT of `~`. Under-merging costs
 //!   only provability, never soundness -- so a FAILURE to prove a row entailed
-//!   proves NOTHING about the row (the same existence-only posture as
-//!   `path.nr`). Nor is fixpoint saturation addressed; that is `sq-rsd3v.7`.
+//!   proves NOTHING about the row (existence
+//!   only). Nor is fixpoint saturation addressed; that is `sq-rsd3v.7`.
 //! * **Blank nodes.** Term encodings for blank nodes are SALT-dependent, so a
 //!   `sameAs` edge touching a bnode is per-graph and the disclosed `row` of
 //!   `sameas_entails_row` would carry a salted encoding. The estate's existing
@@ -89,46 +89,38 @@
 //!
 //! # Public vs private (the privacy boundary)
 //! * PUBLIC:  `commitments`, `sameas_enc`, `row` (the disclosed derived row).
-//!            As in `scan.nr`, a bin-package `main` wrapper would additionally
-//!            carry the verifier nonce `challenge` (unconstrained here,
+//!            A bin-package `main` wrapper also
+//!            carries the verifier nonce `challenge` (unconstrained here,
 //!            byte-bound verifier-side).
 //! * PRIVATE: `enc`/`counts` (the graph), the whole `(mem, rep, parent)` canon
 //!            table, and `src_graph`/`src_slot` (WHICH committed triple was
 //!            rewritten). So neither the base fact nor the equality chain that
 //!            justified the rewrite is disclosed.
 //!
-//! # Cost (the "cost cliff" -- NO number is claimed here)
+//! # Cost (the "cost cliff")
 //! The dominant terms are `U*K*N` (constraint 3c: each table edge is looked up
-//! against the whole in-circuit graph, the `scan.nr` whole-graph membership
+//! against the whole in-circuit graph, the whole-graph membership
 //! discipline -- `C(G)` is a flat Poseidon2 sponge with no per-leaf
 //! authentication paths, so there is no Merkle shortcut until the deferred
 //! `commit.rs` "shape-2" per-graph tree lands), `U*U` (constraint 4), and
 //! `K*N + U` for the row anchor. Naming the committed base triple by witnessed
 //! `(src_graph, src_slot)` -- rather than canonicalising every slot of every
 //! graph -- is what keeps the row anchor at `K*N + U` instead of `K*N*U`.
-//! Repo policy FORBIDS an unmeasured cost figure: `bb gates` over a compiled
-//! monomorphisation MUST be run before ANY cost claim is made, and it has NOT
-//! been run for this module.
+//! The measured gate counts of the compiled `sameas_k{K}_n{N}_u{U}` members are
+//! in `bench/zk-compose/CONSTRAINT_COUNTS.md`.
 //!
 //! # HONEST STATUS (sq-qhy4)
-//! Research-grade, NOT externally audited; the composition seam it would plug
-//! into is the maintainer's own not-yet-sound position. This is the in-circuit
+//! Research-grade, NOT externally audited. This is the in-circuit
 //! RELATION only -- the off-circuit witness generator lives host-side in
 //! `crates/sparq-zk-compose/src/sameas.rs` (which mirrors these constraints
-//! 1:1), and a compiled `sameas_k{K}_n{N}_u{U}` bin package, its `bb gates`
-//! measurement, and the `verify_manifest` dispatch that would bind such a proof
-//! are follow-ups. Nothing here makes the composition verifier sound.
+//! 1:1) and `crates/sparq-zk-compose/tests/inference_circuits.rs` makes real
+//! proofs with it. `crates/sparq-zk-inference` binds them to a statement.
 
+use crate::derivation::triple_eq;
 use crate::hashes::{commit_fold, h3};
 
-/// Term-encoding-triple equality (an encoding equality IS a term equality over
-/// the salt-independent encoding -- the same primitive `derivation.nr` uses).
-fn triple_eq(a: [Field; 3], b: [Field; 3]) -> bool {
-    (a[0] == b[0]) & (a[1] == b[1]) & (a[2] == b[2])
-}
-
-/// `row` occurs in some ACTIVE slot of some committed graph -- the `scan.nr` /
-/// `join.nr` / `derivation.nr` whole-graph-in-circuit membership discipline
+/// `row` occurs in some ACTIVE slot of some committed graph -- the
+/// `derivation.nr` whole-graph-in-circuit membership discipline
 /// (membership is equality against witnessed slots; no Merkle machinery).
 fn row_in_union<let K: u32, let N: u32>(
     enc: [[[Field; 3]; N]; K],
@@ -259,7 +251,7 @@ pub fn canon_table_check<let K: u32, let N: u32, let U: u32>(
 /// disclosing the base triple it was rewritten from or the equality chain that
 /// justified the rewrite.
 ///
-/// Constraint walk (numbered like `scan.nr` / `derivation.nr`):
+/// Constraint walk (numbered like `derivation.nr`):
 /// 1. **Commitment recompute** -- every witnessed slot re-hashes (`h3` leaf,
 ///    `commit_fold` over the first `counts[g]`) to the PUBLIC `commitments[g]`,
 ///    so both the `sameAs` edges and the base triple below are membership in
@@ -271,8 +263,7 @@ pub fn canon_table_check<let K: u32, let N: u32, let U: u32>(
 ///    module-doc COROLLARY the row is then entailed.
 ///
 /// `src_graph`/`src_slot` are PRIVATE: which committed triple was rewritten is
-/// not disclosed. NO cost claim -- see the module-doc cost note (`bb gates` has
-/// not been run). NOT externally audited (sq-qhy4).
+/// not disclosed. NOT externally audited (sq-qhy4).
 pub fn sameas_entails_row<let K: u32, let N: u32, let U: u32>(
     commitments: [Field; K],
     sameas_enc: Field,
@@ -286,7 +277,7 @@ pub fn sameas_entails_row<let K: u32, let N: u32, let U: u32>(
     src_graph: u32,
     src_slot: u32,
 ) {
-    // 1. Commitment recompute (identical to scan.nr / derivation.nr step 1).
+    // 1. Commitment recompute (identical to derivation.nr step 1).
     for g in 0..K {
         assert(counts[g] <= N, "graph size exceeds circuit bucket");
         let mut leaves: [Field; N] = [0; N];

@@ -11,10 +11,106 @@ mod path;
 
 use crate::{plan::*, Error};
 use oxrdf::Term;
-use std::{collections::BTreeSet, sync::LazyLock};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::LazyLock,
+};
 
 /// Canonical field word, big endian. The suite adapter owns its derivation.
 pub type Word = [u8; 32];
+
+const WIDE: crate::capacity::OpeningLimits = crate::capacity::OpeningProfile::Wide.limits();
+const LEXICAL_BYTES: usize = WIDE.object as usize;
+const DATATYPE_BYTES: usize = WIDE.datatype as usize;
+const OPENING_BYTES: usize = LEXICAL_BYTES + DATATYPE_BYTES + WIDE.language as usize;
+
+/// A bounded holder-side copy of the spelling used to produce an RDF identity.
+/// The proof checks the preimage independently at each lexical read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Lexical {
+    bytes: [u8; OPENING_BYTES],
+    lengths: [u16; 3],
+}
+
+impl Default for Lexical {
+    fn default() -> Self {
+        Self {
+            bytes: [0; OPENING_BYTES],
+            lengths: [0; 3],
+        }
+    }
+}
+
+impl std::fmt::Debug for Lexical {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Lexical(..)")
+    }
+}
+
+impl Lexical {
+    pub(crate) fn spellings(term: &Term) -> [&str; 3] {
+        match term {
+            Term::NamedNode(n) => [n.as_str(), "", ""],
+            Term::BlankNode(b) => [b.as_str(), "", ""],
+            Term::Literal(l) => [l.value(), l.datatype().as_str(), l.language().unwrap_or("")],
+            _ => ["", "", ""],
+        }
+    }
+
+    const LIMITS: [usize; 3] = [LEXICAL_BYTES, DATATYPE_BYTES, WIDE.language as usize];
+
+    pub(crate) fn fits(term: &Term) -> bool {
+        Self::spellings(term)
+            .iter()
+            .zip(Self::LIMITS)
+            .all(|(part, limit)| part.len() <= limit)
+    }
+
+    pub(crate) fn new(term: &Term) -> Self {
+        // Keep the same bounded backing. A computed decimal can need a
+        // leading zero and a sign in addition to its source's precision.
+        // Its short datatype leaves room even at the widest input profile.
+        let mut out = Self::default();
+        let mut start = 0;
+        let [text, dt, lang] = Self::spellings(term);
+        for (i, text) in [dt, lang, text].into_iter().enumerate() {
+            let end = start + text.len();
+            if end <= OPENING_BYTES {
+                out.bytes[start..end].copy_from_slice(text.as_bytes());
+                out.lengths[i] = text.len() as u16;
+                start = end;
+            }
+        }
+        out
+    }
+
+    pub(crate) fn parts(&self) -> [&str; 3] {
+        let mut start = 0;
+        let [dt, lang, text] = self.lengths.map(|n| {
+            let end = start + n as usize;
+            let part = std::str::from_utf8(&self.bytes[start..end]).expect("UTF-8 term");
+            start = end;
+            part
+        });
+        [text, dt, lang]
+    }
+
+    /// A candidate only. Callers compare the re-encoding with the complete cell.
+    pub(crate) fn term(&self, kind: u8) -> Option<Term> {
+        use oxrdf::{Literal, NamedNode};
+        let [text, datatype, language] = self.parts();
+        Some(match kind {
+            1 => NamedNode::new(text).ok()?.into(),
+            3 if language.is_empty() => {
+                Literal::new_typed_literal(text, NamedNode::new(datatype).ok()?).into()
+            }
+            3 => Literal::new_language_tagged_literal(text, language)
+                .ok()?
+                .into(),
+            _ => return None,
+        })
+    }
+}
 
 /// The term-cell contract, including the credential scope of a blank node.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -28,6 +124,8 @@ pub struct Cell {
     pub dt: Word,
     pub lang: Word,
     pub scope: u32,
+    /// Holder-only preimage for lexical consumers. Never serialized in a table.
+    pub opening: Lexical,
 }
 
 #[cfg(test)]
@@ -36,6 +134,47 @@ thread_local! {
 }
 
 impl Cell {
+    pub(crate) fn lexical<'a>(&'a self, derived: &'a crate::lexical::Terms) -> &'a str {
+        match derived.get(*self) {
+            Some(Term::Literal(l)) => l.value(),
+            Some(Term::NamedNode(n)) => n.as_str(),
+            _ => self.opening.parts()[0],
+        }
+    }
+
+    // Raw blank labels, including synthetic graph identities, never
+    // participate in a lexical proof.
+    pub(crate) fn without_label(self) -> Self {
+        if self.kind == 2 {
+            Self::default()
+        } else {
+            self
+        }
+    }
+
+    /// The operands with which GROUP_CONCAT has a value.
+    pub(crate) fn string_literal(&self) -> bool {
+        self.bound
+            && self.kind == 3
+            && (self.dt == *STRING_DATATYPE || self.dt == *LANGUAGE_STRING_DATATYPE)
+    }
+
+    pub(crate) fn literal_operand(self) -> Self {
+        if self.bound && self.kind == 3 {
+            self
+        } else {
+            Self::default()
+        }
+    }
+
+    pub(crate) fn string_operand(self) -> Self {
+        if self.bound && self.kind == 3 && self.dt == *STRING_DATATYPE {
+            self
+        } else {
+            Self::default()
+        }
+    }
+
     pub fn same_term(self, other: Self) -> bool {
         #[cfg(test)]
         SAME_TERM_CHECKS.set(SAME_TERM_CHECKS.get() + 1);
@@ -54,7 +193,7 @@ impl Cell {
         }
     }
 
-    fn identity(self) -> (bool, Word, u8, u32) {
+    pub(crate) fn identity(self) -> (bool, Word, u8, u32) {
         (self.bound, self.enc, self.kind, self.scope)
     }
     pub fn validate(self) -> Result<(), Error> {
@@ -107,7 +246,10 @@ pub enum ResultValue {
 pub struct Trace {
     pub tables: Vec<Table>,
     pub result: ResultValue,
-    pub(crate) graph_labels: Vec<[u32; 2]>,
+    /// Private label of each blank node: per released table cell, or per
+    /// subject and object of a CONSTRUCT triple. Zero marks another cell.
+    pub(crate) labels: Vec<Vec<u32>>,
+    pub(crate) lexical: crate::lexical::Terms,
     /// Digest of the released canonical result for the authenticated statement.
     /// `Trace::release` sets it. It is zero before that.
     pub result_digest: Word,
@@ -155,8 +297,16 @@ pub struct Dataset {
     pub(crate) counts: Vec<usize>,
     pub(crate) graph_request: Option<Word>,
     pub(crate) issuer_graph: Option<Cell>,
+    pub(crate) vocabulary: Vec<Term>,
 }
 impl Dataset {
+    /// Attach the original RDF terms for functions that read lexical bytes.
+    /// An opening is usable only for the cell with the matching identity.
+    pub fn with_vocabulary(mut self, vocabulary: Vec<Term>) -> Self {
+        self.vocabulary = vocabulary;
+        self
+    }
+
     pub fn quads(&self) -> &[[Cell; 4]] {
         &self.quads
     }
@@ -165,10 +315,23 @@ impl Dataset {
     }
 }
 
+/// Evaluate cells without a private RDF dictionary. A bound operand
+/// requiring lexical bytes returns a missing RDF vocabulary error.
+/// Use [`evaluate_with_vocabulary`] to supply those preimages.
 pub fn evaluate(
     plan: &Plan,
     credentials: &[CredentialCells],
     encoder: &impl EncodeTerm,
+) -> Result<Trace, Error> {
+    evaluate_with_vocabulary(plan, credentials, encoder, vec![])
+}
+
+/// Evaluate supplied cells with the RDF preimages needed by lexical functions.
+pub fn evaluate_with_vocabulary(
+    plan: &Plan,
+    credentials: &[CredentialCells],
+    encoder: &impl EncodeTerm,
+    vocabulary: Vec<Term>,
 ) -> Result<Trace, Error> {
     let counts = credentials
         .iter()
@@ -202,6 +365,7 @@ pub fn evaluate(
             counts,
             graph_request: None,
             issuer_graph: None,
+            vocabulary,
         },
         encoder,
     )
@@ -230,7 +394,10 @@ pub fn evaluate_dataset(
     encoder: &impl EncodeTerm,
 ) -> Result<Trace, Error> {
     plan.check_credential_counts(&input_dataset.counts)?;
+    plan.check_openings()?;
+    let reads = plan.read_capacities()?;
     let params = parameter_cells(&plan.parameters, encoder)?;
+    let mut lexical = crate::lexical::Terms::new(plan, &input_dataset.vocabulary, encoder)?;
     let mut dataset = vec![];
     for quad in &input_dataset.quads {
         for cell in quad {
@@ -249,17 +416,34 @@ pub fn evaluate_dataset(
     }
     let mut tables: Vec<Table> = vec![];
     let access = plan.validated_access()?;
-    for (node_id, node) in plan.nodes.iter().enumerate() {
+    for (index, node) in plan.nodes.iter().enumerate() {
         let input = |id: NodeId| &tables[id as usize].rows;
         let schema = |id: NodeId| &plan.nodes[id as usize].output.variables;
+        let ceiling = if let Some(scans) = plan.member_scans.get(&index) {
+            plan.quad_bound() * scans
+        } else {
+            plan.bounds.rows_per_table
+        };
         let mut rows = match &node.operator {
-            Operator::Closed(op) => {
-                closed::evaluate(op, node, plan, &tables, &dataset, input_dataset, &params)?
-            }
+            _ if reads[index].text.is_some() => reads[index]
+                .text
+                .as_ref()
+                .unwrap()
+                .evaluate(plan, &tables, &params, &lexical)?,
+            Operator::Closed(op) => closed::evaluate(
+                op,
+                node,
+                plan,
+                &tables,
+                &dataset,
+                input_dataset,
+                &params,
+                &mut lexical,
+            )?,
             Operator::Unit => vec![vec![]],
             Operator::Scan(pattern) => {
                 let mut selected = Vec::new();
-                let rows = if let Some(scan) = access.scans.iter().find(|s| s.node == node_id) {
+                let rows = if let Some(scan) = access.scans.iter().find(|s| s.node == index) {
                     let mut rest = dataset.as_slice();
                     for &count in &input_dataset.counts {
                         let (rows, tail) = rest.split_at(count);
@@ -274,33 +458,30 @@ pub fn evaluate_dataset(
                 };
                 scan_rows(pattern, &node.output.variables, rows.iter(), &params, None)
             }
-            Operator::Join(a, b) => {
-                let mut rows = vec![];
-                for left in input(*a) {
-                    for right in input(*b) {
-                        let mut row = vec![];
-                        let mut compatible = true;
-                        for v in &node.output.variables {
-                            let l = lookup(schema(*a), left, *v);
-                            let r = lookup(schema(*b), right, *v);
-                            compatible &= !l.bound || !r.bound || l.same_term(r);
-                            row.push(if l.bound { l } else { r });
-                        }
-                        if compatible {
-                            rows.push(row);
-                        }
-                        if rows.len() > plan.bounds.rows_per_table as usize {
-                            return Err(Error::Capacity("join output".into()));
-                        }
-                    }
-                }
-                rows
-            }
+            Operator::Join(a, b) => crate::interp_closed_join::evaluate(
+                &tables[*a as usize],
+                schema(*a),
+                &tables[*b as usize],
+                schema(*b),
+                &node.output.variables,
+                node.output.capacity as usize,
+                None,
+            )?
+            .into_iter()
+            .map(|(row, _)| row)
+            .collect(),
             Operator::Filter(a, e) => {
                 let mut rows = vec![];
                 for row in input(*a) {
-                    let (value, error) =
-                        eval::<false>(e, schema(*a), row, &params, &plan.parameters)?.ebv()?;
+                    let (value, error) = eval(
+                        e,
+                        schema(*a),
+                        row,
+                        &params,
+                        &plan.parameters,
+                        Some(&lexical),
+                    )?
+                    .ebv(Some(&lexical))?;
                     if value && !error {
                         rows.push(row.clone());
                     }
@@ -317,6 +498,39 @@ pub fn evaluate_dataset(
                         .collect()
                 })
                 .collect(),
+            Operator::Ordered {
+                input: a,
+                keys,
+                distinct,
+                offset,
+                limit,
+            } => {
+                let mut seen = BTreeSet::new();
+                let index = |p: ParameterId| match plan.parameters[p as usize] {
+                    Parameter::Index(n) => n as usize,
+                    _ => unreachable!("index parameter"),
+                };
+                let order = crate::value_order::permutation(
+                    input(*a),
+                    schema(*a),
+                    &node.output.variables,
+                    keys,
+                    &lexical,
+                )?;
+                order
+                    .into_iter()
+                    .map(|i| {
+                        node.output
+                            .variables
+                            .iter()
+                            .map(|v| lookup(schema(*a), &input(*a)[i], *v))
+                            .collect::<Row>()
+                    })
+                    .filter(|r| !distinct || seen.insert(row_key(r)))
+                    .skip(index(*offset))
+                    .take(limit.map(index).unwrap_or(usize::MAX))
+                    .collect()
+            }
             Operator::Distinct(a) => {
                 let mut seen = BTreeSet::new();
                 input(*a)
@@ -341,32 +555,64 @@ pub fn evaluate_dataset(
                     .cloned()
                     .collect()
             }
-            Operator::Values(rows) => rows
-                .iter()
-                .map(|r| {
-                    r.iter()
-                        .map(|p| {
-                            p.map_or(Cell::default(), |p| {
-                                params[p as usize].expect("term parameter")
-                            })
-                        })
-                        .collect()
-                })
-                .collect(),
+            Operator::Values(rows) => values(rows, &params),
+            Operator::Concat {
+                input: a,
+                groups,
+                keys,
+                column,
+                distinct,
+                separator,
+            } => {
+                let (members, order) =
+                    concat_members(plan, *a, input(*a), &params, *column, &lexical);
+                let mut result = Vec::new();
+                for group in input(*groups) {
+                    let mut seen = BTreeSet::new();
+                    let mut strings = Vec::new();
+                    let mut invalid = false;
+                    for &i in &order {
+                        let row = &members[i];
+                        let cell = &row[*column];
+                        let mut key = keys.iter().zip(group);
+                        if key.all(|(&k, g)| row[k].same_term(*g))
+                            && (!distinct || seen.insert(cell.identity()))
+                        {
+                            // An unbound value or another term is an error.
+                            invalid |= !cell.string_literal();
+                            strings.push(cell.lexical(&lexical));
+                        }
+                    }
+                    let mut row = group.clone();
+                    row.push(if invalid {
+                        Cell::default()
+                    } else {
+                        let term =
+                            oxrdf::Literal::new_simple_literal(strings.join(separator)).into();
+                        let cell = encoder.encode(&term)?;
+                        lexical.derived.insert(cell.enc, term);
+                        cell
+                    });
+                    result.push(row);
+                }
+                result
+            }
         };
-        if rows.len() > plan.bounds.rows_per_table as usize {
+        if rows.len() > ceiling as usize {
             return Err(Error::Capacity("operator output".into()));
         }
         crate::plan_closed::check_row_bound(node, rows.len())?;
-        rows.sort_by_key(|r| row_key(r));
+        if node.output.order == CanonicalOrder::TermEncoding {
+            rows.sort_by_key(|r| row_key(r));
+        }
         tables.push(Table { rows });
     }
     let output = tables[plan.result as usize].rows.clone();
-    let mut graph_labels = Vec::new();
+    let mut labels = plan
+        .label_shape()
+        .map_or(vec![], |[rows, width]| vec![vec![0; width]; rows]);
     let result = match plan.form {
-        ResultForm::Construct => {
-            crate::construct::evaluate(plan, output, &params, &mut graph_labels)
-        }
+        ResultForm::Construct => crate::construct::evaluate(plan, output, &params, &mut labels),
         ResultForm::Ask => ResultValue::Ask(!output.is_empty()),
         ResultForm::Select => ResultValue::Select {
             variables: plan
@@ -374,25 +620,91 @@ pub fn evaluate_dataset(
                 .iter()
                 .map(|&v| plan.variable_names[v as usize].clone())
                 .collect(),
-            rows: release_rows(output, plan, &params)?,
+            rows: {
+                let source = match &plan.nodes[plan.result as usize].operator {
+                    Operator::Distinct(input) if plan.released_set() => {
+                        &tables[*input as usize].rows
+                    }
+                    _ => &output,
+                };
+                let identities = number_blanks(source, &mut labels);
+                release_rows(output, &identities, plan, &params, &lexical)?
+            },
         },
     };
-    if plan.released_set() {
-        // The terminal set witness is already in result-local blank-node
-        // scope and carries no private value keys.
-        if let ResultValue::Select { rows, .. } = plan.circuit_result(&result)? {
-            tables[plan.result as usize].rows = rows;
-        }
-    }
     if access.presence && result != ResultValue::Ask(true) {
         return Err(Error::Invalid("presence requires true ASK".into()));
     }
-    Ok(Trace {
+    let mut trace = Trace {
         tables,
         result,
-        graph_labels,
+        labels,
+        lexical,
         result_digest: [0; 32],
-    })
+    };
+    trace.place_released_set(plan)?;
+    Ok(trace)
+}
+
+/// Number the blank nodes by first appearance and fill the label witness.
+fn number_blanks(rows: &[Row], labels: &mut [Vec<u32>]) -> BTreeMap<(Word, u32), u32> {
+    let mut identities = BTreeMap::new();
+    for (r, row) in rows.iter().enumerate() {
+        for (v, c) in row
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.bound && c.kind == 2)
+        {
+            let next = identities.len() as u32 + 1;
+            let label = *identities.entry((c.enc, c.scope)).or_insert(next);
+            // A sequence and a ground program have no label witness.
+            if let Some(hint) = labels.get_mut(r) {
+                hint[v] = label;
+            }
+        }
+    }
+    identities
+}
+
+fn values(rows: &[Vec<Option<ParameterId>>], params: &[Option<Cell>]) -> Vec<Row> {
+    rows.iter()
+        .map(|row| {
+            row.iter()
+                .map(|p| {
+                    p.map_or(Cell::default(), |p| {
+                        params[p as usize].expect("term parameter")
+                    })
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Preserve direct public VALUES order. A private bag is in the order of the
+/// lexical forms of its literals. Equal forms contribute identical bytes
+/// regardless of their relative order.
+pub(crate) fn concat_members<'a>(
+    plan: &Plan,
+    input: NodeId,
+    rows: &'a [Row],
+    params: &[Option<Cell>],
+    column: usize,
+    derived: &crate::lexical::Terms,
+) -> (std::borrow::Cow<'a, [Row]>, Vec<usize>) {
+    let mut order: Vec<_> = (0..rows.len()).collect();
+    if let Operator::Values(bindings) = &plan.nodes[input as usize].operator {
+        (values(bindings, params).into(), order)
+    } else {
+        order.sort_by_key(|&i| {
+            let cell = &rows[i][column];
+            if cell.kind == 3 {
+                cell.lexical(derived)
+            } else {
+                ""
+            }
+        });
+        (rows.into(), order)
+    }
 }
 
 pub(crate) fn parameter_cells(
@@ -414,9 +726,19 @@ pub(crate) fn parameter_cells(
         .collect()
 }
 
-pub(crate) fn constant_ebv(expr: &Expr, parameters: &[Parameter]) -> Result<(bool, bool), Error> {
+/// The Boolean that an expression without variables gives, if it gives one.
+pub(crate) fn constant_boolean(
+    expr: &Expr,
+    parameters: &[Parameter],
+) -> Result<Option<bool>, Error> {
     let cells = parameter_cells(parameters, &crate::credential::SuiteEncoder)?;
-    eval::<false>(expr, &[], &[], &cells, parameters)?.ebv()
+    let value = eval(expr, &[], &[], &cells, parameters, None)?;
+    if matches!(&value, Value::Term(c) if c.kind != 3 || c.key_class != sparq_merkle_suite::key_class::BOOLEAN)
+    {
+        return Ok(None);
+    }
+    let (value, error) = value.ebv(None)?;
+    Ok((!error).then_some(value))
 }
 
 fn scan_rows(
@@ -465,34 +787,36 @@ fn scan_rows(
 // credential-local identities used by joins in private operator tables.
 fn release_rows(
     mut rows: Vec<Row>,
+    labels: &BTreeMap<(Word, u32), u32>,
     plan: &Plan,
     params: &[Option<Cell>],
+    terms: &crate::lexical::Terms,
 ) -> Result<Vec<Row>, Error> {
-    let mut labels = std::collections::BTreeMap::new();
     for row in &mut rows {
-        for c in row.iter_mut() {
-            if c.bound && c.kind == 2 {
-                let next = labels.len() as u32 + 1;
-                let label = *labels.entry((c.enc, c.scope)).or_insert(next);
-                let mut enc = [0; 32];
-                enc[28..].copy_from_slice(&label.to_be_bytes());
-                *c = Cell {
-                    bound: true,
-                    kind: 2,
-                    enc,
-                    ..Cell::default()
-                };
-            }
+        for c in row.iter_mut().filter(|c| c.bound && c.kind == 2) {
+            *c = blank_label(labels[&(c.enc, c.scope)]);
         }
         if !plan.disclosure.bindings.is_empty() {
-            *row = plan.expand_row(row, params)?;
+            *row = plan.expand_row(row, params, terms)?;
         }
         for c in row {
             *c = released_cell(*c);
         }
     }
-    rows.sort_by_key(|r| row_key(r));
+    if plan.result_schema().order == CanonicalOrder::TermEncoding {
+        rows.sort_by_key(|r| row_key(r));
+    }
     Ok(rows)
+}
+
+/// CIRC-13 numbers the released label b<j> as j + 1.
+pub(crate) fn blank_label(label: u32) -> Cell {
+    Cell {
+        bound: true,
+        kind: 2,
+        enc: crate::statement::number(label.into()),
+        ..Cell::default()
+    }
 }
 
 // A released RDF term carries identity and RDF metadata, with no value-key claim.
@@ -506,73 +830,64 @@ pub(crate) fn row_key(row: &[Cell]) -> Vec<(bool, Word, u8, u32)> {
     row.iter().map(|c| c.identity()).collect()
 }
 pub(crate) fn lookup(schema: &[Var], row: &[Cell], v: Var) -> Cell {
+    *lookup_ref(schema, row, v)
+}
+
+fn lookup_ref<'a>(schema: &[Var], row: &'a [Cell], v: Var) -> &'a Cell {
+    static UNBOUND: LazyLock<Cell> = LazyLock::new(Cell::default);
     schema
         .iter()
         .position(|&a| a == v)
-        .map_or(Cell::default(), |i| row[i])
+        .map_or_else(|| &*UNBOUND, |i| &row[i])
 }
 
+// Keep recursive expression values small even for a wide lexical opening.
 #[derive(Clone, Copy)]
-enum Value {
-    Term(Cell),
+enum Value<'a> {
+    Term(&'a Cell),
     Boolean(bool, bool),
 }
-impl Value {
-    fn ebv(self) -> Result<(bool, bool), Error> {
-        Ok(match self {
-            Self::Boolean(v, e) => (v, e),
-            Self::Term(c) if !c.bound || c.kind != 3 => (false, true),
-            Self::Term(c) => match c.key_class {
-                0 if c.dt == *LANGUAGE_STRING_DATATYPE => {
-                    return Err(Error::Unsupported(
-                        "language-tagged effective boolean value".into(),
-                    ));
-                }
-                0 if INTEGER_DATATYPES.contains(&c.dt)
-                    || c.dt == *DECIMAL_DATATYPE
-                    || FLOAT_BOOLEAN_DATATYPES.contains(&c.dt) =>
-                {
-                    (false, false)
-                }
-                1 => {
-                    check_exact_magnitude(c)?;
-                    let mut zero = [0; 32];
-                    zero[2] = 0x80;
-                    let mut full_zero = zero;
-                    full_zero[1] = 1;
-                    (c.key != full_zero, false)
-                }
-                5 | 6 => {
-                    let mut zero = [0; 32];
-                    zero[1] = c.key_class;
-                    (c.key != zero, false)
-                }
-                7 => (true, false),
-                2 => {
-                    return Err(Error::Unsupported(
-                        "floating-point effective boolean value".into(),
-                    ))
-                }
-                0x7f => return Err(Error::Capacity("literal value range".into())),
-                _ => (false, true),
-            },
-        })
+impl Value<'_> {
+    fn cell(self) -> Result<Cell, Error> {
+        match self {
+            Self::Term(c) => Ok(*c),
+            Self::Boolean(_, true) => Ok(Cell::default()),
+            Self::Boolean(value, false) => {
+                crate::credential::SuiteEncoder.encode(&oxrdf::Literal::from(value).into())
+            }
+        }
+    }
+
+    fn ebv(self, terms: Option<&crate::lexical::Terms>) -> Result<(bool, bool), Error> {
+        let c = match self {
+            Self::Boolean(v, e) => return Ok((v, e)),
+            Self::Term(c) if !c.bound || c.kind != 3 => return Ok((false, true)),
+            Self::Term(c) => c,
+        };
+        let term = spelled(*c, terms)?;
+        if crate::value::opaque(&term) {
+            return Err(Error::Capacity(
+                "effective boolean value of a value without a comparison key".into(),
+            ));
+        }
+        let value = crate::value::effective_boolean((&*term).into());
+        Ok((value.unwrap_or(false), value.is_none()))
     }
 }
 
-// Lane D's exact numeric bucket applies equally to the host and circuit.
-fn check_exact_magnitude(c: Cell) -> Result<(), Error> {
-    let mut zero = [0; 32];
-    zero[1] = 1;
-    zero[2] = 0x80;
-    let a = crate::statement::field(c.key)?;
-    let b = crate::statement::field(zero)?;
-    let magnitude = if c.key < zero { b - a } else { a - b };
-    let bytes = sparq_zk::field::field_to_be_bytes_32(&magnitude);
-    if bytes[..18].iter().any(|b| *b != 0) {
-        return Err(Error::Capacity("exact numeric expression range".into()));
+// The dictionary holds every source term. A computed cell carries its own
+// spelling, which has to encode to that cell.
+pub(crate) fn spelled<'a>(
+    cell: Cell,
+    terms: Option<&'a crate::lexical::Terms>,
+) -> Result<std::borrow::Cow<'a, Term>, Error> {
+    use std::borrow::Cow;
+    match terms.and_then(|terms| terms.get(cell)) {
+        Some(term) => Ok(Cow::Borrowed(term)),
+        None => crate::witness_closed::computed(cell)
+            .map(Cow::Owned)
+            .map_err(|_| Error::Invalid("missing RDF vocabulary".into())),
     }
-    Ok(())
 }
 
 fn datatype_id(iri: &[u8]) -> Word {
@@ -582,11 +897,8 @@ fn datatype_id(iri: &[u8]) -> Word {
     ))
 }
 static STRING_DATATYPE: LazyLock<Word> = LazyLock::new(|| xsd_datatype("string"));
-pub(crate) static LANGUAGE_STRING_DATATYPE: LazyLock<Word> =
+static LANGUAGE_STRING_DATATYPE: LazyLock<Word> =
     LazyLock::new(|| datatype_id(b"http://www.w3.org/1999/02/22-rdf-syntax-ns#langString"));
-fn plain_string(c: Cell) -> bool {
-    c.lang == [0; 32] || c.dt == *STRING_DATATYPE
-}
 fn xsd_datatype(name: &str) -> Word {
     datatype_id(format!("http://www.w3.org/2001/XMLSchema#{name}").as_bytes())
 }
@@ -611,138 +923,173 @@ pub(crate) static INTEGER_DATATYPES: LazyLock<[Word; 13]> = LazyLock::new(|| {
 });
 static FLOAT_BOOLEAN_DATATYPES: LazyLock<[Word; 3]> =
     LazyLock::new(|| ["double", "float", "boolean"].map(xsd_datatype));
-fn string_cell(cell: Cell) -> bool {
-    cell.kind == 3 && matches!(cell.key_class, 6 | 7)
-}
 
-fn compare<const RELEASED: bool>(op: Compare, a: Value, b: Value) -> Result<Value, Error> {
-    let (mut a, mut b) = match (a, b) {
-        (Value::Term(a), Value::Term(b)) => (a, b),
+// A member of a list uses exactly the same value relation as a binary
+// comparison. Without a dictionary only a comparison that the keys decide has
+// a value, which is the evaluation of the planner.
+fn compare(
+    op: Compare,
+    a: Value<'_>,
+    b: Value<'_>,
+    terms: Option<&crate::lexical::Terms>,
+) -> Result<Value<'static>, Error> {
+    let equal = op == Compare::Equal;
+    let (a, b) = match (a, b) {
+        (Value::Term(a), Value::Term(b)) => (*a, *b),
         (Value::Boolean(a, ae), Value::Boolean(b, be)) => {
             return Ok(Value::Boolean(
-                match op {
-                    Compare::Equal => a == b,
-                    Compare::Less => !a && b,
-                    Compare::LessOrEqual => !a || b,
-                    Compare::Greater => a && !b,
-                    Compare::GreaterOrEqual => a || !b,
-                },
+                crate::value::relation(op, a.cmp(&b)),
                 ae || be,
             ))
         }
-        _ => {
-            return Err(Error::Unsupported(
-                "comparison of boolean expression and term".into(),
-            ))
-        }
+        _ => (a.cell()?, b.cell()?),
     };
     if !a.bound || !b.bound {
         return Ok(Value::Boolean(false, true));
     }
-    if op == Compare::Equal
-        && [a, b]
-            .iter()
-            .all(|c| c.kind != 3 || c.dt == *STRING_DATATYPE)
-    {
-        return Ok(Value::Boolean(a.same_term(b), false));
+    if a.kind == 2 || b.kind == 2 || (terms.is_some() && (a.kind != 3 || b.kind != 3)) {
+        return Ok(Value::Boolean(equal && a.same_term(b), !equal));
     }
-    if op == Compare::Equal {
-        for c in [&mut a, &mut b] {
-            if c.kind == 3 && (c.dt == *STRING_DATATYPE || c.dt == *LANGUAGE_STRING_DATATYPE) {
-                c.key_class = 6;
-                c.key = [0; 32];
-                c.key[1] = 6;
+    let (x, y) = (spelled(a, terms)?, spelled(b, terms)?);
+    if terms.is_none() && !crate::value::keyed(op, &x, &y) {
+        return Err(Error::Unsupported("lexical comparison".into()));
+    }
+    let result = crate::value::compare(op, (&*x).into(), (&*y).into())?;
+    Ok(Value::Boolean(result.unwrap_or(false), result.is_none()))
+}
+
+impl crate::plan_reads::TextFilter {
+    fn evaluate(
+        &self,
+        plan: &Plan,
+        tables: &[Table],
+        params: &[Option<Cell>],
+        computed: &crate::lexical::Terms,
+    ) -> Result<Vec<Row>, Error> {
+        use crate::plan_reads::{TextOperand, TextStep as S};
+        let schema = &plan.nodes[self.input as usize].output.variables;
+        let mut result = Vec::new();
+        for (index, row) in tables[self.input as usize].rows.iter().enumerate() {
+            let cell = |operand| match self.operands[operand] {
+                TextOperand::Column(c) => row.get(c).copied().unwrap_or_default(),
+                TextOperand::Parameter(p) => params[p as usize].expect("term parameter"),
+            };
+            let mut values: Vec<(bool, bool)> = Vec::with_capacity(self.steps.len());
+            for step in &self.steps {
+                let test = match *step {
+                    S::Ordinary(ref p) => closed::Predicates {
+                        params,
+                        tables,
+                        plan,
+                        terms: Some(computed),
+                    }
+                    .value(p, index, schema, row)?,
+                    S::Not(a) => (!values[a].0, values[a].1),
+                    S::And(a, b) | S::Or(a, b) => {
+                        logical(values[a], values[b], matches!(step, S::And(..)))
+                    }
+                    S::Compare(op, a, b) => {
+                        let x = cell(a).string_operand();
+                        let y = cell(b).string_operand();
+                        let cmp = x.lexical(computed).cmp(y.lexical(computed));
+                        let value = match op {
+                            Compare::Less => cmp.is_lt(),
+                            Compare::Greater => cmp.is_gt(),
+                            Compare::LessOrEqual => cmp.is_le(),
+                            Compare::GreaterOrEqual => cmp.is_ge(),
+                            Compare::Equal => unreachable!("equality uses RDF identity"),
+                        };
+                        let valid = [x, y]
+                            .iter()
+                            .all(|c| c.bound && !crate::value::ill_typed_text(c.lexical(computed)));
+                        (valid && value, !valid)
+                    }
+                };
+                values.push(test);
+            }
+            if values.last() == Some(&(true, false)) {
+                result.push(row.clone());
             }
         }
+        Ok(result)
     }
-    for c in [a, b] {
-        if c.kind == 3 && c.key_class == 1 {
-            check_exact_magnitude(c)?;
-        }
-    }
-    if a.key_class == 0x7f || b.key_class == 0x7f {
-        return Err(Error::Capacity("literal comparison range".into()));
-    }
-    if a.kind == 3 && b.kind == 3 && (a.key_class == 2 || b.key_class == 2) {
-        return Err(Error::Unsupported("floating-point comparison".into()));
-    }
-    if a.kind == 3 && b.kind == 3 {
-        if op != Compare::Equal
-            && ((string_cell(a) && string_cell(b) && (!plain_string(a) || !plain_string(b)))
-                || (RELEASED
-                    && a.dt == *LANGUAGE_STRING_DATATYPE
-                    && a.dt == b.dt
-                    && a.lang == b.lang))
-        {
-            return Err(Error::Unsupported("language-tagged string ordering".into()));
-        }
-        if matches!(a.key_class, 3 | 4 | 8)
-            && matches!(b.key_class, 3 | 4 | 8)
-            && a.dt == b.dt
-            && a.key_class != b.key_class
-        {
-            return Err(Error::Unsupported("mixed timezone comparison".into()));
-        }
-        if op == Compare::Equal && (string_cell(a) || string_cell(b)) {
-            return Ok(identity_equality(a, b));
-        }
-        if string_cell(a) && string_cell(b) && (a.key_class == 7 || b.key_class == 7) {
-            return Err(Error::Unsupported("string comparison capacity".into()));
-        }
-    }
-    if a.kind == 3
-        && b.kind == 3
-        && a.key_class == b.key_class
-        && matches!(a.key_class, 1 | 3 | 4 | 8 | 5 | 6)
-    {
-        return Ok(Value::Boolean(
-            match op {
-                Compare::Equal => a.key == b.key,
-                Compare::Less => a.key < b.key,
-                Compare::LessOrEqual => a.key <= b.key,
-                Compare::Greater => a.key > b.key,
-                Compare::GreaterOrEqual => a.key >= b.key,
-            },
-            false,
-        ));
-    }
-    if op == Compare::Equal {
-        return Ok(identity_equality(a, b));
-    }
-    Ok(Value::Boolean(false, true))
 }
 
-// Value-comparable operands take precedence. For the remaining families,
-// distinct literals raise an error for ill-typed or unsupported values.
-// The equality view above classifies language strings by datatype.
-fn identity_equality(a: Cell, b: Cell) -> Value {
-    let same = a.same_term(b);
-    let unknown = a.kind == 3 && b.kind == 3 && (a.key_class == 0 || b.key_class == 0);
-    Value::Boolean(same, !same && unknown)
+fn logical((a, ae): (bool, bool), (b, be): (bool, bool), and: bool) -> (bool, bool) {
+    if and {
+        (a && b, (ae || be) && !(!a && !ae || !b && !be))
+    } else {
+        (a || b, (ae || be) && !(a && !ae || b && !be))
+    }
 }
 
-fn eval<const RELEASED: bool>(
+fn eval<'a>(
     e: &Expr,
     schema: &[Var],
-    row: &[Cell],
-    params: &[Option<Cell>],
+    row: &'a [Cell],
+    params: &'a [Option<Cell>],
     public: &[Parameter],
-) -> Result<Value, Error> {
-    let operand = |e| eval::<RELEASED>(e, schema, row, params, public);
-    let compare = compare::<RELEASED>;
+    terms: Option<&crate::lexical::Terms>,
+) -> Result<Value<'a>, Error> {
+    let operand = |e| eval(e, schema, row, params, public, terms);
+    let compare = |op, a, b| compare(op, a, b, terms);
     Ok(match e {
         Expr::Term(slot) => Value::Term(match slot {
-            Slot::Variable(v) => lookup(schema, row, *v),
-            Slot::Parameter(p) => params[*p as usize].expect("term parameter"),
+            Slot::Variable(v) => lookup_ref(schema, row, *v),
+            Slot::Parameter(p) => params[*p as usize].as_ref().expect("term parameter"),
         }),
+        Expr::Call(op, args) => {
+            let a = operand(&args[0])?;
+            let b = || operand(&args[1])?.cell();
+            if *op == TermOp::If {
+                let (yes, error) = a.ebv(terms)?;
+                if error {
+                    Value::Boolean(false, true)
+                } else {
+                    operand(&args[if yes { 1 } else { 2 }])?
+                }
+            } else {
+                let c = a.cell()?;
+                match op {
+                    TermOp::Bound => Value::Boolean(c.bound, false),
+                    TermOp::Iri => Value::Boolean(c.kind == 1, !c.bound),
+                    TermOp::Blank => Value::Boolean(c.kind == 2, !c.bound),
+                    TermOp::Literal => Value::Boolean(c.kind == 3, !c.bound),
+                    TermOp::Numeric => Value::Boolean(
+                        c.kind == 3
+                            && c.key_class != 0
+                            && (INTEGER_DATATYPES.contains(&c.dt)
+                                || c.dt == *DECIMAL_DATATYPE
+                                || FLOAT_BOOLEAN_DATATYPES[..2].contains(&c.dt)),
+                        !c.bound,
+                    ),
+                    TermOp::SameTerm | TermOp::Matches => {
+                        let d = b()?;
+                        Value::Boolean(
+                            c.same_term(d),
+                            *op == TermOp::SameTerm && !(c.bound && d.bound),
+                        )
+                    }
+                    TermOp::Coalesce => {
+                        if c.bound {
+                            a
+                        } else {
+                            operand(&args[1])?
+                        }
+                    }
+                    TermOp::If => unreachable!(),
+                    _ => unreachable!("lexical operation outside Compute"),
+                }
+            }
+        }
         Expr::Compare(op, a, b) => compare(*op, operand(a)?, operand(b)?)?,
         Expr::Not(a) => {
-            let (v, e) = operand(a)?.ebv()?;
+            let (v, e) = operand(a)?.ebv(terms)?;
             Value::Boolean(!v, e)
         }
         Expr::And(a, b) | Expr::Or(a, b) => {
-            let (a, ae) = operand(a)?.ebv()?;
-            let (b, be) = operand(b)?.ebv()?;
+            let (a, ae) = operand(a)?.ebv(terms)?;
+            let (b, be) = operand(b)?.ebv(terms)?;
             if matches!(e, Expr::And(..)) {
                 Value::Boolean(a && b, (ae || be) && !(!a && !ae || !b && !be))
             } else {
@@ -765,8 +1112,9 @@ fn eval<const RELEASED: bool>(
             let mut error = false;
             for i in 0..count {
                 let b = params[(*start + i) as usize]
+                    .as_ref()
                     .ok_or_else(|| Error::Invalid("IN term parameter".into()))?;
-                let (v, e) = compare(Compare::Equal, a, Value::Term(b))?.ebv()?;
+                let (v, e) = compare(Compare::Equal, a, Value::Term(b))?.ebv(terms)?;
                 matched |= v && !e;
                 error |= e;
             }
@@ -777,7 +1125,7 @@ fn eval<const RELEASED: bool>(
             let mut matched = false;
             let mut error = false;
             for b in bs {
-                let (v, e) = compare(Compare::Equal, a, operand(b)?)?.ebv()?;
+                let (v, e) = compare(Compare::Equal, a, operand(b)?)?.ebv(terms)?;
                 matched |= v && !e;
                 error |= e;
             }

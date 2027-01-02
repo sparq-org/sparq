@@ -1,7 +1,8 @@
 //! Complete, salted credential openings. No unsalted digest is released.
 use poseidon::poseidon2::Poseidon2;
-use compose::issuer::{Point, schnorr_verify};
-use crate::term::{TermCell, field_lt};
+use compose::issuer::Point;
+use crate::suite_signature::verify;
+use crate::term::{TermCell, assert_halves_in_order};
 use crate::suite_constants::{QUAD_DOMAIN, SALT_DOMAIN, LEAF_DOMAIN, NODE_DOMAIN, MESSAGE_DOMAIN, SUITE_ID, KIND_IRI, KIND_BLANK_NODE, KIND_LITERAL};
 
 pub fn quad_hash(enc: [Field; 4]) -> Field {
@@ -25,7 +26,7 @@ pub(crate) fn credential_root_and_content<let N: u32>(
     std::static_assert((N > 0) & ((N & (N - 1)) == 0), "power-of-two credential capacity");
     assert((count > 0) & (count <= N), "wrong count");
     let mut row: [Field; N] = [0; N];
-    let mut previous: Field = 0;
+    let mut previous: (Field, Field) = (0, 0);
     for i in 0..N {
         let mut value: Field = 0;
         if i < count {
@@ -36,8 +37,9 @@ pub(crate) fn credential_root_and_content<let N: u32>(
             assert(quad[2].kind() > 0, "object kind");
             assert(quad[3].kind() < KIND_LITERAL, "graph kind");
             let q = quad_hash([quad[0].enc(), quad[1].enc(), quad[2].enc(), quad[3].enc()]);
-            if i > 0 { assert(field_lt(previous, q), "quads not strictly increasing"); }
-            previous = q;
+            let halves = std::field::bn254::decompose(q);
+            if i > 0 { assert_halves_in_order(previous, halves, true); }
+            previous = halves;
             assert(salts[i] == leaf_salt(salt, i), "leaf salt not derived from tree salt");
             value = leaf(q, salt, i);
         } else {
@@ -81,8 +83,8 @@ pub(crate) fn tree_message<let N: u32>(quads: [[TermCell; 4]; N], salts: [Field;
 pub(crate) fn check_credential_signature<let N: u32>(quads: [[TermCell; 4]; N], salts: [Field; N], salt: Field, count: u32, config: [u128; 2],
     pk: Point, r: Point, s: Field, e: Field, e_k: Field, metadata: Field) {
     let message = tree_message(quads, salts, salt, count, config, metadata);
-    schnorr_verify(pk, r, s, e, e_k, message);
+    verify(pk, r, s, e, e_k, message);
 }
 
 // Public credential entry points authenticate the envelope metadata as well.
-pub use crate::suite_metadata::{open_credential_hidden, open_credential_revealed, open_bounded_credential_hidden, open_bounded_credential_revealed, open_credential_hidden_from_quads, open_credential_revealed_from_quads, open_bounded_credential_mixed_hidden, open_bounded_credential_mixed_revealed, open_digest_credential_hidden, open_digest_credential_revealed, open_digest_credential_mixed_hidden, open_digest_credential_mixed_revealed};
+pub use crate::suite_metadata::{open_credential_hidden, open_credential_revealed, open_bounded_credential_hidden, open_bounded_credential_revealed, open_credential_hidden_from_quads, open_credential_revealed_from_quads, open_bounded_credential_mixed_hidden, open_bounded_credential_mixed_revealed, open_digest_credential_hidden, open_digest_credential_revealed};

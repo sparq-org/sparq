@@ -1,7 +1,7 @@
 // sq-1rg2q M1: behavior witnesses over real sparq-core mutation paths.
 
 use oxrdf::vocab::xsd;
-use oxrdf::{Literal, NamedNode, Term};
+use oxrdf::{BaseDirection, BlankNode, Literal, NamedNode, Term, Triple};
 use sparq_core::Graph;
 use sparq_wrapper::{AccessError, Store, StoreError, TermKind};
 
@@ -212,6 +212,125 @@ fn borrowed_store_rejects_mutation_and_literal_subjects() {
         ),
         Err(StoreError::LiteralSubject)
     );
+}
+
+// #2874: a graph on disk refuses such a record and then every later write.
+#[test]
+fn a_triple_term_is_refused_as_a_subject_before_the_graph_sees_it() {
+    let mut store = Store::new();
+    let statement = Term::from(Triple::new(iri("s"), iri("p"), iri("o")));
+
+    assert_eq!(
+        store.insert(statement.clone(), iri("p"), iri("o")),
+        Err(StoreError::TripleSubject)
+    );
+    assert!(store.graph().is_empty());
+    assert_eq!(
+        store.remove(statement.clone(), iri("p"), iri("o")),
+        Err(StoreError::TripleSubject)
+    );
+    assert_eq!(
+        StoreError::TripleSubject.to_string(),
+        "an RDF triple term cannot be a triple subject"
+    );
+
+    // As an object it is as good as any other term.
+    store
+        .insert(iri("reifier"), iri("reifies"), statement.clone())
+        .unwrap();
+    let objects: Vec<_> = store.node(iri("reifier")).out(&iri("reifies")).collect();
+    assert_eq!(objects.len(), 1);
+    assert_eq!(objects[0].focus(), &statement);
+}
+
+// #2874: `as_str` refused them, and `as_typed_literal` lost the direction.
+#[test]
+fn language_tagged_strings_are_strings_with_and_without_a_base_direction() {
+    let store = Store::new();
+    let tagged = |direction: Option<BaseDirection>| match direction {
+        None => Literal::new_language_tagged_literal("salaam", "ar").unwrap(),
+        Some(direction) => {
+            Literal::new_directional_language_tagged_literal("salaam", "ar", direction).unwrap()
+        }
+    };
+    for direction in [None, Some(BaseDirection::Ltr), Some(BaseDirection::Rtl)] {
+        let node = store.node(tagged(direction));
+        assert_eq!(node.as_str(), Ok("salaam"));
+        let typed = node.as_typed_literal().unwrap();
+        assert_eq!(typed.lexical_form, "salaam");
+        assert_eq!(typed.language, Some("ar"));
+        assert_eq!(typed.direction, direction);
+    }
+
+    let number = store.node(Literal::new_typed_literal("1", xsd::INTEGER));
+    assert_eq!(
+        number.as_str().unwrap_err().to_string(),
+        "expected xsd:string, rdf:langString or rdf:dirLangString, found datatype \
+         <http://www.w3.org/2001/XMLSchema#integer>"
+    );
+}
+
+#[test]
+fn an_owned_store_gives_its_graph_back_and_a_borrowed_one_does_not() {
+    let mut store = Store::default();
+    store.insert(iri("s"), iri("p"), iri("o")).unwrap();
+    let graph = store.into_graph().unwrap();
+    assert_eq!(graph.len(), 1);
+    assert_eq!(
+        Store::borrowed(&graph).into_graph().err(),
+        Some(StoreError::Borrowed)
+    );
+}
+
+#[test]
+fn traversals_know_how_many_items_are_left() {
+    let mut store = Store::new();
+    for object in ["a", "b", "c"] {
+        store.insert(iri("s"), iri("p"), iri(object)).unwrap();
+    }
+    let mut nodes = store.node(iri("s")).out(&iri("p"));
+    let mut values = store.node(iri("s")).out(&iri("p")).values();
+    for left in [3, 2, 1, 0] {
+        assert_eq!(nodes.size_hint(), (left, Some(left)));
+        assert_eq!(values.size_hint(), (left, Some(left)));
+        assert_eq!(nodes.next().is_some(), left > 0);
+        assert_eq!(values.next().is_some(), left > 0);
+    }
+}
+
+#[test]
+fn booleans_and_integers_accept_only_their_own_datatypes_and_texts() {
+    let store = Store::new();
+    for (text, value) in [("true", true), ("1", true), ("false", false), ("0", false)] {
+        let node = store.node(Literal::new_typed_literal(text, xsd::BOOLEAN));
+        assert_eq!(node.as_bool(), Ok(value));
+    }
+    let decimal = store.node(Literal::new_typed_literal("1", xsd::DECIMAL));
+    assert!(matches!(
+        decimal.as_i64(),
+        Err(AccessError::Datatype { found, .. }) if found == xsd::DECIMAL
+    ));
+}
+
+#[test]
+fn errors_and_debug_output_name_the_term() {
+    let store = Store::new();
+    assert!(format!("{:?}", store.node(iri("alice"))).contains("http://example.org/alice"));
+
+    for (term, kind) in [
+        (Term::from(iri("s")), "named node"),
+        (BlankNode::default().into(), "blank node"),
+        (
+            Triple::new(iri("s"), iri("p"), iri("o")).into(),
+            "triple term",
+        ),
+    ] {
+        assert_eq!(
+            store.node(term).as_str().unwrap_err().to_string(),
+            format!("expected literal, found {kind}")
+        );
+    }
+    assert_eq!(TermKind::Literal.to_string(), "literal");
 }
 
 #[cfg(feature = "proposed-distinct")]

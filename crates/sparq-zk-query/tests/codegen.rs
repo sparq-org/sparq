@@ -162,7 +162,7 @@ fn generation_is_byte_identical_and_constants_are_inputs() {
             "{op}"
         );
     }
-    assert!(source.contains("ops_core_statement::bind_select_authenticated_modes("));
+    assert!(source.contains("ops_core_statement::check_policy("));
     assert!(source.contains("core::ops_core_envelope::open_slot"));
     assert!(!source.contains("urn:p"));
     assert!(!source.contains("assert("));
@@ -179,10 +179,13 @@ fn join_values_membership_and_ask_are_gadget_calls() {
     .unwrap();
     let p = generate(&p).unwrap();
     let source = &p.files[&format!("{}/src/main.nr", p.name)];
-    for op in ["join", "values", "ask"] {
+    assert_eq!(source.matches("core::ops_closed_join::join(").count(), 2);
+    assert_eq!(source.matches("closed_pairs_").count(), 4);
+    for op in ["values", "ask"] {
         assert!(source.contains(&format!("ops_core::{op}(")));
     }
-    assert!(source.contains("ops_core_expr::evaluate_indexed("));
+    assert!(source.contains("ops_core_expr::evaluate_opened("));
+    assert!(source.contains("ops_core_reads::check_profiled("));
     assert_eq!(p.files.len(), 3);
 }
 
@@ -221,12 +224,12 @@ fn source_identity_binding_uses_authenticated_identity_and_consumer_checks() {
     ] {
         let package = generate(&lower(query, B).unwrap()).unwrap();
         let source = &package.files[&format!("{}/src/main.nr", package.name)];
-        assert!(source.contains("open_slot_selected::<4,64,65,32,2,0,0,0,0>"));
-        assert!(!source.contains("ops_core_reads::check_with_parameters("));
+        assert!(source.contains("open_slot_selected::<4,2,0,0,0,0>"));
+        assert!(!source.contains("ops_core_reads::check_profiled("));
     }
     let package = generate(&lower("ASK {}", B).unwrap()).unwrap();
     let source = &package.files[&format!("{}/src/main.nr", package.name)];
-    assert!(source.contains("open_slot_selected::<4,64,65,32,2,0,0,0,0>"));
+    assert!(source.contains("open_slot_selected::<4,2,0,0,0,0>"));
 }
 
 #[test]
@@ -255,7 +258,7 @@ fn expression_reads_cover_the_entire_consumer_input_before_filtering() {
         })
         .unwrap();
     assert!(source.contains(&format!(
-        "reads_{i}: [[core::suite_entry::BoundedTermOpening<65, 41, 1>; 1]; 32]"
+        "reads_{i}: [[core::suite_entry::BoundedTermOpening<65, 64, 16>; 1]; 32]"
     )));
     let check = source
         .find(&format!(
@@ -266,7 +269,7 @@ fn expression_reads_cover_the_entire_consumer_input_before_filtering() {
     let eval = source.find(&format!("let predicate_{i} =")).unwrap();
     let filter = source.find(&format!("ops_core::filter(t{input},")).unwrap();
     assert!(check < eval && eval < filter);
-    assert!(source.contains("open_slot_selected::<64,64,65,32,1,0,0,0,0>"));
+    assert!(source.contains("open_slot_selected::<64,1,0,0,0,0>"));
     assert!(!source.contains("source_index"));
 }
 
@@ -275,7 +278,7 @@ fn absent_expression_variables_stay_unbound_without_read_witnesses() {
     let plan = lower("ASK { FILTER(?absent > 1) }", B).unwrap();
     let package = generate(&plan).unwrap();
     let source = &package.files[&format!("{}/src/main.nr", package.name)];
-    assert!(!source.contains("ops_core_reads::check_with_parameters("));
+    assert!(!source.contains("ops_core_reads::check_profiled("));
     assert!(!source.contains("reads_"));
     assert!(source.contains("ops_core_expr::evaluate_indexed("));
 }
@@ -305,7 +308,7 @@ fn heterogeneous_credential_buckets_are_shape_and_their_limits_are_public_inputs
     assert_eq!(a.credential_quad_capacities(), vec![8, 16, 64, 8]);
     let p = generate(&a).unwrap();
     let source = &p.files[&format!("{}/src/main.nr", p.name)];
-    assert!(source.contains("QuadOpening<64, 65>; 8]"));
+    assert!(source.contains("QuadOpening; 8]"));
     assert!(source.contains("BoundedCredentialProof<16>"));
     assert!(source.contains("BoundedCredentialProof<64>"));
     for token in ["assert(", "for ", "if "] {
@@ -354,15 +357,16 @@ fn verifier_selects_opening_profile_and_one_index_binding_per_slot() {
         .with_opening_profile(OpeningProfile::LongObjects);
     assert_ne!(compact.hash(), long.hash());
     let p = generate(&long).unwrap();
-    assert!(p.files[&format!("{}/src/main.nr", p.name)]
-        .contains("open_slot_selected::<4,64,137,32,2,0,0,0,0>"));
+    assert!(
+        p.files[&format!("{}/src/main.nr", p.name)].contains("open_slot_selected::<4,2,0,0,0,0>")
+    );
     let wide = compact
         .clone()
         .with_opening_profile(OpeningProfile::Extended);
     assert_ne!(compact.hash(), wide.hash());
     let package = generate(&wide).unwrap();
     let source = &package.files[&format!("{}/src/main.nr", package.name)];
-    assert!(source.contains("open_slot_selected::<4,128,160,128,2,0,0,0,0>"));
+    assert!(source.contains("open_slot_selected::<4,2,0,0,0,0>"));
     for i in 0..2 {
         assert_eq!(
             source
@@ -430,6 +434,42 @@ fn status_slot_count_matches_the_noir_consumer() {
         sparq_zk_query::plan::STATUS_SLOTS
     );
     assert!(source.contains(&expected), "{expected}");
+}
+
+#[test]
+fn only_opened_constants_can_change_read_dimensions() {
+    use sparq_zk_query::codegen::{generate_operator_fixture, generate_suite_fixture};
+    for compile in [generate, generate_operator_fixture, generate_suite_fixture] {
+        let program = |query: String| {
+            let plan = lower(&query, B).unwrap();
+            compile(&plan).unwrap()
+        };
+        let read = |n| {
+            program(format!(
+                r#"ASK {{ VALUES ?x {{ "{}" }} FILTER(?x < "z") }}"#,
+                "a".repeat(n)
+            ))
+        };
+        assert_ne!(read(1).name, read(66).name);
+        let graph = |n| {
+            program(format!(
+                r#"SELECT ?x {{ VALUES ?x {{ "{}" }} FILTER EXISTS {{
+                    GRAPH ?g {{ VALUES ?v {{ 1 }} FILTER(?x < "z") }} }} }}"#,
+                "a".repeat(n)
+            ))
+        };
+        assert_ne!(graph(1).name, graph(66).name);
+        for pattern in [
+            r#"ASK { ?s <urn:ID> ?x FILTER(?x < "z") }"#,
+            r#"ASK { VALUES (?x ?unused) { ("a" "ID") } FILTER(?x < "z") }"#,
+            r#"ASK { VALUES ?unused { "ID" } BIND("z" AS ?x) FILTER(?x < "a") }"#,
+        ] {
+            let short = program(pattern.replace("ID", "b"));
+            let long = program(pattern.replace("ID", &"b".repeat(80)));
+            assert_eq!(short.name, long.name, "{pattern}");
+            assert_eq!(short.files, long.files, "{pattern}");
+        }
+    }
 }
 
 /// Admitted corpus plans with the same hash generate identical source in every mode.
@@ -572,4 +612,16 @@ fn constant_classes_and_generation_modes_change_the_plan_hash() {
         3
     );
     assert_eq!(p.hash(), modes[2]);
+}
+
+#[test]
+fn fixed_operand_package_is_identical_with_ordered_json() {
+    use sha2::{Digest, Sha256};
+    let plan = lower(r#"SELECT (CONCAT(?x, "é"@fr) AS ?v) { ?s <urn:p> ?x }"#, B).unwrap();
+    let package = sparq_zk_query::codegen::generate_suite_fixture(&plan).unwrap();
+    let digest = Sha256::digest(serde_json::to_vec(&package.files).unwrap());
+    assert_eq!(
+        format!("{digest:x}"),
+        "434dc6deb250c327dc534947ad8788149f24ef394e2c40f44abda49aa3d3225a"
+    );
 }

@@ -1,7 +1,6 @@
 """Independent tiny bag evaluator, typed public flattening, and trace transformations."""
 
 import json
-import subprocess
 from copy import deepcopy
 from functools import cache
 
@@ -12,12 +11,9 @@ from common import record as journal
 
 from .validate import FIX, eq, public_types, require
 
-BIN = None
 CELL = list(EMPTY)
 SCAN = "scan completeness or capacity"
-JOIN = "join completeness or capacity"
 LENGTH = "operator length"
-EXTRA = "join extra binding"
 SITES = {
     "ask": True,
     "single": True,
@@ -137,12 +133,28 @@ def relation(p, t, i):
     return [[x[v] for v in vs] for x in a]
 
 
+def join_pairs(p, t, i):
+    # Row r names its pair of input rows in slot r, and an unused slot holds zeros.
+    n = p["nodes"][i]
+    a, b = ([dict(zip(p["nodes"][j]["vars"], row)) for row in active(t[f"t{j}"])] for j in n["op"][1:])
+    pairs = [
+        (key([(y | x)[v] for v in n["vars"]]), [j, k])
+        for j, x in enumerate(a)
+        for k, y in enumerate(b)
+        if compatible(x, y)
+    ]
+    pairs = [pair for _, pair in sorted(pairs)]
+    return pairs + [[0, 0]] * (n["capacity"] - len(pairs))
+
+
 def model(p, t, replace=None):
     calc = deepcopy(t)
     for i, n in enumerate(p["nodes"]):
         vals = relation(p, calc, i)
         if replace and replace[0] == i:
             vals = replace[1]
+        elif n["op"][0] == "join":
+            calc[f"closed_pairs_{i}"] = join_pairs(p, calc, i)
         calc[f"t{i}"] = table(vals, len(n["vars"]), n["capacity"])
     calc["result"] = release(p, calc)
     return calc
@@ -163,16 +175,6 @@ def flatten(x):
 
 def public(p, t):
     return {name: t[name] for name in public_types(p)}
-
-
-def binding(p, t):
-    words = [
-        list(n.to_bytes(32, "big"))
-        for k, v in public(p, t).items()
-        if k != "statement_binding"
-        for n in flatten(v)
-    ]
-    return subprocess.check_output([BIN, "bind"], input=json.dumps(words), text=True).strip()
 
 
 def check_abi(p, t, artifact):
@@ -199,13 +201,14 @@ def load(case):
     expected = model(p, t)
     for i in range(len(p["nodes"])):
         eq(t[f"t{i}"], expected[f"t{i}"], f"{case} t{i}")
+        if p["nodes"][i]["op"][0] == "join":
+            eq(t[f"closed_pairs_{i}"], expected[f"closed_pairs_{i}"], f"{case} join pairs {i}")
     eq(t["result"], expected["result"], case + " public answer")
     want = SITES[case]
     if isinstance(want, list):
         vocab = subjects(p)
         want = table([[vocab["<urn:" + s + ">"]] for s in want], 1, p["bounds"][2])
     eq(t["result"], want, case + " direct answer")
-    eq(t["statement_binding"], binding(p, t), case + " statement")
     return p, t
 
 
@@ -246,18 +249,20 @@ def wrong(p, t, i, action):
         if action == "duplicate":
             src[old_len] = src[old_len - 1]
         src[len(vals) :] = [0] * (len(src) - len(vals))
+    elif node["op"][0] == "join":
+        old = t[f"t{i}"]["len"]
+        pairs = alt[f"closed_pairs_{i}"][:old]
+        pairs = (pairs + pairs[-1:] * (len(vals) - old))[: len(vals)]
+        alt[f"closed_pairs_{i}"] = pairs + [[0, 0]] * (node["capacity"] - len(vals))
     require(alt["result"] != t["result"], "unchanged release")
-    alt["statement_binding"] = binding(p, alt)
-    eq(
-        set(changes(public(p, t), public(p, alt))),
-        {"statement_binding", "result"},
-        "changed public words",
-    )
+    eq(changes(public(p, t), public(p, alt)), ["result"], "changed public words")
     eq(model(p, alt, (i, active(alt[f"t{i}"]))), alt, "downstream consistency")
     require(
         all(
-            k in ("statement_binding", "result", f"target_{i}", f"source_{i}")
-            or (k.startswith("t") and k[1:].isdigit() and int(k[1:]) >= i)
+            k in ("result", f"target_{i}", f"source_{i}")
+            or any(
+                (j := k.removeprefix(name)).isdigit() and int(j) >= i for name in ("t", "closed_pairs_")
+            )
             for k in changes(t, alt)
         ),
         "fixed inputs",
@@ -268,20 +273,20 @@ def wrong(p, t, i, action):
 # Each row names the first erroneous relation and intended first failure.
 RELEASES = [
     ("ask", 0, "clear", SCAN),
-    ("multiplicity", 2, "omit", JOIN),
-    ("multiplicity", 2, "duplicate", EXTRA),
+    ("multiplicity", 2, "omit", LENGTH),
+    ("multiplicity", 2, "duplicate", LENGTH),
     ("pair", 0, "duplicate", "scan distinct bindings"),
     ("absence", 1, "omit", SCAN),
     ("signed", 1, "omit", LENGTH),
     ("signed_absence", 1, "omit", SCAN),
-    ("signed_join", 2, "duplicate", EXTRA),
+    ("signed_join", 2, "duplicate", LENGTH),
     ("signed_filter", 1, "include", LENGTH),
     ("signed", 0, "omit", SCAN),
-    ("signed_join", 2, "omit", JOIN),
+    ("signed_join", 2, "omit", LENGTH),
     ("signed_absence", 2, "include", LENGTH),
     ("empty", 0, "extra", "scan extra binding"),
-    ("pair", 2, "omit", JOIN),
-    ("bag", 2, "duplicate", EXTRA),
+    ("pair", 2, "omit", LENGTH),
+    ("bag", 2, "duplicate", LENGTH),
     ("join", 0, "omit", SCAN),
     ("absence", 2, "include", LENGTH),
     ("filtered", 1, "include", LENGTH),
@@ -323,17 +328,13 @@ def record(run, case, name, expected, t, alt, meta):
         public_words_sha256=check_abi(p, alt, artifact),
         honest_answer=summarize(t["result"]),
         claimed_answer=summarize(alt["result"]),
-        binding=alt["statement_binding"],
         commitment=bytes(alt["input_commitment"]).hex(),
     )
 
 
 def statement_controls():
-    p, t = load("ground")
-    alt = dict(t, result=False)
-    alt["statement_binding"] = binding(p, alt)
-    yield "ground", "ground-result", "ASK result", alt, {}
-    yield "ground", "ground-request", "statement binding", dict(t, request_digest=[8] * 32), {}
+    _, t = load("ground")
+    yield "ground", "ground-result", "ASK result", dict(t, result=False), {}
 
 
 def campaign(run, group, stream, count):

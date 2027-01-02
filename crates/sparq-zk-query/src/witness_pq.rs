@@ -1,10 +1,10 @@
 //! Witness rendering for the opt-in post-quantum issuer suite members.
 use super::{
-    envelope::raw_credential, json_toml, metadata_opening, render_slots, resource_digest,
-    resource_opening, term_opening_with_capacity, Slots,
+    envelope::raw_credential, json_toml, object_digest, quad_openings, render_slots,
+    resource_digest, Slots,
 };
 use crate::{
-    credential::{self, SuiteEncoder, CREATION_CAPACITY, METHOD_CAPACITY},
+    credential::{self, SuiteEncoder},
     credential_pq::{self, PqCredential, PqIssuer, PqTrustMember},
     envelope_policy::PolicyInput,
     interp::{Cell, CredentialCells, EncodeTerm, Trace, Word},
@@ -51,8 +51,8 @@ fn proof(c: &PqCredential, capacity: u32) -> Result<Value, Error> {
         })
         .collect::<Vec<_>>();
     let mut proof = json!({
-        "created": metadata_opening(metadata.created.as_ref(), CREATION_CAPACITY)?,
-        "method": resource_opening(metadata.verification_method.as_ref(), METHOD_CAPACITY)?,
+        "created": object_digest(metadata.created.as_ref())?,
+        "method": resource_digest(metadata.verification_method.as_ref())?,
         "salt": field_to_hex(&c.salt), "salts": salts,
         "config": [u128::from_be_bytes(config[..16].try_into().unwrap()).to_string(),
                    u128::from_be_bytes(config[16..].try_into().unwrap()).to_string()],
@@ -75,8 +75,8 @@ fn proof(c: &PqCredential, capacity: u32) -> Result<Value, Error> {
 
 fn padding_proof(suite_member: IssuerSuite, capacity: u32) -> Result<Value, Error> {
     let mut proof = json!({
-        "created": metadata_opening(None, CREATION_CAPACITY)?,
-        "method": resource_opening(None, METHOD_CAPACITY)?,
+        "created": object_digest(None)?,
+        "method": resource_digest(None)?,
         "salt": "0", "salts": vec!["0"; capacity as usize], "config": ["0", "0"],
         "issuer_index": 0, "issuer_siblings": vec!["0"; 4],
     });
@@ -89,27 +89,6 @@ fn padding_proof(suite_member: IssuerSuite, capacity: u32) -> Result<Value, Erro
         proof["key"] = json!("0");
     }
     Ok(proof)
-}
-
-fn quad_openings(c: Option<&PqCredential>, capacity: u32, object: usize) -> Result<Value, Error> {
-    let mut quads = vec![];
-    for q in c.map(PqCredential::quads).transpose()?.unwrap_or_default() {
-        let mut o = term_opening_with_capacity(Some(&q.object), object)?;
-        o.as_object_mut().unwrap().remove("bound");
-        quads.push(json!({
-            "subject": resource_digest(Some(&oxrdf::Term::from(q.subject)))?,
-            "predicate": resource_digest(Some(&oxrdf::Term::NamedNode(q.predicate)))?,
-            "object": o,
-        }));
-    }
-    let mut o = term_opening_with_capacity(None, object)?;
-    o.as_object_mut().unwrap().remove("bound");
-    let resource = resource_digest(None)?;
-    quads.resize(
-        capacity as usize,
-        json!({"subject": resource, "predicate": resource, "object": o}),
-    );
-    Ok(Value::Array(quads))
 }
 
 /// Public envelope inputs of a post-quantum presentation.
@@ -202,6 +181,7 @@ fn holder_evidence(
 pub(crate) struct Opening {
     pub credentials: Vec<PqCredential>,
     pub cells: Vec<CredentialCells>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub issuers: Vec<Cell>,
     pub envelope: EnvelopeInputs,
     pub commitment: Word,
@@ -239,6 +219,7 @@ pub(crate) fn open(
     salt: Word,
     input: PqInput<'_>,
 ) -> Result<Opening, Error> {
+    plan.check_final_shape()?;
     let member = plan.issuer_suite();
     if plan.commitment_hash() != CommitmentHash::Sha256
         || matches!(
@@ -314,12 +295,15 @@ pub(crate) fn render(
 ) -> Result<String, Error> {
     let credentials = &opening.credentials;
     let member = plan.issuer_suite();
-    let object = plan.opening_profile().limits().object as usize;
     let mut raw = vec![];
     let mut proofs = vec![];
     for (c, &capacity) in plan.credential_quad_capacities().iter().enumerate() {
         let credential = credentials.get(c);
-        raw.push(quad_openings(credential, capacity, object)?);
+        let quads = credential
+            .map(PqCredential::quads)
+            .transpose()?
+            .unwrap_or_default();
+        raw.push(quad_openings(quads, capacity)?);
         proofs.push(match credential {
             Some(credential) => proof(credential, capacity)?,
             None => padding_proof(member, capacity)?,
@@ -347,7 +331,7 @@ pub(crate) fn render(
             canonical_envelope: true,
             raw,
             proofs,
-            literals: literals.clone(),
+            literals,
         },
     )?;
     out.push_str(&format!(
@@ -364,11 +348,17 @@ pub(crate) fn render(
             json_toml(&raw_credential(
                 None,
                 Some(&evidence),
+                opening
+                    .credentials
+                    .get(i)
+                    .map(PqCredential::metadata)
+                    .transpose()?
+                    .and_then(|m| m.created)
+                    .as_ref(),
                 n as usize,
                 plan.envelope_features()
             )?)
         ));
     }
-    crate::witness_closed::append_reads(plan, &literals, trace, &mut out)?;
     Ok(out)
 }

@@ -11,28 +11,31 @@ pub fn left_join<let A: u32, let B: u32, let R: u32, let VA: u32, let VB: u32, l
     context: Table<C, VC>, eval_cols: [u32; EV], context_cols: [u32; EV],
     parameters: [TermCell; P], steps: [Step; E], has_condition: bool, out: Table<R, V>,
 ) {
-    left_join_indexed(left,right,ac,bc,context,eval_cols,context_cols,parameters,[0],steps,has_condition,out);
+    left_join_indexed([left;2],[right;2],ac,bc,context,eval_cols,context_cols,parameters,[0],steps,has_condition,out);
 }
+// Each side is the table and its view for the condition.
 pub fn left_join_indexed<let A: u32, let B: u32, let R: u32, let VA: u32, let VB: u32, let V: u32,
     let C: u32, let VC: u32, let EV: u32, let P: u32, let E: u32, let I:u32>(
-    left: Table<A, VA>, right: Table<B, VB>, ac: [u32; V], bc: [u32; V],
+    lefts: [Table<A, VA>; 2], rights: [Table<B, VB>; 2], ac: [u32; V], bc: [u32; V],
     context: Table<C, VC>, eval_cols: [u32; EV], context_cols: [u32; EV],
     parameters: [TermCell; P], indices:[u32;I], steps: [Step; E], has_condition: bool, out: Table<R, V>,
 ) {
+    let (left, right) = (lefts[0], rights[0]);
     check_table(left); check_table(right); check_table(context);
     let mut expected = empty();
     for i in 0..A {
         let mut matched = false;
         for j in 0..B {
-            let (compatible, _, row) = compatible(left.rows[i], right.rows[j], ac, bc);
+            let (matches, _, row) = compatible(left.rows[i], right.rows[j], ac, bc);
             let mut passes = true;
-            if has_condition & compatible & (i < left.len) & (j < right.len) {
-                let one: Table<1, V> = Table {rows: [row], len: 1};
+            if has_condition & matches & (i < left.len) & (j < right.len) {
+                let (_, _, read) = compatible(lefts[1].rows[i], rights[1].rows[j], ac, bc);
+                let one: Table<1, V> = Table {rows: [read], len: 1};
                 let evaluated = overlay(one, context, eval_cols, context_cols);
                 let predicate = crate::ops_closed_expr::evaluate_indexed(evaluated, parameters, indices, steps)[0];
                 passes = predicate.value & !predicate.is_error;
             }
-            let active = (i < left.len) & (j < right.len) & compatible & passes;
+            let active = (i < left.len) & (j < right.len) & matches & passes;
             matched = matched | active;
             expected = append(expected, row, active);
         }

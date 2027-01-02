@@ -2,13 +2,15 @@
 mod closed_native;
 #[path = "support/mod.rs"]
 mod support;
+#[path = "support/witness.rs"]
+mod witness;
 use sparq_zk_query::{
     answer::Answer,
     capacity::Bounds,
     codegen,
     credential::{Credential, SuiteEncoder},
     credential_graphs as graphs,
-    interp::{ResultValue, Trace},
+    interp::{Cell, ResultValue, Trace},
     plan::{Operator, Plan},
     plan_closed::{self, ClosedOperator, Predicate},
     witness_closed,
@@ -327,7 +329,7 @@ fn canonical_fixtures(
         };
         policy.trust_members.push(TrustMember {
             issuer: issuer.clone(),
-            verification_method: oxrdf::NamedNode::new_unchecked("urn:method"),
+            verification_method: closed_native::method(issuer.as_str()),
             key: credential.issuer,
         });
     }
@@ -363,10 +365,7 @@ fn canonical_renderer_executes_all_six_solid_targets() {
                 "duplicate {target} witness field {name}"
             );
         }
-        assert!(
-            names.iter().any(|name| name.starts_with("closed_reads_")),
-            "{target}"
-        );
+        assert_target_reads(target, &plan, &names);
         for line in signature.lines() {
             let (name, _) = line.trim().split_once(':').unwrap();
             assert!(
@@ -803,8 +802,8 @@ fn canonical_membership_matches_only_the_same_term() {
     }
     support::complete(gate);
 }
-/// The integer column is unequal to each string and IRI constant. The
-/// method rejects the positive FILTER, accepts its negation and binds false.
+/// An integer is unequal to a plain string and to an IRI, as SPARQL 1.2 says.
+/// The engine raises an expression error for the string.
 #[test]
 fn membership_controls_with_a_typed_column() {
     let Some(gate) = support::gate("membership_controls_with_a_typed_column", &["nargo"]) else {
@@ -858,24 +857,22 @@ fn membership_controls_with_a_typed_column() {
             let ResultValue::Select { rows, .. } = &trace.result else {
                 panic!("SELECT result")
             };
-            // The engine still reports an error for integer versus plain
-            // string. Pin both outcomes in the positions that expose it.
             let expected = engine_rows(text);
+            let false_cell = released_cell(oxrdf::Literal::from(false).into());
             if text == &bind {
-                let value = released_cell(oxrdf::Literal::from(false).into());
-                assert_eq!(rows, &vec![vec![value]], "{text}");
                 assert_eq!(expected.len(), 1, "{text}");
                 if engine_error {
                     assert!(expected[0].get("b").is_none(), "{text}");
                 } else {
                     assert_eq!(expected[0]["b"]["value"], "false", "{text}");
                 }
+                assert_eq!(rows[0], [false_cell], "{text}");
             } else if text == &filter {
-                assert!(rows.is_empty() && expected.is_empty(), "{text}");
+                assert!(expected.is_empty(), "{text}");
+                assert!(rows.is_empty(), "{text}");
             } else {
-                assert_eq!(rows.len(), 1, "{text}");
+                assert_eq!(expected.is_empty(), engine_error, "{text}");
                 assert_eq!(trace.result, passing, "{text}");
-                assert_eq!(expected.len(), usize::from(!engine_error), "{text}");
             }
             let honest =
                 witness_closed::prover_toml(&p, &data, &trace, DIGEST, [3; 32], issuer_root());
@@ -884,25 +881,28 @@ fn membership_controls_with_a_typed_column() {
             let root = workspace.0.path();
             execute(&gate, root, &package.name, &honest.unwrap(), "membership")
                 .unwrap_or_else(|e| panic!("{text}: {e}"));
-            if text != &bind {
-                let mut forged = trace.clone();
-                if text == &filter {
-                    forged.result = passing.clone();
-                } else if let ResultValue::Select { rows, .. } = &mut forged.result {
+            let mut forged = trace.clone();
+            if rows.is_empty() {
+                forged.result = passing.clone();
+            } else if let ResultValue::Select { rows, .. } = &mut forged.result {
+                if text == &bind {
+                    rows[0][0] = Cell::default();
+                } else {
                     rows.clear();
                 }
-                assert!(
-                    execute(
-                        &gate,
-                        root,
-                        &package.name,
-                        &render(&p, &data, &forged, true),
-                        "membership_forged"
-                    )
-                    .is_err(),
-                    "{text}"
-                );
             }
+            assert_ne!(forged.result, trace.result, "{text}");
+            assert!(
+                execute(
+                    &gate,
+                    root,
+                    &package.name,
+                    &render(&p, &data, &forged, true),
+                    "membership_forged"
+                )
+                .is_err(),
+                "{text}"
+            );
         }
     }
     support::complete(gate);
@@ -1224,10 +1224,20 @@ fn exercise(gate: &support::LiveToolchain, target: &str, auth: bool) {
                 "hidden_row",
             )
             .unwrap_err();
-            assert!(
-                error.contains("operator length") || error.contains("operator rows"),
-                "{error}"
-            );
+            if matches!(
+                &p.nodes()[source].operator,
+                Operator::Closed(ClosedOperator::Group { keys, .. }) if keys.is_empty()
+            ) {
+                // On empty input the only row we can hide is the required
+                // global group. The partition check rejects its removal.
+                assert_eq!(trace.tables[source].rows.len(), 1);
+                assert!(error.contains("Assertion failed: global group"), "{error}");
+            } else {
+                assert!(
+                    error.contains("operator length") || error.contains("operator rows"),
+                    "{error}"
+                );
+            }
             let mut ids = vec![];
             for n in p.nodes() {
                 if let Operator::Closed(
@@ -1528,11 +1538,66 @@ fn target_capacity_and_reserved_issuer_controls() {
         .contains("verifiedIssuer"));
 }
 
+// The recycled queries aggregate a private column. Even an operand
+// discarded by MIN has to open against its original input row.
+fn aggregate_read(plan: &Plan) -> (String, usize, usize) {
+    use sparq_zk_query::interp_closed_group::AggregateKind::{Min, Sum};
+    plan.nodes()
+        .iter()
+        .enumerate()
+        .find_map(|(i, n)| {
+            let Operator::Closed(ClosedOperator::Group {
+                input, aggregates, ..
+            }) = &n.operator
+            else {
+                return None;
+            };
+            let a = aggregates.iter().find(|a| matches!(a.kind, Min | Sum))?;
+            assert!(a.lexical);
+            let col = plan.nodes()[*input as usize]
+                .output
+                .variables
+                .iter()
+                .position(|v| Some(*v) == a.operand)?;
+            Some((format!("lexical_{i}_{col}"), *input as usize, col))
+        })
+        .expect("a lexical aggregate input")
+}
+
+fn assert_target_reads(target: &str, plan: &Plan, names: &std::collections::BTreeSet<&str>) {
+    if target.starts_with("recycled-") {
+        let (operand, _, _) = aggregate_read(plan);
+        assert!(
+            names.contains(operand.as_str()),
+            "{target} missing {operand}"
+        );
+    }
+    // HAVING consumes its group in a core FILTER. The other targets
+    // consume values in a closed predicate or BIND.
+    if target == "recycled-having" {
+        let filter = plan
+            .nodes()
+            .iter()
+            .position(|node| {
+                matches!(node.operator, Operator::Filter(input, _)
+                if matches!(plan.nodes()[input as usize].operator,
+                    Operator::Closed(ClosedOperator::Group { .. })))
+            })
+            .expect("HAVING filter");
+        assert!(names.contains(format!("reads_{filter}").as_str()));
+    } else {
+        assert!(
+            names.iter().any(|name| name.starts_with("closed_reads_")),
+            "{target}"
+        );
+    }
+}
+
 fn required_value_read(
     target: &str,
     p: &Plan,
     trace: &Trace,
-) -> (usize, u32, sparq_zk_query::interp::Cell) {
+) -> (String, sparq_zk_query::interp::Cell) {
     if target == "insurance-closed" {
         let d = p.variable_names().iter().position(|v| v == "d").unwrap() as u32;
         p.nodes()
@@ -1550,35 +1615,17 @@ fn required_value_read(
                 let row = trace.tables[*input as usize].rows.first()?;
                 // This real claim is rejected by the date FILTER in NOT EXISTS.
                 assert!(trace.tables[i].rows.is_empty());
-                Some((i, *input, row[col]))
+                Some((format!("closed_reads_{i}_{input}"), row[col]))
             })
             .expect("a non-output claim date read")
     } else {
-        p.nodes()
-            .iter()
-            .enumerate()
-            .find_map(|(i, n)| {
-                let Operator::Closed(ClosedOperator::Group {
-                    input, aggregates, ..
-                }) = &n.operator
-                else {
-                    return None;
-                };
-                let a = aggregates
-                    .iter()
-                    .find(|a| a.kind == sparq_zk_query::interp_closed_group::AggregateKind::Min)?;
-                let col = p.nodes()[*input as usize]
-                    .output
-                    .variables
-                    .iter()
-                    .position(|v| Some(*v) == a.operand)?;
-                let rows = &trace.tables[*input as usize].rows;
-                let smallest = rows.iter().map(|r| r[col].key).min()?;
-                let largest = rows.iter().map(|r| r[col]).max_by_key(|c| c.key)?;
-                assert!(largest.key > smallest);
-                Some((i, *input, largest))
-            })
-            .expect("a non-minimum aggregate operand read")
+        assert_eq!(target, "recycled-min");
+        let (field, input, col) = aggregate_read(p);
+        let rows = &trace.tables[input].rows;
+        let smallest = rows.iter().map(|r| r[col].key).min().unwrap();
+        let largest = rows.iter().map(|r| r[col]).max_by_key(|c| c.key).unwrap();
+        assert!(largest.key > smallest);
+        (field, largest)
     }
 }
 
@@ -1606,24 +1653,22 @@ fn required_closed_value_reads_fail_at_actual_query_sites() {
             "reads_honest",
         )
         .unwrap_or_else(|e| panic!("{target}: {e}"));
-        let (node, input, cell) = required_value_read(target, &p, &trace);
+        let (field, cell) = required_value_read(target, &p, &trace);
+        let lexical = field.starts_with("lexical_");
+        let key_marker = |bytes: &[u8]| {
+            if lexical {
+                format!("key = {bytes:?}")
+            } else {
+                format!("key={}", serde_json::to_string(bytes).unwrap())
+            }
+        };
         let key = cell.key[1..].to_vec();
-        let marker = format!(
-            "key=[{}]",
-            key.iter().map(u8::to_string).collect::<Vec<_>>().join(",")
-        );
+        let marker = key_marker(&key);
         let mut forged = key;
         let payload = if target == "insurance-closed" { 8 } else { 30 };
         forged[payload] ^= 1;
-        let changed_marker = format!(
-            "key=[{}]",
-            forged
-                .iter()
-                .map(u8::to_string)
-                .collect::<Vec<_>>()
-                .join(",")
-        );
-        let prefix = format!("closed_reads_{node}_{input} = ");
+        let changed_marker = key_marker(&forged);
+        let prefix = format!("{field} = ");
         let line = honest
             .lines()
             .find(|line| line.starts_with(&prefix))
@@ -1639,10 +1684,12 @@ fn required_closed_value_reads_fail_at_actual_query_sites() {
             "forged_rejected_value_key",
         )
         .unwrap_err();
-        assert!(
-            error.contains("key disagrees with lexical form"),
-            "{target}: {error}"
-        );
+        let expected = if lexical {
+            "lexical opening differs from input cell"
+        } else {
+            "key disagrees with lexical form"
+        };
+        assert!(error.contains(expected), "{target}: {error}");
     }
     support::complete(gate);
 }
@@ -1829,6 +1876,52 @@ mod post_quantum {
         )
     }
 
+    /// Credential objects enter by digest, and each value read opens the
+    /// widths of the profile.
+    #[test]
+    fn wide_reads_cover_active_and_padded_rows_in_both_suites() {
+        use sparq_zk_query::capacity::OpeningProfile;
+        let profile = OpeningProfile::Wide;
+        let limits = profile.limits();
+        for suite in [IssuerSuite::HashBased, IssuerSuite::MlDsa44] {
+            let mut fixture = case("recycled-min", suite);
+            fixture.plan = fixture.plan.with_opening_profile(profile);
+            let raw = witness::parse(&render(&fixture, &fixture.trace).unwrap());
+            let capacities = fixture.plan.credential_quad_capacities();
+            for (i, n) in capacities.into_iter().enumerate() {
+                let quads = raw[&format!("credential_{i}")].as_array().unwrap();
+                assert_eq!(quads.len(), n as usize);
+                let count = fixture.data.get(i).map_or(0, |c| c.count as usize);
+                for (j, q) in quads.iter().enumerate() {
+                    assert_eq!(q["object"]["kind"] != 0, j < count);
+                }
+            }
+            let mut seen = [false; 2];
+            let reads = raw
+                .iter()
+                .filter(|(name, _)| name.starts_with("lexical_") || name.starts_with("reads_"));
+            for object in reads.flat_map(|(_, rows)| rows.as_array().unwrap()) {
+                let object = if object.is_array() {
+                    &object[0]
+                } else {
+                    object
+                };
+                seen[usize::from(object["bound"] == true)] = true;
+                for (field, size) in [
+                    ("lexical", limits.object),
+                    ("datatype", limits.datatype),
+                    ("language", limits.language),
+                ] {
+                    let bytes = object[field].as_array().unwrap();
+                    assert_eq!(bytes.len(), size as usize, "{suite:?} {field}");
+                    let len = object[format!("{field}_len")].as_u64().unwrap() as usize;
+                    assert!(bytes[len..].iter().all(|b| *b == 0));
+                }
+            }
+            assert_eq!(seen, [true, true]);
+        }
+    }
+
     pub fn run(gate: &support::LiveToolchain, suite: IssuerSuite) {
         let export = std::env::var_os("SPARQ_PQ_EXPORT").map(std::path::PathBuf::from);
         for target in TARGETS {
@@ -1998,7 +2091,7 @@ mod post_quantum {
     }
 
     pub fn change_release(case: &Case, input: &str, block: &str) -> String {
-        use sparq_zk_query::statement::{binding, hex, Layout, Statement};
+        use sparq_zk_query::statement::{hex, Layout, Statement};
         let plan = &case.plan;
         let envelope =
             sparq_zk_query::witness::pq_envelope_inputs(&policy(), &case.members).unwrap();
@@ -2018,10 +2111,8 @@ mod post_quantum {
             .reconstruct_revealed(plan, &statement, &envelope, &revealed)
             .unwrap();
         // In a one-slot statement the final words are the message, key, method
-        // and issuer, then the binding. Rebind the altered public input so only
-        // the opening check can reject it.
+        // and issuer. Only the opening check can reject the altered one.
         let blocks = ["messages", "keys", "methods", "issuers"];
-        let old_binding = words.pop().unwrap();
         let i = words.len() - blocks.len() + blocks.iter().position(|b| *b == block).unwrap();
         let old = words[i];
         words[i][31] ^= 1;
@@ -2030,9 +2121,7 @@ mod post_quantum {
             .find(|line| line.starts_with(&format!("revealed_{block} = ")))
             .unwrap();
         assert_eq!(line.matches(&hex(old)).count(), 1);
-        input
-            .replace(line, &line.replace(&hex(old), &hex(words[i])))
-            .replace(&hex(old_binding), &hex(binding(&words).unwrap()))
+        input.replace(line, &line.replace(&hex(old), &hex(words[i])))
     }
 
     pub fn change_holder(_: &Case, input: &str) -> String {
@@ -2056,13 +2145,14 @@ mod post_quantum {
         use sha2::{Digest, Sha256};
         assert_eq!(
             blake3::Hash::from(default.hash()).to_hex().as_str(),
-            "afd53879adca40870f630553e4c137954661d450c36171c4f5ccd1d9c4b87665"
+            "efc733b8c4c8045f245136d7786bcb686536174e73086c1f2f529b97b47d3be3"
         );
         let package = codegen::generate(&default).unwrap();
         let source = &package.files[&format!("{}/src/main.nr", package.name)];
+        assert!(source.contains("ops_closed_expr::evaluate_opened("));
         assert_eq!(
             format!("{:x}", Sha256::digest(source)),
-            "96a27b2282fb3e50038ab71264a7e2a9ec37a30e79596770d5d812d0f49889da"
+            "7e6d9b3157ca6f604c033e893045353fdc60d354a9e3f33bd4c668983fada670"
         );
         assert_eq!(
             default.hash(),

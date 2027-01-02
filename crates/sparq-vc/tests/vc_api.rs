@@ -618,6 +618,11 @@ async fn vc_v1_adds_the_data_integrity_context() {
         "https://www.w3.org/2018/credentials/v1",
         "https://w3id.org/security/data-integrity/v1"
     ]);
+    // The data model 1.1 requires this date.
+    let (status, body) = post(&app, "/credentials/issue", json!({"credential":vc})).await;
+    rejected(status, &body);
+    assert_eq!(body["message"], "issuanceDate is required");
+    vc["issuanceDate"] = "2023-01-01T00:00:00Z".into();
     let vc = issue(&app, vc).await;
     assert_eq!(vc["@context"].as_array().unwrap().len(), 2);
     let (status, body) = post(

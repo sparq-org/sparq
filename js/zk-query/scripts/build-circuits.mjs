@@ -29,7 +29,8 @@ const sources = JSON.parse(sourceBundle).files;
 const cache = resolve(flag('--cache') || join(tmpdir(), 'sparq-query-catalogue'));
 const concurrency = Number(process.env.CARGO_BUILD_JOBS || '1');
 if (!Number.isSafeInteger(concurrency) || concurrency < 1) throw new Error('catalogue build concurrency rejected');
-const entries = flag('--cases') ? JSON.parse(readFileSync(flag('--cases'))) : table.entries.map(e => e.example);
+const selection = flag('--cases');
+const entries = selection ? JSON.parse(readFileSync(selection)) : table.entries.map(e => e.example);
 const issuer = JSON.parse(host.hostCall('testIssuerKeygen', JSON.stringify('00'.repeat(32))));
 function planExample(example) {
   const policy = examplePolicy(example, issuer, 'urn:sparq:catalogue');
@@ -37,10 +38,26 @@ function planExample(example) {
 }
 const buildDigest = plan => catalogueBuildDigest(plan.files, sourceDigest, toolchainDigest);
 const plans = new Map();
-for (const example of entries) {
+// A full refresh regenerates each stored example in place. A new plan
+// encoding can change its hash. Never infer replacements from a partial
+// case list, and never merge multiple old slots into one new plan.
+const replacements = new Map();
+for (const [i, example] of entries.entries()) {
   const plan = planExample(example);
+  if (update && !selection) {
+    if (replacements.has(plan.planHash)) throw new Error('catalogue examples now share one plan');
+    replacements.set(plan.planHash, table.entries[i]);
+  }
   if (plans.has(plan.planHash) && JSON.stringify(plans.get(plan.planHash).plan.files) !== JSON.stringify(plan.files)) throw new Error('catalogue plan generated different sources');
   plans.set(plan.planHash, { plan, example });
+}
+// Only superseded hashes in a full rebuild lose their generated files.
+// A hash can move to another slot and must survive in that case.
+const retired = [];
+for (const { planHash } of replacements.values()) {
+  if (plans.has(planHash)) continue;
+  if (!/^[a-f0-9]{64}$/.test(planHash)) throw new Error('invalid previous plan hash');
+  retired.push(`${planHash}.json`, `${planHash}.vk.hex`);
 }
 function run(binary, args, options) {
   return new Promise((resolve, reject) => {
@@ -50,7 +67,8 @@ function run(binary, args, options) {
   });
 }
 if (update) {
-  const omitted = table.entries.filter(entry => !plans.has(entry.planHash));
+  const rebuilt = new Set(replacements.values());
+  const omitted = table.entries.filter(entry => !rebuilt.has(entry) && !plans.has(entry.planHash));
   if (table.sourceBundleSha256 !== sourceDigest && omitted.length) {
     throw new Error('source bundle changed; --write-pins must rebuild every catalogue plan');
   }
@@ -63,7 +81,8 @@ if (update) {
 }
 
 async function build({ plan, example }, staging, nargo, bb) {
-  const entry = table.entries.find(e => e.planHash === plan.planHash);
+  const destination = replacements.get(plan.planHash);
+  const entry = (destination ? [destination] : table.entries).find(e => e.planHash === plan.planHash);
   if (!entry && !update) throw new Error('missing pinned catalogue plan; use --write-pins');
   const buildInputSha256 = buildDigest(plan);
   if (!update && entry.buildInputSha256 !== buildInputSha256) throw new Error('catalogue build inputs differ from their pin');
@@ -134,7 +153,7 @@ try {
     if (!candidate) continue;
     names.push(candidate.acir, candidate.vk);
     if (update) {
-      const entry = table.entries.find(e => e.planHash === planHash);
+      const entry = replacements.get(planHash) ?? table.entries.find(e => e.planHash === planHash);
       if (entry) Object.assign(entry, candidate); else table.entries.push(candidate);
     }
   }
@@ -154,6 +173,6 @@ try {
       writeFileSync(join(staging, 'sources.json'), sourceBundle);
       names.unshift('sources.json');
     }
-    if (names.length) publishCatalogue(assets, staging, names);
+    if (names.length) publishCatalogue(assets, staging, names, retired);
   });
 } finally { rmSync(staging, { recursive: true, force: true }); }

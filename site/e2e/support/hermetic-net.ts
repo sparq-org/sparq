@@ -14,12 +14,8 @@
 //     (the one external call the product makes; test-data/github.ts).
 //   * anything else external → ABORT, and record the URL on `externalRequests`.
 //
-// THE SERVICE-WORKER SEAM (documented, not hidden): the site ships coi-serviceworker, which
-// re-issues fetches from INSIDE the worker and so bypasses page/context routing. That matters for
-// exactly one thing — sealing the /download github call and OBSERVING every request for the
-// zero-network invariant — which is why those specs additionally set
-// `test.use({ serviceWorkers: "block" })` (the download-page.spec pattern). This layer intercepts
-// every PAGE-originated request unconditionally; specs that need SW-proof sealing add the block.
+// This layer intercepts every PAGE-originated request. The site has no service worker, whose own
+// fetches would bypass it.
 import type { BrowserContext, Route } from "@playwright/test";
 import {
   githubFixtureResponse,

@@ -9,7 +9,7 @@
 // hard-redirect stub (window.location → /app, same mechanism as the legacy /gui path), so /try no
 // longer hosts a REPL. The case below asserts /try lands on /app.
 import { test, expect, type Page } from "@playwright/test";
-// [OPUS-4.8] sq-ymr2e.1 — shared deterministic navigation barrier (SW-reload absorption +
+// [OPUS-4.8] sq-ymr2e.1 — shared deterministic navigation barrier (app shell hydration +
 // app-shell hydration). Its "Primary" nav wait re-resolves AFTER the client redirect lands on the
 // new destination, replacing the fixed 500ms sleep (research/web-gui-test-program.md §1.1).
 import { gotoAppReady } from "./support/app-ready";
@@ -21,6 +21,7 @@ async function gotoSettled(page: Page, route: string): Promise<void> {
 // Each removed surface route → the /capabilities theme anchor it should land on.
 const SURFACE_REDIRECTS: { from: string; theme: string }[] = [
   { from: "surface/zk/", theme: "privacy" },
+  { from: "showcase/zk-car-hire/", theme: "privacy" },
   { from: "surface/mpc/", theme: "privacy" },
   { from: "surface/geosparql/", theme: "query-data" },
   { from: "surface/full-text/", theme: "search-genai" },

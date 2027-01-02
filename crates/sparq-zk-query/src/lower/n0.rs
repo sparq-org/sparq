@@ -2,7 +2,6 @@
 
 use super::Builder;
 use crate::{plan::*, Error};
-use sparq_merkle_suite::keys::key_class;
 use spargebra::{
     algebra::{
         AggregateExpression, AggregateFunction as Agg, Expression, Function, GraphPattern,
@@ -21,7 +20,20 @@ impl Builder {
             TermPattern::Literal(n) => {
                 Slot::Parameter(self.parameter(Parameter::Term(n.clone().into())))
             }
-            TermPattern::BlankNode(_) => return Err(Error::Unsupported("query blank node".into())),
+            TermPattern::BlankNode(b) => {
+                // Parser-generated anonymous and list labels are randomized. Only
+                // first occurrence order enters the plan or the variable names.
+                let next = self.blanks.len();
+                let name = format!("#blank#{next}");
+                let v = if let Some(v) = self.blanks.get(b.as_str()) {
+                    *v
+                } else {
+                    let v = self.variable(&name);
+                    self.blanks.insert(b.as_str().into(), v);
+                    v
+                };
+                Slot::Variable(v)
+            }
             TermPattern::Triple(_) => return Err(Error::Excluded("triple term".into())),
         })
     }
@@ -111,32 +123,61 @@ impl Builder {
                     )
                 }
             }
-            E::FunctionCall(f, _) => return Err(Error::Unsupported(f.to_string())),
+            E::Bound(v) => {
+                let var = self.variable(v.as_str());
+                self.call(TermOp::Bound, vec![Expr::Term(Slot::Variable(var))])
+            }
+            E::SameTerm(a, b) => {
+                let args = vec![self.expression(a)?, self.expression(b)?];
+                self.call(TermOp::SameTerm, args)
+            }
+            E::FunctionCall(f, args) => {
+                let op = match f {
+                    Function::IsIri => TermOp::Iri,
+                    Function::IsBlank => TermOp::Blank,
+                    Function::IsLiteral => TermOp::Literal,
+                    Function::IsNumeric => TermOp::Numeric,
+                    _ => {
+                        return self
+                            .constant_scalar(e)?
+                            .ok_or_else(|| Error::Unsupported(f.to_string()))
+                    }
+                };
+                let arg = self.expression(&args[0])?;
+                self.call(op, vec![arg])
+            }
             E::Exists(_) => return Err(Error::Unsupported("EXISTS / NOT EXISTS".into())),
-            E::SameTerm(_, _) => return Err(Error::Unsupported("sameTerm".into())),
-            E::Bound(_) => return Err(Error::Unsupported("BOUND".into())),
-            E::If(_, _, _) => return Err(Error::Unsupported("IF".into())),
-            E::Coalesce(_) => return Err(Error::Unsupported("COALESCE".into())),
+            E::If(c, yes, no) => {
+                let args = vec![
+                    self.expression(c)?,
+                    self.expression(yes)?,
+                    self.expression(no)?,
+                ];
+                self.call(TermOp::If, args)
+            }
+            E::Coalesce(args) => self.coalesce(args, Self::expression)?,
             E::Add(_, _)
             | E::Subtract(_, _)
             | E::Multiply(_, _)
             | E::Divide(_, _)
             | E::UnaryPlus(_)
             | E::UnaryMinus(_) => {
-                return Err(Error::Unsupported(format!("arithmetic expression {e}")))
+                return self
+                    .constant_scalar(e)?
+                    .ok_or_else(|| Error::Unsupported(format!("arithmetic expression {e}")))
             }
         })
     }
 }
 
-enum SignedConstant {
+pub(super) enum SignedConstant {
     Value(oxrdf::Literal),
     Invalid,
 }
 
 // Adjacent signs are part of a literal. Fold actual unary operators only
 // on public constants, keeping the lexical form observable through BIND.
-fn signed_constant(e: &Expression) -> Option<SignedConstant> {
+pub(super) fn signed_constant(e: &Expression) -> Option<SignedConstant> {
     use Expression as E;
     let (negative, child) = match e {
         E::UnaryPlus(e) => (false, e.as_ref()),
@@ -157,30 +198,16 @@ fn signed_constant(e: &Expression) -> Option<SignedConstant> {
     if !matches!(local, "integer" | "decimal" | "float" | "double") {
         return None;
     }
-    // Validate before changing even one sign. A valid number outside the
-    // key range must still reach the normal capacity check.
-    if sparq_merkle_suite::comparison_key(&literal)[0] == key_class::NONE {
-        return Some(SignedConstant::Invalid);
-    }
-    if !negative {
-        return Some(SignedConstant::Value(literal));
-    }
-    // Use the engine's numeric tower. Refuse a lossy overflow promotion.
-    let number = sparq_substrate::numeric::Num::of_literal(&literal)?.neg();
-    if number.datatype() != literal.datatype() {
-        return None;
-    }
-    let mut lexical = number.lexical();
-    // Computed decimals retain at least their first fractional digit.
-    if local == "decimal" {
-        if let Some(point) = lexical.find('.') {
-            lexical.truncate(lexical.trim_end_matches('0').len().max(point + 2));
-        }
-    }
-    Some(SignedConstant::Value(oxrdf::Literal::new_typed_literal(
-        lexical,
-        literal.datatype().into_owned(),
-    )))
+    let op = if negative {
+        TermOp::Negative
+    } else {
+        TermOp::Positive
+    };
+    // A number outside the exact range still reaches the capacity check.
+    Some(match crate::lexical::call(op, &[&literal.into()]).ok()? {
+        Some(oxrdf::Term::Literal(value)) => SignedConstant::Value(value),
+        _ => SignedConstant::Invalid,
+    })
 }
 
 // Inspect excluded functions even when they sit below an operator admitted in a later stage.
@@ -484,7 +511,7 @@ fn check_pattern<'a>(
             // The graph name must be compatible with the child's binding.
             check_pattern(inner, usage.read_bindings(), reads)?;
         }
-        G::Distinct { inner } if usage == PatternUse::Cardinality => {
+        G::Distinct { inner } | G::Reduced { inner } if usage == PatternUse::Cardinality => {
             check_pattern(inner, usage.read_bindings(), reads)?;
         }
         G::Graph { inner, .. }

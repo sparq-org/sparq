@@ -67,6 +67,11 @@ EXCLUDED_NPM_ROOTS = {
         "clients are the peers under test, so they move together with a run of that "
         "ignored test, which no pull request check runs. Not shipped to users."
     ),
+    "/packages/comunica-compat/suite": (
+        "test suites of Comunica and the W3C for packages/comunica-compat; the pinned "
+        "packages are the version that the tests and the list of expected failures "
+        "belong to, so they move together with it. Not shipped to users."
+    ),
     "/js/zk-query": _NOIR_PINNED,
     "/js/zk-result": _NOIR_PINNED,
     "/zk/noir-query/compiler-agreement": _NOIR_PINNED,

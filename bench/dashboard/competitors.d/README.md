@@ -56,7 +56,8 @@ SHACL suite. The violation counts were compared before any time was recorded:
   `datatype_range` (1874) and `sparql_constraint` (3738).
 - On `node_paths` sparq and Jena report 1802 and pySHACL reports 3604, because pySHACL does
   not split the `sh:node` recursion between shapes in the same way. Its time is for a
-  different result count. `bench/shacl/expected.tsv` has the details per engine.
+  different result count. `bench/shacl/expected.tsv` gives sparq's counts.
+  `scripts/bench-adapters/cross_check_shacl.sh` compares the engines.
 
 The machine is not the one that runs the dashboard's own series. Use these times to order the
 engines, not as absolute numbers.

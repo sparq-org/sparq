@@ -24,11 +24,8 @@
 //! [`AsyncStoreBackend`] requires an implementation to start no I/O before the
 //! stream or future it returned is first polled, and to abandon that work when
 //! it is dropped; for a backend meeting that obligation a dropped traversal is
-//! a cancelled one, and a partially consumed remote result set is abandoned
-//! rather than drained. A backend that ignores the contract — one that spawns
-//! the request onto a runtime inside [`objects`](AsyncStoreBackend::objects),
-//! say — keeps that work running no matter what the wrapper does, because the
-//! wrapper holds no handle to it.
+//! a cancelled one. For a backend that breaks the contract, dropping the stream
+//! may leave remote work running.
 //!
 //! The wrapper has no runtime dependency and never blocks: it contains no
 //! executor, spawns nothing, and only ever forwards the caller's
@@ -46,6 +43,7 @@
 
 // sq-1rg2q.8: poll-based streaming wrapper; no executor, no eager collection.
 
+use crate::check_subject;
 use oxrdf::{NamedNode, Term};
 use std::fmt;
 use std::future::Future;
@@ -164,8 +162,8 @@ impl<B: AsyncStoreBackend> AsyncStore<B> {
     /// Adds one triple, returning the backend future that performs the write
     /// and resolves to whether it changed the store.
     ///
-    /// The subject position is validated synchronously, so a literal subject is
-    /// rejected before the backend is asked to do any work.
+    /// The subject position is validated synchronously, so a literal or a triple
+    /// term is rejected before the backend is asked to do any work.
     pub fn add(
         &self,
         subject: impl Into<Term>,
@@ -178,8 +176,8 @@ impl<B: AsyncStoreBackend> AsyncStore<B> {
 
     /// Asks whether the store contains one triple.
     ///
-    /// A literal subject is rejected synchronously rather than reported as a
-    /// missing triple, because it is not a well-formed RDF subject at all.
+    /// A literal or a triple term as the subject is rejected synchronously rather
+    /// than reported as a missing triple, because RDF has no such triple at all.
     pub fn has(
         &self,
         subject: impl Into<Term>,
@@ -192,6 +190,7 @@ impl<B: AsyncStoreBackend> AsyncStore<B> {
 
     /// Deletes one triple, returning the backend future that performs the
     /// write and resolves to whether it changed the store.
+    /// A literal subject is rejected before the backend is called.
     pub fn delete(
         &self,
         subject: impl Into<Term>,
@@ -257,6 +256,7 @@ impl<'store, B: AsyncStoreBackend> AsyncNode<'store, B> {
                 .store
                 .backend
                 .objects(self.focus.clone(), predicate.clone()),
+            ended: false,
         }
     }
 
@@ -270,6 +270,7 @@ impl<'store, B: AsyncStoreBackend> AsyncNode<'store, B> {
                 .store
                 .backend
                 .subjects(predicate.clone(), self.focus.clone()),
+            ended: false,
         }
     }
 
@@ -303,15 +304,18 @@ impl<'store, B: AsyncStoreBackend> AsyncNode<'store, B> {
 
 /// A stream of nodes bound to one [`AsyncStore`].
 ///
-/// Each backend term is wrapped as it arrives, so the first node is observable
-/// long before the backend finishes producing. There is deliberately no
+/// Each backend term is wrapped as it arrives. There is deliberately no
 /// `collect`: buffering a remote result set is the caller's decision, not the
 /// wrapper's. Dropping the stream drops the backend stream and never polls it
 /// again, which cancels the traversal for any backend honouring the
 /// [`AsyncStoreBackend`] laziness and drop-cancellation contract.
+///
+/// The end of the stream is final: every later call returns `None` again and
+/// leaves the backend stream alone.
 pub struct NodeStream<'store, B: AsyncStoreBackend> {
     store: &'store AsyncStore<B>,
     inner: B::Stream,
+    ended: bool,
 }
 
 impl<B: AsyncStoreBackend> fmt::Debug for NodeStream<'_, B> {
@@ -340,10 +344,13 @@ where
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<AsyncNode<'store, B>, AsyncStoreError>>> {
+        if self.ended {
+            return Poll::Ready(None);
+        }
         let store = self.store;
-        Pin::new(&mut self.inner)
-            .poll_next(cx)
-            .map(|item| item.map(|term| term.map(|focus| AsyncNode { store, focus })))
+        let item = Pin::new(&mut self.inner).poll_next(cx);
+        self.ended = matches!(item, Poll::Ready(None));
+        item.map(|item| item.map(|term| term.map(|focus| AsyncNode { store, focus })))
     }
 
     /// Resolves to the next wrapped node, or `None` at the end of the stream.
@@ -360,6 +367,8 @@ where
 pub enum AsyncStoreError {
     /// RDF literals cannot occupy the subject position.
     LiteralSubject,
+    /// RDF 1.2 triple terms cannot occupy the subject position.
+    TripleSubject,
     /// The backing store reported a failure.
     Backend(String),
 }
@@ -368,6 +377,7 @@ impl fmt::Display for AsyncStoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::LiteralSubject => f.write_str("RDF literals cannot be triple subjects"),
+            Self::TripleSubject => f.write_str("RDF triple terms cannot be triple subjects"),
             Self::Backend(message) => write!(f, "async store operation failed: {}", message),
         }
     }
@@ -376,8 +386,10 @@ impl fmt::Display for AsyncStoreError {
 impl std::error::Error for AsyncStoreError {}
 
 fn checked_subject(subject: Term) -> Result<Term, AsyncStoreError> {
-    if subject.is_literal() {
-        return Err(AsyncStoreError::LiteralSubject);
-    }
+    check_subject(
+        &subject,
+        AsyncStoreError::LiteralSubject,
+        AsyncStoreError::TripleSubject,
+    )?;
     Ok(subject)
 }

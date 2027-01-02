@@ -1,5 +1,11 @@
 # zkSPARQL Estate Recon
 
+> **Partly archived code.** The manifest verifier and its circuits, which this document builds on,
+> left sparq on 2 January 2027. They are not sound and must not be used for real proofs. The code is in
+> [sparq-zk-compose-archive](https://github.com/sparq-org/sparq-zk-compose-archive).
+
+<!-- a separate note (MD028) -->
+
 > Grounding for the zkSPARQL Proposed Spec (bead sq-rvgr2.2). Read-only recon; not itself normative.
 
 ## Summary

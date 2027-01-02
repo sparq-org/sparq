@@ -14,7 +14,7 @@ helps (open question **K4**, design `research/fo-llm-bridge.md` §2.3/§3.3/§6)
 cargo run -p sparq-vectors --features compose --example compose_ab
 
 # or over your own PKG sources
-cargo run -p sparq-vectors --features compose --example compose_ab -- path/to/pkg.ttl ...
+cargo run -p sparq-vectors --features compose --example compose_ab -- path/to/pkg.ttl
 ```
 
 It prints a per-class + whole-PKG table (`class  n_iri  lexical  local_name  fell_open
@@ -25,9 +25,8 @@ loses any answer identity (a label collision).
 
 - **MEASURED (model-free):** round-trip **fidelity** (does the hidden label re-identify to
   exactly the IRI it hid?) and **presentation cost/coverage** over the real PKG.
-- **UNMEASURED:** the headline K4 **accuracy** question (does hiding help a real small model
-  answer?) — it needs a real-model NL→NL fan-out and there is no API key on the work box. The
-  accuracy verdict is registered UNMEASURED with a pre-registered NEUTRAL null.
+- **Accuracy** is measured separately. The [K4 study](k4/README.md) compares
+  answers under both views using the frozen questions and blinded scores.
 
 See [`RESULTS.md`](RESULTS.md) for the measured figures + the non-sycophantic verdict (the
 short version: **hiding is sound here but ~2.4× LARGER to read** — not the token-saver the

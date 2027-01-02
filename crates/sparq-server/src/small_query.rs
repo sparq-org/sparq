@@ -57,7 +57,7 @@ pub(crate) fn select_json(
     let Query::Select {
         dataset: None,
         pattern: GraphPattern::Project { inner, variables },
-        base_iri: None,
+        ..
     } = query.query()
     else {
         return None;
@@ -78,7 +78,7 @@ pub(crate) fn ask(graph: &Graph, query: &PreparedQuery, budget: &QueryBudget) ->
     let Query::Ask {
         dataset: None,
         pattern,
-        base_iri: None,
+        ..
     } = query.query()
     else {
         return None;
@@ -973,9 +973,9 @@ mod tests {
             names(MAX_VARIABLES)
         );
         assert!(select(&graph, &most).is_some());
+        assert!(select(&graph, &format!("BASE <urn:x> {plain}")).is_some());
         for text in [
             "SELECT * FROM <urn:g> WHERE { <urn:s> <urn:p> ?o }".to_owned(),
-            format!("BASE <urn:x> {plain}"),
             format!("VERSION \"1.2\" {plain}"),
             format!("{plain} LIMIT 1"),
             format!("{plain} ORDER BY ?o"),
@@ -1005,7 +1005,7 @@ mod tests {
         }
         for (text, answer) in [
             ("ASK { <urn:s> <urn:p> ?o }".to_owned(), Some(true)),
-            ("BASE <urn:x> ASK { <urn:s> <urn:p> ?o }".into(), None),
+            ("BASE <urn:x> ASK { <urn:s> <urn:p> ?o }".into(), Some(true)),
             (format!("ASK {{ <urn:s> <urn:p> ?{long} }}"), None),
         ] {
             assert_eq!(ask(&graph, &prepare(&text), &unlimited), answer, "{text}");

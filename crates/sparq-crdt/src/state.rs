@@ -560,7 +560,7 @@ mod tests {
             ]
         );
         assert_eq!(&delta.basis, s.context());
-        assert!(!delta.is_empty());
+        assert!(!delta.is_empty() && !s.is_empty());
         assert!(s.prepare([], [quad(9)]).is_empty());
     }
 

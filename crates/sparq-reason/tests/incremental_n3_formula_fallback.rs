@@ -73,6 +73,36 @@ fn formula_variables_fall_back_at_construction_and_through_edits() {
 }
 
 #[test]
+fn a_builtin_with_a_formula_argument_falls_back() {
+    let formula = "{ :c :q :d }";
+    for (premise, holds) in [
+        (format!("?f log:equalTo {formula}"), true),
+        (format!("{formula} log:equalTo ?f"), true),
+        (format!("( ?f ) log:notEqualTo ( {formula} )"), false),
+        ("{ :c :q :e } log:notEqualTo ?f".into(), true),
+    ] {
+        let rules = format!(
+            "@prefix : <http://ex/>. @prefix log: <http://www.w3.org/2000/10/swap/log#>. \
+             {{ :a :p ?f . {premise} }} => {{ :b :r :s }}."
+        );
+        let data = fact(&format!(":a :p {formula} ."));
+        let mut g = MaterializedN3Graph::new(&rules, &[]).unwrap();
+        assert_eq!(g.mode(), N3Mode::Fallback, "{premise}");
+        let reason = g.fallback_reason().unwrap();
+        assert!(reason.contains("formula argument to builtin"), "{reason}");
+        assert_eq!(g.insert(std::slice::from_ref(&data)), 1);
+        assert_eq!(g.closure().len(), 1 + usize::from(holds), "{premise}");
+        assert_eq!(
+            g.closure().into_iter().collect::<FxHashSet<_>>(),
+            batch(&format!("{rules} :a :p {formula} .")),
+            "{premise}"
+        );
+        assert_eq!(g.delete(&[data]), 1);
+        assert_eq!(g.closure().len(), 0, "{premise}");
+    }
+}
+
+#[test]
 fn ground_values_keep_counting() {
     for data in [":a :p :c .", ":a :p { :c :q :d }.", ":a :p ({ :c :q :d })."] {
         let src = format!("{RULES} {data}");

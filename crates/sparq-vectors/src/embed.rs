@@ -29,10 +29,16 @@ pub struct HashEmbedder {
 }
 
 impl HashEmbedder {
+    /// # Panics
+    ///
+    /// Panics if `dim` is zero.
     pub fn new(dim: usize) -> HashEmbedder {
         HashEmbedder::with_seed(dim, 0x5354_5156_5645_4354) // "SPQV"-flavored default
     }
 
+    /// # Panics
+    ///
+    /// Panics if `dim` is zero.
     pub fn with_seed(dim: usize, seed: u64) -> HashEmbedder {
         assert!(dim > 0, "HashEmbedder dim must be > 0");
         HashEmbedder { dim, seed }

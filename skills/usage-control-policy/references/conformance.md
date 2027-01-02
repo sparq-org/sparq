@@ -26,7 +26,7 @@ ownership-`transfer` subtree — so a `use` permission is Active for `read`/`wri
 Inactive for `sell`). The **1** remaining case (059) is a documented divergence of
 the default evaluation — a duty whose discharge state is unknown (`report:NonSet`):
 `evaluate` is fail-closed (a duty must be explicitly discharged) where SolidLab treats
-a not-violated duty as active. It does NOT count as a failure and does NOT gate. The
+a not-violated duty as active. The runner allows a ceiling of one such case. The
 runner also decides every case with the opt-in `DutyMode::UnlessViolated`, under which
 all 68 must pass; the floor, EARL report and results table cover the default only. Fetch
 with `bash scripts/fetch-odrl-suite.sh` (the data is never committed); the runner

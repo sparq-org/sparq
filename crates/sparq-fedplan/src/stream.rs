@@ -64,12 +64,16 @@
 //! sq-vf7q.
 
 use crate::pattern::Var;
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A solution tuple: variable bindings as `(variable, value)` pairs. Values are stored as
 /// their lexical string (an IRI bare, a literal already rendered), matching the light term
-/// model the planner uses ([`crate::pattern::Term`]). Bindings are kept in a stable,
+/// model the planner uses ([`crate::Term`]). Bindings are kept in a stable,
 /// variable-sorted order so equal tuples are byte-identical (deterministic spill + compare).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tuple {
@@ -104,8 +108,8 @@ impl Tuple {
     }
 
     /// The join key for this tuple over `join_vars`: the values of those variables in the
-    /// given order, joined with a delimiter that cannot occur in an IRI/literal lexical
-    /// form unescaped (a unit separator). A tuple missing a join var yields `None` (it
+    /// given order, [escaped](escape) and joined with a unit separator, so that different
+    /// values have different keys. A tuple missing a join var yields `None` (it
     /// cannot join and is dropped — same as a blocking join's unbound-key behaviour).
     fn key(&self, join_vars: &[Var]) -> Option<String> {
         let mut k = String::new();
@@ -113,7 +117,7 @@ impl Tuple {
             if i > 0 {
                 k.push('\u{1f}');
             }
-            k.push_str(self.get(v)?);
+            k.push_str(&escape(self.get(v)?));
         }
         Some(k)
     }
@@ -131,16 +135,17 @@ impl Tuple {
         Tuple::new(pairs)
     }
 
-    /// Serialises to one line for a spill run: `var\u{1f}value\u{1e}var\u{1f}value...`.
+    /// Serialises to one line for a spill run: `var\u{1f}value\u{1e}var\u{1f}value...`,
+    /// with names and values [escaped](escape).
     fn encode(&self) -> String {
         let mut s = String::new();
         for (i, (v, val)) in self.bindings.iter().enumerate() {
             if i > 0 {
                 s.push('\u{1e}');
             }
-            s.push_str(&v.0);
+            s.push_str(&escape(&v.0));
             s.push('\u{1f}');
-            s.push_str(val);
+            s.push_str(&escape(val));
         }
         s
     }
@@ -154,11 +159,48 @@ impl Tuple {
         }
         let bindings = line.split('\u{1e}').filter_map(|field| {
             let (v, val) = field.split_once('\u{1f}')?;
-            Some((Var::new(v), val.to_string()))
+            Some((Var::new(unescape(v)), unescape(val)))
         });
         // Already canonical on disk, but re-canonicalise defensively.
         Tuple::new(bindings)
     }
+}
+
+/// The characters that separate tuples, fields, and names from values, and what stands for
+/// them after a backslash. A reader of lines also drops a carriage return at the end of one.
+const ESCAPES: [(char, char); 5] = [
+    ('\\', '\\'),
+    ('\n', 'n'),
+    ('\r', 'r'),
+    ('\u{1e}', 'e'),
+    ('\u{1f}', 'f'),
+];
+
+/// Writes the [separators](ESCAPES) in `text` in another way.
+fn escape(text: &str) -> Cow<'_, str> {
+    if !text.contains(ESCAPES.map(|(c, _)| c)) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        match ESCAPES.iter().find(|(from, _)| *from == c) {
+            Some((_, to)) => out.extend(['\\', *to]),
+            None => out.push(c),
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// Undoes [`escape`].
+fn unescape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        let escaped = if c == '\\' { chars.next() } else { None };
+        let original = ESCAPES.iter().find(|(_, to)| Some(*to) == escaped);
+        out.push(original.map_or(c, |(from, _)| *from));
+    }
+    out
 }
 
 /// Where spilled partitions are kept. Defaults to a temp file under [`std::env::temp_dir`]
@@ -219,7 +261,7 @@ impl Side {
 /// A spilled partition: tuples for a single join key relocated out of memory.
 enum SpillRun {
     /// Tuples written to (and re-read from) a temp file.
-    File(std::path::PathBuf),
+    File(PathBuf),
     /// Tuples kept in memory (the [`SpillStore::Memory`] simulation).
     Memory(Vec<Tuple>),
 }
@@ -230,7 +272,7 @@ impl SpillRun {
         match self {
             SpillRun::Memory(v) => v.clone(),
             SpillRun::File(path) => {
-                let f = std::fs::File::open(path).expect("sq-vf7q: spill run readable");
+                let f = File::open(path).expect("sq-vf7q: spill run readable");
                 BufReader::new(f)
                     .lines()
                     .map(|l| Tuple::decode(&l.expect("spill line")))
@@ -248,18 +290,30 @@ impl Drop for SpillRun {
     }
 }
 
+/// Creates a file for one spill run. No other join gets the same one: `next` counts the runs
+/// of this process, and a file that an earlier process with this id left behind is passed over.
+fn create_spill_file(dir: &Path, next: &AtomicU64) -> io::Result<(PathBuf, File)> {
+    loop {
+        let (process, run) = (std::process::id(), next.fetch_add(1, Ordering::Relaxed));
+        let path = dir.join(format!("sparq-fedplan-spill-{process}-{run}.run"));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            file => return Ok((path, file?)),
+        }
+    }
+}
+
 /// A symmetric, non-blocking streaming hash join with bounded operator spill.
 ///
 /// Feed it tuples from either side as they arrive ([`StreamJoin::push_left`] /
 /// [`StreamJoin::push_right`]); each call returns the joined tuples that newly became
-/// derivable from that arrival. The operator never blocks on either input being complete.
+/// derivable from that arrival. Tuples missing any join variable are discarded.
+/// An empty join key matches every pair. Matches in memory precede spilled matches.
 pub struct StreamJoin {
     join_vars: Vec<Var>,
     left: Side,
     right: Side,
     opts: StreamJoinOptions,
-    /// Monotonic id for unique spill file names.
-    spill_seq: u64,
 }
 
 impl StreamJoin {
@@ -274,17 +328,22 @@ impl StreamJoin {
             left: Side::new(),
             right: Side::new(),
             opts,
-            spill_seq: 0,
         }
     }
 
     /// Feeds one tuple from the **left** input; returns every result that this arrival
     /// completes (probing the right side, both in memory and spilled).
+    ///
+    /// # Panics
+    /// Panics if a temporary spill file cannot be created, written or read.
     pub fn push_left(&mut self, tuple: Tuple) -> Vec<Tuple> {
         self.push(tuple, true)
     }
 
-    /// Feeds one tuple from the **right** input; returns every newly-derivable result.
+    /// Feeds one tuple from the **right** input and returns every newly derived result.
+    ///
+    /// # Panics
+    /// Panics if a temporary spill file cannot be created, written or read.
     pub fn push_right(&mut self, tuple: Tuple) -> Vec<Tuple> {
         self.push(tuple, false)
     }
@@ -354,8 +413,6 @@ impl StreamJoin {
     /// Moves one join-key bucket out of memory into a spill run on the given side.
     fn spill_key(&mut self, from_left: bool, key: &str) {
         let store = self.opts.spill_store;
-        let seq = self.spill_seq;
-        self.spill_seq += 1;
         let side = if from_left {
             &mut self.left
         } else {
@@ -368,14 +425,9 @@ impl StreamJoin {
         let run = match store {
             SpillStore::Memory => SpillRun::Memory(bucket),
             SpillStore::TempFile => {
-                let mut path = std::env::temp_dir();
-                path.push(format!(
-                    "sparq-fedplan-spill-{}-{}-{}.run",
-                    std::process::id(),
-                    if from_left { "l" } else { "r" },
-                    seq
-                ));
-                let f = std::fs::File::create(&path).expect("sq-vf7q: spill run creatable");
+                static NEXT_RUN: AtomicU64 = AtomicU64::new(0);
+                let (path, f) = create_spill_file(&std::env::temp_dir(), &NEXT_RUN)
+                    .expect("sq-vf7q: spill run creatable");
                 let mut w = BufWriter::new(f);
                 for t in &bucket {
                     writeln!(w, "{}", t.encode()).expect("sq-vf7q: spill write");
@@ -414,7 +466,8 @@ fn largest_bucket(mem: &HashMap<String, Vec<Tuple>>) -> Option<(&String, usize)>
 /// A reference **blocking** hash join, used both as a building block and as the test
 /// oracle: materialise the whole right side into a hash table keyed by join key, then scan
 /// the left and emit every match. Result order is left-scan × bucket order. This is the
-/// multiset the streaming operator must reproduce.
+/// multiset the streaming operator must reproduce. Tuples missing any join variable
+/// are skipped. An empty join key matches every pair.
 pub fn blocking_hash_join(left: &[Tuple], right: &[Tuple], join_vars: &[Var]) -> Vec<Tuple> {
     let mut jv: Vec<Var> = join_vars.to_vec();
     jv.sort();
@@ -440,8 +493,11 @@ pub fn blocking_hash_join(left: &[Tuple], right: &[Tuple], join_vars: &[Var]) ->
 
 /// Drives a [`StreamJoin`] over two fully-known inputs by interleaving their arrivals
 /// according to `schedule` (each `true` takes the next left tuple, each `false` the next
-/// right), returning the full result. Whatever the schedule does not cover is drained at
-/// the end. Used by tests to exercise arbitrary stream interleavings deterministically.
+/// right), returning the full result. Remaining left tuples are drained first, then
+/// remaining right tuples.
+///
+/// # Panics
+/// Panics if a temporary spill file cannot be created, written or read.
 pub fn run_streaming(
     left: &[Tuple],
     right: &[Tuple],
@@ -925,6 +981,74 @@ mod tests {
         assert_eq!((sides(&right), right.spilled()), ((0, 1), true));
         let tie = join_after(3, mem, &["a", "a"], &["b", "b"]);
         assert_eq!(sides(&tie), (1, 0));
+    }
+
+    // ---- Joins that run at the same time do not read each other's spilled tuples.
+    #[test]
+    fn two_joins_spill_to_different_files() {
+        let mut one = join_after(1, SpillStore::TempFile, &["a", "b"], &[]);
+        let mut two = join_after(1, SpillStore::TempFile, &["c", "d"], &[]);
+        for (join, keys) in [(&mut one, ["a", "b"]), (&mut two, ["c", "d"])] {
+            assert!(join.spilled());
+            for key in keys {
+                let matches = join.push_right(t(&[("k", key), ("n", "x")]));
+                assert_eq!(matches, [t(&[("k", key), ("n", "x")])]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_spill_file_of_a_dead_process_is_passed_over() {
+        let far = u64::MAX / 2;
+        let dir = std::env::temp_dir();
+        let (left_behind, _) = create_spill_file(&dir, &AtomicU64::new(far)).unwrap();
+        std::fs::write(&left_behind, "old").unwrap();
+        let next = AtomicU64::new(far);
+        let (path, _) = create_spill_file(&dir, &next).unwrap();
+        assert_ne!(path, left_behind);
+        assert_eq!(next.into_inner(), far + 2);
+        assert_eq!(std::fs::read_to_string(&left_behind).unwrap(), "old");
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(left_behind).unwrap();
+    }
+
+    #[test]
+    fn a_spill_file_that_cannot_be_created_is_an_error() {
+        let nowhere = std::env::temp_dir().join("sparq-fedplan-no-such-directory");
+        let error = create_spill_file(&nowhere, &AtomicU64::new(0)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound);
+    }
+
+    // ---- Values may contain what separates tuples, fields and values.
+    #[test]
+    fn spilled_values_come_back_as_they_were() {
+        let odd = "\\ \\n \n \r\n \u{1e} \u{1f} \\\u{1f} ä \r";
+        let tuple = t(&[("s", odd), ("o", ""), ("\u{1f}", "x")]);
+        assert!(!tuple.encode().contains(['\n', '\r']));
+        assert_eq!(Tuple::decode(&tuple.encode()), tuple);
+
+        let options = StreamJoinOptions {
+            mem_budget_tuples: 1,
+            spill_store: SpillStore::TempFile,
+        };
+        let mut join = StreamJoin::new(jv(&["s"]), options);
+        for value in ["one\ntwo", odd] {
+            join.push_left(t(&[("s", value), ("o", value)]));
+        }
+        assert!(join.spilled());
+        for value in ["one\ntwo", odd] {
+            let matches = join.push_right(t(&[("s", value), ("n", "x")]));
+            assert_eq!(matches, [t(&[("s", value), ("o", value), ("n", "x")])]);
+        }
+    }
+
+    // ---- A separator in a value does not make two different keys equal.
+    #[test]
+    fn keys_of_different_values_differ() {
+        let key = |a, b| t(&[("a", a), ("b", b)]).key(&jv(&["a", "b"])).unwrap();
+        assert_ne!(key("x\u{1f}y", "z"), key("x", "y\u{1f}z"));
+        assert_ne!(key("x\\", "z"), key("x", "\\z"));
+        assert_ne!(key("\u{1f}", ""), key("\\f", ""));
     }
 
     // ---- Dropping the join removes the temp files of its spilled runs.

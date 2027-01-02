@@ -1,5 +1,9 @@
 # In-browser ZK age-gate: honest performance assessment (slow proving, large proof)
 
+> **Partly archived code.** The manifest verifier and its circuits, which this document builds on,
+> left sparq on 2 January 2027. They are not sound and must not be used for real proofs. The code is in
+> [sparq-zk-compose-archive](https://github.com/sparq-org/sparq-zk-compose-archive).
+
 Status: **diagnostic assessment, June 2026.** [OPUS-4.8] Synthesises five parallel
 investigations (backend-flavour + proof-size, empirical Node measurement, circuit,
 setup/SRS, threading/cross-origin-isolation) into a single ranked verdict for the
@@ -8,6 +12,11 @@ in-browser age-gate prover at `site/src/lib/zk-prover.ts` (the
 car-hire age-gate sub-circuit `zk/compose/filter_int_d2` (committed ACIR at
 `site/public/zk/filter_int_d2.json`) with `@noir-lang/noir_js` +
 `@aztec/bb.js` (Barretenberg `UltraHonkBackend`) entirely in the tab.
+
+> **Update, 2026-12-31.** The circuit has about a third of the gates since then, because it
+> hashes the number's text without the `blake3` blackbox (`compose_core/src/short_literal.nr`).
+> That is a quarter of the size that the prover works on. The keccak proof gets shorter with
+> the size of the circuit, 7616 instead of 8384 bytes. The numbers below are those of the time.
 
 ## 0. Honesty boundary (read first)
 

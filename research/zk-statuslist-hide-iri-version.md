@@ -1,5 +1,9 @@
 # Hiding the status-list IRI + version on the committed-index revocation path (sq-6qe)
 
+> **Partly archived code.** The manifest verifier and its circuits, which this document builds on,
+> left sparq on 2 January 2027. They are not sound and must not be used for real proofs. The code is in
+> [sparq-zk-compose-archive](https://github.com/sparq-org/sparq-zk-compose-archive).
+
 Status: **IMPLEMENTED end-to-end (sq-kndw, #2992) — the leak this record describes
 is CLOSED on the fully-hidden path.** The cryptographic primitives
 (`sparq-zk::sig`), the host-side accepted-set anchor, the compiled Noir member
@@ -145,6 +149,12 @@ important operational requirement of the design.
 
 > **[OPUS-5] sq-kndw: the priors below were WRONG and are superseded by the
 > measurement.** Kept visible because the way they were wrong is the useful part.
+>
+> **Update, 2026-12-31.** The table is gone, so the numbers below are history. The versions are
+> field elements in the circuit now, and `compose_core/src/order.nr` checks that they have at
+> most 64 bits and compares them. The statement and the public inputs are the same. The
+> current count is in
+> [`gate_count_snapshot.json`](../crates/sparq-zk-compose/tests/gate_count_snapshot.json).
 
 **Measured**: `revoke_hidden_ref_d10_a4` = **4308** `circuit_size`, against
 `revoke_unset_d10` = 899 — i.e. `+3409`, ~4.8x the base circuit, not the "one
@@ -183,9 +193,7 @@ target circuit, never carry a per-call figure across circuits.
 **Is the compare worth 2795 gates?** It is defence-in-depth: §6b's freshness
 CURATION already excludes stale/future versions from the accepted set, so relation
 (c) is not the only freshness check (see §6b). It was kept because the curation is
-a host-side policy discipline while (c) is a circuit-enforced invariant, and 4308
-gates is still far below `hidden_issuer_d4` (24452) — there is no scalar mul on
-this path. A future member that drops (c) to save the table is a legitimate
+a host-side policy discipline while (c) is a circuit-enforced invariant. A future member that drops (c) to save the table is a legitimate
 trade-off but would rest the whole freshness guarantee on curation alone.
 
 Gate-counting mechanism (unchanged): `nargo compile --package <member>`,
@@ -264,7 +272,7 @@ Every item of the original deferred list landed. Mapping, for review:
 1. **Noir member** — `zk/compose/compose_core/src/revoke.nr::revoke_hidden_ref_check<D, A>`
    (relations (a)-(d) of §3, with `ref_commitment` public per the §3 correction)
    plus the compiled bin `zk/compose/revoke_hidden_ref_d10_a4`. Baselined at 4308
-   (§5). `hashes.nr` gained `h4` for the 4-input leaves. The host<->circuit
+   (§5, before the update there). `hashes.nr` gained `h4` for the 4-input leaves. The host<->circuit
    agreement is pinned EMPIRICALLY by a real `bb prove`/`verify` round trip
    (`full_manifest_fully_hidden_revocation`), which is also the anchor for the
    public-input byte layout the verifier reconstructs by hand.

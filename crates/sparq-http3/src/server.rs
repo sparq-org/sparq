@@ -9,7 +9,7 @@ use std::{
 use axum::{
     body::Body,
     extract::ConnectInfo,
-    http::{HeaderName, HeaderValue, Request, Response},
+    http::{HeaderMap, HeaderName, HeaderValue, Request, Response},
     Router,
 };
 use bytes::{Buf, Bytes};
@@ -42,13 +42,14 @@ type PerIpCounts = Arc<Mutex<HashMap<IpAddr, usize>>>;
 ///
 /// Zero values are clamped to one so a direct configuration cannot accidentally disable the
 /// listener. Set [`max_connections_per_ip`](Self::max_connections_per_ip) to `None` to disable only
-/// the per-IP limit; the global limit is always enforced.
+/// the per-IP limit. The global connection limit and per-connection request limit are capped at
+/// `tokio::sync::Semaphore::MAX_PERMITS`.
 // sq-h1f9g: keep the compatibility entry point safe by default while allowing tuning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct H3ConnectionLimits {
-    /// Maximum number of concurrently served HTTP/3 connections.
+    /// Maximum number of concurrent HTTP/3 connections, including handshakes. Defaults to 10,000.
     pub max_connections: usize,
-    /// Maximum concurrent connections from one IP address, or `None` to disable this limit.
+    /// Maximum concurrent connections per IP. Defaults to `Some(512)`. `None` disables this limit.
     pub max_connections_per_ip: Option<usize>,
     /// Exempt loopback, private, link-local, and IPv6 unique-local addresses from the per-IP limit.
     ///
@@ -56,7 +57,7 @@ pub struct H3ConnectionLimits {
     /// reverse proxy, container bridge, or conformance runner is not treated as a single public
     /// client.
     pub exempt_internal_ips: bool,
-    /// Maximum concurrently served requests on one HTTP/3 connection.
+    /// Maximum concurrently served requests on one HTTP/3 connection. Defaults to 256.
     ///
     /// Each connection acquires a permit from a per-connection semaphore before accepting the
     /// next request stream, and the permit is held for the request task's whole lifetime, so a
@@ -106,9 +107,13 @@ pub fn alt_svc_layer(port: u16) -> SetResponseHeaderLayer<HeaderValue> {
 /// Converts an aws-lc-rs-backed rustls server configuration into Quinn's server config.
 ///
 /// The input must advertise the exact `h3` ALPN token. Certificate loading, client-auth
-/// policy, and additional transport tuning remain the caller's responsibility. The returned config
-/// owns an explicit bounded connection-level receive window instead of Quinn's effectively unbounded
-/// default.
+/// policy, and additional transport tuning remain the caller's responsibility. The connection
+/// receive window is 16 MiB.
+///
+/// # Errors
+///
+/// Returns [`Http3ConfigError`] if `h3` is missing or the provider lacks the initial QUIC
+/// cipher suite.
 pub fn quic_server_config(
     rustls_config: rustls::ServerConfig,
 ) -> Result<quinn::ServerConfig, Http3ConfigError> {
@@ -128,7 +133,7 @@ pub fn quic_server_config(
     Ok(config)
 }
 
-/// Serves HTTP/3 connections from `endpoint` until `shutdown` resolves.
+/// Serves HTTP/3 connections until `shutdown` resolves or `endpoint` stops accepting.
 ///
 /// Every request is dispatched through a clone of `router`, and the QUIC peer address is
 /// inserted as `ConnectInfo<SocketAddr>`. Connection- and request-local protocol failures
@@ -136,7 +141,11 @@ pub fn quic_server_config(
 /// The default global and per-IP connection limits bound accepted connection work; internal IPs are
 /// exempt from the per-IP limit but remain subject to the global limit, and each connection's
 /// concurrent request tasks are bounded by the default per-connection request limit. On shutdown,
-/// all endpoint connections are closed and the function waits for them to drain.
+/// the function closes the endpoint and waits for it to become idle. Both exits return `Ok(())`.
+///
+/// # Panics
+///
+/// Spawning a connection task requires a Tokio runtime.
 pub async fn serve_h3(
     endpoint: quinn::Endpoint,
     router: Router,
@@ -154,7 +163,12 @@ pub async fn serve_h3(
 /// connection, a request-level semaphore permit is acquired before accepting the next request
 /// stream and moved into the request task, so at most
 /// [`max_requests_per_connection`](H3ConnectionLimits::max_requests_per_connection) request tasks
-/// run concurrently per connection.
+/// run concurrently per connection. Returns `Ok(())` when the endpoint stops accepting or,
+/// on shutdown, after closing the endpoint and waiting for it to become idle.
+///
+/// # Panics
+///
+/// Spawning a connection task requires a Tokio runtime.
 pub async fn serve_h3_with_limits(
     endpoint: quinn::Endpoint,
     router: Router,
@@ -348,9 +362,35 @@ async fn serve_connection(
     }
 }
 
+// RFC 9114 section 4.2 forbids connection-specific fields in HTTP/3.
+const CONNECTION_FIELDS: [&str; 5] = [
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "transfer-encoding",
+    "upgrade",
+];
+
+fn strip_connection_fields(headers: &mut HeaderMap, nominated: &mut Vec<HeaderName>) {
+    nominated.extend(
+        headers
+            .get_all("connection")
+            .iter()
+            .flat_map(|value| value.as_bytes().split(|&b| b == b','))
+            .filter_map(|name| HeaderName::from_bytes(name.trim_ascii()).ok()),
+    );
+    for name in nominated.iter() {
+        headers.remove(name);
+    }
+    for name in CONNECTION_FIELDS {
+        headers.remove(name);
+    }
+    headers.remove("te");
+}
+
 async fn dispatch_request<S>(
     request: Request<()>,
-    stream: RequestStream<S, Bytes>,
+    mut stream: RequestStream<S, Bytes>,
     router: Router,
     peer_addr: SocketAddr,
 ) -> Result<(), h3::error::StreamError>
@@ -359,20 +399,42 @@ where
     S::SendStream: Send,
     S::RecvStream: Send,
 {
+    let headers = request.headers();
+    if CONNECTION_FIELDS
+        .iter()
+        .any(|name| headers.contains_key(*name))
+        || headers.get_all("te").iter().any(|value| {
+            !value
+                .as_bytes()
+                .trim_ascii()
+                .eq_ignore_ascii_case(b"trailers")
+        })
+    {
+        stream.stop_stream(h3::error::Code::H3_MESSAGE_ERROR);
+        return Ok(());
+    }
+
     let (mut send, recv) = stream.split();
-    let body_stream = stream::try_unfold(recv, |mut recv| async move {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let body_stream = stream::try_unfold((recv, tx), |(mut recv, tx)| async move {
         match recv.recv_data().await? {
             Some(mut data) => {
                 let remaining = data.remaining();
-                Ok::<_, h3::error::StreamError>(Some((data.copy_to_bytes(remaining), recv)))
+                Ok::<_, h3::error::StreamError>(Some((data.copy_to_bytes(remaining), (recv, tx))))
             }
-            None => Ok::<_, h3::error::StreamError>(None),
+            None => {
+                if let Some(trailers) = recv.recv_trailers().await? {
+                    let _ = tx.send(trailers);
+                }
+                Ok(None)
+            }
         }
     });
 
     let (mut parts, ()) = request.into_parts();
     parts.extensions.insert(ConnectInfo(peer_addr));
-    let request = Request::from_parts(parts, Body::from_stream(body_stream));
+    let body = Body::from_stream(body_stream).with_trailers(async move { rx.await.ok().map(Ok) });
+    let request = Request::from_parts(parts, Body::new(body));
     let response = router
         .oneshot(request)
         .await
@@ -388,7 +450,9 @@ async fn send_response<S>(
 where
     S: h3::quic::SendStream<Bytes>,
 {
-    let (parts, mut body) = response.into_parts();
+    let (mut parts, mut body) = response.into_parts();
+    let mut nominated = Vec::new();
+    strip_connection_fields(&mut parts.headers, &mut nominated);
     stream
         .send_response(Response::from_parts(parts, ()))
         .await?;
@@ -401,13 +465,45 @@ where
         match frame.into_data() {
             Ok(data) => stream.send_data(data).await?,
             Err(frame) => {
-                if let Ok(trailers) = frame.into_trailers() {
+                if let Ok(mut trailers) = frame.into_trailers() {
+                    strip_connection_fields(&mut trailers, &mut nominated);
                     stream.send_trailers(trailers).await?;
-                    return Ok(());
+                    break;
                 }
             }
         }
     }
 
     stream.finish().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_internal_peers_are_exempt_from_the_per_ip_cap() {
+        let limiter = ConnectionLimiter::new(H3ConnectionLimits {
+            max_connections_per_ip: Some(1),
+            ..H3ConnectionLimits::default()
+        });
+        for (address, exempt) in [
+            ("192.168.1.1", true),
+            ("169.254.1.1", true),
+            ("203.0.113.1", false),
+            ("::1", true),
+            ("::ffff:127.0.0.1", true),
+            ("::ffff:10.0.0.1", true),
+            ("::ffff:169.254.1.1", true),
+            ("::ffff:203.0.113.1", false),
+            ("fd12::1", true),
+            ("febf::1", true),
+            ("fec0::1", false),
+            ("2001:db8::1", false),
+        ] {
+            let ip = address.parse().unwrap();
+            let _first = limiter.try_acquire_ip(ip).unwrap();
+            assert_eq!(limiter.try_acquire_ip(ip).is_some(), exempt, "{address}");
+        }
+    }
 }

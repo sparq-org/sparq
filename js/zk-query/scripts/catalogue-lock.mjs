@@ -17,7 +17,8 @@ function rollbackCatalogue(assets) {
   const manifest = join(pending, 'manifest.json');
   if (existsSync(manifest)) {
     for (const name of JSON.parse(readFileSync(manifest, 'utf8'))) {
-      // A staged file disappears only once its replacement has reached assets.
+      // A staged file disappears once its replacement reaches assets.
+      // Retired files have no replacement. Restore their backup too.
       if (existsSync(join(pending, name))) continue;
       const original = join(pending, 'previous', name);
       const destination = join(assets, name);
@@ -39,18 +40,20 @@ export function recoverCatalogue(assets) {
   if (existsSync(pendingPath(assets))) withCatalogueLock(assets, () => {});
 }
 
-export function publishCatalogue(assets, staging, names) {
+export function publishCatalogue(assets, staging, names, retired = []) {
   const backup = join(staging, 'previous');
   mkdirSync(backup);
-  for (const name of names) {
+  const changed = [...names, ...retired];
+  for (const name of changed) {
     const path = join(assets, name);
     if (existsSync(path)) linkSync(path, join(backup, name));
   }
-  writeFileSync(join(staging, 'manifest.json'), JSON.stringify(names));
+  writeFileSync(join(staging, 'manifest.json'), JSON.stringify(changed));
   const pending = pendingPath(assets);
   renameSync(staging, pending);
   try {
     for (const name of names) renameSync(join(pending, name), join(assets, name));
+    for (const name of retired) rmSync(join(assets, name), { force: true });
     // Removing the manifest commits publication. Cleanup can resume independently.
     unlinkSync(join(pending, 'manifest.json'));
   } catch (error) {

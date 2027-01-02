@@ -11,6 +11,8 @@
 //!
 //! A slot opens under its own lock, so opening one must never wait for the Rayon pool, whose
 //! workers may be waiting for that lock.
+//! A compaction and a vacuum, which need every slot, open several at a time on that pool: they
+//! have the store to themselves, and a slot opened through `&mut` takes no lock.
 
 use super::*;
 
@@ -22,8 +24,8 @@ use super::*;
 /// error instead, and [`Graph::open_all_named`] to find it out for every slot at once.
 pub struct NamedGraph(Slot);
 
-// Both graphs are boxed. Removing a named graph moves all that come after it in the list, and
-// must not move their contents: see `a_named_graph_is_small_to_move`.
+// The graph is boxed: a store lists every named graph it holds, and one that nothing reads
+// must not take the space of an open graph.
 enum Slot {
     Open(Box<Graph>),
     #[cfg(feature = "mmap")]
@@ -37,16 +39,19 @@ struct DeferredSlot {
     pending: Box<PendingSlot>,
 }
 
-/// Everything a deferred slot open needs from its store.
+/// Everything a deferred slot open needs from its store. There is one per named graph, so what
+/// the store's slots have in common is shared.
 #[cfg(feature = "mmap")]
 pub(crate) struct PendingSlot {
-    pub(crate) dir: std::path::PathBuf,
+    /// The directory that holds the store's slot directories.
+    pub(crate) named_dir: std::sync::Arc<std::path::Path>,
+    pub(crate) slot: u32,
     pub(crate) lock: Option<std::sync::Arc<dir_lock::DirLock>>,
     pub(crate) writable: bool,
     /// The store's durable tree, joined on open. `None` for a read-only store.
     pub(crate) tree: Option<std::sync::Arc<TreeState>>,
     /// Why the store refuses writes, when it was frozen before this slot opened.
-    pub(crate) frozen: Option<String>,
+    pub(crate) frozen: Option<std::sync::Arc<str>>,
     /// Serialises concurrent first opens through `&self`.
     opening: std::sync::Mutex<()>,
 }
@@ -82,14 +87,16 @@ impl NamedGraph {
     /// A store slot that opens on first access.
     #[cfg(feature = "mmap")]
     pub(crate) fn deferred(
-        dir: std::path::PathBuf,
+        named_dir: std::sync::Arc<std::path::Path>,
+        slot: u32,
         lock: Option<std::sync::Arc<dir_lock::DirLock>>,
         writable: bool,
     ) -> Self {
         Self(Slot::Deferred(DeferredSlot {
             graph: std::sync::OnceLock::new(),
             pending: Box::new(PendingSlot {
-                dir,
+                named_dir,
+                slot,
                 lock,
                 writable,
                 tree: None,
@@ -152,7 +159,7 @@ impl NamedGraph {
         match &self.0 {
             Slot::Open(graph) => Some(graph),
             #[cfg(feature = "mmap")]
-            Slot::Deferred(slot) => slot.graph.get().map(|graph| &**graph),
+            Slot::Deferred(slot) => slot.graph.get().map(Box::as_ref),
         }
     }
 
@@ -222,9 +229,15 @@ impl DeferredSlot {
 
 #[cfg(feature = "mmap")]
 impl PendingSlot {
+    /// The slot's own directory.
+    pub(crate) fn dir(&self) -> std::path::PathBuf {
+        self.named_dir.join(self.slot.to_string())
+    }
+
     fn open(&self) -> std::io::Result<Graph> {
         Graph::open_deferred_slot(self).map_err(|e| {
-            let dir = self.dir.display();
+            let dir = self.dir();
+            let dir = dir.display();
             std::io::Error::new(
                 e.kind(),
                 format!("the named graph in {dir} could not be opened: {e}"),

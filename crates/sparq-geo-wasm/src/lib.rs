@@ -50,6 +50,8 @@ impl GeoDataset {
     }
 
     /// Read a WKT or GML literal as a GeoJSON geometry in longitude, latitude order.
+    /// Throws for empty or unsupported geometries, values over 1 MiB or geometries
+    /// with more than 10,000 points across all rings and collection members.
     pub fn shape(&self, value: &str, datatype: &str) -> Result<JsValue, JsValue> {
         let geometry = shape::geojson(value, datatype).map_err(|e| JsError::new(&e))?;
         js_sys::JSON::parse(&geometry.to_string())

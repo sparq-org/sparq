@@ -49,6 +49,7 @@
 //! so it can be pinned by hand-written cases in the suite's format without the
 //! suite present; the binary adds per-test process isolation for the timeout.
 
+use crate::rdf::{file_iri, iri_to_path as file_iri_path};
 use sparq_reason::n3::Term;
 use std::path::{Path, PathBuf};
 
@@ -256,42 +257,6 @@ pub fn verdict_from_facts(facts: &[[Term; 3]], expect_rejection: bool) -> Verdic
     worst
 }
 
-/// `file://` IRI for a local path (used as the document base). Every byte outside
-/// the RFC 3986 unreserved set (and `/`) is percent-encoded, so a `#`, `?`, `%` or
-/// space in the checkout path cannot turn into a fragment, query or escape.
-fn file_iri(path: &Path) -> String {
-    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut iri = String::from("file://");
-    for &b in abs.to_string_lossy().as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'.' | b'_' | b'~') {
-            iri.push(b as char);
-        } else {
-            iri.push_str(&format!("%{b:02X}"));
-        }
-    }
-    iri
-}
-
-/// The filesystem path a `file://` IRI denotes: query and fragment dropped, then
-/// percent-decoded. `None` for a malformed escape or a non-UTF-8 result.
-fn file_iri_path(iri: &str) -> Option<PathBuf> {
-    let p = iri.strip_prefix("file://")?;
-    let p = p.split(['#', '?']).next().unwrap_or(p).as_bytes();
-    let mut out = Vec::with_capacity(p.len());
-    let mut i = 0;
-    while i < p.len() {
-        if p[i] == b'%' {
-            let hex = std::str::from_utf8(p.get(i + 1..i + 3)?).ok()?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
-            i += 3;
-        } else {
-            out.push(p[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok().map(PathBuf::from)
-}
-
 /// Where the suite publishes its own files: cases fetch fixtures such as
 /// `HELLO.n3` from `<SUITE_RAW>/<branch>/<path>` (or `raw/commit/<sha>/`).
 const SUITE_RAW: [&str; 2] = [
@@ -359,7 +324,7 @@ pub fn run_one(path: &Path, suite_root: &Path) -> Verdict {
         Ok(s) => s,
         Err(e) => return Verdict::Crashed(format!("read {}: {e}", path.display())),
     };
-    run_source(&src, &file_iri(path), suite_root, expects_rejection(path))
+    run_source(&src, &file_iri(&canon), suite_root, expects_rejection(path))
 }
 
 /// As [`run_one`], over in-memory source with an explicit base IRI and
