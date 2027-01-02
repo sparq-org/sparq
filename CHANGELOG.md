@@ -155,6 +155,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that puts a document into its folder over an older one deletes the bytes of the older one. They
   stayed on disk until the search for orphans found them.
 
+- **sparq-lws-core (LWS):** every `Accept` line of a request counts, not only the first. JSON-LD
+  with the LWS profile is served unless the client gives another format more weight. An event
+  stream opens however the client writes `text/event-stream`.
+
 - **sparq-lws-core (LWS):** after a change that could not be put back at once, a container listing no longer stays without
   `Last-Modified` until the next change to the container.
 

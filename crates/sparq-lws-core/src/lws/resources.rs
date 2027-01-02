@@ -166,7 +166,7 @@ async fn handle_resource<S: Store + 'static>(
     }
     let uri = state.cfg.absolute(path);
     let is_root = path == "/";
-    let accept = req.header(header::ACCEPT).unwrap_or_default();
+    let accept = req.accept().unwrap_or_default();
     // The storage description is public: a client refused with a 401 finds the services through
     // it, and a webhook receiver finds the delivery key in it. The root container's listing,
     // served at the same URI for the LWS container types, is not. Only an explicit request for the
@@ -176,8 +176,8 @@ async fn handle_resource<S: Store + 'static>(
     // what will be served is the description, never because Accept merely mentions it.
     let description = is_root
         && matches!(req.method, Method::GET | Method::HEAD)
-        && names_description(accept)
-        && serves_description(Some(accept));
+        && names_description(&accept)
+        && serves_description(Some(&accept));
     if !description {
         let action = action_for_method(&req.method);
         if let Some(refused) = unread_precondition(state, req, agent, &uri, true).await {
@@ -638,7 +638,7 @@ async fn unread_precondition<S: Store + 'static>(
     }
     if req.method == Method::POST
         && uri == state.cfg.storage()
-        && serves_description(plain_get(req).header(header::ACCEPT))
+        && serves_description(req.accept().as_deref())
     {
         return None;
     }
@@ -688,8 +688,8 @@ pub(crate) fn is_conditional(req: &LwsRequest) -> bool {
 /// against: the same target, page and `Accept`, no preconditions and no body.
 pub(crate) fn plain_get(req: &LwsRequest) -> LwsRequest {
     let mut headers = HeaderMap::new();
-    if let Some(accept) = req.headers.get(header::ACCEPT) {
-        headers.insert(header::ACCEPT, accept.clone());
+    for accept in req.headers.get_all(header::ACCEPT) {
+        headers.append(header::ACCEPT, accept.clone());
     }
     LwsRequest {
         method: Method::GET,
@@ -944,8 +944,13 @@ fn parse_accept(accept: &str) -> Vec<crate::accept::MediaRange<'_>> {
 /// The best of `offered` for `accept` (earlier offers win ties); the first offer when Accept is
 /// absent; `None` when nothing offered is acceptable.
 pub(crate) fn negotiate(accept: Option<&str>, offered: &[&str]) -> Option<String> {
+    negotiate_weighted(accept, offered).map(|(offer, _)| offer.to_string())
+}
+
+/// [`negotiate`], with the weight that the client gives the type.
+fn negotiate_weighted<'a>(accept: Option<&str>, offered: &[&'a str]) -> Option<(&'a str, f32)> {
     let Some(accept) = accept.filter(|a| !a.trim().is_empty()) else {
-        return offered.first().map(|s| s.to_string());
+        return offered.first().map(|offer| (*offer, 1.0));
     };
     let ranges = parse_accept(accept);
     let mut best: Option<(f32, u8, usize)> = None; // (q, specificity, offer index)
@@ -953,7 +958,7 @@ pub(crate) fn negotiate(accept: Option<&str>, offered: &[&str]) -> Option<String
         let mut q_for: Option<(f32, u8)> = None;
         for r in &ranges {
             if let Some(spec) = r.specificity(offer) {
-                if q_for.is_none_or(|(_, s)| spec > s) {
+                if q_for.is_none_or(|(q, s)| spec > s || (spec == s && r.q > q)) {
                     q_for = Some((r.q, spec));
                 }
             }
@@ -964,7 +969,7 @@ pub(crate) fn negotiate(accept: Option<&str>, offered: &[&str]) -> Option<String
             }
         }
     }
-    best.map(|(_, _, i)| offered[i].to_string())
+    best.map(|(q, _, i)| (offered[i], q))
 }
 
 /// `application/ld+json` with the LWS profile, which a container response names as its
@@ -975,17 +980,24 @@ fn ld_json_lws_profile() -> String {
 
 /// The container media type for `accept`: lws+json, ld+json (with the LWS profile when the request
 /// names it), or json. "Servers MUST honor a request for any of these media types and MUST set the
-/// Content-Type response header to the requested media type."
+/// Content-Type response header to the requested media type." The profile is served unless the
+/// client gives another of them more weight.
 pub(crate) fn negotiate_container(accept: Option<&str>) -> Option<String> {
-    if let Some(a) = accept {
-        if parse_accept(a)
-            .iter()
-            .any(|r| r.essence == LD_JSON && r.param("profile") == Some(LWS_CONTEXT) && r.q > 0.0)
-        {
-            return Some(ld_json_lws_profile());
-        }
+    let best = negotiate_weighted(accept, &[LWS_JSON, LD_JSON, JSON]);
+    // `profile` holds a list of URIs separated by spaces (JSON-LD 1.1, appendix C).
+    let profile = parse_accept(accept.unwrap_or_default())
+        .iter()
+        .filter(|r| r.essence == LD_JSON && r.q > 0.0)
+        .filter(|r| {
+            r.param("profile")
+                .is_some_and(|p| p.split_ascii_whitespace().any(|uri| uri == LWS_CONTEXT))
+        })
+        .map(|r| r.q)
+        .fold(0.0, f32::max);
+    match best {
+        _ if profile > 0.0 && best.is_none_or(|(_, q)| profile >= q) => Some(ld_json_lws_profile()),
+        _ => best.map(|(offer, _)| offer.to_string()),
     }
-    negotiate(accept, &[LWS_JSON, LD_JSON, JSON])
 }
 
 /// Whether Accept names the storage description's media type with a non-zero weight.
@@ -1026,7 +1038,8 @@ async fn read<S: Store + 'static>(
     uri: &str,
 ) -> Response {
     let storage = state.cfg.storage();
-    let accept = req.header(header::ACCEPT);
+    let accept = req.accept();
+    let accept = accept.as_deref();
     if uri == storage {
         // "Requests for the storage URI MUST return a document that conforms to the storage
         // description resource data model with a media type of application/lws+cid, unless content
@@ -1350,7 +1363,7 @@ async fn read_container<S: Store + 'static>(
     meta: &crate::store::sparq::ResourceMeta,
     exclusive: bool,
 ) -> Result<Response, Busy> {
-    let Some(media_type) = negotiate_container(req.header(header::ACCEPT)) else {
+    let Some(media_type) = negotiate_container(req.accept().as_deref()) else {
         return Ok(problem(StatusCode::NOT_ACCEPTABLE, None));
     };
     // Whether the container's date is behind is read before anything the date is computed
@@ -2068,7 +2081,7 @@ async fn create<S: Store + 'static>(
         }
     };
     if names_precondition(req, true)
-        && !(parent == state.cfg.storage() && serves_description(req.header(header::ACCEPT)))
+        && !(parent == state.cfg.storage() && serves_description(req.accept().as_deref()))
     {
         if let Err(r) = recheck(state, Action::Read, parent, agent).await {
             return r;
@@ -2083,7 +2096,7 @@ async fn create<S: Store + 'static>(
         // may be the storage description rather than the listing (see [`read`]).
         let get = plain_get(req);
         let (etag, modified) =
-            if parent == state.cfg.storage() && serves_description(get.header(header::ACCEPT)) {
+            if parent == state.cfg.storage() && serves_description(get.accept().as_deref()) {
                 (Some(description_etag(&storage_description(state))), None)
             } else if !compares_state(&req.headers, true) {
                 // Only whether the container exists is asked, and it does: no listing is read,
@@ -5894,6 +5907,81 @@ mod tests {
             negotiate_container(Some("application/json;q=0.2, application/lws+json")).as_deref(),
             Some(LWS_JSON)
         );
+        // The profile is one URI of a list. It counts as much as its weight.
+        let profile = Some(ld_json_lws_profile());
+        let named = |weight: &str| {
+            format!(r#"application/ld+json; profile="urn:other {LWS_CONTEXT}"; q={weight}"#)
+        };
+        for (weight, others, served) in [
+            ("1", "", profile.clone()),
+            ("0.5", ", application/lws+json;q=0.5", profile.clone()),
+            ("0.5", ", */*;q=0.1", profile),
+            ("0.5", ", application/lws+json", Some(LWS_JSON.into())),
+            ("0.5", ", application/json;q=0.8", Some(JSON.into())),
+            ("0", ", application/json;q=0.8", Some(JSON.into())),
+            ("0", "", None),
+        ] {
+            let accept = named(weight) + others;
+            assert_eq!(negotiate_container(Some(&accept)), served, "{accept}");
+        }
+        let other = r#"application/ld+json; profile="urn:other""#;
+        assert_eq!(negotiate_container(Some(other)).as_deref(), Some(LD_JSON));
+    }
+
+    #[test]
+    fn conneg_json_ld_weights_in_either_order() {
+        let profile = ld_json_lws_profile();
+        for (named, plain, expected) in [
+            ("0.2", "0.9", LD_JSON),
+            ("0.9", "0.2", profile.as_str()),
+            ("0.5", "0.5", profile.as_str()),
+            ("0", "1", LD_JSON),
+            ("1", "0", profile.as_str()),
+        ] {
+            let a = format!("{profile};q={named}");
+            let b = format!("{LD_JSON};q={plain}");
+            for accept in [format!("{a}, {b}"), format!("{b}, {a}")] {
+                assert_eq!(
+                    negotiate_container(Some(&accept)).as_deref(),
+                    Some(expected),
+                    "{accept}"
+                );
+            }
+        }
+    }
+
+    /// A list may be sent on several lines (RFC 9110 §5.3).
+    #[tokio::test]
+    async fn every_accept_line_counts() {
+        let st = state().await;
+        let container = [("slug", "c"), ("link", CONTAINER_LINK)];
+        let created = call(&st, "POST", "/", &container, "").await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        for (path, lines, served) in [
+            ("/c/", ["text/html", LD_JSON], LD_JSON),
+            ("/c/", ["application/json;q=0.5", LWS_JSON], LWS_JSON),
+            ("/c/", [JSON, "text/html"], JSON),
+            ("/", ["text/html", LWS_CID], LWS_CID),
+            ("/", ["*/*;q=0.1", LWS_JSON], LWS_JSON),
+        ] {
+            let headers = lines.map(|line| ("accept", line));
+            let read = call(&st, "GET", path, &headers, "").await;
+            assert_eq!(read.status(), StatusCode::OK, "{path} {lines:?}");
+            let got = hdr(&read, "content-type");
+            assert_eq!(got, served, "{path} {lines:?}");
+            // A precondition is compared with what a GET with the same lines returns.
+            let etag = hdr(&read, "etag");
+            let known = [headers[0], headers[1], ("if-none-match", &etag)];
+            let kept = call(&st, "GET", path, &known, "").await;
+            assert_eq!(kept.status(), StatusCode::NOT_MODIFIED);
+            let mut posted = vec![headers[0], headers[1], ("if-match", etag.as_str())];
+            posted.push(("content-type", "text/plain"));
+            let posted = call(&st, "POST", path, &posted, "a member").await;
+            assert_eq!(posted.status(), StatusCode::CREATED, "{path} {lines:?}");
+        }
+        let none = [("accept", "text/html"), ("accept", "text/turtle")];
+        let refused = call(&st, "GET", "/c/", &none, "").await;
+        assert_eq!(refused.status(), StatusCode::NOT_ACCEPTABLE);
     }
 
     #[test]
@@ -6215,6 +6303,9 @@ mod tests {
         .await;
         assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
         let r = call(&st, "GET", "/", &[("accept", "application/lws+cid")], "").await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let lines = [("accept", "text/html"), ("accept", LWS_CID)];
+        let r = call(&st, "GET", "/", &lines, "").await;
         assert_eq!(r.status(), StatusCode::OK);
         assert!(!serves_description(Some("application/lws+cid;q=0, */*")));
         assert!(serves_description(Some(
@@ -15342,6 +15433,12 @@ mod tests {
         for headers in [
             vec![("content-type", "text/plain")],
             vec![("content-type", "text/plain"), ("if-none-match", "\"x\"")],
+            vec![
+                ("content-type", "text/plain"),
+                ("if-none-match", "\"x\""),
+                ("accept", "text/html"),
+                ("accept", LWS_CID),
+            ],
         ] {
             let response = handle(
                 &state,
