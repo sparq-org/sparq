@@ -1,8 +1,7 @@
 //! Node Map Generation (JSON-LD 1.1 API §7.2) + Merge Node Maps (§7.3) + the
 //! Generate Blank Node Identifier helper (§7.4).
 //!
-//! (sq-oy1f.26) The **node map** is the shared intermediate that the
-//! [`flatten`](mod@crate::flatten) module (and, later, `from_rdf`) projects from. It indexes
+//! The [`flatten`](mod@crate::flatten) and [`crate::frame`] modules share a node map. It indexes
 //! every node object of an **expanded** document by graph name and `@id`, assigns fresh
 //! blank-node identifiers to unlabelled nodes and named graphs (in first-encounter order,
 //! so the labels are deterministic), and re-materialises every value under its subject so
@@ -196,7 +195,8 @@ impl NodeMap {
         self.graphs.into_iter().map(|(name, g)| (name, g.nodes))
     }
 
-    /// The graph names present, in first-insertion order (always includes `@default`).
+    /// Graph names in insertion order. Generated maps start with `@default`.
+    /// `NodeMap::default()` creates an empty map.
     pub fn graph_names(&self) -> impl Iterator<Item = &str> {
         self.graphs.iter().map(|(k, _)| k.as_str())
     }
@@ -210,7 +210,7 @@ impl NodeMap {
 /// `element` must be the output of [`crate::expand::expand`] (an array of node
 /// objects, value objects, or lists). Node-map generation performs no context processing.
 ///
-/// (sq-oy1f.26)
+/// Keeps the first `@index` on conflict. Use [`try_generate_node_map`] to reject conflicts.
 pub fn generate_node_map(element: &Json) -> NodeMap {
     let mut node_map = NodeMap::new();
     let mut issuer = BlankNodeIssuer::new();

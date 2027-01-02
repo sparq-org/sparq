@@ -26,8 +26,7 @@ use serde_json::Value;
 /// signals such as `notifications/initialized`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Request {
-    /// Must be `"2.0"`. Tolerated-but-ignored if absent (some clients omit it on
-    /// notifications); we never reject on it so a benign client is not broken.
+    /// Defaults to an empty string when omitted. Any string is accepted.
     #[serde(default)]
     pub jsonrpc: String,
     /// The correlation id. Absent ⇒ this is a notification (no response is sent).
@@ -43,7 +42,7 @@ pub struct Request {
 }
 
 impl Request {
-    /// True when this is a notification (no `id`) — no response must be emitted.
+    /// True for `None`, including a JSON `null` ID. The server sends no response.
     pub fn is_notification(&self) -> bool {
         self.id.is_none()
     }

@@ -1,4 +1,4 @@
-//! Term dictionary: bijection between RDF terms and dense `u32` ids.
+//! Term dictionary with dense record IDs and inline IDs for small nonnegative integers.
 //!
 //! Dictionary encoding is the foundation of every fast triplestore (RDF-3X,
 //! QLever, RDFox): triples are stored and joined as fixed-width integers, and the
@@ -17,9 +17,8 @@ use std::hash::Hasher;
 mod arena;
 use arena::{Renumber, TermArena};
 
-/// A dense term id. `u32` (≤ 4.29 B distinct terms) keeps index entries small
-/// and cache-friendly; the id space is widened to `u64` only if a dataset needs
-/// it. Id 0 is reserved as a sentinel ("no such term").
+/// A term ID. Zero is reserved for [`NO_ID`]. [`INLINE_BASE`] separates dictionary
+/// records from inline integers and engine-local IDs.
 pub type Id = u32;
 
 pub const NO_ID: Id = 0;
@@ -1432,7 +1431,8 @@ impl Dict {
         }
     }
 
-    /// Returns the id for a term if present, else `NO_ID`.
+    /// Returns the inline ID of an eligible integer even if never interned.
+    /// For other terms returns the dictionary ID or `NO_ID` if absent.
     #[inline]
     pub fn lookup(&self, term: &Term) -> Id {
         // An RDF 1.2 triple term is matched STRUCTURALLY: resolve its components first
@@ -1488,7 +1488,7 @@ impl Dict {
 
     /// Borrows a dictionary term's components WITHOUT reconstructing an `oxrdf::Term`
     /// (no allocation) — for serialising results straight from ids. Only valid for a
-    /// real dictionary id (`1..INLINE_BASE`); the caller handles inline / local ids.
+    /// stored dictionary ID (`1..=self.len()`). Other IDs yield a placeholder blank node.
     #[inline]
     pub fn term_parts(&self, id: Id) -> TermParts<'_> {
         // The &str slices borrow the mmap record store (or the arena), plus the
@@ -1526,9 +1526,8 @@ impl Dict {
         }
     }
 
-    /// Returns the term for an id. Inline-integer ids are decoded directly; others are
-    /// reconstructed from the compact record store (panics on an invalid index — ids
-    /// come from the store).
+    /// Decodes an inline integer or reconstructs a stored term. An out-of-range
+    /// record ID yields a placeholder blank node.
     #[inline]
     pub fn term(&self, id: Id) -> Term {
         if is_inline(id) {
@@ -2784,6 +2783,9 @@ impl ShardedDict {
 }
 
 /// Remap a temporary sharded id to its final dense id (inline ids pass through unchanged).
+///
+/// # Panics
+/// For a dictionary ID, panics if `stride` is zero or `base` lacks the selected shard.
 #[inline]
 pub fn remap_sharded(id: Id, base: &[u64], stride: u32) -> Id {
     if id >= INLINE_BASE {

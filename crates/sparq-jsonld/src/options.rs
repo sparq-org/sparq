@@ -101,7 +101,8 @@ pub struct JsonLdOptions {
     pub compact_arrays: bool,
     /// `compactToRelative` — compact IRIs to relative form against `base` (default `true`).
     pub compact_to_relative: bool,
-    /// `ordered` — sort map keys/array entries for deterministic output (default `false`).
+    /// `ordered` sorts object keys during expansion and compaction (default `false`).
+    /// It preserves array order.
     pub ordered: bool,
     /// `produceGeneralizedRdf` — allow blank-node predicates in `toRdf` (default `false`).
     pub produce_generalized_rdf: bool,

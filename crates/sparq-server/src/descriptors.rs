@@ -300,6 +300,9 @@ pub struct NamedGraphDesc {
 /// Reuses the existing public [`Graph::for_named_graphs_with_prefix`] enumeration with the
 /// empty prefix (matches every named graph) rather than reaching into private state — the same
 /// read-only snapshot scan the VoID descriptor already performs.
+///
+/// # Panics
+/// Panics if an IRI-named graph cannot be opened.
 pub fn named_graph_descriptions(graph: &Graph) -> Vec<NamedGraphDesc> {
     let mut out = Vec::new();
     graph.for_named_graphs_with_prefix("", |name, sub| {

@@ -72,7 +72,7 @@ pub struct ValidationResult {
     pub source_component: String,
     /// Severity IRI (sh:Violation / sh:Warning / sh:Info, or custom).
     pub severity: String,
-    /// `sh:message`s of the source shape (literals, possibly language-tagged).
+    /// Result messages, which may come from the shape, a constraint or a SPARQL result.
     pub messages: Vec<Term>,
     /// A generated message used when the shape declares none.
     pub default_message: String,
@@ -86,40 +86,29 @@ pub struct ValidationResult {
     pub details: Vec<ValidationResult>,
 }
 
-/// (sq-lz99x) A non-fatal author-time diagnostic: a constraint the
-/// validator could not evaluate and therefore SKIPPED (the crate's lenient
-/// ill-formed-shape policy), surfaced so the skip is not silent. Two producers:
-/// an uncompilable `sh:pattern` regex — the Rust `regex` crate has no
-/// lookahead/lookbehind (neither does XML Schema regex, which the W3C SHACL
-/// spec ties `sh:pattern` to), so a `(?!...)` pattern fails to compile — and
-/// (sq-c1v3e) each parse-time **ill-formed shapes-graph construct**
-/// ([`crate::IllFormedConstruct`]), which the lenient `validate` skips and the
-/// strict channel rejects. A diagnostic never affects `conforms`: a skipped
-/// constraint reports no violations.
+/// A skipped constraint, an ill-formed construct or a processing failure.
+/// Diagnostics are separate from validation results. Strict validation rejects
+/// `sh:failure` diagnostics.
 #[derive(Debug, Clone)]
 pub struct ShapeDiagnostic {
-    /// The shape whose constraint was skipped (`sh:sourceShape`).
+    /// The shape or other node associated with the diagnostic.
     pub source_shape: Term,
-    /// The constraint-component IRI of the skipped constraint (e.g.
-    /// `sh:PatternConstraintComponent`) — or, for an ill-formed-construct
-    /// diagnostic (sq-c1v3e), the offending SHACL predicate IRI (e.g.
-    /// `sh:minCount`), mirroring [`crate::IllFormedConstruct::predicate`].
+    /// The constraint component, offending predicate or `sh:failure` IRI.
     pub source_component: String,
-    /// A human-readable explanation of why the constraint was skipped.
+    /// A human-readable explanation of the diagnostic.
     pub message: String,
 }
 
 /// The outcome of validating a data graph against a shapes graph.
 #[derive(Debug)]
 pub struct ValidationReport {
-    /// True iff there are no validation results.
+    /// Whether validation passed its severity policy. SHACL 1.0 requires no results.
+    /// SHACL 1.2 uses `sh:conformanceDisallows` or [`DEFAULT_CONFORMANCE_DISALLOWS`].
+    /// An incomplete shapes model or capped SHACL-AF inference can also force `false`.
     pub conforms: bool,
     pub results: Vec<ValidationResult>,
-    /// (sq-lz99x) Non-fatal author-time diagnostics for constraints
-    /// that could not be evaluated and were therefore SKIPPED (e.g. an
-    /// uncompilable `sh:pattern` regex). These never affect `conforms` — a
-    /// skipped constraint contributes no results — but surface the skip so it is
-    /// not silent. Empty in the common (well-formed) case.
+    /// Skipped constraints, malformed constructs and processing failures.
+    /// These are excluded from the severity test.
     pub diagnostics: Vec<ShapeDiagnostic>,
 }
 
@@ -153,9 +142,8 @@ impl ValidationReport {
     /// severity set (the SHACL 1.2 `sh:conformanceDisallows` of a results graph,
     /// SHACL Core §3.9): `true` iff no result carries a severity in `disallowed`.
     /// `disallowed` holds full severity IRIs (e.g.
-    /// `http://www.w3.org/ns/shacl#Violation`). The [`conforms`](Self::conforms)
-    /// field uses the validation entry point's severity policy. Call this
-    /// method to compute conformance for a caller-supplied set.
+    /// `http://www.w3.org/ns/shacl#Violation`). This tests results only, ignoring
+    /// incompleteness and inference limits.
     pub fn conforms_with_disallowed(&self, disallowed: &[&str]) -> bool {
         conforms_over(&self.results, disallowed)
     }
@@ -164,9 +152,8 @@ impl ValidationReport {
     /// `sh:Violation` severity — i.e. `sh:Warning` / `sh:Info` (and custom
     /// severities) are reported but not conformance-breaking. This is the
     /// "violations only" toggle several implementations expose for CI-style
-    /// gating (equivalent to `conforms_with_disallowed(&[sh:Violation])`). It is
-    /// strictly weaker than the spec default [`conforms`](Self::conforms) field,
-    /// which also disallows `sh:Warning` / `sh:Info`.
+    /// gating. The default SHACL 1.2 severity set also disallows `sh:Warning` and
+    /// `sh:Info`. This method only checks result severities.
     pub fn conforms_violations_only(&self) -> bool {
         self.results_with_severity(&format!("{SH}Violation"))
             .next()
@@ -481,8 +468,7 @@ impl ValidationResult {
         }
     }
 
-    /// The result messages: the source shape's sh:message literals, or the
-    /// generated default when the shape declares none.
+    /// The result's messages, or the generated default when `messages` is empty.
     pub fn effective_messages(&self) -> Vec<Term> {
         if self.messages.is_empty() {
             vec![Term::Literal(oxrdf::Literal::new_simple_literal(

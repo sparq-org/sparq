@@ -6,10 +6,9 @@
 //! same parser the engine uses) to classify it, then:
 //!
 //! * **SELECT** — run on the engine, serialise via the requested results format.
-//! * **ASK** — run on the engine's native `sparq_engine::ask` boolean path.
-//! * **CONSTRUCT / DESCRIBE** — run on the engine's RDF-graph result path (T16,
-//!   `sparq_engine::construct` / `sparq_engine::describe`), serialised as
-//!   N-Triples / Turtle per content negotiation.
+//! * **ASK** — return a boolean in JSON or XML.
+//! * **CONSTRUCT / DESCRIBE** — return an RDF graph in the negotiated
+//!   [`crate::negotiate::GraphFormat`].
 
 use spargebra::algebra::QueryDataset;
 use spargebra::term::NamedNode;
@@ -27,10 +26,8 @@ pub enum QueryForm {
 /// Result of preparing a query for execution.
 pub struct Prepared {
     pub form: QueryForm,
-    /// The query string the engine runs (the engine re-parses internally and has a
-    /// native entry point per form: `query*` / `ask*` / `construct*` / `describe*`).
-    /// Retained for the CONSTRUCT / DESCRIBE / EXPLAIN string entry points (off the hot
-    /// floor path) and for the dataset-override rewrite assertions in the unit tests.
+    /// Original text, or the rewritten query with VERSION labels when the request
+    /// supplies a dataset override. Prepared entry points use `query` directly.
     pub runnable: String,
     /// (sq-7d3dj.34.1) The query PARSED ONCE here, ready to hand to the engine's
     /// `*_prepared` entry points without a second parse. `prepare` already runs the full
@@ -122,10 +119,8 @@ pub fn prepare(sparql: &str) -> Result<Prepared, PrepareError> {
 ///
 /// When `over` is non-empty the parsed query's dataset clause is REPLACED with the dataset the
 /// override denotes (the protocol mandates the protocol-supplied dataset wins over an in-query
-/// `FROM` / `FROM NAMED`), and `runnable` is re-serialised from the rewritten algebra so the
-/// engine — which re-parses `runnable` — sees the synthesized clause. When `over` is empty the
-/// query is returned verbatim (the no-op common path: no rewrite, no re-serialisation).
-/// sq-z33x.
+/// `FROM` / `FROM NAMED`). Both `query` and `runnable` reflect that override.
+/// With an empty override, `runnable` preserves the original text.
 pub fn prepare_with_dataset(
     sparql: &str,
     over: &DatasetOverride,

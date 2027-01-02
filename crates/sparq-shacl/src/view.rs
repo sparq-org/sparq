@@ -176,7 +176,7 @@ impl<'g> GraphView<'g> {
             .collect()
     }
 
-    /// The lexical form of the first literal object, if any.
+    /// The first object's lexical form, or `None` if it is absent or is not a literal.
     pub fn str_object(&self, s: &Term, p: &str) -> Option<String> {
         match self.object(s, p) {
             Some(Term::Literal(l)) => Some(l.value().to_string()),

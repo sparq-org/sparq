@@ -22,7 +22,7 @@ pub enum PathMode {
 /// consumed by the same deterministic T1 enumerator as predicate relations.
 #[derive(Clone, Debug)]
 pub enum Via {
-    /// Every triple using this predicate is one directed edge.
+    /// Every default graph triple using this predicate is one directed edge.
     Predicate(NamedNode),
     /// A SPARQL group graph pattern whose reserved `?from` and `?to` variables
     /// designate each directed edge's endpoints.
@@ -70,15 +70,19 @@ pub struct PathSpec {
 pub struct PathSolution {
     /// Path nodes, including both endpoints.
     pub nodes: Vec<Term>,
-    /// Edge terms, one fewer than `nodes`. Pattern edges use the pattern source
-    /// as a canonical, blank-node-free `xsd:string` marker.
+    /// Edge terms, one fewer than `nodes`. Pattern edges use the original pattern
+    /// text as an `xsd:string` marker.
     pub edges: Vec<Term>,
 }
 
 /// Enumerates paths selected by `spec` in deterministic `(length, node ids)` order.
 ///
 /// `All` paths are simple unless `cyclic` is true, in which case the only repeated
-/// node is the final return to the start. An unbounded `All` request is rejected.
+/// node is the final return to the start. Repeated edge pairs count once.
+///
+/// # Errors
+/// Rejects unbounded `All`, invalid patterns and VIA solutions missing either endpoint.
+/// Propagates pattern evaluation errors. Edges with terms outside the dictionary are skipped.
 pub fn enumerate_paths(graph: &Graph, spec: &PathSpec) -> Result<Vec<PathSolution>, String> {
     if spec.mode == PathMode::All && spec.max_length.is_none() {
         return Err("PATHS ALL requires MAX LENGTH".to_owned());

@@ -18,12 +18,10 @@
 //! sparq gives you two complementary ways to serve one store from many threads. Pick by your
 //! read/write ratio:
 //!
-//! * **Snapshot-per-read (recommended for read-heavy serving).** Take a cheap, immutable
+//! * **Snapshot-per-read (recommended for read-heavy serving).** Take an immutable
 //!   [`GraphSnapshot`] with [`SharedGraph::snapshot`] and query *that* with no lock held for
-//!   the duration of the request. Snapshotting is O(pending delta) (see [`Graph::snapshot`]),
-//!   the write lock is held only for that O(overlay) clone, and readers never block each
-//!   other or a writer once they hold their snapshot. This is the production serving shape:
-//!   one mutable master + a cheap immutable snapshot per request / per commit.
+//!   the duration of the request. The write lock covers [`Graph::snapshot`], including
+//!   any copying of a flat dictionary and caches. Readers release it before querying.
 //! * **Direct shared access.** [`SharedGraph::read`] / [`SharedGraph::write`] hand out RAII
 //!   [`std::sync::RwLock`] guards for ad-hoc access when a snapshot would be overkill
 //!   (e.g. a one-off `len()` or a quick in-place `apply_delta`). Many readers proceed
@@ -57,12 +55,9 @@
 //!
 //! [`SharedGraph`] wraps a [`std::sync::RwLock`]. If a thread panics while holding the write
 //! lock the lock is *poisoned*; the accessors here recover the guard with
-//! `unwrap_or_else(PoisonError::into_inner)` rather than propagating the poison, because a
-//! `Graph` mutation that panics part-way still leaves the store in a structurally valid state
-//! (the delta-overlay and dictionary are append-only and a failed `apply_delta` is reported
-//! as an `Err` *before* any mmap/WAL write — see [`Graph::apply_delta`]). Reads are always
-//! safe; a torn write surfaces as a normal `Err` from the mutating method, not as a poisoned
-//! lock you must special-case in every handler.
+//! `unwrap_or_else(PoisonError::into_inner)`. This does not undo partial mutations.
+//! A failure to append to the write-ahead log during [`Graph::apply_delta`] can
+//! leave the store unable to accept further writes even after lock recovery.
 
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -87,14 +82,13 @@ impl SharedGraph {
         Self { inner: Arc::new(RwLock::new(graph)) }
     }
 
-    /// A cheap, immutable, point-in-time [`GraphSnapshot`] of the current state — the
-    /// recommended read path for a request handler.
+    /// An immutable, point-in-time [`GraphSnapshot`] of the current state.
     ///
-    /// Holds the write lock only for the duration of [`Graph::snapshot`] (O(pending delta),
-    /// never O(triples)); the returned snapshot is itself [`Send`] + [`Sync`] and can then be
-    /// queried with no lock held, so concurrent readers never block one another or a later
-    /// writer. The write lock (not the read lock) is taken because `snapshot` populates an
-    /// interior cache the first time a flat graph is frozen; subsequent snapshots are O(overlay).
+    /// Holds the write lock while [`Graph::snapshot`] runs. A flat graph's dictionary
+    /// and caches are copied on each call. The returned snapshot can be queried unlocked.
+    ///
+    /// # Panics
+    /// Panics if a named graph cannot be opened.
     #[inline]
     pub fn snapshot(&self) -> GraphSnapshot {
         self.inner.write().unwrap_or_else(PoisonError::into_inner).snapshot()

@@ -1126,10 +1126,9 @@ pub fn where_update_effects_over(
 /// fork/seal recovery should reach for THIS function to get SPARQL 1.1's all-or-nothing request
 /// semantics without the footgun.
 ///
-/// Cost: one [`fork`](Graph::fork) (O(pending delta), not O(triples)) plus the in-place apply. The
-/// fork carries no WAL/redo-journal, so the committed state inherits `graph`'s durability story
-/// only after the swap — for a directory-backed graph prefer the serve writer path, which seals
-/// through the durable base. Runs under an unlimited [`crate::QueryBudget`]; use
+/// Uses [`Graph::try_fork`], which copies a flat dictionary and can fail to open a named graph.
+/// On success the fork replaces `graph` without its write-ahead log or journal.
+/// Changes are in memory only. Runs with [`crate::QueryBudget::unlimited`]. Use
 /// [`update_in_place_atomic_with_budget`] to bound a `DELETE/INSERT … WHERE`.
 pub fn update_in_place_atomic(graph: &mut Graph, sparql: &str) -> Result<(), String> {
     update_in_place_atomic_with_budget(graph, sparql, &crate::QueryBudget::unlimited())

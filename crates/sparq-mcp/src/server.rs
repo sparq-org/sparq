@@ -34,7 +34,7 @@ pub const PROTOCOL_VERSION: &str = "2025-11-25";
 
 /// Every published MCP protocol revision this server can speak, newest first
 /// (`[0]` is [`PROTOCOL_VERSION`]). The `initialize` / `tools/list` / `tools/call`
-/// request-response shapes this tools-only server implements are identical across
+/// request-response shapes this server implements are identical across
 /// these revisions — the later additions (structured tool output, elicitation,
 /// tasks, icons, resource links) are all optional capabilities a server may simply
 /// not declare, and the plain `type`/`properties`/`required` tool input schemas are
@@ -89,18 +89,16 @@ pub struct ServerConfig {
     /// default server cannot mutate the dataset at all. Turn it on only when the
     /// MCP client is trusted to issue writes — see the crate-level trust model.
     pub allow_update: bool,
-    /// Wall-clock deadline applied to every tool-issued query/update, in seconds.
-    /// Bounds an expensive or adversarial query so one `tools/call` cannot run the
-    /// server unbounded. `None` disables the deadline (unbounded — not recommended
-    /// for an agent-facing server). [`Self::query_timeout_ms`] overrides it when set.
+    /// Cooperative query and update timeout in seconds. Defaults to 30.
+    /// `None` disables it unless [`Self::query_timeout_ms`] is set.
     pub query_timeout_secs: Option<u64>,
     /// The same deadline in MILLISECONDS, for a sub-second per-tool bound (e.g. 250 ms
     /// for an interactive agent loop). When `Some`, it takes precedence over
     /// [`Self::query_timeout_secs`]; `None` (the default) defers to the seconds field,
     /// so existing configurations are unchanged. (gh #5696)
     pub query_timeout_ms: Option<u64>,
-    /// Upper bound on the rows of any materialised result, applied to every
-    /// tool-issued query. `None` disables the row cap.
+    /// Engine row limit for query evaluation, including intermediate results.
+    /// Defaults to one million rows. `None` disables the cap.
     pub max_rows: Option<usize>,
     /// The server name reported in the `initialize` handshake (`serverInfo.name`).
     pub server_name: String,
@@ -113,13 +111,9 @@ pub struct ServerConfig {
     /// driving [`McpServer::handle_message`] with its own transport must cap the
     /// request itself. (gh #6051)
     pub max_request_bytes: Option<usize>,
-    /// (sq-lsp7k.10, feature `templates`) The named parameterized templates this
-    /// server exposes through the `template_list` / `template_invoke` tools. Registered by
-    /// the embedder as ALREADY-VALIDATED [`sparq_engine::templates::Template`]s (parse +
-    /// declared-parameter validation happen at construction, fail-closed), so every listed
-    /// template is invocable. Empty (the default) ⇒ the two tools are not advertised. An
-    /// UPDATE template is advertised but only *invocable* when [`Self::allow_update`] is
-    /// also `true` — the template layer never widens the read-only posture.
+    /// With `templates`, the embedder registers validated [`sparq_engine::templates::Template`]s.
+    /// An empty list (the default) hides `template_list` and `template_invoke`.
+    /// Listed UPDATE templates require [`Self::allow_update`] for invocation.
     #[cfg(feature = "templates")]
     pub templates: Vec<sparq_engine::templates::Template>,
 }

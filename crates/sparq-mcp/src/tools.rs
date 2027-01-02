@@ -1,11 +1,7 @@
-//! MCP tool definitions: the `name` / `description` / `inputSchema` triples an MCP
-//! client receives from `tools/list`, plus the dispatch from a `tools/call` to the
-//! sparq engine.
+//! MCP tool definitions for `tools/list`. The [`crate::server`] module handles `tools/call`.
 //!
-//! (sq-0z43i, gh #909) Every tool is a thin wrapper over an existing
-//! sparq read API — there is no new query/engine logic here:
-//! - `query` → `sparq_engine::query_json` (SELECT/ASK; SPARQL 1.1 JSON results).
-//! - `construct` → `sparq_engine::construct_ntriples` (CONSTRUCT/DESCRIBE; N-Triples).
+//! - `query` → `sparq_engine::query_json_with_budget` (SELECT/ASK, SPARQL JSON results).
+//! - `construct` → `sparq_engine::construct_ntriples_with_budget` (CONSTRUCT/DESCRIBE).
 //! - `introspect` → `sparq_introspect::Introspection::build(...).to_json()` /
 //!   `to_text_summary(...)` (classes, predicates, prefixes, characteristic sets).
 //! - `shapes` → `crate::shapes::class_shape(...)` (the data-grounded predicate/datatype/
@@ -27,7 +23,7 @@
 //!   via `sparq-nlq`; embeds a configurable LLM call, degrades cleanly when none is
 //!   configured). sq-jxjgr
 //! - `apply_form_edit` (feature `shacl`, gated) → review and commit resolved form changes.
-//! - `update` (gated, OFF by default) → `sparq_engine::update_in_place_atomic`.
+//! - `update` (gated, OFF by default) → `sparq_engine::update_in_place_atomic_with_budget`.
 
 use serde_json::{json, Value};
 

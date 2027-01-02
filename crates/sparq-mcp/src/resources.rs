@@ -118,11 +118,14 @@ pub fn descriptors(graph: &Graph) -> Vec<Value> {
     out
 }
 
-/// Materialise the resource `uri` serves, under `budget`.
+/// Read the VoID descriptor at [`DATASET_URI`], or the N-Triples of
+/// [`DEFAULT_GRAPH_URI`] or a non-reserved named graph IRI, which a CONSTRUCT
+/// under `budget` produces.
 ///
-/// [`DATASET_URI`] yields the VoID descriptor; [`DEFAULT_GRAPH_URI`] and any named-graph
-/// IRI yield that graph's N-Triples, produced by the same budgeted engine CONSTRUCT the
-/// `construct` tool runs. Any other URI is [`ReadError::NotFound`].
+/// # Errors
+///
+/// Returns [`ReadError::NotFound`] for unknown URIs and [`ReadError::Failed`] if
+/// opening a graph or running the query fails.
 pub fn read(graph: &Graph, uri: &str, budget: &QueryBudget) -> Result<String, ReadError> {
     let unopened = |e: std::io::Error| ReadError::Failed(e.to_string());
     if uri == DATASET_URI {

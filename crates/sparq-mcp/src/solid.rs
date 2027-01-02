@@ -810,7 +810,8 @@ impl SolidMcpServer {
     /// Handle one raw JSON-RPC message — the pod twin of
     /// [`crate::McpServer::handle_message`], sharing the very same framing core
     /// (`Some(response)` for a request, `None` for a notification, and top-level
-    /// JSON-RPC batch arrays accepted per JSON-RPC 2.0 §6).
+    /// JSON-RPC batch arrays accepted per JSON-RPC 2.0 §6). An oversized message
+    /// returns `INVALID_REQUEST` before parsing, even for a notification.
     pub fn handle_message(&mut self, raw: &str) -> Option<String> {
         if let Some(max) = self.max_request_bytes {
             if raw.len() > max {

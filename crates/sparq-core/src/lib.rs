@@ -147,7 +147,8 @@ mod precision_gate_cost {
     }
 }
 
-/// An immutable, dictionary-encoded RDF graph ready for querying.
+/// A dictionary-encoded RDF graph with a default graph and optional named graphs.
+/// `len()` and `is_empty()` refer to the default graph alone.
 pub struct Graph {
     /// Term dictionary ([`dict`](Self::dict) reads it). Private: a directory-backed graph's
     /// dictionary maps the store's files, which are reachable only through the graph. Use
@@ -288,10 +289,9 @@ struct Detached {
     frozen: bool,
 }
 
-/// (sq-5lf) An IMMUTABLE, logically-independent point-in-time view of a
-/// [`Graph`], produced cheaply by [`Graph::snapshot`] (O(pending delta), never
-/// O(triples)) via the structural fork — the immutable base storage is `Arc`-shared, so
-/// a snapshot duplicates neither the permutation indexes nor the dictionary arena.
+/// An immutable point-in-time view produced by [`Graph::snapshot`]. The snapshot
+/// shares the permutation indexes. Forking a flat graph copies its dictionary
+/// and caches to create a shareable base.
 ///
 /// A `GraphSnapshot` reads exactly the triples present when it was taken and is
 /// unaffected by any later mutation of the source graph; equally, the source can never
@@ -1101,14 +1101,10 @@ pub(crate) fn is_numeric_datatype_str(dt: &str) -> bool {
 }
 
 impl Graph {
-    /// Loads triples from an RDF document (default graph only for M1; named
-    /// graphs from TriG/N-Quads are folded into the default graph). Returns the
-    /// built graph. `format`: "turtle" | "ntriples" | "nquads" | "trig" | "jsonld"
-    /// (plus the usual aliases — "ttl"/"text/turtle", "nt", "nq", "json-ld" /
-    /// "application/ld+json", …). JSON-LD is recognised only when the crate is built with
-    /// the OPT-IN `jsonld` feature (it links `sparq-jsonld`). (sq-m2pc) An
-    /// UNRECOGNISED `format` is now an `Err` — it is NOT silently parsed as Turtle (so a
-    /// "jsonld" string in a build without the feature errors rather than mis-parsing).
+    /// Loads `turtle`, `ntriples`, `nquads` or `trig` into one graph, folding named graphs
+    /// and removing duplicate triples. Aliases include `ttl`, `text/turtle`, `nt` and `nq`.
+    /// The optional `jsonld` and `rdfxml` features add JSON-LD and RDF/XML respectively.
+    /// Unknown or disabled formats return `Err`.
     /// JSON-LD `@graph` named graphs are folded into the default graph here; use
     /// [`load_dataset`](Self::load_dataset) to preserve them.
     pub fn load_str(text: &str, format: &str) -> Result<Graph, String> {
@@ -1258,10 +1254,8 @@ impl Graph {
     }
 
     /// [`parse_to_triples`](Self::parse_to_triples) with a base IRI for resolving the
-    /// document's relative IRIs (Turtle / TriG; the line-based formats have no
-    /// relative IRIs and ignore `base`). Parses serially — base-IRI documents are
-    /// typically small (shapes graphs, manifests), so the parallel chunked path is
-    /// not worth its base-rewriting complexity here.
+    /// document's relative IRIs in Turtle, TriG, JSON-LD or RDF/XML. N-Triples and
+    /// N-Quads ignore `base` and use the ordinary parser.
     pub fn parse_to_triples_with_base(
         text: &str,
         format: &str,
@@ -1344,10 +1338,10 @@ impl Graph {
         Ok((dict, triples))
     }
 
-    /// Load an RDF DATASET (N-Quads / TriG) preserving NAMED GRAPHS as separate sub-graphs, so the
-    /// engine can evaluate `GRAPH <iri> { … }` / `GRAPH ?g { … }`. Default-graph triples form the
-    /// main graph; each named graph becomes a [`named`](Self::named) entry. Formats without named
-    /// graphs defer to [`load_str`](Self::load_str). In-memory only (the mmap path is triple-only).
+    /// Loads N-Quads, TriG or JSON-LD (with `jsonld`) into a dataset. The default graph
+    /// holds unnamed triples. Named graphs with triples become [`named`](Self::named)
+    /// entries. Other formats use [`load_str`](Self::load_str). With `mmap`, use
+    /// `build_external_quads` to build an on-disk N-Quads or TriG dataset directly.
     pub fn load_dataset(text: &str, format: &str) -> Result<Graph, String> {
         // sq-dvyi: JSON-LD carries named graphs (`@graph` with an outer `@id`),
         // so it must take the dataset path too — but it is a WHOLE-DOCUMENT JSON parse
@@ -2039,6 +2033,9 @@ impl Graph {
     /// Keeps only the named graphs for which `keep(name, graph)` is true, in order. Refused,
     /// changing nothing, as [`remove_named`](Self::remove_named): when a graph it would drop,
     /// or one after it, is a named graph of this graph's store.
+    ///
+    /// # Panics
+    /// Panics if a named graph cannot be opened for `keep`.
     pub fn retain_named(&mut self, mut keep: impl FnMut(&Term, &Graph) -> bool) -> Result<(), String> {
         self.refuse_if_detached()?;
         let keeps: Vec<bool> = self.named.iter().map(|(n, g)| keep(n, g)).collect();
@@ -2179,10 +2176,10 @@ impl Graph {
 
     /// Streaming loader: parses an RDF document incrementally from a reader (so a
     /// gzip / bzip2 decompression stream can be ingested without holding the whole
-    /// document in memory). Same formats as [`load_str`](Self::load_str). The
-    /// dictionary and triple buffer still grow in memory, so the full store only
-    /// fits for datasets that fit in RAM; the streaming ingest *throughput*,
-    /// however, is measurable on arbitrarily large inputs (see `sparq-cli ingest`).
+    /// document in memory). Named graphs are folded into the default graph.
+    /// Use `turtle` or `ttl`, `nquads` or `n-quads`, `trig` or `application/trig`.
+    /// Apart from the optional formats below, all other names select N-Triples.
+    /// The dictionary and triple buffer still grow in memory.
     ///
     /// JSON-LD and RDF/XML are the exception: they are read whole and then loaded as by the
     /// in-memory loaders, with the same limits.
@@ -2248,8 +2245,8 @@ impl Graph {
     /// ~32 MiB blocks and parses each block in parallel, so the full decompressed document is
     /// NEVER materialised in memory — only a few blocks in flight plus the growing
     /// dictionary/triples. (The store itself must fit in RAM; this removes the redundant
-    /// full-text copy a read-to-string load would hold alongside it.) For N-Triples; other
-    /// formats defer to the serial streaming `load_reader`.
+    /// full-text copy a read-to-string load would hold alongside it.) Only `ntriples`
+    /// and `n-triples` take this path. Other names defer to [`load_reader`](Self::load_reader).
     ///
     /// The read/decompress runs PIPELINED on its own thread (same 3-stage design as the
     /// external build's `build_external_ntriples_parallel`): stage 1 fills full 32 MiB
@@ -3082,10 +3079,10 @@ impl Graph {
 
     /// EXTERNAL-MEMORY build: streams an RDF document and writes the on-disk permutation
     /// indexes + dictionary directly, sorting the triples through disk-backed runs so the
-    /// dataset's indexes can be CONSTRUCTED without ever holding them all in RAM. Only one
-    /// `chunk`-sized buffer of triples (plus the growing dictionary) is resident at a time;
-    /// the rest lives in sorted run files that are k-way merged. The result is identical to
-    /// `save()` of an in-memory `load`, but bounded-memory — the billion-scale ingest path.
+    /// dataset's indexes can be constructed without holding them all in RAM. The dictionary
+    /// and run buffers stay in memory. Graph names are discarded. Use
+    /// [`build_external_quads`](Self::build_external_quads) to keep them.
+    /// With `rdfxml`, RDF/XML input is read in full.
     /// Open it with [`open`](Self::open).
     ///
     /// `chunk` is the number of triples per in-memory run (e.g. 8_000_000 ≈ 96 MB of ids).
@@ -3382,19 +3379,13 @@ impl Graph {
     /// itself plus each named graph under `dir/named/<i>/`, committed by the `dir/named.bin`
     /// manifest — so [`open`](Self::open) reads the whole dataset back LOSSLESSLY (mmap).
     ///
-    /// BOUNDED MEMORY THROUGHOUT. We do NOT build the dataset in RAM. Instead the quad
-    /// stream is read ONCE and PARTITIONED BY GRAPH NAME into per-graph on-disk N-Triples
-    /// spill files (only the parser's buffer + small per-graph write buffers are resident);
-    /// then each graph's spill is built INDEPENDENTLY through the existing single-graph
-    /// external pipeline ([`build_external`](Self::build_external) → external SPO sort,
-    /// disk-backed runs, k-way merge), each into its own directory with its own dictionary —
-    /// exactly the per-sub-graph `save()` that `save_named` produces. Peak RAM is therefore
-    /// bounded by the per-graph external build's `chunk`, not by the dataset size.
+    /// Reads the quad stream once, grouping triples by graph name in on-disk N-Triples
+    /// spill files. A bounded pool of writers serves the graphs in use.
+    /// Each graph is then built independently through [`build_external`](Self::build_external).
+    /// Memory use includes graph names and the current graph's dictionary as well as
+    /// the sort buffers.
     ///
-    /// Re-serialising each quad's triple to canonical N-Triples for the spill is LOSSLESS:
-    /// the same escaping the parser accepts, blank-node labels preserved verbatim (and
-    /// blank-node scope is per-graph in N-Quads/TriG, so a relabel-free round-trip through a
-    /// single per-graph file preserves identity exactly as the in-RAM dataset loader does).
+    /// The spill preserves blank-node labels across graphs in the same document.
     ///
     /// Graph names are kept in FIRST-OCCURRENCE document order — the same order the in-RAM
     /// dataset loaders populate [`named`](Self::named) and that `save_named` then writes — so
@@ -3767,6 +3758,9 @@ impl Graph {
     /// The cached image of a term id, or `None` on a [`numeric_cache_value`] miss.
     /// O(1), no allocation — the engine's fast path for numeric filters. An inline
     /// integer id carries its value directly (no lookup); other ids use the cache.
+    ///
+    /// # Panics
+    /// With overflow checks, `NO_ID` can panic when indexing a dense cache.
     #[inline]
     pub fn numeric_value(&self, id: Id) -> Option<f64> {
         if dict::is_inline(id) {
@@ -3779,6 +3773,9 @@ impl Graph {
     /// or `None` if it is not a well-formed temporal literal. This O(1) legacy
     /// cache uses an approximate f64 epoch; it must not decide exact equality/order.
     /// Use [`exact_temporal_value`](Self::exact_temporal_value) for value decisions.
+    ///
+    /// # Panics
+    /// With overflow checks, `NO_ID` panics when computing the cache index.
     #[inline]
     pub fn temporal_value(&self, id: Id) -> Option<Temporal> {
         if dict::is_inline(id) {
@@ -3946,8 +3943,8 @@ impl Graph {
         self.store.is_empty()
     }
 
-    /// A rough estimate of the graph's in-memory footprint in bytes (dictionary +
-    /// the six permutation indexes and the exact named-graph index), for benchmarking.
+    /// Estimated heap bytes for this graph's dictionary, indexes and value caches.
+    /// Includes the named graph lookup index but excludes the subgraphs themselves.
     pub fn heap_bytes(&self) -> usize {
         self.dict.heap_bytes() + self.store.heap_bytes() + self.numerics.heap_bytes() + self.temporals.heap_bytes()
             + self.named_index.heap_bytes()
@@ -3956,8 +3953,8 @@ impl Graph {
             })
     }
 
-    /// Resolves a term to its id, or `None` if the term is absent (so a pattern
-    /// bound to it cannot match).
+    /// Returns an inline integer ID even if the value never occurred. Other terms
+    /// return their dictionary ID or `None` if absent.
     pub fn id_of(&self, term: &Term) -> Option<Id> {
         let id = self.dict.lookup(term);
         if id == dict::NO_ID {
@@ -4003,8 +4000,8 @@ impl Graph {
         false
     }
 
-    /// Builds an id pattern from optional terms; returns `None` if any bound
-    /// term is absent from the dictionary.
+    /// Builds an ID pattern, returning `None` if any bound term fails to resolve.
+    /// Inline integers resolve even when absent from the graph.
     pub fn pattern(
         &self,
         s: Option<&Term>,
@@ -4049,13 +4046,9 @@ impl Graph {
     // ---- Structural fork (snapshot generations) --------------------------------------
 
     /// A STRUCTURAL FORK of this graph: a new, independently mutable `Graph` that
-    /// SHARES the base's immutable storage — the six permutation indexes, the planner
-    /// stats, the dictionary's frozen base and the numeric/temporal caches are all
-    /// `Arc`-shared — and carries only the small per-generation delta by value (the
-    /// pending store overlay, the dictionary extension, the cache side maps). Cost:
-    /// O(pending delta), NOT O(graph) — except the FIRST fork of a flat (never-forked)
-    /// graph, which pays a one-time O(n) dictionary/cache freeze to mint the shared
-    /// base (the indexes are born shareable and never need freezing).
+    /// shares permutation indexes and planner statistics. Forking a flat graph copies
+    /// its dictionary and caches into a frozen base owned by the fork. The source stays
+    /// flat. Forking the result shares that base and copies the pending changes.
     ///
     /// The fork and the base then evolve independently through
     /// [`apply_delta`](Self::apply_delta): neither ever mutates shared storage, so
@@ -4178,19 +4171,9 @@ impl Graph {
         }
     }
 
-    /// (sq-5lf) A cheap, logically-INDEPENDENT, IMMUTABLE point-in-time copy
-    /// of this graph — O(pending delta), never O(triples). This is the public snapshot
-    /// surface beads `sq-3p1` ("Core: cheap O(overlay) Graph::snapshot API") and
-    /// `sq-5lf` specify, and what the blocked downstream consumers (sparq-rsp's
-    /// true-overlay window eval, sparq-py's `Graph.copy()`, the RDF/JS incremental-update
-    /// story) want: hand out an O(1)-ish snapshot that reads exactly the triples present
-    /// NOW and is unaffected by any later mutation of `self` (or of the snapshot — it is
-    /// immutable). Built on the [structural fork](Self::fork): the six permutation
-    /// indexes, planner stats, frozen dictionary base and numeric/temporal caches are
-    /// `Arc`-shared; only the small per-generation delta is copied by value. (As with
-    /// `fork`, the FIRST snapshot of a flat, never-forked graph pays a one-time O(n)
-    /// dictionary/cache freeze to mint the shareable base; subsequent snapshots of the
-    /// frozen lineage are O(overlay). Call [`compact`](Self::compact) to refreeze.)
+    /// An immutable point-in-time copy made with [`fork`](Self::fork). It shares the
+    /// indexes. Each snapshot of a flat graph copies the dictionary and caches.
+    /// Snapshots of a fork share its frozen base.
     ///
     /// The returned [`GraphSnapshot`] is [`Send`] + [`Sync`] and derefs to `&Graph`, so it
     /// is queryable exactly like a graph (it can be passed anywhere a `&Graph` is — the

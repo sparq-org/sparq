@@ -212,12 +212,11 @@ impl Fragment {
 }
 
 /// Evaluates `pattern` against the pinned `graph` snapshot, returning the [`Fragment`] for
-/// (zero-based) `page` with `page_size` data triples.
+/// (zero-based) `page` of the default graph. A `page_size` of zero becomes one.
 ///
 /// The cardinality estimate is the cheap index-range count (`store.estimate`); the page
-/// scans only its `[page*page_size, …)` window and resolves that window's ids back to terms.
-/// A bound term absent from the dictionary makes the pattern unmatchable: estimate 0, empty
-/// page, no index work.
+/// uses the index scan order and resolves only the requested window's IDs to terms.
+/// An unresolved bound term gives an empty page with estimate zero.
 pub fn evaluate(graph: &Graph, pattern: &TriplePattern, page: usize, page_size: usize) -> Fragment {
     let page_size = page_size.max(1);
     // Resolve the bound terms to dictionary ids. `None` here means a BOUND term that is absent
@@ -362,7 +361,8 @@ impl From<ParseError> for BindingError {
     }
 }
 
-/// sq-dxhb: parses a brTPF `values` payload into the set of solution mappings.
+/// Parses nonempty mappings in line order, including duplicates. The last pair for
+/// a repeated position wins.
 ///
 /// The wire format ([`sparq_engine::brtpf`]) is one mapping per line; within a line,
 /// whitespace-separated `position=term` pairs, where `position` is `subject` / `predicate` / `object` (or the short

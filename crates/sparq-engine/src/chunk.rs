@@ -337,7 +337,7 @@ impl DataChunk {
     }
 
     /// **Selection / gather kernel.** Returns a new chunk containing only the rows named
-    /// by `sel` (ascending, in-range positions — as produced by [`Self::select_numeric`]).
+    /// by `sel`, in selection order, including repetitions.
     /// Out-of-range positions are skipped. The width is preserved; this is the
     /// vector-at-a-time analogue of dropping filtered rows.
     #[must_use]

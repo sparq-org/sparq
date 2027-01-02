@@ -3,7 +3,7 @@
 //! (sq-oy1f.29) The document-level **Framing** operation over the native
 //! expanded-document pipeline (design record §3.1–3.2): the input is expanded
 //! ([`crate::expand::expand`]), the frame is expanded in `frameExpansion` mode, the input's
-//! node map is generated ([`crate::node_map::generate_node_map`]) and — unless
+//! node map is generated ([`crate::node_map::try_generate_node_map`]) and — unless
 //! `frameDefault` — merged into an `@merged` graph, the recursive **frame matching**
 //! algorithm selects and reshapes node objects, and the framed expanded output is compacted
 //! against the frame's `@context` ([`crate::compact::compact_expanded`]). This replaces the

@@ -16,9 +16,7 @@
 //! `@included`, and `@json` literals — are all handled here (design record §1.1). Invalid
 //! inputs raise the exact spec `JsonLdErrorCode`.
 //!
-//! `frameExpansion` mode is threaded through (the flag relaxes the drop/validation rules so a
-//! frame document keeps its `@default`/empty patterns); the framing pipeline that consumes it
-//! lands with bead `sq-oy1f.29`.
+//! [`crate::frame`] uses `frameExpansion` to keep `@default` and empty patterns.
 //!
 //! Spec: <https://www.w3.org/TR/json-ld11-api/#expansion-algorithm>.
 
@@ -78,9 +76,8 @@ fn scoped(active: &ActiveContext, term: &str) -> Option<Scoped> {
     Some((definition.context.clone()?, definition.base_url.clone()))
 }
 
-/// **Expansion** (JSON-LD 1.1 API §5.1). Expands `input` (an in-memory JSON-LD document)
-/// against the processing `options` and returns the expanded document — always a JSON array
-/// of node objects.
+/// Expands `input` against `options` and returns a JSON array. An absolute IRI
+/// in a top-level [`Json::Str`] loads a remote document through `loader`.
 ///
 /// The active context is initialised from `options.base`; if `options.expand_context` is set
 /// it is folded in first (JSON-LD 1.1 API §5.1 step 6). Remote `@context` / `@import`

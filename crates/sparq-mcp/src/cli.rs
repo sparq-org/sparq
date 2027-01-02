@@ -110,9 +110,7 @@ fn parse_number(value: Option<String>, flag: &str) -> Result<u64, String> {
 /// The load format for `path`: the explicit `--format` when given, else inferred from
 /// the file extension, else `turtle`.
 ///
-/// The extension map matches the rest of the tree (`sparq-server`'s shapes loader and
-/// the engine's `LOAD` path): `nt` → ntriples, `nq` → nquads, `trig` → trig, anything
-/// else → turtle.
+/// Recognizes `nt`, `nq` and `trig` in lowercase.
 pub fn format_for(path: &Path, explicit: Option<&str>) -> String {
     if let Some(format) = explicit {
         return format.to_string();
@@ -126,12 +124,11 @@ pub fn format_for(path: &Path, explicit: Option<&str>) -> String {
     .to_string()
 }
 
-/// Read `data_file` and parse it into the graph the server will serve; `None` yields an
-/// empty graph (the server still answers queries — they just return no rows).
+/// Read `data_file` as UTF-8 and parse it into the served graph. `None` yields an empty graph.
+/// Read and parse failures return an error.
 ///
-/// Loading goes through [`Graph::load_dataset`], so an N-Quads / TriG file keeps its
-/// named graphs as named graphs instead of folding them into the default graph; other
-/// formats defer to the triple loader.
+/// [`Graph::load_dataset`] preserves named graphs in N-Quads, TriG and, when
+/// `sparq-core` has `jsonld` enabled, JSON-LD.
 pub fn load_graph(data_file: Option<&Path>, format: Option<&str>) -> Result<Graph, String> {
     let Some(path) = data_file else {
         return Graph::load_str("", "turtle").map_err(|e| format!("init: {}", e));

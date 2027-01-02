@@ -11,9 +11,7 @@
 //! then a ranking / aggregate function) — the model Stardog and AnzoGraph
 //! expose. The caller runs an ordinary SELECT, then applies a [`WindowSpec`].
 //!
-//! This keeps the extension HONEST (the engine's SPARQL surface stays exactly
-//! SPARQL 1.1; the window layer is an explicit, separate API a caller opts into)
-//! and avoids any conformance-harness regression.
+//! Use [`crate::query_over`] to run a SELECT with window syntax.
 //!
 //! ## Supported functions
 //!
@@ -26,10 +24,8 @@
 //! * [`WindowFunction::DenseRank`] — `DENSE_RANK()`: 1-based, NO gaps (ties share
 //!   a rank, the next distinct row is +1).
 //! * [`WindowFunction::Aggregate`] — a windowed aggregate over a FRAME within the
-//!   partition. With no explicit [`WindowFrame`] the frame is the WHOLE partition
-//!   (the SQL default for an aggregate with `PARTITION BY` and no frame): every
-//!   row gets the same value, the aggregate of a chosen column over that
-//!   partition. With an explicit frame (`ROWS`/`RANGE BETWEEN … AND …`) the
+//!   partition. With no explicit [`WindowFrame`], every row gets the aggregate
+//!   over the whole partition. With an explicit frame (`ROWS`/`RANGE BETWEEN … AND …`) the
 //!   aggregate is recomputed per row over only the rows in that row's frame, so a
 //!   running total / moving average is expressible (see [`WindowFrame`]).
 //! * [`WindowFunction::Lag`] / [`WindowFunction::Lead`] — `LAG`/`LEAD(?x[, n[,
@@ -43,7 +39,7 @@
 //!   buckets take one extra row). `n` must be `>= 1`. Also ignores any frame.
 //!   (sq-hqhc)
 //!
-//! Each appends one new bound column (`new_var`) to every row; the row order of
+//! Each appends a possibly unbound column (`new_var`) to every row. The row order of
 //! the input `QueryResult` is preserved (window functions are computed, not a
 //! re-sort).
 //!
@@ -181,12 +177,11 @@ pub enum FrameBound {
 /// A window frame: a unit (`ROWS`/`RANGE`) and a `[start, end]` bound pair
 /// (`BETWEEN start AND end`). The frame narrows the rows an
 /// [`WindowFunction::Aggregate`] folds over, per current row; ranking functions
-/// ignore it. `None` for [`WindowSpec::frame`] ≡ the whole partition (the SQL
-/// default for an aggregate).  (sq-imj8)
+/// ignore it. `None` for [`WindowSpec::frame`] selects the whole partition.
 ///
-/// A frame is well-formed iff `start` does not begin AFTER `end` in the ordering
-/// (e.g. `UNBOUNDED FOLLOWING` may not be a `start`, `UNBOUNDED PRECEDING` may not
-/// be an `end`); [`apply_window`] returns `Err` for a malformed frame.
+/// For aggregates, [`apply_window`] rejects an `UNBOUNDED FOLLOWING` start,
+/// an `UNBOUNDED PRECEDING` end or a numeric `RANGE` offset. If the resolved
+/// start exceeds the end, the frame is empty.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowFrame {
     pub unit: FrameUnit,
@@ -217,8 +212,7 @@ pub struct WindowSpec {
     pub order_by: Vec<SortKey>,
     pub function: WindowFunction,
     /// An explicit window frame for an [`WindowFunction::Aggregate`] (`None` ≡ the
-    /// whole partition, the SQL default). Ignored for the ranking functions.
-    /// (sq-imj8)
+    /// whole partition). Ranking and positional functions ignore the frame.
     pub frame: Option<WindowFrame>,
     /// The new variable the computed window value is bound to.
     pub new_var: Variable,
@@ -227,8 +221,12 @@ pub struct WindowSpec {
 /// Applies `spec` to `result`, returning a new [`QueryResult`] with `spec.new_var`
 /// appended as the last column. Row order is preserved.
 ///
-/// `Err` if a referenced variable (`partition_by` / `order_by` / the aggregate's
-/// `of`) is not a column of `result`.
+/// # Errors
+/// Returns `Err` for a missing partition, order, lag or lead column, an invalid
+/// aggregate frame or zero NTILE buckets.
+///
+/// # Panics
+/// Can panic if a row lacks a cell for a column indexed by the window.
 pub fn apply_window(result: &QueryResult, spec: &WindowSpec) -> Result<QueryResult, String> {
     apply_window_ordered::<false>(result, spec)
 }
