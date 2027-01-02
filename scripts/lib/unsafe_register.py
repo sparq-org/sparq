@@ -4,12 +4,48 @@ from collections import Counter
 import os
 import re
 
+# Comments and literals, whose text is not code. A lifetime such as `'a` is not a literal.
+_LITERAL = re.compile(
+    r"""//[^\n]*|/\*|(?<!\w)(?:br|cr|r)(?P<hashes>#*)"|"|'(?:[^'\\\n]|\\(?:u\{[^}]*\}|x..|.))'"""
+)
+_BLOCK_COMMENT = re.compile(r"/\*|\*/")
+_STRING_END = re.compile(r'(?:[^"\\]|\\.)*"', re.S)
+
+
+def mask_rust(source):
+    """Blank out comments and literals, keeping every offset and line break."""
+    out = []
+    at = 0
+    while match := _LITERAL.search(source, at):
+        end = match.end()
+        if match[0] == "/*":  # Rust block comments nest.
+            depth = 1
+            while depth:
+                mark = _BLOCK_COMMENT.search(source, end)
+                if not mark:
+                    end = len(source)
+                    break
+                depth += 1 if mark[0] == "/*" else -1
+                end = mark.end()
+        elif match["hashes"] is not None:
+            close = source.find('"' + match["hashes"], end)
+            end = len(source) if close < 0 else close + 1 + len(match["hashes"])
+        elif match[0] == '"':
+            close = _STRING_END.match(source, end)
+            end = close.end() if close else len(source)
+        out.append(source[at:match.start()])
+        out.append(re.sub(r"[^\n]", " ", source[match.start():end]))
+        at = end
+    out.append(source[at:])
+    return "".join(out)
+
+
 _CRATE_HEADING = re.compile(r"^#{1,6}\s+`(sparq-[\w-]+)`")
 _THEMATIC_BREAK = re.compile(r"([-*_])(?:[ \t]*\1){2,}")
 # One site per cell, optionally annotated with a feature as in
 # `src/simd.rs l2_avx2 fn` (`approx-ann`). A second site must have its own row.
 _REGISTER_CELL = re.compile(
-    r"`([^`\s]+\.rs) ([\w:$]+|-) ([\w:!$-]+)( #[1-9][0-9]*)?`(?:\s+\(`[^`\s]+`\))?"
+    r"`([^`]+\.rs) ([\w:$]+|-) ([\w:!$-]+)( #[1-9][0-9]*)?`(?:\s+\(`[^`\s]+`\))?"
 )
 
 

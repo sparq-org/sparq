@@ -21,12 +21,12 @@
 import argparse, os, re, sys
 
 if __spec__ and __spec__.parent:
-    from .lib import ratchet
+    from .lib import ratchet, unsafe_register
 else:
     # Isolated interpreters and file loaders can omit the script directory.
     sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
     try:
-        from lib import ratchet
+        from lib import ratchet, unsafe_register
     finally:
         sys.path.pop(0)
 
@@ -43,22 +43,20 @@ NO_TEST_CRATES = {
 
 # `#[tokio::test(flavor = "...")]` counts too: some crates write nearly all their tests that way.
 TEST_ATTR = re.compile(
-    r'#\[\s*(?:tokio::|async_std::)?test\s*(?:\([^\]]*\)\s*)?\]|#\[\s*rstest\s*\]')
+    r'#\s*\[\s*(?:(?:(?:tokio|async_std)\s*::\s*)?test(?:\s*\([^\]]*\))?|rstest)\s*\]')
 
 def count_tests(crate_dir):
     n = 0
-    for base, _dirs, files in os.walk(crate_dir):
-        # skip vendored/target artefacts if any slipped in
-        if os.sep + "target" + os.sep in base + os.sep:
-            continue
+    for base, dirs, files in os.walk(crate_dir, onerror=ratchet.raise_walk_error):
+        if "target" in dirs:
+            dirs.remove("target")
         for fn in files:
             if not fn.endswith(".rs"):
                 continue
-            try:
-                with open(os.path.join(base, fn), encoding="utf-8", errors="replace") as f:
-                    n += len(TEST_ATTR.findall(f.read()))
-            except OSError:
-                pass
+            with open(os.path.join(base, fn), encoding="utf-8", errors="replace") as f:
+                source = f.read()
+            if "test" in source:
+                n += len(TEST_ATTR.findall(unsafe_register.mask_rust(source)))
     return n
 
 def scan():
@@ -85,6 +83,8 @@ def seed(path, allow_lower):
         # This also replaces an equivalent decimal or an unordered NaN.
         floor = chosen if chosen > proposed else proposed
         entry = {"min_tests": floor, "had_integration_dir": info["integration_dir"]}
+        if not allow_lower and prev and prev.get("had_integration_dir"):
+            entry["had_integration_dir"] = True
         if crate in NO_TEST_CRATES:
             entry["note"] = NO_TEST_CRATES[crate]
         res[crate] = entry

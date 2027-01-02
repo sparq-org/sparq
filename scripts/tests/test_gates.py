@@ -438,6 +438,23 @@ class G2Test(unittest.TestCase):
         ):
             self.assertFalse(g2._PUB_ITEM_RE.match(not_an_export), not_an_export)
 
+    def test_public_signature_in_diff_context(self):
+        changed = g2._pad.diff_has_net_pub_change
+        self.assertTrue(changed(["-pub fn f(", "+    pub fn f(", "     a: u8,",
+                                 "-    b: u8,", "+    b: u16,", " ) {"]))
+        self.assertFalse(changed([" pub fn f(", "-    a: u8,", "+ a: u8,", " ) {"]))
+        self.assertFalse(changed(["-pub fn f() { old() }", "+pub fn f() { new() }"]))
+        self.assertTrue(changed(["+pub async fn read() {}"]))
+        self.assertTrue(changed(['-pub unsafe extern "C" fn read() {}']))
+
+    def test_inline_module_stops_at_opening_brace(self):
+        self.assertFalse(g2._pad.diff_has_net_pub_change([
+            "-pub mod m {", "-    fn old() {}", "+ pub mod m {", "+    fn new() {}", " }"]))
+
+    def test_return_type_const_argument_is_part_of_signature(self):
+        self.assertTrue(g2._pad.diff_has_net_pub_change([
+            "-pub fn f() -> A<{ N + 1 }> {", "+pub fn f() -> A<{ N + 2 }> {"]))
+
     def test_cli_change_suppressed_by_skill_not_needed_label(self):
         # Even a real pub change is suppressed by the escape-hatch label.
         path = "crates/sparq-cli/src/main.rs"
@@ -1134,6 +1151,45 @@ class RatchetGateTest(unittest.TestCase):
             (self.crate / "Cargo.toml").unlink()
             self.assertIn("crate DISAPPEARED", self.run_cli(presence, "--check", *args, expected=1))
 
+    def test_presence_counts_only_live_attributes(self):
+        self.source.write_text('// #[test]\n/* #[test] /* #[rstest] */ */\n'
+                               'const S: &str = r#"\n#[tokio::test]\n"#;\n')
+        self.assertEqual(presence.count_tests(self.crate), 0)
+        self.source.write_text('# [ tokio :: test ]\n#[test]\n')
+        self.assertEqual(presence.count_tests(self.crate), 2)
+
+    def test_presence_ignores_only_nested_targets(self):
+        crate = self.root / "target/project/crates/example"
+        (crate / "target").mkdir(parents=True)
+        for directory in (crate, crate / "target"):
+            (directory / "lib.rs").write_text("#[test]\n")
+        self.assertEqual(presence.count_tests(crate), 1)
+
+    def test_presence_propagates_source_read_errors(self):
+        self.source.touch()
+        with patch("builtins.open", side_effect=OSError("cannot read source")):
+            with self.assertRaisesRegex(OSError, "cannot read source"):
+                presence.count_tests(self.crate)
+
+    def test_missing_source_tree_is_an_input_error(self):
+        missing = self.root / "missing"
+        with self.assertRaises(FileNotFoundError):
+            presence.count_tests(missing)
+
+    def test_missing_unsafe_tree_is_an_input_error(self):
+        with patch.object(unsafe, "SCAN_ROOT", str(self.root / "missing")):
+            self.default.write_text("")
+            self.assertIn("cannot scan", self.run_cli(unsafe, "--check", expected=2))
+
+    def test_reseed_keeps_integration_requirement(self):
+        with patch.object(presence, "CRATES_DIR", str(self.crate.parent)):
+            (self.crate / "tests").mkdir()
+            self.run_cli(presence, "--seed", "--file", self.base)
+            (self.crate / "tests").rmdir()
+            self.run_cli(presence, "--seed", "--file", self.base)
+            self.assertIn("lost its tests/", self.run_cli(
+                presence, "--check", "--file", self.base, expected=1))
+
     def test_presence_reseed_writes_and_enforces_measured_integer_counts(self):
         with chdir(self.root), patch.object(presence, "CRATES_DIR", "crates"):
             for previous in ("1.0", "NaN"):
@@ -1172,6 +1228,13 @@ class RatchetGateTest(unittest.TestCase):
             self.assertRegex(output, r"sample\s+1\s+0\n")
             self.assertIn("register total = 1, live total = 0", output)
             self.assertEqual(self.default.read_text(), table + row)
+
+    def test_register_accepts_site_from_path_with_spaces(self):
+        table = "Site | Kind\n---|---\n`crates/sample/a b.rs first fn` | unsafe fn\n"
+        with patch.multiple(unsafe, REPO_ROOT=str(self.root), SCAN_ROOT=str(self.crate.parent)):
+            self.default.write_text(table)
+            (self.crate / "a b.rs").write_text("unsafe fn first() {}\n")
+            self.assertIn("register total = 1, live total = 1", self.run_cli(unsafe, "--check"))
 
     def test_partial_run_still_reads_every_bound(self):
         Path(self.base).write_text('{"crates":{"absent":{}}}')
@@ -1218,6 +1281,31 @@ class RatchetGateTest(unittest.TestCase):
                                       "--floor", str(after), expected=1 if diagnostics else 0)
                 for message in (dropped, lowered):
                     self.assertEqual(message in output, message in diagnostics, output)
+
+    def test_coverage_seed_preserves_bare_bound(self):
+        summary = self.root / "summary.json"
+        summary.write_text('{"crates":{"x":{"measured":true,"lines_pct":50}}}')
+        Path(self.base).write_text('{"crates":{"x":80}}')
+        self.run_cli(coverage, "--seed", "--floor", self.base, str(summary))
+        self.assertEqual(ratchet.load(self.base)["crates"]["x"], {"floor": 80})
+
+    def test_invalid_percentage_cannot_meet_a_floor(self):
+        summary = self.root / "summary.json"
+        Path(self.base).write_text('{"crates":{"x":80}}')
+        for value in ("NaN", "Infinity", "101"):
+            with self.subTest(value=value):
+                summary.write_text('{"crates":{"x":{"measured":true,"lines_pct":%s}}}' % value)
+                output = self.run_cli(coverage, "--check", "--floor", self.base, str(summary),
+                                      expected=1)
+                self.assertIn("x: invalid lines_pct", output)
+
+    def test_coverage_comparison_uses_floor_checkout(self):
+        with patch("subprocess.run") as run:
+            run.return_value.stdout = '{"crates":{"x":80}}'
+            run.return_value.returncode = 0
+            self.assertEqual(coverage._base_floors_from_git("HEAD", self.base), {"x": 80})
+            self.assertEqual(Path(run.call_args.kwargs["cwd"]), self.root)
+            self.assertEqual(run.call_args.args[0][-1], "HEAD:./baseline.json")
 
     def test_mutant_partial_run_carries_unmeasured_ceilings(self):
         # Supply the nearest shard identity so no ancestor can provide one.

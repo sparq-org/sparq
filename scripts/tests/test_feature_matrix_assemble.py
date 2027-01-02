@@ -470,6 +470,16 @@ class TestTierFieldValidation(unittest.TestCase):
         "  test: true\n"
     )
 
+    def test_duplicate_name_rejected(self):
+        self._write(self._BASE * 2)
+        with self.assertRaises(SystemExit):
+            self.mod.load_legs()
+
+    def test_empty_feature_list_rejected(self):
+        self._write(self._BASE.replace("jsonld", '", ,"'))
+        with self.assertRaises(SystemExit):
+            self.mod.load_legs()
+
     def test_missing_tier_defaults_to_test(self):
         self._write(self._BASE)
         legs = self.mod.load_legs()
@@ -1093,6 +1103,14 @@ class TestGroupRunner(unittest.TestCase):
              {"name": "beta (f2)", "failed_step": None}])
         self.assertIn("alpha (f1)", summary)
 
+    def test_each_step_can_fail_the_leg(self):
+        for step in ("test", "clippy"):
+            with self.subTest(step=step):
+                proc, results, _, calls = self._run([self.LEGS[0]], fail_on=step)
+                self.assertEqual(proc.returncode, 1)
+                self.assertEqual(results["results"][0]["failed_step"], step)
+                self.assertIn("test -p alpha --features f1", calls)
+
     def test_untested_leg_skips_cargo_test(self):
         proc, results, _, cargo_lines = self._run([self.LEGS[1]])
         self.assertEqual(proc.returncode, 0)
@@ -1249,6 +1267,31 @@ class TestGroupReporter(unittest.TestCase):
         # and reject a stale same-SHA report from an earlier run.
         self.assertEqual(summary[0]["external_id"], "424242",
                          "the report must embed TRIGGER_RUN_ID as external_id")
+
+    def test_untested_leg_reports_only_steps_run(self):
+        leg = self.VALID["include"][1]
+        proc, calls = self._run_report([
+            self._result_file([{"name": leg["name"], "failed_step": None}]),
+        ], valid={"include": [leg]})
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("build/clippy green", self._leg_calls(calls)[0]["output"]["summary"])
+
+    def test_duplicate_selection_is_invalid(self):
+        leg = self.VALID["include"][0]
+        proc, calls = self._run_report([
+            self._result_file([{"name": leg["name"], "failed_step": None}]),
+        ], valid={"include": [leg, leg]})
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(self._leg_calls(calls), [])
+
+    def test_selection_requires_test_flag(self):
+        leg = dict(self.VALID["include"][0])
+        del leg["test"]
+        proc, calls = self._run_report([
+            self._result_file([{"name": leg["name"], "failed_step": None}]),
+        ], valid={"include": [leg]})
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(self._leg_calls(calls), [])
 
     def test_unassembled_leg_name_is_refused_and_nothing_posts(self):
         # THE forgery test: an artifact naming a non-assembled leg — e.g. trying

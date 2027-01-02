@@ -62,6 +62,8 @@ def _self_test():
         ("alice", "admin", False, "trusted"),
         ("alice", "maintain", False, "trusted"),
         ("alice", "write", False, "trusted"),
+        ("alice", " WRITE ", False, "trusted"),
+        ("SPARQ-BOT[bot]", "none", False, "trusted"),
         ("ext", "triage", False, "untrusted"),      # triage can't push -> not trusted
         ("ext", "read", False, "untrusted"),
         ("ext", "none", False, "untrusted"),

@@ -102,6 +102,11 @@ def missing_rows(baseline, measured):
     return {name: entry for name, entry in sorted(baseline.items()) if measured.get(name) is None}
 
 
+def raise_walk_error(error):
+    """Propagate directory read failures during a source census."""
+    raise error
+
+
 def crates_on_disk(crates_dir):
     return [name for name in sorted(os.listdir(crates_dir))
             if os.path.exists(os.path.join(crates_dir, name, "Cargo.toml"))]

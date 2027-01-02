@@ -91,6 +91,8 @@ def load_manifest(path: str) -> list[dict]:
             raise ManifestError(f"{path}: suite {s.get('id')!r}: empty harness list")
         if not isinstance(s["proves"], list) or not s["proves"]:
             raise ManifestError(f"{path}: suite {s.get('id')!r}: empty proves list")
+        if not isinstance(s.get("pr_gate"), bool):
+            raise ManifestError(f"{path}: suite {s['id']!r}: pr_gate must be a boolean")
         if s.get("pr_gate") is False and not s.get("pr_gate_blocked_by"):
             raise ManifestError(
                 f"{path}: suite {s.get('id')!r}: pr_gate=false requires pr_gate_blocked_by"
@@ -145,7 +147,7 @@ def git_changed_paths(base: str, head: str) -> list[str]:
     # delete+add so BOTH paths are attributed (same as ci_select.py).
     try:
         out = subprocess.run(
-            ["git", "diff", "--name-only", "--no-renames", f"{base}...{head}"],
+            ["git", "diff", "--name-only", "-z", "--no-renames", f"{base}...{head}"],
             check=True,
             capture_output=True,
             text=True,
@@ -153,7 +155,7 @@ def git_changed_paths(base: str, head: str) -> list[str]:
         )
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
         raise SelectorError(f"git diff failed: {exc}") from exc
-    return [ln for ln in out.stdout.splitlines() if ln.strip()]
+    return [path for path in out.stdout.split("\0") if path]
 
 
 def write_outputs(selected: list[dict], reason: str, output_file: str | None,
@@ -209,7 +211,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise SelectorError("--base is required for a diff-based run")
             changed = git_changed_paths(args.base, args.head)
         selected, reason = select_suites(changed, suites)
-    except SelectorError as exc:
+    except (SelectorError, OSError, UnicodeError) as exc:
         # Fail-closed: run every pr_gate suite (more, never less), exit 0.
         selected = [s for s in suites if s.get("pr_gate") is True]
         reason = f"selector error, failing closed to all pr_gate suites: {exc}"
@@ -252,6 +254,7 @@ pr_gate_blocked_by = "sq-xxxx"
 
 def self_test() -> int:
     import tomllib  # noqa: F401  (assert availability early)
+    from unittest.mock import patch
 
     failures: list[str] = []
 
@@ -264,6 +267,31 @@ def self_test() -> int:
         with open(man, "w", encoding="utf-8") as fh:
             fh.write(_FIXTURE_MANIFEST)
         suites = load_manifest(man)
+        for flag in ("", 'pr_gate = "true"', "pr_gate = 1"):
+            with open(man, "w", encoding="utf-8") as fh:
+                fh.write(_FIXTURE_MANIFEST.replace("pr_gate = true", flag))
+            try:
+                load_manifest(man)
+                failures.append(f"invalid selection flag accepted: {flag!r}")
+            except ManifestError:
+                pass
+        with open(man, "w", encoding="utf-8") as fh:
+            fh.write(_FIXTURE_MANIFEST)
+        path = "crates/a/src/café file.rs"
+        with patch.object(subprocess, "run") as run:
+            run.return_value.stdout = path + "\0"
+            check(git_changed_paths("base", "head") == [path], "literal diff paths")
+            check("-z" in run.call_args.args[0] and "--no-renames" in run.call_args.args[0],
+                  "read both paths of a move without quoting")
+        with patch.dict(os.environ, GITHUB_STEP_SUMMARY=""), patch("builtins.print"):
+            output = os.path.join(td, "out")
+            check(main(["--manifest", man, "--changed-file", os.path.join(td, "absent"),
+                        "--output-file", output]) == 0, "missing diff runs all gated suites")
+            with open(output, encoding="utf-8") as fh:
+                expected = [{"name": "crate-a (proofs)", "crate": "crate-a",
+                             "features": "--features f", "harnesses": "h1 h2"}]
+                check(fh.read() == "any=true\nsuites=" + json.dumps(expected) + "\n",
+                      "missing diff selects only gated suites")
 
         # 1. touching a proved path selects exactly its suite.
         sel, _ = select_suites(["crates/crate-a/src/x.rs", "README.md"], suites)

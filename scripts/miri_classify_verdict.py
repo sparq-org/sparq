@@ -86,6 +86,7 @@ def incomplete(lines: list[str]) -> str | None:
     """Why this event stream is not the record of a finished run, or None if it is one. Each
     suite (one per test binary) opens with `started` and closes with `ok` or `failed`."""
     open_suites = 0
+    suite_failures = reported_failures = 0
     for raw in lines:
         raw = raw.strip()
         if not raw.startswith("{"):
@@ -94,12 +95,24 @@ def incomplete(lines: list[str]) -> str | None:
             e = json.loads(raw)
         except json.JSONDecodeError:
             return "an event line is cut off or malformed"
+        event = e.get("event")
+        if e.get("type") == "test" and event in ("failed", "timeout"):
+            reported_failures += 1
         if e.get("type") == "suite":
-            open_suites += 1 if e.get("event") == "started" else -1
+            if event == "started":
+                open_suites += 1
+            elif event in ("ok", "failed") and open_suites:
+                open_suites -= 1
+                suite_failures += max(1 if event == "failed" else 0, e.get("failed", 0))
+            else:
+                return "unexpected suite event"
+    if suite_failures > reported_failures:
+        return "a suite reported failures without matching test outcomes"
     return "a test binary has no closing event" if open_suites else None
 
 
-def _emit(shard: str, timed_out: list[str], failed: list[str], n_ok: int) -> int:
+def _emit(shard: str, timed_out: list[str], failed: list[str], n_ok: int,
+          why: str | None = None) -> int:
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     lines = [
         f"### 🤖 Miri UB verdict — shard {shard}",
@@ -117,7 +130,9 @@ def _emit(shard: str, timed_out: list[str], failed: list[str], n_ok: int) -> int
         lines.append("**Genuine failures (investigate — a Miri UB lane failure is a real bug):**")
         lines += [f"- `{n}`" for n in failed]
     lines.append("")
-    if failed:
+    if why:
+        lines.append(f"**Verdict: ❌ FAIL** — the run did not finish: {why}.")
+    elif failed:
         lines.append(
             "**Verdict: ❌ FAIL** — a genuine (non-timeout) Miri failure appeared; this shard "
             "reds the lane and the no-verdict alarm will re-open. Investigate the UB/assertion."
@@ -146,7 +161,7 @@ def _emit(shard: str, timed_out: list[str], failed: list[str], n_ok: int) -> int
         print(f"::warning title=Miri timeout debt (shard {shard})::{n} exceeded the per-test "
               f"cap — known cost debt tracked by sq-0s15k (non-fatal).")
 
-    return 1 if failed else 0
+    return 1 if failed or why else 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -187,20 +202,17 @@ def main(argv: list[str] | None = None) -> int:
         else:
             sys.stdout.write(msg)
         return 1
-    verdict = _emit(args.shard, timed_out, failed, n_ok)
     # The tests that a cut-off run never reported may include a real failure.
     if args.exit_code not in FINISHED_EXIT_CODES:
         why = f"nextest ended with exit code {args.exit_code}"
+    elif args.exit_code == 100 and not (timed_out or failed):
+        why = "nextest exited with 100 but reported no failed or timed-out test"
     else:
         why = incomplete(lines)
+    verdict = _emit(args.shard, timed_out, failed, n_ok, why)
     if why:
         print(f"::error title=Miri shard did not finish (shard {args.shard})::{why}. Some tests "
               "have no verdict, so the shard fails.")
-        summary = os.environ.get("GITHUB_STEP_SUMMARY")
-        if summary:
-            with open(summary, "a", encoding="utf-8") as fh:
-                fh.write(f"\n**Verdict: ❌ FAIL** — the run did not finish: {why}.\n")
-        return 1
     return verdict
 
 
@@ -276,8 +288,18 @@ def _self_test() -> int:
         closed = json.dumps({"type": "suite", "event": "failed", "passed": 2, "failed": 1})
         full = [started, *_FIX, closed]
         ck(verdict(full, 100) == 0, "a finished run with timeouts only => exit 0")
+        ck(verdict(_FIX[:2], 100) == 1, "failure exit without a reported failure")
+        ck(verdict([started, *_FIX[:2], closed], 0) == 1, "unreported suite failure")
+        ck(verdict([started, *_FIX, closed.replace('"failed": 1', '"failed": 2')], 100) == 1,
+           "one timeout cannot explain two failures")
+        ck(verdict([closed, *_FIX, started], 100) == 1, "closing before opening a suite")
         ck(verdict([started, *_FIX_REAL, closed], 100) == 1, "a finished run with UB => exit 1")
         ck(verdict(full[:-1], 100) == 1, "a suite without its closing event => exit 1")
+        from unittest.mock import patch
+        summary = Path(td) / "summary"
+        with patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(summary)):
+            ck(verdict(full[:-1], 100) == 1 and "PASS" not in summary.read_text(),
+               "an incomplete run cannot publish a passing summary")
         ck(verdict([*full, '{"type":"test","event":"fai'], 100) == 1, "a cut line => exit 1")
         for code in (101, 124, 137):
             ck(verdict(full, code) == 1, f"nextest exit code {code} => exit 1")

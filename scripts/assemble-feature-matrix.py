@@ -208,7 +208,9 @@ def load_legs():
             if not isinstance(leg["crate"], str) or not leg["crate"].strip():
                 sys.stderr.write(f"error: {where}: `crate` must be a non-empty string\n")
                 sys.exit(1)
-            if not isinstance(leg["features"], str) or not leg["features"].strip():
+            if not isinstance(leg["features"], str) or not any(
+                part.strip() for part in leg["features"].split(",")
+            ):
                 # cargo rejects a bare `--features` with no value, so an empty feature
                 # set is never valid for a leg (the default build belongs in ci.yml's
                 # workspace lane, not here).

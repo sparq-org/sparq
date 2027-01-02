@@ -245,6 +245,32 @@ esac
                 path.write_text(bad)
                 self.assertIn("ci-bench server", self.collect("17", fails=True))
 
+    def test_crlf_retrieval_batch(self):
+        batch = (self.repo / "retrieval.tsv").read_bytes()
+        result = subprocess.run([sys.executable, "scripts/lib/bench_series.py", "retrieval"],
+                                cwd=self.repo, input=batch.replace(b"\n", b"\r\n"),
+                                capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, batch)
+
+    def test_construct_uses_its_own_denominator(self):
+        fixture = self.repo / "bench/serialize/result-rows.tsv"
+        fixture.write_text("mixed\t4096\nescaped\t1024\nsparse\t4096\nconstruct\t3\n")
+        result = subprocess.run([sys.executable, "scripts/lib/bench_series.py", "server"],
+                                cwd=self.repo, input=(self.repo / "server.tsv").read_text(),
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("wrong row count for write_construct", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_zero_peak_cannot_publish(self):
+        result = subprocess.run([sys.executable, "scripts/lib/bench_allocations.py", "0"],
+                                cwd=self.repo, input=REPORT.replace("220", "0"),
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("invalid allocation measurement", result.stderr)
+        self.assertEqual(result.stdout, "")
+
     def test_changed_rows_fail_the_run(self):
         error = self.collect("--deterministic-only", "17", report=REPORT.replace("7\tok", "9\tok"),
                              fails=True)

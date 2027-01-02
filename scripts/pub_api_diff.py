@@ -36,15 +36,18 @@ import re
 # item-keyword anchor further excludes a `pub` struct *field* (`pub name: T`),
 # whose addition/removal is an internal-detail edit, not a new exported path —
 # only the eight item forms below count.
-PUB_ITEM_RE = re.compile(r"^[+-]\s*pub\s+(?:fn|struct|enum|trait|const|type|mod|use)\b")
+_ITEM = (r'pub\s+(?:(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?'
+         r'(?:extern\s+(?:"[^"]*"\s+)?)?(fn)|(?:unsafe\s+)?(trait)|'
+         r'(struct|enum|const|type|mod|use))\b')
+PUB_ITEM_RE = re.compile(r"^[+-]\s*" + _ITEM)
 
 # The item KIND drives where its signature ends. The brace-bodied kinds
-# (fn/struct/enum/trait) end at the body's opening `{`; the statement kinds
+# (fn/struct/enum/trait/inline mod) end at the body's opening `{`; the statement kinds
 # (use/mod-decl/const/type and unit/tuple struct) end at `;`. We read the kind
 # off the first line so a group-import brace in `pub use a::{B, C};` is NOT
 # mistaken for a body brace (its real terminator is the trailing `;`).
-_KIND_RE = re.compile(r"\bpub\s+(fn|struct|enum|trait|const|type|mod|use)\b")
-_BRACE_BODIED = frozenset({"fn", "struct", "enum", "trait"})
+_KIND_RE = re.compile(r"\b" + _ITEM)
+_BRACE_BODIED = frozenset({"fn", "struct", "enum", "trait", "mod"})
 
 # Trailing comma rustfmt INSERTS when it wraps a comma-delimited list
 # (params, generics, tuple-struct fields, where-clause bounds). The single-line
@@ -74,31 +77,29 @@ def normalize_signature(text: str) -> str:
 def _item_kind(first_line_body: str) -> str:
     """The item keyword (`fn`/`struct`/…/`use`) of a `pub `-item line, or ``."""
     m = _KIND_RE.search(first_line_body)
-    return m.group(1) if m else ""
+    return m[m.lastindex] if m else ""
 
 
-def _signature_complete(acc: str, kind: str) -> bool:
-    """True once `acc` (the marker-stripped text gathered so far) contains this
-    item KIND's signature terminator at the OUTERMOST `()`/`[]` nesting level.
+def _signature_end(acc: str, kind: str) -> int | None:
+    """Return the offset after the outer signature terminator, if present.
 
-    A brace-bodied kind (fn/struct/enum/trait) ends at the first depth-0 `{`
-    (the body open) or `;` (unit/tuple struct, trait-method decl); a statement
-    kind (use/mod/const/type) ends at the first depth-0 `;`. We count only `()`
-    and `[]` toward depth so a body `{` or a group-import `{` is never confused
-    with a parameter-list delimiter, and a `;` inside a default value's `[...]`
-    does not terminate early."""
-    depth = 0
-    for ch in acc:
+    Skip delimiters in parameter lists and arrays. A group import ends
+    at its semicolon. A function ends at its body opener or semicolon."""
+    # Braced const arguments inside a generic type precede the function body.
+    depth = angles = 0
+    for i, ch in enumerate(acc):
         if ch in "([":
             depth += 1
         elif ch in ")]":
             depth = max(0, depth - 1)
         elif depth == 0:
-            if ch == ";":
-                return True
-            if ch == "{" and kind in _BRACE_BODIED:
-                return True
-    return False
+            if ch == "<":
+                angles += 1
+            elif ch == ">" and acc[i - 1] != "-":
+                angles = max(0, angles - 1)
+            elif ch == ";" or (ch == "{" and not angles and kind in _BRACE_BODIED):
+                return i + 1
+    return None
 
 
 def scan_pub_diff(diff_lines: list[str]) -> tuple[list[str], list[str]]:
@@ -107,7 +108,7 @@ def scan_pub_diff(diff_lines: list[str]) -> tuple[list[str], list[str]]:
     A `pub `-item signature that rustfmt LINE-WRAPS spans several diff
     lines on one side: the first matches PUB_ITEM_RE, the continuations
     (`    chunks: &[S],`, `) -> R {`) do not. We REASSEMBLE the wrapped signature
-    by appending same-sign (`+`/`-`) continuation lines until this item KIND's
+    by appending context and same-sign continuation lines until this item KIND's
     terminator (`{` body for fn/struct/enum/trait, else `;`) is seen at depth 0,
     then normalise the whole thing (normalize_signature) so
     it collapses to the SAME key as the unwrapped one-liner. This stops a pure
@@ -121,31 +122,20 @@ def scan_pub_diff(diff_lines: list[str]) -> tuple[list[str], list[str]]:
     signatures, and they also break a wrapped run."""
     added: list[str] = []
     removed: list[str] = []
-    i = 0
-    n = len(diff_lines)
-    while i < n:
-        line = diff_lines[i]
-        if (
-            line.startswith("+++")
-            or line.startswith("---")
-            or not PUB_ITEM_RE.match(line)
-        ):
-            i += 1
-            continue
-        sign = line[0]
-        acc = line[1:]
-        kind = _item_kind(acc)
-        i += 1
-        # Gather wrapped continuation lines: same sign, not a header/hunk line,
-        # until the signature is structurally complete (this item KIND's
-        # terminator at depth 0).
-        while not _signature_complete(acc, kind) and i < n:
-            cont = diff_lines[i]
-            if not cont or cont[0] != sign or cont.startswith(("+++", "---")):
-                break
-            acc += " " + cont[1:]
-            i += 1
-        (added if sign == "+" else removed).append(normalize_signature(acc))
+    for sign, opposite, items in (("+", "-", added), ("-", "+", removed)):
+        lines = iter(line for line in diff_lines
+                     if not line.startswith(opposite) or line.startswith(opposite * 3))
+        for line in lines:
+            if not PUB_ITEM_RE.match(line):
+                continue
+            acc = line[1:]
+            kind = _item_kind(acc)
+            while (end := _signature_end(acc, kind)) is None:
+                cont = next(lines, "")
+                if not cont.startswith((sign, " ")) or cont.startswith(sign * 3):
+                    break
+                acc += " " + cont[1:]
+            items.append(normalize_signature(acc[:end] if kind == "fn" else acc))
     return added, removed
 
 

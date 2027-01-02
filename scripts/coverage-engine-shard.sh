@@ -88,9 +88,10 @@ ENGINE_FEATURES="parallel,regex,digest"
 # sq-piapk: count every .profraw the native llvm-cov path emits. `cargo llvm-cov
 # nextest --no-report` (no archive) writes .profraw under CARGO_LLVM_COV_TARGET_DIR/llvm-cov-
 # target per LLVM_PROFILE_FILE, which `cargo llvm-cov report` reads natively. Search
-# recursively under target/ so the count is robust to the exact subdir.
+# only the report directory. Build scripts can leave unrelated profiles at the target root.
 count_profraw() {
-  find "$ROOT/target" -name '*.profraw' 2>/dev/null | wc -l
+  local target="${CARGO_LLVM_COV_TARGET_DIR:-${CARGO_TARGET_DIR:-$ROOT/target}}"
+  find "$target/llvm-cov-target" -type f -name '*.profraw' | wc -l
 }
 
 cmd="${1:-}"
@@ -166,7 +167,9 @@ PY
         # non-empty suite has tests); surface it loudly rather than silently emitting no
         # profraw (which would drop covered lines in the merge -> a spurious floor failure).
         rc=$?; echo "::error::[engine-cov] partition $K/$N run failed (rc=$rc)"; exit "$rc"; }
-    echo "==> [engine-cov] partition $K/$N done; .profraw under target/: $(count_profraw)"
+    n="$(count_profraw)"
+    [ "$n" -ge 1 ] || { echo "::error::[engine-cov] partition $K/$N emitted no .profraw"; exit 1; }
+    echo "==> [engine-cov] partition $K/$N done; .profraw under target/: $n"
     ;;
 
   build-objects)
@@ -198,8 +201,9 @@ PY
     [ -n "$cov_target_dir" ] || cov_target_dir="$ROOT/target"
     # Source llvm-cov's instrumentation env (RUSTC_WRAPPER + coverage RUSTFLAGS) into THIS shell,
     # then compile-without-running via nextest's OWN --no-run into the llvm-cov target dir.
+    exports="$(cargo llvm-cov show-env --export-prefix)"
     set -a
-    eval "$(cargo llvm-cov show-env --export-prefix 2>/dev/null)"
+    eval "$exports"
     set +a
     cargo nextest run --no-run \
       --package "$CRATE" --features "$ENGINE_FEATURES" \

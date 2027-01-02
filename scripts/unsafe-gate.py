@@ -69,19 +69,13 @@ SCAN_ROOT = os.path.join(REPO_ROOT, "crates")
 
 # The `unsafe` KEYWORD in statement/item position (not the `unsafe_code` lint name,
 # which has no following `{`/`fn`/`impl`/`trait`/`extern`).
-_KW = r"\bunsafe(?:\s*(?=\{)|\s+(?=(?:fn|impl|trait|extern)\b))"
-# Comments and literals, whose text is not code. A lifetime such as `'a` is not a literal.
-_LITERAL = re.compile(
-    r"""//[^\n]*|/\*|(?<!\w)(?:br|cr|r)(?P<hashes>#*)"|"|'(?:[^'\\\n]|\\(?:u\{[^}]*\}|x..|.))'"""
-)
-_BLOCK_COMMENT = re.compile(r"/\*|\*/")
-_STRING_END = re.compile(r'(?:[^"\\]|\\.)*"', re.S)
+_KW = r"(?<!\br#)\bunsafe(?:\s*(?=\{)|\s+(?=(?:fn|impl|trait|extern)\b))"
 # What decides which item a site is in.
 _TOKEN = re.compile(
     rf"(?P<site>{_KW})|\b(?P<kind>fn|mod|trait)\s+(?:r#)?(?P<name>\$?\w+)|\b(?P<impl>impl)\b|[{{}}()\[\];]"
 )
 _TURBOFISH = r"(?:\s*::\s*<(?:->|[^<>]|<(?:->|[^<>]|<(?:->|[^<>])*>)*>)*>)?"
-_CALL = re.compile(rf"\b([A-Za-z_]\w*)(!?){_TURBOFISH}\s*\(")
+_CALL = re.compile(rf"\b([A-Za-z_]\w*)(?:\s*(!)\s*[\[{{(]|{_TURBOFISH}\s*\()")
 _NOT_CALLED = {"as", "await", "break", "const", "dyn", "else", "extern", "fn", "for", "if",
                "impl", "in", "let", "loop", "match", "move", "mut", "ref", "return", "unsafe",
                "while", "Err", "None", "Ok", "Some"}
@@ -89,32 +83,7 @@ _NOT_CALLED = {"as", "await", "break", "const", "dyn", "else", "extern", "fn", "
 _CONST_ARGUMENT = re.compile(r"([<,]\s*)\{([^{}]*)\}(?=\s*[,>])")
 
 
-def _mask(source):
-    """Blank out comments and literals, keeping every offset and line break."""
-    out = []
-    at = 0
-    while match := _LITERAL.search(source, at):
-        end = match.end()
-        if match[0] == "/*":  # Rust block comments nest.
-            depth = 1
-            while depth:
-                mark = _BLOCK_COMMENT.search(source, end)
-                if not mark:
-                    end = len(source)
-                    break
-                depth += 1 if mark[0] == "/*" else -1
-                end = mark.end()
-        elif match["hashes"] is not None:
-            close = source.find('"' + match["hashes"], end)
-            end = len(source) if close < 0 else close + 1 + len(match["hashes"])
-        elif match[0] == '"':
-            close = _STRING_END.match(source, end)
-            end = close.end() if close else len(source)
-        out.append(source[at:match.start()])
-        out.append(re.sub(r"[^\n]", " ", source[match.start():end]))
-        at = end
-    out.append(source[at:])
-    return "".join(out)
+_mask = unsafe_register.mask_rust
 
 
 def _last_name(path):
@@ -127,6 +96,7 @@ def _impl_header(code, start):
     header = code[start:code.find("{", start)].replace("->", "  ")
     while (shorter := re.sub(r"<[^<>]*>", " ", header)) != header:
         header = shorter
+    header = " ".join(header.split())
     trait, is_trait, target = re.split(r"\bwhere\b", header)[0].partition(" for ")
     return (_last_name(target), _last_name(trait)) if is_trait else (_last_name(trait), None)
 
@@ -140,7 +110,7 @@ def _block_operation(code, start):
             break
     end = start + brace.end()
     calls = (match for match in _CALL.finditer(code, start, end) if match[1] not in _NOT_CALLED)
-    return next((match[1] + match[2] for match in calls), "block")
+    return next((match[1] + (match[2] or "") for match in calls), "block")
 
 
 def sites_in(source):
@@ -197,9 +167,9 @@ def sites_in(source):
             scopes.pop()
 
 
-def enumerate_sites():
+def enumerate_sites(*, onerror=None):
     """Yield (crate, relpath, lineno, name, text) for every first-party unsafe site."""
-    for dirpath, _dirs, files in os.walk(SCAN_ROOT):
+    for dirpath, _dirs, files in os.walk(SCAN_ROOT, onerror=onerror):
         for name in files:
             if not name.endswith(".rs"):
                 continue
@@ -239,7 +209,11 @@ def cmd_verify_register(path, *, show_counts=False):
 
     # Use the same census as --list. Report all mismatches, even if some
     # register cells were malformed or more than one row named the same site.
-    sites = list(enumerate_sites())
+    try:
+        sites = list(enumerate_sites(onerror=ratchet.raise_walk_error))
+    except OSError as error:
+        ratchet.error(f"cannot scan {SCAN_ROOT}: {error}", file=sys.stderr)
+        return 2
     live = {(rel, site): f"line {ln}: {txt}" for _crate, rel, ln, site, txt in sites}
     for (path_name, site), numbers in rows.items():
         if (path_name, site) not in live:
@@ -285,6 +259,9 @@ def source_cases(block):
 
 # (label, Rust source, the item and operation of each site in order)
 NAMING_CASES = [
+    ("wrapped-impl", "unsafe impl Send for\n    Marker {}", ["Marker impl:Send"]),
+    ("macro-delimiters", "fn f() { unsafe { m![x()]; n!{y()} } }", ["f m!"]),
+    ("raw-identifier", "struct r#unsafe { x: u8 } fn f() { let _ = r#unsafe { x: 1 }; }", []),
     ("comments-and-literals",
      """/* unsafe { a() } /* unsafe { b() } */ unsafe { c() } */
      fn f<'a>(x: &'a str) { let q = '"'; let e = '\\''; let u = '\\u{7b}'; let b = b'{';

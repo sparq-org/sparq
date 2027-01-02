@@ -102,8 +102,11 @@ def faults(action: str, output: str) -> list[str]:
     """Each fault that a failed command reports. Empty when some of it cannot be named: then
     nothing shows that main has the same fault."""
     output = re.sub(r"\x1b\[[0-9;]*m", "", output)
-    if action == "fetch":
-        return ["its lock is out of date"] if STALE_LOCK in output else []
+    if action in ("fetch", "locks"):
+        errors = re.findall(r"(?m)^error\b.*", output)
+        if len(errors) == 1 and STALE_LOCK in errors[0]:
+            return ["its lock is out of date"]
+        return []
     if action == "vet":
         count = re.search(r"(?m)^(\d+) unvetted dependencies:$", output)
         found = re.findall(r"(?m)^  (\S+:\S+) missing (\[.*\])$", output)
@@ -209,7 +212,7 @@ def run_graphs(action: str, root: Path = ROOT) -> int:
             if result.returncode != 0 and action not in NAMED:
                 stale = True
                 if action == "locks":
-                    stale = STALE_LOCK in result.stderr
+                    stale = bool(faults(action, result.stderr))
                     advice = ("This lock is out of date. Run "
                               f"`cargo metadata --format-version 1 --manifest-path {manifest} > /dev/null` "
                               "and commit it" if stale else "Cargo could not check this lock (its reason is above)")

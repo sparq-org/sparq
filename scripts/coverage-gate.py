@@ -70,8 +70,7 @@
 # note: it recomputes floor(measured) - MARGIN and FAILS if that exceeds the committed
 # floor, printing the exact number to write. If it does NOT exceed it, the measurement
 # CONFIRMS the carried-forward floor and the gate prints that as evidence and passes.
-# Either way CI — not the PR author's promise — is what settles it, and `--seed` clears
-# the flag automatically because it rebuilds each entry from the measurement.
+# Only seeding the base floor clears the flag. A merged nightly run leaves it pending.
 #
 # THE MAX-REMEASURE PRINCIPLE (sq-x4jy)
 # ------------------------------------------------
@@ -159,22 +158,22 @@ CONFORMANCE_MERGE_NOTE = (
     "per-commit `floor`. See scripts/coverage.sh measure_merged + the coverage-nightly job."
 )
 
+def _is_merged_row(crate, row, tier):
+    return (crate in CONFORMANCE_MERGE_CRATES and tier and tier != "per-commit"
+            and "conformance-merge" in (row.get("features") or []))
+
 def seed(summary_path, floor_path, allow_lower):
     s = load(summary_path)
     tier = s.get("tier")                       # sq-bjct
     existing = ratchet.existing_crates(floor_path)
     out = {}
     changes = ratchet.Seed(ratchet.FLOOR, allow_lower)
-    # A crate's MERGED nightly measurement seeds `nightly_floor`, NOT the base floor:
-    # only when seeding FROM a nightly summary AND the row actually merged the binaries.
-    def is_merged_row(crate, row):
-        return (crate in CONFORMANCE_MERGE_CRATES and tier and tier != "per-commit"
-                and "conformance-merge" in (row.get("features") or []))
     # #6121: a COVERAGE_CRATES or shard summary seeds its own crates and keeps the rest.
     out.update(ratchet.missing_rows(existing, s["crates"]))
     changes.kept += len(out)
     for crate, row in sorted(s["crates"].items()):
-        prev_entry = dict(existing.get(crate, {}))   # carry forward the WHOLE entry
+        previous = existing.get(crate, {})
+        prev_entry = dict(previous) if isinstance(previous, dict) else {"floor": previous}
         if not row.get("measured", False):
             # carry an existing floor forward; never invent one for an unmeasured crate
             if crate in existing:
@@ -190,7 +189,7 @@ def seed(summary_path, floor_path, allow_lower):
             continue
         measured = row["lines_pct"]
         proposed = max(0, math.floor(measured) - MARGIN)
-        if is_merged_row(crate, row):
+        if _is_merged_row(crate, row, tier):
             # Ratchet the NIGHTLY floor up; leave the base `floor` (per-commit) untouched.
             entry = prev_entry if prev_entry else {"floor": 0}
             prev = entry.get("nightly_floor")
@@ -199,7 +198,7 @@ def seed(summary_path, floor_path, allow_lower):
             entry.setdefault("nightly_note", CONFORMANCE_MERGE_NOTE)
             out[crate] = entry
             continue
-        prev = existing.get(crate, {}).get("floor")
+        prev = prev_entry.get("floor")
         note = NIGHTLY_NOTE.get(crate)
         chosen = changes.choose(crate, prev, proposed)
         # Rebuilt from the measurement, so a `seed_pending` flag on the previous entry is
@@ -244,7 +243,7 @@ def seed(summary_path, floor_path, allow_lower):
             "forward across a change that WIDENED the crate's denominator). --check "
             "recomputes floor(measured) - MARGIN for such an entry and FAILS if that "
             "exceeds the committed floor — so a carried-forward floor can never be looser "
-            "than the measurement supports. --seed clears the flag.",
+            "than the measurement supports. Only seeding the base floor clears the flag.",
             "Regenerate after a deliberate coverage rise: scripts/coverage.sh && "
             "scripts/coverage-gate.py --seed target/coverage/coverage-summary.json "
             "(per-commit -> base floor); COVERAGE_TIER=nightly scripts/coverage.sh && "
@@ -293,6 +292,9 @@ def check(summary_path, floor_path, require_all):
             waiting = isinstance(fentry, dict) and fentry.get("seed_pending")
             unmeasured.append((crate, floor, bool(floor > 0 or waiting))); continue
         val = row["lines_pct"]
+        if type(val) not in (int, float) or not 0 <= val <= 100:
+            ratchet.error(f"{crate}: invalid lines_pct {val!r}")
+            return 1
         if _below_floor(val, floor):
             # A sub-floor crate is reported as the ordinary floor breach it is, with no
             # seed line: its seed cannot be stale anyway, since val < floor implies
@@ -325,24 +327,27 @@ def check(summary_path, floor_path, require_all):
     # sq-iwf3c: a carried-forward floor is settled HERE, by the measurement.
     stale_seeds = []
     for crate, val, floor, proposed in pending:
+        nightly = _is_merged_row(crate, measured[crate], tier) or (
+            tier and tier != "per-commit" and floors[crate].get("nightly_floor") is not None)
+        key = "nightly_floor" if nightly else "floor"
+        advice = ('keep "seed_pending" until the base floor is verified' if nightly
+                  else 'drop "seed_pending"')
         if ratchet.FLOOR.improved(proposed, floor):
-            stale_seeds.append((crate, val, floor, proposed))
+            stale_seeds.append((crate, key, val, proposed, advice))
             print(f"  FAIL {crate:<20} seed_pending: measured {val:.2f}% over the CURRENT "
                   f"denominator seeds floor {proposed}, but the carried-forward floor is "
                   f"{floor} — the committed floor is LOOSER than the measurement supports")
         else:
-            print(f"  ok   {crate:<20} seed_pending CONFIRMED: measured {val:.2f}% seeds "
-                  f"floor {proposed} <= committed floor {floor} — the carried-forward "
-                  f"floor is valid over the current denominator; drop the "
-                  f"\"seed_pending\" flag and record this measurement in the note")
+            print(f"  ok   {crate:<20} measured {val:.2f}% seeds {key} {proposed} "
+                  f"<= committed floor {floor} — {advice} and record this measurement in the note")
     if stale_seeds:
         ratchet.error(
             f"{len(stale_seeds)} crate(s) carry \"seed_pending\" but measure "
             f"ABOVE their carried-forward floor: "
-            + "; ".join(f"set bench/coverage-floor.json crates.{c}.floor = {p} "
-                        f"(floor({v:.2f}) - {MARGIN}), drop \"seed_pending\", and record "
+            + "; ".join(f"set bench/coverage-floor.json crates.{c}.{key} = {p} "
+                        f"(floor({v:.2f}) - {MARGIN}), {action}, and record "
                         f"the measurement in the note"
-                        for c, v, _f, p in stale_seeds))
+                        for c, key, v, p, action in stale_seeds))
     if fails:
         ratchet.error(f"coverage regressed below the floor for {len(fails)} crate(s)")
     if unmeasured_gated:
@@ -638,16 +643,12 @@ def _base_floors_from_git(base_ref, floor_path, log=print):
     """sq-neq8: load the BASE floor file from git (`<base_ref>:<repo-rel path>`).
     Returns the `crates` map, or None if the base ref / path is unavailable (e.g. the file
     did not exist on base — a brand-new floor file cannot regress anything, so the caller
-    fail-OPENs). Resolves the floor's path relative to the repo root so the git pathspec is
-    correct regardless of CWD."""
+    fail-OPENs). Run git from the floor's directory to select the right checkout."""
     try:
-        root = subprocess.run(["git", "rev-parse", "--show-toplevel"],
-                              capture_output=True, text=True, check=True).stdout.strip()
-        rel = os.path.relpath(os.path.abspath(floor_path), root)
-        # git uses forward slashes in pathspecs on every platform.
-        rel = rel.replace(os.sep, "/")
+        directory, filename = os.path.split(os.path.abspath(floor_path))
+        rel = "./" + filename
         r = subprocess.run(["git", "show", f"{base_ref}:{rel}"],
-                           capture_output=True, text=True)
+                           cwd=directory, capture_output=True, text=True)
         if r.returncode != 0:
             log(f"  note: base '{base_ref}:{rel}' unavailable "
                 f"({r.stderr.strip() or 'not found'}) — monotonic gate fail-OPEN (PASS)")
@@ -703,7 +704,7 @@ def untracked_problems(crates, floors, measured, exempt):
         problems.append(f"{crate}: has a floor row but is listed in EXEMPT")
     for crate, entry in sorted(floors.items()):
         pending = isinstance(entry, dict) and entry.get("seed_pending")
-        if crate not in measured and (floor_of(entry) > 0 or pending):
+        if crate not in measured and (floor_of(entry) > 0 or effective_floor(entry, "nightly") > 0 or pending):
             problems.append(f"{crate}: its floor is never enforced, because "
                             f"scripts/coverage.sh does not measure it")
         elif floor_of(entry) == 0 and not pending and not (
@@ -1142,6 +1143,28 @@ def self_test():
     FSPN = {"p": {"floor": 90, "nightly_floor": 93, "seed_pending": True}}
     assert run_check({"p": 95.0}, FSPN, require_all=False, tier="nightly") == 0, \
         "seed_pending compares against the EFFECTIVE (tier) floor"
+    notes = []
+    assert run_check({"p": 96.0}, FSPN, False, tier="nightly", capture=notes) == 1
+    assert "crates.p.nightly_floor = 94" in notes[0]
+    # A merged measurement cannot settle the per-commit floor.
+    floors = {"sparq-core": {"floor": 80, "nightly_floor": 90, "seed_pending": True}}
+    nightly = summ({"sparq-core": 96}, "nightly")
+    nightly["crates"]["sparq-core"]["features"] = ["conformance-merge"]
+    with ratchet.fixtures({"crates": floors}, nightly) as (fp, sp):
+        rc, output = ratchet.capture(check, sp, fp, False)
+        assert rc == 1 and "crates.sparq-core.nightly_floor = 94" in output
+        assert 'keep "seed_pending"' in output, output
+        assert ratchet.capture(seed, sp, fp, allow_lower=False)[0] == 0
+        rc, output = ratchet.capture(check, sp, fp, False)
+        assert rc == 0 and 'keep "seed_pending"' in output, output
+        notes = []
+        assert run_check({"sparq-core": 88}, load(fp)["crates"], False,
+                         tier="per-commit", capture=notes) == 1
+        assert "crates.sparq-core.floor = 86" in notes[0] and 'drop "seed_pending"' in notes[0]
+    del floors["sparq-core"]["nightly_floor"]
+    with ratchet.fixtures({"crates": floors}, nightly) as (fp, sp):
+        rc, output = ratchet.capture(check, sp, fp, False)
+        assert rc == 1 and "crates.sparq-core.nightly_floor = 94" in output, output
     # --seed rebuilds the entry from the measurement, which is what drops the flag.
     with ratchet.fixtures({"crates": FSP}, summ({"p": 95.0})) as (fp, sp):
         rc, output = ratchet.capture(seed, sp, fp, allow_lower=False)
@@ -1166,6 +1189,7 @@ def self_test():
     assert drift(["a", "x"], {"a": 80, "x": {"floor": 0, "note": "n"}}) == ["x"], "an exempt crate has no row"
     # A gated or pending row that no lane measures would never be enforced...
     assert drift(["c"], {"c": {"floor": 80}}) == ["c"]
+    assert drift(["c"], {"c": {"floor": 0, "note": "n", "nightly_floor": 80}}) == ["c"]
     assert drift(["c"], {"c": {"floor": 0, "seed_pending": True}}) == ["c"]
     # ...while an unmeasured floor-0 row is the wasm-bundle artifact, which its note explains.
     assert drift(["c"], {"c": {"floor": 0, "note": "n"}}) == []

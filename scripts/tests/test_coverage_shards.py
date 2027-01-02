@@ -29,6 +29,52 @@ def crates(**selection):
     return [line for line in result.stdout.splitlines() if line.startswith("sparq-")]
 
 
+class EngineShard(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="engine shard ")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.script = self.root / "scripts/coverage-engine-shard.sh"
+        self.script.parent.mkdir()
+        self.script.write_bytes((ROOT / "scripts" / self.script.name).read_bytes())
+        cargo = self.root / "cargo"
+        cargo.write_text("""#!/bin/bash
+echo "$*" >> calls
+case "$*" in
+  "llvm-cov show-env --export-prefix") exit 17 ;;
+  "llvm-cov report"*) exit 18 ;;
+  "llvm-cov nextest"*) mkdir -p target/llvm-cov-target
+    if [[ "$*" != *count:2/3* ]]; then touch target/llvm-cov-target/test.profraw; fi ;;
+esac
+""")
+        cargo.chmod(0o755)
+
+    def invoke(self, *args):
+        return subprocess.run(["bash", self.script, *args], cwd=self.root,
+                              env={"PATH": f"{self.root}:/usr/bin:/bin"},
+                              capture_output=True, text=True)
+
+    def test_last_partition(self):
+        self.assertEqual(self.invoke("run", "4", "3").returncode, 2)
+        self.assertEqual(self.invoke("run", "3", "3").returncode, 0)
+        self.assertIn("--partition count:3/3", (self.root / "calls").read_text())
+
+    def test_failed_exports_stop_before_compile(self):
+        self.assertEqual(self.invoke("build-objects").returncode, 17)
+        self.assertNotIn("nextest", (self.root / "calls").read_text())
+
+    def test_partition_requires_profiles(self):
+        self.assertNotEqual(self.invoke("run", "2", "3").returncode, 0)
+
+    def test_build_script_profiles_cannot_supply_missing_partitions(self):
+        (self.root / "target/llvm-cov-target").mkdir(parents=True)
+        (self.root / "target/build.profraw").touch()
+        result = self.invoke("report", "result.json")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("NO .profraw", result.stdout)
+        self.assertFalse((self.root / "calls").exists())
+
+
 class CoverageShards(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
