@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **sparq-engine:** a streamed SELECT with `ORDER BY` skips the sort if the last join already
   gives the solutions in that order. The first solutions leave earlier, and `LIMIT` ends the
   join early (#2811).
+- **sparq-core:** dropping a named graph during journal replay avoids checking every other
+  graph for writes. Later positions still shift, and the name index periodically renumbers
+  its entries. (#7274)
 
 ### Fixed
 

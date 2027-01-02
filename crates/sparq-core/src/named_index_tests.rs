@@ -254,6 +254,106 @@ fn exact_lookup_work_is_bounded() {
     }
 }
 
+/// `count` empty graphs. Of ten in a row, the last, the third last and the fifth last have the
+/// same name.
+fn many(count: usize) -> Graph {
+    let mut graph = Graph::new();
+    for i in 0..count {
+        let copy = matches!(i % 10, 7 | 9);
+        let i = if copy { i - i % 10 + 5 } else { i };
+        let name = NamedNode::new(format!("urn:graph:{i}")).unwrap();
+        graph.add_named(name.into(), Graph::new()).unwrap();
+    }
+    graph
+}
+
+#[test]
+fn removals_in_any_order_keep_every_position() {
+    let count = if cfg!(miri) { 24 } else { 240 };
+    // From the front, from the end, and from places in between.
+    let orders: [fn(usize, usize) -> usize; 3] = [
+        |_, _| 0,
+        |left, _| left - 1,
+        |left, step| step * 7919 % left,
+    ];
+    for order in orders {
+        let mut graph = many(count);
+        for step in 0..count {
+            // Now and then a new graph, so that old and new entries stand side by side.
+            if step % 5 == 0 {
+                let name = NamedNode::new(format!("urn:new:{step}")).unwrap();
+                graph.add_named(name.into(), Graph::new()).unwrap();
+            }
+            graph.remove_named_at(order(graph.named().len(), step));
+            let named = graph.named();
+            for (i, (name, _)) in named.iter().enumerate() {
+                let all: Vec<_> = (0..named.len()).filter(|&j| named[j].0 == *name).collect();
+                let found = graph.named_index.positions(named, name).unwrap();
+                assert_eq!(found.first, all[0], "graph {i} after step {step}");
+                assert!(found.duplicates().eq(all[1..].iter().copied()));
+            }
+        }
+    }
+}
+
+#[test]
+fn removal_work_does_not_grow_with_the_store() {
+    use named_index::VISITED;
+    let counts: &[usize] = if cfg!(miri) { &[256] } else { &[256, 4096] };
+    for &count in counts {
+        let mut graph = many(count);
+        VISITED.set(0);
+        for removed in 1..count {
+            graph.remove_named_at((removed * 7919) % graph.named().len());
+            // Its own entry, one with a similar hash now and then, and a share of the numbering
+            // that comes after as many removals as there are graphs.
+            let visited = VISITED.get();
+            assert!(
+                visited <= 4 * removed,
+                "{visited} entries for {removed} removals"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_store_that_lives_long_does_not_collect_removed_graphs() {
+    let mut graph = many(5);
+    let new = graph.named_index.heap_bytes();
+    graph.remove_named_at(0);
+    let one = graph.named_index.heap_bytes();
+    assert!(one > new, "the size has the removed graphs");
+
+    // Leave room for hashbrown to reuse deleted buckets in place. An initially
+    // full table can grow once at a platform-dependent step during churn, even
+    // when the number of stored names stays fixed. Keep the original 16 names.
+    let mut graph = many(40);
+    for i in (16..40).rev() {
+        graph.remove_named_at(i);
+    }
+    let already_removed = graph.named_index.removed_count();
+    let mut most = 0;
+    for step in 0..if cfg!(miri) { 64 } else { 2000 } {
+        graph.remove_named_at(step % 16);
+        let name = NamedNode::new(format!("urn:new:{step}")).unwrap();
+        graph.add_named(name.into(), Graph::new()).unwrap();
+        // Renumber on every sixteenth removal. Check the history on every
+        // step as well as the existing bound on total allocated bytes.
+        assert_eq!(graph.named_index.removed_count(), (already_removed + step + 1) % 16);
+        let bytes = graph.named_index.heap_bytes();
+        most = if step < 32 { bytes.max(most) } else { most };
+        assert!(bytes <= most, "{bytes} bytes after {step} steps");
+    }
+}
+
+#[test]
+fn a_named_graph_is_small_to_move() {
+    // Removing a graph from the list moves all that come after it.
+    let words = std::mem::size_of::<NamedGraph>() / std::mem::size_of::<usize>();
+    assert!(words <= 4, "{words} words");
+    assert!(std::mem::size_of::<Graph>() > 8 * std::mem::size_of::<NamedGraph>());
+}
+
 #[cfg(feature = "mmap")]
 mod durable {
     use super::*;
@@ -266,6 +366,47 @@ mod durable {
     }
     fn disk_name(i: u8) -> Term {
         NamedNode::new(format!("urn:disk:{i}")).unwrap().into()
+    }
+
+    #[test]
+    fn a_journal_frame_looks_only_into_the_graphs_that_it_changes() {
+        let mut looks = Vec::new();
+        for count in [32, 128] {
+            let dir = std::env::temp_dir().join(format!("sparq-nidx-{}", random_id()));
+            let tmp = TempDir(dir);
+            let mut graph = Graph::new();
+            for i in 0..count {
+                graph.add_named(disk_name(i), subgraph(i)).unwrap();
+            }
+            graph.save(&tmp.0).unwrap();
+            let mut graph = Graph::open(&tmp.0).unwrap();
+            graph.open_all_named().unwrap();
+            let triple = payload(count / 2).remove(0);
+            let (created, slot) = (disk_name(255), Some(disk_name(count / 2)));
+            for ops in [
+                vec![TxnOp::Create(created.clone())],
+                vec![TxnOp::Delete { slot, triple }],
+                vec![TxnOp::Drop(created), TxnOp::Drop(disk_name(1))],
+            ] {
+                named_slot::LOOKS.set(0);
+                graph.commit_txn_ops(&ops).unwrap();
+                for op in ops {
+                    graph.redo_txn_op(op).unwrap();
+                }
+                graph.finish_txn().unwrap();
+                looks.push(named_slot::LOOKS.get());
+            }
+            assert_eq!(graph.named().len(), usize::from(count) - 1);
+            assert_eq!(graph.named_graph(&disk_name(count / 2)).unwrap().len(), 0);
+            // A frozen graph refuses its own removal, and not that of another one.
+            let i = graph.named_graph_index(&disk_name(2)).unwrap();
+            graph.named[i].1.freeze_for_test("test");
+            let drops = [3, 2].map(|i| TxnOp::Drop(disk_name(i)));
+            graph.commit_txn_ops(&drops).unwrap();
+            let [other, own] = drops.map(|op| graph.redo_txn_op(op));
+            assert!(other.is_ok() && own.unwrap_err().contains("test"));
+        }
+        assert_eq!(looks[..3], looks[3..], "the same work in both stores");
     }
 
     proptest! {

@@ -2113,8 +2113,9 @@ impl Graph {
             }
             last = Some((name, dropped));
             if let Some(slots) = self.named_index.positions(&self.named, name) {
-                let repeated = if dropped { slots.duplicates.clone() } else { Vec::new() };
-                self.named_mut(slots.first)?;
+                let first = slots.first;
+                let repeated: Vec<_> = slots.duplicates().take_while(|_| dropped).collect();
+                self.named_mut(first)?;
                 for i in repeated {
                     self.named_mut(i)?;
                 }
@@ -4102,7 +4103,7 @@ impl Graph {
     pub fn fork_scoped(&self, names: &[Term]) -> Graph {
         let mut selected: Vec<usize> = names.iter()
             .filter_map(|name| self.named_index.positions(&self.named, name))
-            .flat_map(|p| std::iter::once(p.first).chain(p.duplicates.iter().copied()))
+            .flat_map(|p| std::iter::once(p.first).chain(p.duplicates()))
             .collect();
         selected.sort_unstable();
         selected.dedup();
@@ -4516,6 +4517,20 @@ impl Graph {
             .try_for_each(Graph::refuse_while_txn_poisoned)
     }
 
+    /// [`refuse_while_txn_poisoned`](Self::refuse_while_txn_poisoned) before a change of the named
+    /// graph at position `i` alone. A committed journal frame writes nothing of the others, so it
+    /// does not ask each of them. Outside of a frame the change first checkpoints the whole tree.
+    fn refuse_named_change(&self, i: usize) -> Result<(), String> {
+        #[cfg(feature = "mmap")]
+        if self.tree.materializing() {
+            self.refuse_if_detached()?;
+            let named = self.named[i].1.opened();
+            return named.map_or(Ok(()), Graph::refuse_while_txn_poisoned);
+        }
+        let _ = i;
+        self.refuse_while_txn_poisoned()
+    }
+
     /// Whether the shared tree or this journal currently refuses durable writes.
     #[cfg(feature = "mmap")]
     fn txn_poisoned(&self) -> bool {
@@ -4650,7 +4665,7 @@ impl Graph {
         let _permit = tree.write_permit();
         match self.named_graph_index(name) {
             Some(i) => {
-                self.refuse_while_txn_poisoned()?;
+                self.refuse_named_change(i)?;
                 self.named_mut(i)?.clear_default_durable()?;
                 Ok(true)
             }
@@ -4677,9 +4692,9 @@ impl Graph {
         let tree = std::sync::Arc::clone(&self.tree);
         #[cfg(feature = "mmap")]
         let _permit = tree.write_permit();
-        // Refused while this graph, or any named graph under it, refuses writes (a frozen named
-        // graph would be re-saved from its view) or keeps a failed journal commit for the reopen.
-        self.refuse_while_txn_poisoned()?;
+        // Applying a committed frame only touches this slot. A standalone drop must also
+        // check the other graphs because it checkpoints the tree.
+        self.refuse_named_change(idx)?;
         // Directory-backed parent: durably remove the sub-dir + manifest entry. For an in-memory
         // parent (or a non-mmap build) fall through to the plain in-memory entry removal below.
         #[cfg(feature = "mmap")]
