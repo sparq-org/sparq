@@ -216,6 +216,49 @@ fn projected_range(rows: &[[Id; 3]], lo: [Id; 3], hi: [Id; 3]) -> &[[Id; 3]] {
     &tail[..upper_bound(tail, &hi)]
 }
 
+/// Up to this many triples change [`Overlay::added`] one by one, which needs no list of their
+/// places.
+const FEW: usize = 4;
+
+fn move_rows(rows: &mut [[Id; 3]], from: std::ops::Range<usize>, to: usize) {
+    #[cfg(test)]
+    large_batch_tests::ROWS_MOVED.with(|n| n.set(n.get() + from.len()));
+    rows.copy_within(from, to);
+}
+
+/// Removes the rows at the positions `at`, which can be in any order and repeat. Every other row
+/// moves at most once.
+fn remove_rows(rows: &mut Vec<[Id; 3]>, mut at: Vec<usize>) {
+    at.sort_unstable();
+    at.dedup();
+    let Some(&first) = at.first() else { return };
+    let mut kept = first;
+    for (n, &i) in at.iter().enumerate() {
+        let next = at.get(n + 1).copied().unwrap_or(rows.len());
+        move_rows(rows, i + 1..next, kept);
+        kept += next - (i + 1);
+    }
+    rows.truncate(kept);
+}
+
+/// Inserts rows that the sorted `rows` doesn't have, each with the position where it belongs there
+/// now. They can be in any order and repeat. Every row of `rows` moves at most once.
+fn insert_rows(rows: &mut Vec<[Id; 3]>, mut new: Vec<(usize, [Id; 3])>) {
+    new.sort_unstable();
+    new.dedup();
+    let mut end = rows.len();
+    rows.resize(end + new.len(), [0; 3]);
+    // From the back: `rows[..end]` is still to be moved, up to `to`, and the rest is done.
+    let mut to = rows.len();
+    for (at, row) in new.into_iter().rev() {
+        to -= end - at;
+        move_rows(rows, at..end, to);
+        end = at;
+        to -= 1;
+        rows[to] = row;
+    }
+}
+
 impl Overlay {
     /// All of `added` projected into `perm` column order and SORTED in it — computed
     /// ONCE per permutation and reused until `added` changes (sq-7d3dj.16).
@@ -1792,7 +1835,7 @@ impl TripleStore {
     }
 
     /// Applies an update batch as a DELTA-OVERLAY: `deletes` first, then `inserts`
-    /// (SPARQL's DELETE/INSERT order), each O(log n + batch · overlay) — instead of the
+    /// (SPARQL's DELETE/INSERT order), in O(batch · log n + overlay) — instead of the
     /// O(n) rebuild. Set semantics: re-inserting a present triple and deleting an absent
     /// one are no-ops; a delete of a pending insertion simply retracts it. When the
     /// overlay nets out to nothing it is dropped entirely, so an untouched (or fully
@@ -1807,13 +1850,21 @@ impl TripleStore {
         // changes require another sort. No overlay read occurs before publication.
         ov.invalidate_added();
         let mut deleted_changed = false;
+        let mut retracted = Vec::new();
         for t in deletes {
             if let Ok(i) = ov.added.binary_search(t) {
-                ov.added.remove(i); // retract a pending insertion
+                // Retract a pending insertion.
+                if deletes.len() <= FEW {
+                    ov.added.remove(i);
+                } else {
+                    retracted.push(i);
+                }
             } else if self.base_contains(*t) {
                 deleted_changed |= ov.deleted.insert(*t);
             }
         }
+        remove_rows(&mut ov.added, retracted);
+        let mut new = Vec::new();
         for t in inserts {
             if ov.deleted.remove(t) {
                 deleted_changed = true;
@@ -1823,9 +1874,14 @@ impl TripleStore {
                 continue; // already present in the base
             }
             if let Err(i) = ov.added.binary_search(t) {
-                ov.added.insert(i, *t);
+                if inserts.len() <= FEW {
+                    ov.added.insert(i, *t);
+                } else {
+                    new.push((i, *t));
+                }
             }
         }
+        insert_rows(&mut ov.added, new);
         if deleted_changed {
             ov.invalidate_deleted();
             // Linear passes visit buckets, even after a bulk undelete.
@@ -2213,6 +2269,14 @@ fn lower_bound(rows: &[[Id; 3]], key: &[Id; 3]) -> usize {
 fn upper_bound(rows: &[[Id; 3]], key: &[Id; 3]) -> usize {
     rows.partition_point(|row| row <= key)
 }
+
+#[cfg(test)]
+#[path = "store/overlay_batch_tests.rs"]
+mod overlay_batch_tests;
+
+#[cfg(test)]
+#[path = "store/large_batch_tests.rs"]
+mod large_batch_tests;
 
 #[cfg(test)]
 #[path = "store/overlay_deleted_tests.rs"]

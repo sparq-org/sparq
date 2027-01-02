@@ -53,6 +53,8 @@ mod crash;
 #[cfg(all(test, feature = "mmap"))]
 mod journal_tests;
 #[cfg(all(test, feature = "mmap"))]
+mod replay_tests;
+#[cfg(all(test, feature = "mmap"))]
 mod swap_tests;
 #[doc(hidden)]
 pub mod expansion;
@@ -2928,13 +2930,7 @@ impl Graph {
             ChildBase::Full => LogReplay::Writable,
             ChildBase::Wal | ChildBase::Packed => LogReplay::WritableLazy(&checked_creation),
         };
-        for (insert, t) in Wal::read(dir, replay)? {
-            if insert {
-                g.apply_delta_mem(&[t], &[]);
-            } else {
-                g.apply_delta_mem(&[], &[t]);
-            }
-        }
+        g.replay(&Wal::read(dir, replay)?);
         let (txn_ops, retained) = TxnJournal::read(dir, replay)?;
         let full_child = role == Role::Child && base == ChildBase::Full;
         g.wal = WriteState::Durable(Wal::new(dir, full_child));
@@ -3964,6 +3960,11 @@ impl Graph {
         } else {
             Some(id)
         }
+    }
+
+    /// The ids of a triple's terms, or `None` if one is absent.
+    fn ids_of(&self, [s, p, o]: &[Term; 3]) -> Option<[Id; 3]> {
+        Some([self.id_of(s)?, self.id_of(p)?, self.id_of(o)?])
     }
 
     /// (sq-1ivw7) Whether ANY triple with predicate `predicate` in the CURRENT store
@@ -5078,12 +5079,38 @@ impl Graph {
         // present, and deleting must NOT intern the (absent) terms.
         let del_ids: Vec<[Id; 3]> = deletes
             .iter()
-            .filter_map(|[s, p, o]| Some([self.id_of(s)?, self.id_of(p)?, self.id_of(o)?]))
+            .filter_map(|triple| self.ids_of(triple))
             .collect();
         let ins_ids: Vec<[Id; 3]> = inserts
             .iter()
             .map(|[s, p, o]| [self.dict.intern(s), self.dict.intern(p), self.dict.intern(o)])
             .collect();
+        self.cover_terms_after(old_len);
+        self.store.apply_delta(&ins_ids, &del_ids);
+    }
+
+    /// Applies the records of a log in one change to the store. The terms get the ids that they
+    /// had when the log was written, and the last record of a triple says whether it is there.
+    #[cfg(feature = "mmap")]
+    fn replay(&mut self, records: &[WalRecord]) {
+        let old_len = self.dict.len();
+        let mut last = rustc_hash::FxHashMap::default();
+        for (insert, triple) in records {
+            let ids = if *insert {
+                Some(triple.each_ref().map(|term| self.dict.intern(term)))
+            } else {
+                self.ids_of(triple)
+            };
+            last.extend(ids.map(|ids| (ids, *insert)));
+        }
+        self.cover_terms_after(old_len);
+        let (inserts, deletes): (Vec<_>, Vec<_>) = last.into_iter().partition(|&(_, insert)| insert);
+        let ids = |rows: Vec<([Id; 3], bool)>| rows.into_iter().map(|(ids, _)| ids).collect::<Vec<_>>();
+        self.store.apply_delta(&ids(inserts), &ids(deletes));
+    }
+
+    /// Extends what is kept for each term to the terms after the first `old_len`.
+    fn cover_terms_after(&mut self, old_len: usize) {
         // Keep the numeric- and temporal-filter caches covering the grown dictionary.
         self.numerics.extend_for(&self.dict, old_len);
         self.temporals.extend_for(&self.dict, old_len);
@@ -5105,7 +5132,6 @@ impl Graph {
         // only the new ones checked. The exclusive Graph borrow prevents queries from
         // observing a stale safe verdict.
         self.extend_numeric_gates(old_len);
-        self.store.apply_delta(&ins_ids, &del_ids);
     }
 
     /// Folds the delta-overlay into a REBUILT immutable base (the periodic compaction
@@ -5596,13 +5622,7 @@ impl Graph {
     /// The per-graph half of [`replay_logs_in_memory`](Self::replay_logs_in_memory).
     #[cfg(feature = "mmap")]
     fn replay_wal_in_memory(&mut self, dir: &std::path::Path) -> std::io::Result<()> {
-        for (insert, t) in Wal::read(dir, LogReplay::ReadOnly)? {
-            if insert {
-                self.apply_delta_mem(&[t], &[]);
-            } else {
-                self.apply_delta_mem(&[], &[t]);
-            }
-        }
+        self.replay(&Wal::read(dir, LogReplay::ReadOnly)?);
         Ok(())
     }
 

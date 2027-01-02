@@ -114,14 +114,27 @@ fn ground_quad_to_triple(q: &GroundQuad) -> SlotTriple {
 struct Dataset {
     default: TripleSet,
     named: Vec<(Term, TripleSet)>,
+    /// Where each name is in `named`: the first place, if a store has it more than once.
+    places: FxHashMap<Term, usize>,
 }
 
 impl Dataset {
     fn decode(graph: &Graph) -> Result<Dataset, String> {
-        Ok(Dataset {
-            default: decode_triples(graph),
-            named: Self::decode_named(graph, |_| true)?,
-        })
+        Ok(Self::new(decode_triples(graph), Self::decode_named(graph, |_| true)?))
+    }
+
+    fn new(default: TripleSet, named: Vec<(Term, TripleSet)>) -> Dataset {
+        let mut places = FxHashMap::default();
+        for (i, (name, _)) in named.iter().enumerate() {
+            places.entry(name.clone()).or_insert(i);
+        }
+        Dataset { default, named, places }
+    }
+
+    /// Removes the named graphs whose name `keep` refuses.
+    fn retain_named(&mut self, keep: impl Fn(&Term) -> bool) {
+        self.named.retain(|(name, _)| keep(name));
+        *self = Self::new(std::mem::take(&mut self.default), std::mem::take(&mut self.named));
     }
 
     /// The named graphs whose name `keep` accepts. `Err` when a store cannot open one.
@@ -140,25 +153,24 @@ impl Dataset {
     /// [`Dataset::decode`] restricted to the installed view: only visible named graphs, and
     /// no default graph when the view empties it. Identical to `decode` with no view.
     fn decode_visible(graph: &Graph) -> Result<Dataset, String> {
-        Ok(Dataset {
-            default: if crate::exec::view::default_is_empty() {
-                TripleSet::default()
-            } else {
-                decode_triples(graph)
-            },
-            named: Self::decode_named(graph, crate::exec::view::allows)?,
-        })
+        let default = if crate::exec::view::default_is_empty() {
+            TripleSet::default()
+        } else {
+            decode_triples(graph)
+        };
+        Ok(Self::new(default, Self::decode_named(graph, crate::exec::view::allows)?))
     }
 
     fn graph(&self, name: &Term) -> Option<&TripleSet> {
-        self.named.iter().find(|(n, _)| n == name).map(|(_, s)| s)
+        self.places.get(name).map(|&i| &self.named[i].1)
     }
 
     /// The named graph's set, CREATING an empty one if absent (auto-create store semantics).
     fn graph_mut(&mut self, name: &Term) -> &mut TripleSet {
-        if let Some(i) = self.named.iter().position(|(n, _)| n == name) {
+        if let Some(&i) = self.places.get(name) {
             return &mut self.named[i].1;
         }
+        self.places.insert(name.clone(), self.named.len());
         self.named.push((name.clone(), TripleSet::default()));
         &mut self.named.last_mut().unwrap().1
     }
@@ -181,7 +193,7 @@ impl Dataset {
             }
             // Deleting from an absent graph is a no-op (it has nothing to delete).
             Some(name) => {
-                if let Some(i) = self.named.iter().position(|(n, _)| n == name) {
+                if let Some(&i) = self.places.get(name) {
                     self.named[i].1.remove(t);
                 }
             }
@@ -527,7 +539,7 @@ fn apply_op(ds: &mut Dataset, op: &GraphUpdateOperation) -> Result<(), String> {
             GraphTarget::DefaultGraph => ds.default.clear(),
             GraphTarget::NamedNode(n) => {
                 let name = Term::NamedNode(n.clone());
-                if let Some(i) = ds.named.iter().position(|(g, _)| *g == name) {
+                if let Some(&i) = ds.places.get(&name) {
                     ds.named[i].1.clear();
                 }
             }
@@ -543,12 +555,12 @@ fn apply_op(ds: &mut Dataset, op: &GraphUpdateOperation) -> Result<(), String> {
             GraphTarget::DefaultGraph => ds.default.clear(),
             GraphTarget::NamedNode(n) => {
                 let name = Term::NamedNode(n.clone());
-                ds.named.retain(|(g, _)| *g != name);
+                ds.retain_named(|g| *g != name);
             }
-            GraphTarget::NamedGraphs => ds.named.clear(),
+            GraphTarget::NamedGraphs => ds.retain_named(|_| false),
             GraphTarget::AllGraphs => {
                 ds.default.clear();
-                ds.named.clear();
+                ds.retain_named(|_| false);
             }
         },
         GraphUpdateOperation::Create { graph, .. } => {
@@ -831,11 +843,17 @@ pub type WriteAuthorizer<'a> =
 /// Groups (graph-slot, triple) pairs per graph slot, preserving first-seen slot order.
 fn group_by_slot(items: Vec<SlotTriple>) -> Vec<(GraphSlot, Vec<TripleTerms>)> {
     let mut out: Vec<(GraphSlot, Vec<TripleTerms>)> = Vec::new();
+    let mut at = FxHashMap::default();
+    let mut last = 0;
     for (slot, t) in items {
-        match out.iter_mut().find(|(s, _)| *s == slot) {
-            Some((_, v)) => v.push(t),
-            None => out.push((slot, vec![t])),
+        // Most triples go to the graph of the one before.
+        if out.get(last).is_none_or(|(s, _)| *s != slot) {
+            last = *at.entry(slot.clone()).or_insert_with(|| {
+                out.push((slot, Vec::new()));
+                out.len() - 1
+            });
         }
+        out[last].1.push(t);
     }
     out
 }

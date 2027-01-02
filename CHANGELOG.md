@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`sparq-server --persist` and stores in a directory** no longer slow down with the number of
+  changes since the last compaction. Each new triple moved all pending triples, during updates
+  and again when the store was opened, so that a restart with a long log took very long. Now
+  a batch moves them once, and opening a store applies its log as one batch.
+
+- **Large updates in place are much faster.** A big `LOAD`, `INSERT` or `DELETE` now takes time in
+  proportion to its size, and no longer to the square of it. In a store in memory that holds also
+  for many named graphs in one update. A store in a directory still looks at all its graphs when it
+  creates one (#8165).
+
 ## [0.2.2] - 2027-01-01
 
 ### Added
