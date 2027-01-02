@@ -154,7 +154,7 @@ oxrdfxml = { workspace = true, optional = true }
 # Must stay the version `oxrdfxml` uses: the entity check relies on tokenizing exactly as it does.
 # Already in-tree through `oxrdfxml`. The check uses neither `NsReader` nor duplicate-attribute
 # checking, so the two advisories against this version (see deny.toml) do not reach it.
-quick-xml = { version = "0.37", optional = true, default-features = false }
+quick-xml = { version = "0.41", optional = true, default-features = false }
 rustc-hash.workspace = true
 hashbrown.workspace = true
 rayon = { workspace = true, optional = true }
