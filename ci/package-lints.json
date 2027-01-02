@@ -1,0 +1,525 @@
+{
+  "bench/ac/live/Cargo.toml": {
+    "unused-dependency sparq-engine": 1
+  },
+  "bench/ast-compact/mine.py": {
+    "E401 91cd59304a34e2b61ab6": 1,
+    "F401 1f1a60554eaf0969b5ef": 1
+  },
+  "bench/compose/k4/analyze.py": {
+    "E401 2ae4a9b7a4d127790c16": 1,
+    "E702 364a20cc01acd998f8ed": 1,
+    "E702 bea0ccd43f62b7dbdd9c": 1
+  },
+  "bench/compose/k4/assemble.py": {
+    "E401 7570f535c5bc39af6487": 1,
+    "E741 5c4a2f184f74b6523c6f": 1
+  },
+  "bench/dashboard/dashboard.js": {
+    "no-undef d82627f55f7a7f18fac6": 2
+  },
+  "bench/dashboard/vendor/Chart.min.js": {
+    "getter-return b5653a51df3f0f0c02b9": 1,
+    "no-cond-assign 15846ab16d1be0600607": 9,
+    "no-empty 9333dd15e5451f692742": 3,
+    "no-fallthrough 06b7b38431e6d67449ea": 2,
+    "no-prototype-builtins e0218cabb5d3bed290c6": 14,
+    "no-self-assign 5ac1b8ab65251197785a": 1,
+    "no-undef 88357e3ec716df990b54": 2,
+    "no-unused-vars 1a2ac08add291e4d6410": 4,
+    "no-unused-vars 8cf493b99f4c66348b30": 1,
+    "no-useless-escape 32b034e610306f97e118": 3,
+    "no-useless-escape a38094b8325d564b0abd": 11
+  },
+  "bench/federation/compare.py": {
+    "E731 0f74e972061184ad6a1d": 2,
+    "E741 6c892b0c51b9efa45a26": 2,
+    "F401 8f531683b76b2efe012e": 1
+  },
+  "bench/fo-km/analyze.py": {
+    "E741 4a983221f47a6c3e658e": 1
+  },
+  "bench/fo-km/stability_analyze.py": {
+    "E741 dcc8a80e45186b5bf816": 1
+  },
+  "bench/fo-km/validate_tasks.py": {
+    "E741 5d24460dcf608e9f3476": 1
+  },
+  "bench/graphalytics/gx.py": {
+    "E741 172dcf322bafad263cf2": 1
+  },
+  "bench/parse/Cargo.toml": {
+    "unused-dependency bzip2": 1
+  },
+  "bench/pgo/report.py": {
+    "F541 306f8c7091034937f8bd": 1
+  },
+  "bench/pkg-dogfood/grade.py": {
+    "E741 329c62e7703e00d0f3ce": 1,
+    "E741 95d8d5ada6001b22a778": 1,
+    "F401 b8379799b92e47ea6af1": 1
+  },
+  "bench/pkg-dogfood/run.py": {
+    "E741 ecd9cb48b8ac28c2f2a1": 1
+  },
+  "bench/pkg-dogfood/stats.py": {
+    "F401 a17ef6f3cca95cb0eba2": 1
+  },
+  "bench/qlever-100m/compare.py": {
+    "E741 ea703ac54c07bfccfd3c": 1
+  },
+  "bench/qlever-olympics/compare.py": {
+    "E741 ea703ac54c07bfccfd3c": 1
+  },
+  "bench/qlever-synthetic/compare.py": {
+    "E741 ea703ac54c07bfccfd3c": 1
+  },
+  "bench/selective/gen.py": {
+    "E401 9cbc910681ee0acb410d": 1
+  },
+  "bench/selective/gen2.py": {
+    "E401 9cbc910681ee0acb410d": 1
+  },
+  "bench/terse/make_schema_card.py": {
+    "F401 1fb0341911da5015ebe9": 1
+  },
+  "bench/vc-holder/baseline.py": {
+    "E731 2b9f0e0bdc8c49c11199": 1,
+    "E731 e22b888eb282a1de1345": 1,
+    "E731 e79bdcf684b97516f2b8": 1,
+    "E731 f17f8f7edb9747a704ac": 1,
+    "F401 321b4ee4557486fec716": 1,
+    "F401 480a29e29782f73d3a87": 1
+  },
+  "bench/vc-holder/circuit.py": {
+    "E731 3efb310732c7cdbb11aa": 1
+  },
+  "bench/vc-holder/credentialise.py": {
+    "E731 861b847632746f0f4ec6": 1,
+    "E741 412ec884b6a2e45f0764": 1
+  },
+  "bench/wasm-compare/browser/workload.mjs": {
+    "no-unused-vars de0bcbddc179a86bb5b4": 1
+  },
+  "bench/zk-bindings/run.py": {
+    "F401 ceb424bf755dedc0d0f4": 1
+  },
+  "bench/zk-bindings/test_engine_replay.py": {
+    "E702 6d04e1bd91305711e2b5": 1,
+    "E702 bc4360b9297487cb789f": 1
+  },
+  "bench/zk-bindings/test_harness.py": {
+    "E731 873fa91a883517f32e81": 1,
+    "F401 922ea5ff114664fbea17": 1
+  },
+  "bench/zk-compose/campaigns/test_campaign.py": {
+    "F401 ceb424bf755dedc0d0f4": 1
+  },
+  "bench/zk-paper/assurance/generated/adjudicate.py": {
+    "E741 1695e45f05c7e6723217": 1,
+    "E741 e6070550a9e93563896d": 1
+  },
+  "bench/zk-paper/assurance/generated/cases.py": {
+    "E731 2cf35a8deae3004a8b93": 1
+  },
+  "crates/sparq-acbench/Cargo.toml": {
+    "unused-dependency oxrdf": 1,
+    "unused-dependency oxttl": 1
+  },
+  "crates/sparq-attest/Cargo.toml": {
+    "unused-dependency rustls-webpki": 1
+  },
+  "crates/sparq-engine/Cargo.toml": {
+    "unused-dependency md-5": 1
+  },
+  "crates/sparq-kb/ingest/ingest_pkg.py": {
+    "F541 4ec6b53a2687f5fc9602": 2,
+    "F541 75a2c9bba23aa28d1918": 2,
+    "F541 b1d7bdcaedc518edacf7": 1,
+    "F541 bac689b055627136d666": 2,
+    "F541 c0b68fd7b4b0b5e8594b": 1
+  },
+  "crates/sparq-kb/ingest/validate_seeds.py": {
+    "F541 36917ca65a67da0ce49d": 1,
+    "F541 569e191ac2f34889c46e": 1,
+    "F541 6a2497f4d24421f68f87": 1,
+    "F541 6f07ac9d76375d56a77c": 1,
+    "F541 8557eaae303043c04dd4": 1,
+    "F541 b7f69f6e1df0771fda3e": 1,
+    "F541 df990369326bc54fec6b": 1,
+    "F541 fd03f494d9f70a955a9b": 1
+  },
+  "crates/sparq-lws-core/conformance/durable-check.py": {
+    "E731 2559c1d039a517d1f0df": 1
+  },
+  "crates/sparq-py/Cargo.toml": {
+    "unused-dependency arrow-schema": 1
+  },
+  "crates/sparq-reason/Cargo.toml": {
+    "unused-dependency smallvec": 1
+  },
+  "crates/sparq-shacl-wasm/Cargo.toml": {
+    "unused-dependency oxrdf": 1
+  },
+  "crates/sparq-trust/Cargo.toml": {
+    "unused-dependency sparq-canon": 1
+  },
+  "crates/sparq-vc/vercel/Cargo.toml": {
+    "unused-dependency axum": 1,
+    "unused-dependency sparq-vc": 1,
+    "unused-dependency tower": 1
+  },
+  "crates/sparq-vectors/scripts/capture_hnswlib_ref.py": {
+    "F401 18dd698c184108385346": 1
+  },
+  "crates/sparq-zk-query-wasm/Cargo.toml": {
+    "unused-dependency sparq-zk-compose": 1
+  },
+  "gen_highcard.py": {
+    "E702 2210cee5119a09d3c4e6": 1
+  },
+  "gui/app/src/lib/builder-parse.ts": {
+    "no-control-regex b92e6b25e0874af07e57": 1,
+    "no-misleading-character-class c89c33402a2477693ad1": 1
+  },
+  "gui/app/src/lib/graph-lens.ts": {
+    "no-control-regex 3b1f2c60741164c7e5cf": 1
+  },
+  "gui/app/src/lib/lineage.test.ts": {
+    "no-useless-escape 887e74a55f97ee40ccc4": 1,
+    "no-useless-escape a48a16df6971f34611d9": 1
+  },
+  "gui/app/src/lib/query-form.ts": {
+    "no-control-regex c523da14af5081826b8a": 1
+  },
+  "gui/app/src/lib/sparql-completion.ts": {
+    "no-control-regex 3effb10046a3e58113e0": 1,
+    "no-control-regex 782161e13919fd6d1542": 1,
+    "no-misleading-character-class 260a0c3213112f6fd769": 1,
+    "no-misleading-character-class 2e612f053d74d439d897": 1,
+    "no-misleading-character-class 39da07c78d91b34b9977": 1,
+    "no-misleading-character-class e67b092912adadfaaa64": 1,
+    "no-misleading-character-class e8fea68aa9ab793ba85f": 1
+  },
+  "js/src/dictionary.ts": {
+    "prefer-const 27f1433e0d6bf66602fb": 1
+  },
+  "js/src/sparql.ts": {
+    "no-control-regex 0454a8f919b118aac122": 1,
+    "no-control-regex 7ee85a594026917e85e3": 1,
+    "no-control-regex b88baf489d0214c4b136": 1,
+    "no-control-regex c64429d3a547fb701003": 1,
+    "no-misleading-character-class f0e57fca85fee0815a86": 1,
+    "prefer-const 5e766a431f9052569891": 1
+  },
+  "js/test/owl-dl.test.mjs": {
+    "no-unused-vars ff594cf07f5813653543": 1
+  },
+  "js/test/stream.test.mjs": {
+    "no-unused-vars f16a55e55061411defc4": 1
+  },
+  "js/zk-query/native.mjs": {
+    "no-empty 8f66dc11d3fd0499767b": 1
+  },
+  "js/zk-query/test/envelope.test.js": {
+    "no-unused-vars 05be82ec3a7512d99a12": 1
+  },
+  "packages/comunica-compat/src/engine.ts": {
+    "@typescript-eslint/no-explicit-any 3a0224f6a7143985d884": 1,
+    "@typescript-eslint/no-explicit-any 4006009b6a6399f9ef94": 1,
+    "@typescript-eslint/no-unused-vars af3ed92e3ebc06f50280": 1,
+    "@typescript-eslint/no-unused-vars c566ecac54dcc874eda9": 1,
+    "@typescript-eslint/no-unused-vars f8de3e6e6f922c295def": 1
+  },
+  "packages/comunica-compat/src/http.ts": {
+    "@typescript-eslint/no-unused-vars c51db6cebdb3f001d57f": 1
+  },
+  "packages/comunica-compat/src/rdf-writer.ts": {
+    "no-control-regex 131b9d11037dc23d8fa3": 1,
+    "no-control-regex 35e7c5a78a20a112e44b": 1
+  },
+  "packages/comunica-compat/src/results.ts": {
+    "no-control-regex 4761355734ab6e84af4c": 1
+  },
+  "packages/comunica-compat/src/terms.ts": {
+    "no-control-regex da0f5fb99ac55f75da65": 1
+  },
+  "packages/comunica-compat/src/types.ts": {
+    "@typescript-eslint/no-explicit-any 8ab97740665585697a46": 1,
+    "@typescript-eslint/no-explicit-any a793567cf9e99209e414": 2,
+    "@typescript-eslint/no-explicit-any b2a72c2e8e5959ee5d1a": 4
+  },
+  "packages/comunica-compat/src/update.ts": {
+    "prefer-spread bb60726ceb58ee80343c": 1,
+    "prefer-spread e971849c4d7df19ba55a": 1
+  },
+  "packages/comunica-compat/suite/cached-fetch.cjs": {
+    "no-unused-vars ace4755339c5cadb4523": 1,
+    "no-unused-vars add13bac3aabed1939c4": 1,
+    "no-unused-vars c106d3e8f45821201428": 1,
+    "no-unused-vars e5982a46746583f89cdc": 1
+  },
+  "packages/eyereasoner-compat/src/index.ts": {
+    "@typescript-eslint/no-unused-vars 0a5e59adf921020daaef": 1,
+    "@typescript-eslint/no-unused-vars 15c8e699bc42aaa558a7": 1,
+    "@typescript-eslint/no-unused-vars 3cf752c28d263480e881": 1,
+    "@typescript-eslint/no-unused-vars b93618f8f6e42d6eee2f": 1,
+    "@typescript-eslint/no-unused-vars bded09a4a15d5400aa62": 1,
+    "@typescript-eslint/no-unused-vars bf3cd84ad949d6c91ef4": 1,
+    "@typescript-eslint/no-unused-vars c5b26edea5bb55b34a67": 1,
+    "@typescript-eslint/no-unused-vars ce1be57b5bfae8c3475b": 1,
+    "@typescript-eslint/no-unused-vars e22510445e2df32ccd12": 1,
+    "@typescript-eslint/no-unused-vars f78e3c87d72b9c6df434": 1
+  },
+  "packages/eyereasoner-compat/src/rdf.ts": {
+    "no-control-regex 180ddf39dff760036b04": 1,
+    "no-control-regex 5d815ef71d0717526d8f": 1,
+    "no-misleading-character-class f0e57fca85fee0815a86": 1
+  },
+  "packages/n3-compat/src/N3Parser.js": {
+    "no-unused-vars bfb9b53f8b97717e787e": 1
+  },
+  "packages/n3-compat/src/streams.js": {
+    "no-unused-vars 0e71bbe32630950499d0": 1
+  },
+  "packages/solid-server/src/dispatch.js": {
+    "no-unused-vars 86314a7e625818ef1199": 1
+  },
+  "packages/solid-server/test/trap-recovery.test.mjs": {
+    "no-unused-vars ef18d2eef953ba659ca8": 1,
+    "no-unused-vars fdd0b5345e6578f44181": 1
+  },
+  "packages/sparq-client/src/decompress.ts": {
+    "@typescript-eslint/triple-slash-reference e9d95868efb51559aa53": 1
+  },
+  "packages/sparq-client/src/generated/sparq_wasm.d.ts": {
+    "@typescript-eslint/no-explicit-any 097b052b809bfb52819e": 1,
+    "@typescript-eslint/no-explicit-any 1e0b61c85f33490ed523": 1,
+    "@typescript-eslint/no-explicit-any 78dfbf290c9a84729ad4": 1,
+    "@typescript-eslint/no-explicit-any 86293a95bc1747807c28": 1,
+    "@typescript-eslint/no-explicit-any da694a953d5f667b7dae": 1,
+    "@typescript-eslint/no-unsafe-function-type 442d69f11d55853e2c24": 1
+  },
+  "packages/sparq-client/src/index.ts": {
+    "no-control-regex becfc7c4b70076f14f9e": 1
+  },
+  "packages/sparq-client/src/rdf-syntax.ts": {
+    "no-control-regex e0b19e6f576719841299": 1,
+    "no-misleading-character-class 18d3bed654a59c5f0f0d": 1,
+    "no-misleading-character-class 983130c624a03c2edad5": 1
+  },
+  "packages/sparq-client/test/wasm-manifest.test.mjs": {
+    "no-unused-vars 6ad471cdcead38e77794": 1,
+    "no-unused-vars e3e5e40327e6b2aaba20": 1
+  },
+  "proof-methods/aggregate/Cargo.toml": {
+    "unused-dependency getrandom": 1
+  },
+  "proof-methods/answers/Cargo.toml": {
+    "unused-dependency rfc6979": 1
+  },
+  "proof-methods/tee/Cargo.toml": {
+    "unused-dependency rustls-webpki": 1
+  },
+  "proof-methods/vole/circuits/gen.py": {
+    "E401 83d2ffcdf3fbaa369922": 1
+  },
+  "scripts/agent-telemetry/ast-grep-outline/grade.py": {
+    "E741 d308811622748658593f": 1
+  },
+  "scripts/agent-telemetry/ast-grep-outline/tests/test_ab_stats.py": {
+    "F401 021e64b870cc7cad3b06": 1,
+    "F401 480a29e29782f73d3a87": 1
+  },
+  "scripts/bench-adapters/gather_ann_pareto.py": {
+    "F401 321b4ee4557486fec716": 1,
+    "F401 3e99d7420d0d41e1ed65": 1,
+    "F401 d464940722f82ab77e63": 1,
+    "F541 a53b2a69a7ac3082faca": 1
+  },
+  "scripts/bench_hardzone.py": {
+    "F541 6d5674fa819872b4c48a": 1,
+    "F541 e992a281f1fa50ca3da2": 1
+  },
+  "scripts/check-pypi-name.py": {
+    "F401 480a29e29782f73d3a87": 1
+  },
+  "scripts/check-zk-toolchain-gate.py": {
+    "E702 13c783cc21bae839a5a4": 1,
+    "F541 4cf3ae01d66fccd165c1": 1
+  },
+  "scripts/coverage-gate.py": {
+    "E401 6c8abdd8607f3870b741": 1,
+    "E701 f6f4013a685e2a096436": 1,
+    "E702 7ccfc7baba89e63499a3": 2,
+    "E702 8ae40ef9210b5a1d1d97": 1,
+    "E702 ab45d0f30d9c9e139f42": 2,
+    "E702 c6b0eabd2dcfb8f4af3f": 1,
+    "E702 cba661458d1ecc0eb6f2": 1,
+    "E731 4ab51baa1b2290d59ce1": 1
+  },
+  "scripts/coverage-presence.py": {
+    "E401 706114b0b19bb1eb03ff": 1,
+    "E701 7cacf3ac11405555cff2": 1,
+    "E701 fc7c692ff90c18b3c88b": 1
+  },
+  "scripts/dashboard-smoke.js": {
+    "no-unused-vars 0c3ce4efd5f2d086fc47": 1,
+    "no-unused-vars 71cc687dbe1c757ca2b5": 1,
+    "no-unused-vars 96c2c1bc5f1d75dac742": 1,
+    "no-unused-vars cafd8494e03891f2a4f6": 1,
+    "no-unused-vars d1ea19fb159d0e574c0f": 1,
+    "no-unused-vars f0358ea567b11c59bf53": 1
+  },
+  "scripts/export-kb-dump.py": {
+    "F401 18eacdb9aad4b09727d5": 1,
+    "F401 7557018158d3ba7305d1": 1,
+    "F811 53aa540b5e688f74b620": 1
+  },
+  "scripts/jscpd-summary.mjs": {
+    "no-unused-vars 75f735cfe1efefd56461": 1
+  },
+  "scripts/mutants-gate.py": {
+    "E401 c9820668034f98bb6352": 1,
+    "E701 0a8b5b1e7b938e72b7a6": 1,
+    "E701 31d7c00c91d9e06e32d6": 1,
+    "E701 4efe03c52b7bce4a2a36": 1,
+    "E701 66bc1aa2073b0d316f90": 1,
+    "E701 a95af6e72a67e501517f": 1,
+    "E701 c5ee28a23f8b47ff53ec": 1,
+    "E701 e11d2b53ba5a65131cca": 1,
+    "E702 1ca534a98ce8f5a6d0dd": 1,
+    "E702 258a6ec0851f9a2ba505": 1,
+    "E702 2bba5fbd0d8fa57fe27f": 1,
+    "E702 4966a5b688a1348b4f03": 1,
+    "E702 b87bd23f30e049e1dd8b": 1,
+    "E702 c09c8b141826a7a1e8b6": 1,
+    "E702 db9bcc87a5f894209e71": 1
+  },
+  "scripts/preflight.py": {
+    "F401 7557018158d3ba7305d1": 1
+  },
+  "scripts/tests/_release_fixture.py": {
+    "E402 467006083d00177d0579": 1
+  },
+  "scripts/tests/test_answer_pin_release_state.py": {
+    "F401 36019f488e40af66a994": 1
+  },
+  "scripts/tests/test_bench_dashboard_publish.py": {
+    "E741 3c45e7d6f7f56ebdcd89": 1
+  },
+  "scripts/tests/test_bestpractices_evidence.py": {
+    "E741 16bc3dc558ada0948cb5": 1,
+    "E741 439573d0292fdb479c8c": 1,
+    "E741 639fb975f90ce9567307": 1,
+    "E741 6b8ed3e044f47cd18b40": 1,
+    "E741 8dabb376fd5200a6f59b": 1,
+    "E741 a447e99ca39e066028e5": 1,
+    "E741 b4db3b9b97fccf3a2298": 1,
+    "E741 c8ac44b1f3ffdb84651b": 1,
+    "E741 f97a4470974b03867ae2": 1
+  },
+  "scripts/tests/test_ci_exact_evaluator_paths.py": {
+    "F401 ceb424bf755dedc0d0f4": 1
+  },
+  "scripts/tests/test_e2e_guard_wiring.py": {
+    "E731 d877aa07ffa9d9e42d4e": 1
+  },
+  "scripts/tests/test_feature_matrix_assemble.py": {
+    "E741 3e198b3f35ec6ff62b7e": 1,
+    "E741 437d4f776dd422ab87c9": 1
+  },
+  "scripts/tests/test_feature_matrix_tiers.py": {
+    "F401 26e67fd26262adfb555d": 1
+  },
+  "scripts/tests/test_inference_corpus_cache.py": {
+    "E741 4312367806029b8672a2": 1,
+    "E741 48bd4b5b1d35ee8e7fb3": 1,
+    "E741 70da9f516dce5047ec3f": 1,
+    "E741 9fe22b421c8202d31886": 1
+  },
+  "scripts/tests/test_main_health.py": {
+    "F541 98830a305b1d9b0aa90b": 1
+  },
+  "scripts/tests/test_mergequeue_cache_posture.py": {
+    "E741 78e2359eb97cf7f3e3e6": 1
+  },
+  "scripts/tests/test_publish_strip.py": {
+    "F401 1fb0341911da5015ebe9": 1
+  },
+  "scripts/tests/test_release_content.py": {
+    "E402 0f5d8f8cb0f92e4943b8": 1,
+    "E402 31eab685833443696a8b": 1,
+    "E402 a6ee5357dd8fd5dc4e18": 1,
+    "E402 f634133bee283f54caf7": 1
+  },
+  "scripts/tests/test_release_prepare.py": {
+    "E402 167038e4185238964c44": 1,
+    "E402 2bdc7f660a443539961b": 1,
+    "E402 a6ee5357dd8fd5dc4e18": 1
+  },
+  "scripts/tests/test_release_publish_guard.py": {
+    "E731 f4e17fd60d1fd45258b6": 1
+  },
+  "scripts/tests/test_release_registry.py": {
+    "E402 adaf7f0261ef6cc10906": 1,
+    "E402 c65375e086bde59c0dc6": 1,
+    "E402 f64ebcbec86812969eed": 1
+  },
+  "scripts/tests/test_release_train.py": {
+    "E402 8e6051078ea920014294": 1,
+    "E402 acd9527fd936203375a7": 1,
+    "E402 db517858c77f3399c5a3": 1
+  },
+  "scripts/tests/test_release_workflows.py": {
+    "E402 2d22942b5e958504330f": 1
+  },
+  "scripts/tests/test_resource_paper.py": {
+    "E402 0b4ad93c2de7bceaf251": 1,
+    "E402 169556dcf3e2c6b04e82": 1,
+    "E402 9ae2bf71cc20069817a6": 1
+  },
+  "scripts/tests/test_sbom_bomref_canonical.py": {
+    "F401 18eacdb9aad4b09727d5": 1
+  },
+  "scripts/tests/test_sbom_purl_canonical.py": {
+    "E741 5adafce1513a78915942": 3,
+    "E741 6fe658a25ed2b05c5eca": 1
+  },
+  "scripts/tests/test_sbom_supplier.py": {
+    "E741 3678b8d20ebc222a5d3d": 1,
+    "E741 9e70b536f4f538dfe50b": 1,
+    "E741 af37c9f9e6a8265a471f": 1,
+    "E741 d12ac766d971ba4280fe": 1,
+    "F841 b65df6967c425c2bad0c": 1
+  },
+  "scripts/tests/test_zk_query_ci.py": {
+    "E402 7fe36eb5377ba2e53693": 1,
+    "E702 0a3030285b73a6204c25": 2,
+    "E702 5fb05ffd164f1bf06729": 2,
+    "E702 67be49f995d46ded569a": 2,
+    "E702 6f148abe03a2b5d1dad0": 2,
+    "E702 cf3b62635a9dda74f67d": 1,
+    "E702 d2c4449d758ddd1c76fe": 2,
+    "E702 dbe929d67e6adc8fd351": 2
+  },
+  "site/scripts/gen-vcq-shape-tables.py": {
+    "E731 70ea906c1d6aaa854e0a": 1
+  },
+  "site/src/lib/shacl-compact.ts": {
+    "no-useless-escape 43660f1327eb91533c91": 2
+  },
+  "site/src/lib/solid-acl.ts": {
+    "no-control-regex 757e8656e73f94297d9c": 1
+  },
+  "site/test/shacl-report.test.mjs": {
+    "no-regex-spaces 053d4da9f3fe7a08fc6e": 1,
+    "no-regex-spaces 470520d9d3a2d5c48074": 1
+  },
+  "zk/native-composition/vendor-support/wasmer/verify.py": {
+    "E731 d820fd72e413f9da543d": 1
+  },
+  "zk/sparql-evaluator/model/Cargo.toml": {
+    "unused-dependency ml-dsa": 1
+  }
+}

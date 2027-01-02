@@ -116,5 +116,5 @@ rdf-canon = "0.15.3"
 # The vendored `src/rdfc/` core keeps upstream's `log` / `earl-reporting` cfg blocks
 # verbatim so it stays diffable against rdf-canon 0.15.3; this crate defines neither
 # feature, so those blocks never compile.
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("log", "earl-reporting"))'] }
+[lints]
+workspace = true

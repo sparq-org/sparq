@@ -74,6 +74,39 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
+      - name: Select affected lint packages
+        if: github.event_name != 'workflow_dispatch'
+        id: lint_packages
+        env:
+          REFRESHED_MERGE: ${{ steps.refresh.outputs.merge }}
+          GROUP_BASE: ${{ github.event.merge_group.base_sha }}
+        run: python3 scripts/package_lints.py --ci --plan
+      - name: Install cargo-machete
+        if: github.event_name != 'workflow_dispatch' && steps.lint_packages.outputs.rust != 'false'
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+        with:
+          tool: cargo-machete@0.10.1
+      - name: Install Ruff
+        if: github.event_name != 'workflow_dispatch' && steps.lint_packages.outputs.py != 'false'
+        run: |
+          python3 -m pip install --target "$RUNNER_TEMP/lint-python" --require-hashes \
+            -r .github/requirements/package-lints.txt
+          echo "$RUNNER_TEMP/lint-python/bin" >> "$GITHUB_PATH"
+      - name: Install ESLint tools outside the checkout
+        if: github.event_name != 'workflow_dispatch' && steps.lint_packages.outputs.js != 'false'
+        run: |
+          npm install --prefix "$RUNNER_TEMP/lint-js" --ignore-scripts --no-audit --no-fund \
+            eslint@9.39.2 @eslint/js@9.39.2 @typescript-eslint/parser@8.50.0 \
+            @typescript-eslint/eslint-plugin@8.50.0 typescript@5.9.3 globals@16.5.0
+      - name: Check changed packages for new findings
+        if: github.event_name != 'workflow_dispatch'
+        env:
+          REFRESHED_MERGE: ${{ steps.refresh.outputs.merge }}
+          GROUP_BASE: ${{ github.event.merge_group.base_sha }}
+          NODE_PATH: ${{ runner.temp }}/lint-js/node_modules
+        run: |
+          python3 scripts/tests/test_package_lints.py
+          python3 scripts/package_lints.py --ci
       - name: Install tomlkit (for test_publish_strip.py)
         if: steps.scope.outputs.tools != 'false'
         run: |

@@ -89,3 +89,6 @@ decision-report = []
 # closure (which is what makes CI test-selection sound for the floor — it replaces the
 # guard test's old runtime read of this file's source).
 sparq-conformance-floors = { path = "../sparq-conformance-floors" }
+
+[lints]
+workspace = true

@@ -59,3 +59,6 @@ getrandom02 = { package = "getrandom", version = "0.2", features = ["js"], optio
 default = []
 # For wasm32-unknown-unknown in a browser; no effect elsewhere.
 browser = ["dep:getrandom", "dep:getrandom02", "sparq-engine/wasm-volatile-builtins"]
+
+[lints]
+workspace = true

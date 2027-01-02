@@ -359,5 +359,5 @@ required-features = ["compose"]
 # (unexpected_cfgs) on the NORMAL build. `cargo kani` sets this cfg itself when it
 # model-checks; under a plain `cargo build`/`clippy`/`test` the cfg is simply off and the
 # harness is stripped, so registering it here is the only change the normal build sees.
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+[lints]
+workspace = true

@@ -20,3 +20,6 @@ publish = false
 
 # INTENTIONALLY EMPTY — adapters depend on this crate, never the reverse.
 [dependencies]
+
+[lints]
+workspace = true

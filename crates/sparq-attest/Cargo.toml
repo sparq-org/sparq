@@ -58,3 +58,6 @@ required-features = ["nitro"]
 [[test]]
 name = "confidential_space"
 required-features = ["confidential-space"]
+
+[lints]
+workspace = true

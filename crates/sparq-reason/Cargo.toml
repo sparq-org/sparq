@@ -282,3 +282,6 @@ required-features = ["compiled-rules"]
 [[test]]
 name = "n3_metered"
 required-features = ["compiled-rules"]
+
+[lints]
+workspace = true

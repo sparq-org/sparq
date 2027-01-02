@@ -1048,7 +1048,30 @@ class OneSideJob(unittest.TestCase):
 
     def test_every_condition_runs_its_step_when_the_scope_says_nothing(self):
         # `!= 'false'`: an output that is missing leaves nothing out.
-        self.assertLessEqual({s["if"] for s in self.steps if "if" in s}, self.CONDITIONS)
+        # Package checks use their own tested-base diff on PRs and groups.
+        # Limit these conditions to their exact steps. A missing output
+        # must install the tool and must never suppress the final check.
+        event = "github.event_name != 'workflow_dispatch'"
+        package_steps = {
+            "Select affected lint packages": event,
+            "Check changed packages for new findings": event,
+            "Install cargo-machete": event + " && steps.lint_packages.outputs.rust != 'false'",
+            "Install Ruff": event + " && steps.lint_packages.outputs.py != 'false'",
+            "Install ESLint tools outside the checkout": event + " && steps.lint_packages.outputs.js != 'false'",
+        }
+        for step in self.steps:
+            if step.get("name") in package_steps:
+                self.assertEqual(step.get("if"), package_steps.pop(step["name"]))
+            elif "if" in step:
+                self.assertIn(step["if"], self.CONDITIONS)
+        self.assertFalse(package_steps)
+        [plan] = [s for s in self.steps if s.get("id") == "lint_packages"]
+        [check] = [s for s in self.steps if s.get("name") == "Check changed packages for new findings"]
+        self.assertEqual(plan["run"], "python3 scripts/package_lints.py --ci --plan")
+        self.assertEqual(check["run"].splitlines()[-1], "python3 scripts/package_lints.py --ci")
+        for step in (plan, check):
+            self.assertEqual(step["env"]["GROUP_BASE"], "${{ github.event.merge_group.base_sha }}")
+            self.assertEqual(step["env"]["REFRESHED_MERGE"], "${{ steps.refresh.outputs.merge }}")
         # A red list hides nothing that comes after it.
         [listed] = [i for i, s in enumerate(self.steps) if s.get("shell") == _side_checks.SHELL]
         for step in self.steps[listed + 1:]:

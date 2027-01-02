@@ -31,3 +31,6 @@ url = "2"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-util"] }
+
+[lints]
+workspace = true

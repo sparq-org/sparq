@@ -67,3 +67,6 @@ wasm-bindgen-test = "0.3"
 [package.metadata.wasm-pack.profile.release]
 # Optimise the wasm for size (the regex automata are the bundle-size risk).
 wasm-opt = ["-Oz"]
+
+[lints]
+workspace = true

@@ -190,6 +190,5 @@ proptest = "1"
 # seam) does not trip `-D warnings` (unexpected_cfgs) on the NORMAL build. `cargo kani` sets
 # this cfg itself when it model-checks; under a normal build the harness is stripped. Mirrors
 # crates/sparq-vectors/Cargo.toml, which registers the same cfg for its `.spqv` validator proof.
-[lints.rust]
-# Internal build-time backing selection for the complete storage test matrix.
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(sparq_backing, values("mapped", "owned"))'] }
+[lints]
+workspace = true

@@ -653,3 +653,6 @@ flate2 = "1"
 bytes = "1"
 h3 = "0.0.9"
 h3-quinn = "0.0.12"
+
+[lints]
+workspace = true

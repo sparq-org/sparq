@@ -201,3 +201,6 @@ oxttl.workspace = true
 [[example]]
 name = "trust_graph_closure"
 required-features = ["cert-graph"]
+
+[lints]
+workspace = true

@@ -40,3 +40,6 @@ wasm-bindgen-test = "0.3"
 [package.metadata.wasm-pack.profile.custom]
 # Read for the `--profile release-wasm` npm build. The level matches sparq-wasm (#3081).
 wasm-opt = ["-O"]
+
+[lints]
+workspace = true

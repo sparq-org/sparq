@@ -31,3 +31,6 @@ oxigraph = { version = "0.5", default-features = false, features = ["rdf-12"] }
 # The pinned hashes of the generated corpora (tests/corpus.rs).
 sha2 = "0.10"
 hex = "0.4"
+
+[lints]
+workspace = true

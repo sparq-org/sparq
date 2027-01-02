@@ -24,3 +24,6 @@ description = "Shared conformance/extension ratchet-floor constants (dev-only, z
 readme = "README.md"
 
 [dependencies]
+
+[lints]
+workspace = true

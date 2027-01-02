@@ -207,3 +207,6 @@ base64 = { version = "0.22", default-features = false, features = ["alloc"], opt
 
 # [dev-dependencies] removed: the W3C rdf-canon suite (and its serde_json/sha2
 # deps) moved to `sparq-canon` with the canonicalization surface (sq-0qip).
+
+[lints]
+workspace = true

@@ -72,3 +72,6 @@ ureq = { version = "3", default-features = false, features = ["rustls", "platfor
 sparq-core = { path = "../sparq-core", version = "0.2.2" }
 # (sq-zvavi) Value-level differential coverage for the SRJ/SRX codecs.
 proptest = "1"
+
+[lints]
+workspace = true

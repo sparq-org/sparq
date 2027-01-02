@@ -39,3 +39,6 @@ getrandom_current = { package = "getrandom", version = "0.3", features = ["wasm_
 [dev-dependencies]
 sparq-engine = { path = "../sparq-engine" }
 serde_json = "1"
+
+[lints]
+workspace = true

@@ -19,3 +19,6 @@ sparq-core = { path = "../sparq-core" }
 sparq-reason = { path = "../sparq-reason", features = ["explain"] }
 sparq-zk = { path = "../sparq-zk" }
 sparq-zk-compose = { path = "../sparq-zk-compose" }
+
+[lints]
+workspace = true

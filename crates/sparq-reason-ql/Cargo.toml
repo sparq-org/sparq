@@ -90,3 +90,6 @@ required-features = ["experimental"]
 name = "ql_npd_requiem_bench"
 required-features = ["experimental"]
 test = true
+
+[lints]
+workspace = true

@@ -44,3 +44,6 @@ sparq-core = { path = "../sparq-core" }
 sparq-engine = { path = "../sparq-engine" }
 num-bigint = "0.4"
 num-traits = "0.2"
+
+[lints]
+workspace = true

@@ -44,3 +44,6 @@ proposed-typed-focus = []
 [dependencies]
 sparq-core = { path = "../sparq-core", version = "0.2.2", default-features = false }
 oxrdf.workspace = true
+
+[lints]
+workspace = true

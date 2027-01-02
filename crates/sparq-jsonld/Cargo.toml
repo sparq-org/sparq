@@ -48,3 +48,6 @@ quick-xml = { version = "0.41", default-features = false, optional = true }
 # Issue #3714 — keep the dependency-free runtime resolver pinned to
 # oxiri's RFC 3986 behaviour without adding a mandatory/shipping dependency.
 oxiri = "0.2"
+
+[lints]
+workspace = true

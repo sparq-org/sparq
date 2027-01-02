@@ -46,3 +46,6 @@ required-features = ["rl-oracle"]
 [[example]]
 name = "dump_closure"
 required-features = ["rl-oracle"]
+
+[lints]
+workspace = true

@@ -273,3 +273,12 @@ opt-level = 2
 opt-level = 3
 lto = "fat"
 codegen-units = 1
+
+# Cargo inherits lint tables as a unit. scripts/package_lints.py checks
+# that private cfg names stay in their original crates.
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(kani)',
+    'cfg(sparq_backing, values("mapped", "owned"))',
+    'cfg(feature, values("log", "earl-reporting"))',
+] }

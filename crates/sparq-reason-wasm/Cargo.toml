@@ -69,3 +69,6 @@ wasm-opt = ["-O"]
 # on cold parse crates + strip=symbols). `--config profile.release-wasm.strip=false` is passed
 # in the build script so wasm-opt can read the wasm `target_features` custom section (which
 # cargo's strip would otherwise discard) — wasm-opt does the final strip.
+
+[lints]
+workspace = true

@@ -49,3 +49,6 @@ rayon = { workspace = true }
 # stays test-only and uses the workspace's existing proptest supply-chain
 # exemption.
 proptest = "1"
+
+[lints]
+workspace = true

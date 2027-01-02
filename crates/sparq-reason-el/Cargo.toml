@@ -156,3 +156,6 @@ required-features = ["rbox", "hasse"]
 [[example]]
 name = "par_phase_bench"
 required-features = ["par"]
+
+[lints]
+workspace = true

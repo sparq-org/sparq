@@ -117,3 +117,6 @@ sparq-engine = { path = "../sparq-engine", version = "0.2.2" }
 # SPARQL Update text (`Footprint::of_sparql`). Workspace-patched to the vendored
 # W3C-conformance fork, same as the engine — both parsers must agree on syntax.
 spargebra.workspace = true
+
+[lints]
+workspace = true

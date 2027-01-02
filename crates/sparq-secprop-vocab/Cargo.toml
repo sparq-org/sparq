@@ -54,3 +54,6 @@ rustdoc-args = ["--cfg", "docsrs"]
 # subjects against the constants. Test-only, so consumers never link these.
 oxttl.workspace = true
 oxrdf.workspace = true
+
+[lints]
+workspace = true

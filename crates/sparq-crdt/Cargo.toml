@@ -59,3 +59,6 @@ required-features = ["origin-update"]
 [[test]]
 name = "origin_update"
 required-features = ["origin-update"]
+
+[lints]
+workspace = true
