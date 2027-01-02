@@ -1,0 +1,6 @@
+# RDF fixture tests on the Ubuntu x86-64 runner (CPython 3.11 through 3.14).
+pyoxigraph==0.5.14 \
+    --hash=sha256:d36392ecdf55d2c67f4ac74da539fd0da899dfa5dc042593b8f3293877d2e036 \
+    --hash=sha256:c021113cf40bcda7a547166d6de0cc30181ccb6f4b804a23b0963ce260be4bb7 \
+    --hash=sha256:28055a09ebdbb0b65af8c52dbf89d472cfae15336d6254004f1c4f839bb27bdb \
+    --hash=sha256:73a9c3fa85c873adb93863092799f102ef379d5fc1f93b868ab3a179c78ae554
