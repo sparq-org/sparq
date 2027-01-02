@@ -2263,6 +2263,7 @@ identities and resource IRIs by design (see the privacy-boundary note above).
     `--verbose --log-full-requests`.
   - Formats: Turtle, TriG, N-Triples, N-Quads, and RDF/XML and JSON-LD in builds that have them. A
     JSON-LD document whose context is another address is refused: contexts are not fetched.
+    Named graphs keep their names; with `INTO GRAPH`, a document that has any is a `400`.
   - `LOAD <file://…>` stays refused.
 - **Feature flags.** `server` (default-on) pulls axum/tokio/tower — the binary needs it
   (`required-features = ["server"]`). `?generation=N` pinning + the `Sparq-Generation`

@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`LOAD` keeps named graphs**, as SPARQL 1.2 Update says: without `INTO GRAPH`, the graphs of a
+  TriG, N-Quads or JSON-LD document go to the graphs of the same names. With `INTO GRAPH`, a
+  document that has named graphs is now an error. Before, the triples of all its graphs went to one
+  graph (#8158).
 - **sparq-engine:** a streamed SELECT with `ORDER BY` skips the sort if the last join already
   gives the solutions in that order. The first solutions leave earlier, and `LIMIT` ends the
   join early (#2811).
