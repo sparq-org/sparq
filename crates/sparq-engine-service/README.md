@@ -59,7 +59,7 @@ let _ = out;
 ### Opt-in by construction
 
 The workspace builds this crate by default with the client off. `sparq-engine` pulls
-it in only through `service`. The ureq HTTP client is excluded on `wasm32`.
+it in through `service` or `load-http`. The ureq HTTP client is excluded on `wasm32`.
 The crate is `#![forbid(unsafe_code)]`.
 
 ## 📚 Learn more

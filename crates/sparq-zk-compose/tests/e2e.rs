@@ -6470,6 +6470,18 @@ fn explicit_min_version_drives_freshness_and_curation_together() {
 /// The hidden-issuer Merkle depth the fixtures use (matches hidden_issuer_d4).
 const HI_DEPTH: u32 = 4;
 
+/// The depth for key sets that don't fit into [`HI_DEPTH`] (matches hidden_issuer_d10).
+const HI_DEPTH_LARGE: u32 = 10;
+
+/// The smallest compiled depth whose tree holds `keys` issuers.
+fn hi_depth_for(keys: usize) -> u32 {
+    if keys <= 1 << HI_DEPTH {
+        HI_DEPTH
+    } else {
+        HI_DEPTH_LARGE
+    }
+}
+
 /// A key set K of 4 trusted issuers (seeds 1, 5, 6, 7), the relying party's
 /// EXTERNAL trust anchor, with the hidden-issuer path enabled at depth 4. The
 /// signing issuer (seed 1, the fixture issuer attest_all uses) is one member; the
@@ -6553,7 +6565,7 @@ fn hi_message_unbound(commitment: &Fr, salt: &Fr) -> Fr {
     sparq_zk::sig::commitment_message_with_status(commitment, salt, &status_ref)
 }
 
-/// Prove the hidden_issuer_d4 circuit: `signer_sk` signed `m` (the status-bound
+/// Prove the hidden_issuer circuit that fits the key set: `signer_sk` signed `m` (the status-bound
 /// message over `commitment`/`salt`; METHOD-BOUND unless `method_bound` is
 /// false, which selects the legacy unbound message); membership is proved against the tree of
 /// `keyset`. `keyset` MUST be the canonical-order key set both prover and verifier
@@ -6599,19 +6611,20 @@ fn prove_hidden_issuer(
     let sig = sparq_zk::sig::signature_from_hex(&sig_hex).unwrap();
     let schnorr = sparq_zk::sig::in_circuit_witness(&signer_sk.public_key(), &m, &sig).unwrap();
     let pks: Vec<_> = keys_in_order.iter().map(|s| s.public_key()).collect();
-    let root = key_set_root(&pks, HI_DEPTH).expect("root");
-    let siblings = key_membership_witness(&pks, HI_DEPTH, signer_index).expect("path");
+    let depth = hi_depth_for(pks.len());
+    let root = key_set_root(&pks, depth).expect("root");
+    let siblings = key_membership_witness(&pks, depth, signer_index).expect("path");
     let witness = HiddenIssuerWitness { schnorr, index: signer_index, siblings };
     let toml = hidden_issuer_prover_toml(challenge, &m, &root, &witness);
-    let id = CircuitId::HiddenIssuer { depth: HI_DEPTH };
+    let id = CircuitId::HiddenIssuer { depth };
     let out = scratch(tag);
     let art = prover.prove_in(&id, &toml, &out, tag).expect("hidden-issuer prove succeeds");
     // The public root we ATTACH is the verifier's authoritative root (the keyset
     // the verifier trusts); for the in-set case this equals `root`.
-    let auth_root = keyset.hidden_issuer_root(HI_DEPTH).expect("auth root");
+    let auth_root = keyset.hidden_issuer_root(depth).expect("auth root");
     HiddenIssuerAttestation {
         commitment: FieldHex::from_field(commitment),
-        depth: HI_DEPTH,
+        depth,
         key_set_root: FieldHex::from_field(&auth_root),
         message: FieldHex::from_field(&m),
         // sq-xxg: carry the salt so this attestation is self-contained
@@ -6625,9 +6638,12 @@ fn prove_hidden_issuer(
 /// Both the prover (membership path) and the verifier (authoritative root) commit
 /// K in this order, so the index/path/root agree.
 fn hi_canonical_signers() -> Vec<SecretKey> {
-    let ks = hi_keyset();
-    // Reproduce the canonical order: sort the seed keys by normalized hex.
-    let mut seeds: Vec<(String, u64)> = [1u64, 5, 6, 7]
+    canonical_signers(&[1, 5, 6, 7])
+}
+
+/// The secret keys of `seeds`, in the order of a `KeySet`: sorted by normalized hex.
+fn canonical_signers(seeds: &[u64]) -> Vec<SecretKey> {
+    let mut seeds: Vec<(String, u64)> = seeds
         .iter()
         .map(|s| {
             let hex = public_key_to_hex(&test_issuer_sk(*s).public_key());
@@ -6635,7 +6651,6 @@ fn hi_canonical_signers() -> Vec<SecretKey> {
         })
         .collect();
     seeds.sort();
-    let _ = ks;
     seeds.into_iter().map(|(_, s)| test_issuer_sk(s)).collect()
 }
 
@@ -6693,6 +6708,48 @@ fn hidden_issuer_in_set_verifies_and_key_is_private() {
         &keyset, &fresh_policy(), &HolderRegistry::empty(), &HolderBindingPolicy::allow_bearer(), &EntailmentPolicy::simple_only(), &nonce_for("0x2a"), &InMemorySeenNonces::new(),
     )
     .expect("in-set hidden-issuer attestation verifies end-to-end");
+    support::complete(live);
+}
+
+/// More than 16 trusted issuers: the set doesn't fit into hidden_issuer_d4, and the
+/// proof of hidden_issuer_d10 verifies end to end for a signer beyond index 15.
+#[test]
+#[ignore = "slow: full bb prove of a scan + the hidden-issuer member for 1,024 keys"]
+fn hidden_issuer_in_a_set_of_more_than_sixteen_keys_verifies() {
+    let Some(live) = support::gate(
+        "hidden_issuer_in_a_set_of_more_than_sixteen_keys_verifies",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    let seeds: Vec<u64> = (1..=20).collect();
+    let signers = canonical_signers(&seeds);
+    let trusted = KeySet::from_hex_keys(signers.iter().map(|s| public_key_to_hex(&s.public_key())));
+    assert!(trusted.hidden_issuer_root(HI_DEPTH).is_none(), "20 keys don't fit into depth 4");
+    let keyset = trusted.clone().with_hidden_issuer_depth(HI_DEPTH_LARGE);
+    let signer_index = 17;
+    let signer = &signers[signer_index];
+    let signer_hex = public_key_to_hex(&signer.public_key());
+    assert_eq!(keyset.member_index(&signer_hex), Some(signer_index));
+
+    let prover = CircuitProver::from_crate_root();
+    let (mut manifest, c, salt) = hi_scan_manifest(&prover, signer, "hi_large_scan");
+    let hidden = prove_hidden_issuer(
+        &prover, &keyset, &signers, signer, signer_index as u64, &c, &salt, &Fr::from(0x2au64), true, "hi_large",
+    );
+    assert_eq!(hidden.depth, HI_DEPTH_LARGE);
+    manifest.hidden_issuer_attestations = vec![hidden];
+    let verify = |keyset: &KeySet, tag: &str| {
+        verify_manifest(
+            &manifest, &prover, &scratch(tag),
+            keyset, &fresh_policy(), &HolderRegistry::empty(), &HolderBindingPolicy::allow_bearer(), &EntailmentPolicy::simple_only(), &nonce_for("0x2a"), &InMemorySeenNonces::new(),
+        )
+    };
+    verify(&keyset, "hi_large_ok").expect("the signer is one of 20 trusted issuers");
+    // One trusted issuer less gives another root, although the signer is still trusted.
+    let others = signers[1..].iter().map(|s| public_key_to_hex(&s.public_key()));
+    let smaller = KeySet::from_hex_keys(others).with_hidden_issuer_depth(HI_DEPTH_LARGE);
+    verify(&smaller, "hi_large_other_set").expect_err("the proof is about another key set");
     support::complete(live);
 }
 

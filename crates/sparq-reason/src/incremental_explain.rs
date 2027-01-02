@@ -472,8 +472,8 @@ enum DrStep {
 
 impl MaterializedOwlGraph {
     /// One derivation of `t` from the current asserted base, or `None` if `t` is not in
-    /// the closure, the graph runs in [`OwlMode::Fallback`] (recursive/equality features —
-    /// no counting state to explain from; documented limitation), or a cap is exceeded.
+    /// the closure, a cap is exceeded, or `t` is derived only and the graph runs in
+    /// [`OwlMode::Fallback`].
     pub fn why(&self, dict: &Dict, t: [Id; 3]) -> Option<ProofTree> {
         self.why_with(dict, t, ExplainOpts::default())
     }
@@ -1113,10 +1113,9 @@ impl MaterializedN3Graph {
     /// conclusions containing freshly-minted existential blanks, whose labels differ
     /// between runs; documented limitation).
     ///
-    /// Unlike the RDFS/OWL siblings there is no incremental bookkeeping to reconstruct
-    /// from (counted N3 firings are rule-and-binding specific), so this RE-RUNS the batch
-    /// engine with proof recording over the rules + the current base — cost is a full
-    /// materialization per call, paid only when asked. Rules are identified as
+    /// The graph can explain a validated assertion directly. Otherwise it runs the batch
+    /// engine again with proof recording over the rules and current base. A failed run or
+    /// an exceeded proof cap yields `None`. Rules are identified as
     /// `n3-rule-<i>`, `i` indexing the rules document's forward rules in order.
     pub fn why(&self, fact: &[N3Term; 3]) -> Option<ProofTree> {
         self.why_with(fact, ExplainOpts::default())

@@ -59,15 +59,9 @@
 //!   reject HERE before the unbounded canonical-key path, via the crate-internal
 //!   `xsd_facets` table shared with the RIF front-end (#5337), so the D-entailment
 //!   value space does not depend on the SPARQL numeric parser.
-//! - **`parse_xsd_double` (local double/float parser) MIGRATED in sq-s3b10.**
-//!   The local blocklist (`contains("inf")`, case-sensitive) was replaced by the shared
-//!   `sparq_substrate::numeric::parse_xsd_f64` / `parse_xsd_f32`, so dtype.rs and the
-//!   SPARQL evaluator now use IDENTICAL XSD-conformant acceptance. `Infinity` /
-//!   `-Infinity` / `NAN` / `nan` are REJECTED by both (XSD forbids them; the valid
-//!   specials are `INF` / `-INF` / `NaN` only). This is a **documented Some→None
-//!   tightening** for those four spellings — the reasoner was more lenient than the
-//!   evaluator, the exact anti-pattern the module-doc warned against. D-entailment
-//!   conformance suite stays green (no W3C test uses those forbidden spellings).
+//! - The reasoner and evaluator share `sparq_substrate::numeric::parse_xsd_f64`
+//!   and `parse_xsd_f32`. Both accept `INF`, `+INF`, `-INF` and `NaN` and reject
+//!   `Infinity`, `-Infinity`, `NAN` and `nan`.
 //! - **The integer/decimal KEY stays `canon_decimal`; it does NOT delegate to
 //!   `Num::cmp_relational` (sq-fvxko, issue #3137).** That follow-on was
 //!   proposed as behaviour-neutral. It is not, in two measured ways — pinned by
@@ -355,7 +349,8 @@ pub fn materialize_d(d: &Recognized, dict: &mut Dict, triples: &mut Vec<[Id; 3]>
 /// Datatypes this module has a value mapping for (so rdfD1 / value comparison can
 /// judge well-formedness). Derived from `DTYPE_TABLE` — the single source of truth.
 ///
-/// `rdf:langString` and `rdf:dirLangString` are special cases (not in the XSD namespace).
+/// `rdf:langString` and `rdf:dirLangString` return true, but [`d_value_key`] needs more than
+/// the lexical form and datatype to compare language-tagged literals and returns `None` for them.
 /// An UNRECOGNIZED-shaped IRI returns false (we cannot judge it, so we never type
 /// or clash on it — conservative).
 ///
@@ -371,8 +366,8 @@ pub fn has_value_mapping(dt: &str) -> bool {
 }
 
 /// A CANONICAL, value-space comparison key for a typed literal: two literals denote
-/// the same D-value iff their keys are equal. `None` = ill-formed for its datatype
-/// (no value), or a datatype with no value mapping here.
+/// the same D-value when both keys exist and are equal. Returns `None` for an invalid
+/// lexical form, a datatype without a mapping or `rdf:langString`.
 ///
 /// Numbers in the integer/decimal value space share ONE key form
 /// ([`DValue::Decimal`], a canonical decimal STRING — never an `f64`), so
@@ -555,8 +550,8 @@ pub fn d_value_key(lex: &str, dt: &str) -> Option<DValue> {
     None
 }
 
-/// True D-value equality for two typed literals under recognized-map semantics.
-/// Equal iff both have a value mapping AND their canonical value keys coincide.
+/// Returns true when both [`d_value_key`] calls yield the same key. Returns false
+/// for `rdf:langString`, even for identical lexical forms.
 pub fn d_value_eq(lex_a: &str, dt_a: &str, lex_b: &str, dt_b: &str) -> bool {
     match (d_value_key(lex_a, dt_a), d_value_key(lex_b, dt_b)) {
         (Some(a), Some(b)) => a == b,

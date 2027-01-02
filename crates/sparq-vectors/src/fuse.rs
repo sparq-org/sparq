@@ -74,6 +74,11 @@ pub const RRF_K: f64 = 60.0;
 /// (earlier list, then earlier rank), so the result is deterministic.
 ///
 /// Use [`RRF_K`] for `k` unless you have a reason not to.
+/// Each occurrence contributes, including repeated items in one list.
+///
+/// # Panics
+///
+/// Panics if `k` is nonpositive or NaN.
 pub fn fuse_rrf<T: Clone + Eq + Hash>(
     lists: &[&[(T, f64)]],
     k: f64,
@@ -95,7 +100,7 @@ pub fn fuse_rrf<T: Clone + Eq + Hash>(
 /// across `(list, rank)` order, deterministically.
 ///
 /// # Panics
-/// If `k ≤ 0`, or any weight is negative or non-finite.
+/// If `k` is nonpositive or NaN, or any weight is negative or non-finite.
 pub fn fuse_rrf_weighted<T: Clone + Eq + Hash>(
     lists: &[(&[(T, f64)], f64)],
     k: f64,
@@ -159,7 +164,7 @@ pub type Retriever<'r, Q, T> = &'r mut dyn FnMut(&Q) -> Vec<(T, f64)>;
 /// no retrievers, or all-empty results yield an empty `Vec`.
 ///
 /// # Panics
-/// If `k ≤ 0` (propagated from [`fuse_rrf`]).
+/// If `k` is nonpositive or NaN (propagated from [`fuse_rrf`]).
 pub fn hybrid_search<Q, T: Clone + Eq + Hash>(
     query: &Q,
     top_k: usize,
@@ -178,10 +183,15 @@ pub fn hybrid_search<Q, T: Clone + Eq + Hash>(
 /// contributing 0 for it. Returns the top `top_k`, best first; ties break by first
 /// appearance (list `a` order, then list `b`), deterministically.
 ///
-/// `alpha` is the text-vs-other balance: `1.0` = only `a`, `0.0` = only `b`, `0.5` =
-/// equal. Because both lists are normalized first, `alpha` compares like with like
+/// Every occurrence contributes. At `alpha = 1` only `a` contributes to the score,
+/// and at `alpha = 0` only `b` does. Items from either list remain eligible at both
+/// endpoints. At `0.5` both lists have equal weight. Normalization lets you combine scores
 /// even when the raw scales differ (cosine vs Jaccard). Prefer [`fuse_rrf`] when you
 /// don't want to tune anything.
+///
+/// # Panics
+///
+/// Panics if `alpha` is NaN or outside the inclusive range `0.0..=1.0`.
 pub fn fuse_scores<T: Clone + Eq + Hash>(
     a: &[(T, f64)],
     b: &[(T, f64)],

@@ -38,6 +38,14 @@ mapfile -t MEMBERS < <(python3 -c \
 cd "$COMPOSE_DIR"
 nargo compile --workspace >/dev/null 2>&1
 
+# One count per processor at a time. A failed count leaves an empty file, which stops the
+# script below.
+COUNTS="$(mktemp -d)"
+trap 'rm -rf "$COUNTS"' EXIT
+export COUNTS
+printf '%s\n' "${MEMBERS[@]}" | xargs -P "$(nproc)" -I{} \
+  sh -c 'bb gates -s ultra_honk -b "target/{}.json" >"$COUNTS/{}" 2>/dev/null || true'
+
 printf '{\n'
 printf '  "timestamp": "%s",\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 printf '  "tool": "bb gates -s ultra_honk",\n'
@@ -47,8 +55,8 @@ printf '  "benchmarks": {\n'
 last=$(( ${#MEMBERS[@]} - 1 ))
 for i in "${!MEMBERS[@]}"; do
   pkg="${MEMBERS[$i]}"
-  size=$(bb gates -s ultra_honk -b "target/$pkg.json" 2>/dev/null \
-    | python3 -c "import sys,json; print(json.load(sys.stdin)['functions'][0]['circuit_size'])")
+  size=$(python3 -c "import sys,json; print(json.load(sys.stdin)['functions'][0]['circuit_size'])" \
+    <"$COUNTS/$pkg")
   comma=","; [ "$i" -eq "$last" ] && comma=""
   printf '    "%s": { "circuit_size": %s }%s\n' "$pkg" "$size" "$comma"
 done

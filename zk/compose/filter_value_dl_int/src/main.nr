@@ -18,8 +18,8 @@ fn main(
     // -- public --
     challenge: pub Field,    // verifier nonce (replay binding S2.5)
     operand_enc: pub Field,  // the hidden column's dual-leaf term encoding (scan anchor)
-    op: pub u32,             // 0=lt 1=le 2=gt 3=ge 4=eq 5=ne
-    bound: pub u64,          // the FILTER's constant operand
+    op: pub Field,             // 0=lt 1=le 2=gt 3=ge 4=eq 5=ne
+    bound: pub Field,          // the FILTER's constant operand
     datatype_const: pub Field, // blake3(datatype IRI) as a field (xsd:integer)
     expected: pub bool,      // the disclosed verdict for this operand
     // -- private --

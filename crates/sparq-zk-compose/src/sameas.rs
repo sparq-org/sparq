@@ -52,14 +52,12 @@
 //! - **Blank nodes.** Blank-node encodings are salt-dependent, so a `sameAs`
 //!   edge touching a bnode is per-graph; the estate's cross-graph non-bnode
 //!   (Q6) obligation is unchanged and NOT discharged here.
-//! - **No cost claim.** The in-circuit gadget's cost has NOT been measured
-//!   (`bb gates` has not been run over a compiled monomorphisation), and repo
-//!   policy forbids an unmeasured figure.
 //! - **Status.** Research-grade, NOT externally audited (`sq-qhy4`); the
 //!   composition seam is the maintainer's own not-yet-sound position. This
 //!   module is the host MIRROR + witness builder: no `ProofManifest` schema,
-//!   `CircuitId`, or `verify_manifest` dispatch binds a `sameas` proof yet, and
-//!   no compiled `sameas_k{K}_n{N}_u{U}` bin package exists.
+//!   `CircuitId`, or `verify_manifest` dispatch binds a `sameas` proof yet. The
+//!   compiled `sameas_k{K}_n{N}_u{U}` packages are proved and verified in
+//!   `tests/inference_circuits.rs` only.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 

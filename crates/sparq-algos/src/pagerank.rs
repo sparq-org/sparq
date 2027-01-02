@@ -2,13 +2,12 @@
 //!
 //! The classic random-surfer formulation: at each step the surfer follows a uniformly
 //! random out-edge with probability `damping`, and teleports to a uniformly random node
-//! with probability `1 - damping`. The returned vector is the stationary distribution —
-//! it sums to 1.0 (modulo floating-point) and `rank[i]` is the long-run probability of
-//! being at node `i`.
+//! with probability `1 - damping`. For a nonempty graph the last iterate estimates the
+//! stationary distribution. The iteration cap can stop the calculation before convergence.
 //!
 //! **Dangling nodes** (no out-edges) would leak rank mass; the standard fix is applied —
 //! their mass is redistributed uniformly across all nodes each iteration, so the vector
-//! stays a probability distribution and the result is independent of dangling structure.
+//! stays a probability distribution.
 
 use crate::graph::NodeGraph;
 

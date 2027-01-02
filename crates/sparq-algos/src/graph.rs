@@ -1,10 +1,9 @@
 //! The directed adjacency view that every algorithm in this crate runs over.
 //!
-//! [`NodeGraph`] projects a [`sparq_core::Graph`] onto a *node graph*: subjects and
-//! objects of triples become **nodes**, and each triple `(s, p, o)` contributes a
-//! directed edge `s → o` (the predicate `p` is dropped — these are *topology* algorithms;
-//! see the crate docs for predicate filtering). The projection is built once, in a single
-//! pass over `Graph::iter_ids`, and is keyed by **dense, contiguous node indices**
+//! [`NodeGraph`] projects the default graph of a [`sparq_core::Graph`] onto a directed
+//! graph. Subjects and eligible objects become nodes. Each distinct pair of subject and
+//! eligible object contributes one edge regardless of predicate. The projection uses one
+//! pass over `Graph::iter_ids` and assigns **dense, contiguous node indices**
 //! (`0..n`) so the algorithms can use flat `Vec`s rather than hash maps on the hot path.
 //! Each node index maps back to its sparq-core dictionary [`Id`] (and hence to an
 //! [`oxrdf::Term`]) via [`NodeGraph::dict_id`] / [`NodeGraph::term`].
@@ -72,8 +71,8 @@ impl NodeGraph {
     ///
     /// # Determinism
     ///
-    /// Node indices `0..n` are assigned in **canonical ascending-term order** (the
-    /// `oxrdf::Term` total order), NOT in graph traversal / dictionary-id order. This makes
+    /// Node indices `0..n` follow ascending lexicographic order of `oxrdf::Term::to_string()`
+    /// including blank node labels. This makes
     /// the view — and hence every algorithm over it — REPRODUCIBLE regardless of how the
     /// source graph's dictionary ids were assigned. That matters because `sparq-core`'s
     /// parallel sharded dictionary merge (the default `parallel` feature) assigns ids in a
@@ -179,6 +178,10 @@ impl NodeGraph {
     }
 
     /// The sparq-core dictionary [`Id`] of node `i`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `i >= self.len()`.
     #[inline]
     pub fn dict_id(&self, i: usize) -> Id {
         self.dict_ids[i]
@@ -191,12 +194,20 @@ impl NodeGraph {
 
     /// Resolves node `i` back to its [`oxrdf::Term`] via the source graph's dictionary.
     /// `graph` must be the same graph the view was built from (the ids are its dict ids).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `i >= self.len()`.
     #[inline]
     pub fn term(&self, graph: &Graph, i: usize) -> Term {
         graph.dict().term(self.dict_ids[i])
     }
 
-    /// Out-neighbours (targets of out-edges) of node `i`.
+    /// Out-neighbours (targets of out-edges) of node `i`. Returned in ascending index order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `i >= self.len()`.
     #[inline]
     pub fn out_neighbors(&self, i: usize) -> &[u32] {
         let lo = self.out_offsets[i] as usize;
@@ -204,7 +215,11 @@ impl NodeGraph {
         &self.out_targets[lo..hi]
     }
 
-    /// In-neighbours (sources of in-edges) of node `i`.
+    /// In-neighbours (sources of in-edges) of node `i`. Returned in ascending index order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `i >= self.len()`.
     #[inline]
     pub fn in_neighbors(&self, i: usize) -> &[u32] {
         let lo = self.in_offsets[i] as usize;
@@ -213,12 +228,20 @@ impl NodeGraph {
     }
 
     /// Out-degree of node `i` (number of distinct out-neighbours).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `i >= self.len()`.
     #[inline]
     pub fn out_degree(&self, i: usize) -> usize {
         self.out_neighbors(i).len()
     }
 
     /// In-degree of node `i` (number of distinct in-neighbours).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `i >= self.len()`.
     #[inline]
     pub fn in_degree(&self, i: usize) -> usize {
         self.in_neighbors(i).len()

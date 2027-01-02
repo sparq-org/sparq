@@ -171,13 +171,12 @@ pub fn apply_delta_nquads(graph: &mut Graph, inserts: &str, deletes: &str) -> Re
 /// query (e.g. to answer a Solid `HEAD` or to decide create-vs-update).
 ///
 /// `triples` is the default-graph triple count; `named_graphs` is the number of
-/// distinct named graphs (named-graph-per-document deployments map one resource to
-/// one named graph). Both are O(1)/O(graphs) reads, not a query evaluation.
+/// entries in [`Graph::named`], including repeated names. Neither count runs a query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Metadata {
     /// Triples in the default graph ([`Graph::len`]).
     pub triples: usize,
-    /// Distinct named graphs in the dataset.
+    /// Named graph entries, including repeated names.
     pub named_graphs: usize,
 }
 
