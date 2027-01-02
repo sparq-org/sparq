@@ -27,6 +27,10 @@
 
 mod json;
 
+// Memory grows in larger steps: see the crate.
+#[cfg(target_arch = "wasm32")]
+extern crate sparq_wasm_alloc as _;
+
 use oxrdf::{BlankNode, NamedOrBlankNode, Term, Triple};
 use sparq_core::dict::{Dict, Id, NO_ID};
 use sparq_core::Graph;

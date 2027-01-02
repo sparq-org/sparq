@@ -20,6 +20,9 @@
 use sparq_wasm::Store;
 use wasm_bindgen_test::*;
 
+#[path = "../../sparq-wasm-alloc/testing/steps.rs"]
+mod steps;
+
 const DATA: &str = r#"@prefix ex: <http://ex/> .
     ex:alice ex:name "Alice" ; ex:age 30 ; ex:knows ex:bob .
     ex:bob ex:name "Bob"@en ; ex:age 25 ."#;

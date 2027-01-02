@@ -52,11 +52,13 @@ register distinguishes two trust classes of `unsafe`:
 ## Register
 
 Run `python3 scripts/unsafe-gate.py --list` for live locations and `--check` for
-register and live counts by crate and in total. Two allocator cases merit special
+register and live counts by crate and in total. Three allocator cases merit special
 attention. **`sparq-lws-core`** (sq-gg0qq.2) ships a `forbid(unsafe_code)` library and
 binary. Its counting allocators are confined to examples and tests.
 **`sparq-lws-wasm`** (sq-wubkf) ships a bounded `#[global_allocator]` for wasm32
 linear memory. Its root uses `deny(unsafe_code)` with one `#[allow(unsafe_code)]` module.
+**`sparq-wasm-alloc`** is the allocator of the `sparq-wasm`, `sparq-dl-wasm` and
+`sparq-reason-wasm` bundles, which keep `forbid(unsafe_code)`.
 
 Recurring invariant shorthands used below:
 - **POD-bytes** — `[u32;3]` / `u32` / `u64` / `f64` are plain-old-data with no invalid
@@ -371,7 +373,7 @@ the examples run on the standard toolchain.
 
 ### `sparq-lws-wasm` — the SHIPPING bounded `#[global_allocator]`
 
-(sq-wubkf.) The only **shipping** `#[global_allocator]` sites in the register. On `wasm32` the
+(sq-wubkf.) On `wasm32` the
 whole Solid pod lives in one linear memory; when growth fails, the allocation-error handler aborts,
 which under the release profile's `panic=abort` lowers to an `unreachable` trap that poisons the
 instance and answers the request with nothing. `memory::BoundedAlloc` keeps a running live-byte
@@ -402,6 +404,26 @@ standard toolchain. Miri does not model a `#[global_allocator]` that calls `Syst
 | `src/memory.rs BoundedAlloc::alloc fn` | `unsafe fn alloc` | caller's `layout` contract forwarded | `System.alloc(layout)` unchanged; only the returned pointer's nullness is inspected before recording `layout.size()`, so a failed allocation is not counted as live. |
 | `src/memory.rs BoundedAlloc::dealloc fn` | `unsafe fn dealloc` | `ptr` came from this allocator with this `layout` | `System.dealloc(ptr, layout)` unchanged; holds because every `alloc`/`realloc` also forwarded to `System`. The counter decrement is balanced by construction — the allocator is installed before the first allocation, so no pointer predates it. |
 | `src/memory.rs BoundedAlloc::realloc fn` | `unsafe fn realloc` | caller's `ptr`/`layout`/`new_size` contract forwarded | `System.realloc(ptr, layout, new_size)` unchanged; only the returned pointer's nullness is inspected before recording the `layout.size()` → `new_size` delta, so a failed realloc leaves the old size counted (which it still is). |
+
+### `sparq-wasm-alloc` — the shipping `#[global_allocator]` of the browser and Node bundles
+
+The standard allocator asks a WebAssembly host for one page at a time, and Node answers many of
+these growths with a full garbage collection. `global::Stepped` is `System`, except that each
+growth takes a quarter of the present memory more. It does so by allocating a block of that size
+and freeing it at once, so that `System` keeps the pages for later requests. `GlobalAlloc` is an
+`unsafe` trait, so there is no safe way to do this. The code is a crate of its own, and the bundles
+that link it stay `forbid(unsafe_code)`.
+
+**Not** a B5 (untrusted-input) surface. Bounded by review, by `clippy::undocumented_unsafe_blocks`
+at the crate root, and by the Node tests of the three bundles, which all run on this allocator.
+
+| Site | Kind | Invariant relied on | Why sound / how bounded |
+|---|---|---|---|
+| `src/lib.rs global::reserve alloc` | `System.alloc` and `System.dealloc` of a block of its own | size is not zero; same `layout` for both | `step` is at least 1 MiB, and `Layout::from_size_align` has checked it. The block is freed before anything else sees it, never written to, and a null pointer is not freed. |
+| `src/lib.rs global::Stepped impl:GlobalAlloc` | `unsafe impl GlobalAlloc for Stepped` | forward-to-`System` | every method hands its arguments unchanged to `System` and returns its pointer unchanged. `grown` runs after the call and touches only a page counter and the block of `reserve`. |
+| `src/lib.rs global::Stepped::alloc fn` | `unsafe fn alloc` | caller's `layout` contract forwarded | `System.alloc(layout)` unchanged. |
+| `src/lib.rs global::Stepped::dealloc fn` | `unsafe fn dealloc` | `ptr` came from this allocator with this `layout` | `System.dealloc(block, layout)` unchanged; holds because every `alloc`/`realloc` also forwarded to `System`. |
+| `src/lib.rs global::Stepped::realloc fn` | `unsafe fn realloc` | caller's `ptr`/`layout`/`new_size` contract forwarded | `System.realloc(block, layout, size)` unchanged. |
 
 ## NEEDS-REVIEW
 

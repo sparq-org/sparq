@@ -65,6 +65,10 @@
 //! can panic. Use the underlying Rust APIs for native error handling.
 #![forbid(unsafe_code)] // sq-emay: crate has zero `unsafe`
 
+// Memory grows in larger steps: see the crate.
+#[cfg(target_arch = "wasm32")]
+extern crate sparq_wasm_alloc as _;
+
 use sparq_core::Graph;
 use wasm_bindgen::prelude::*;
 

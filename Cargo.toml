@@ -23,6 +23,7 @@ default-members = [
     "crates/sparq-server",
     "crates/sparq-serve",
     "crates/sparq-wasm",
+    "crates/sparq-wasm-alloc",
     "crates/sparq-py",
     "crates/sparq-reason",
     "crates/sparq-shacl",

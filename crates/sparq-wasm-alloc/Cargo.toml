@@ -1,0 +1,8 @@
+[package]
+name = "sparq-wasm-alloc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Global allocator for sparq's WebAssembly bundles: the memory grows in larger steps"

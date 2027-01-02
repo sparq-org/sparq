@@ -8,6 +8,9 @@
 use sparq_dl_wasm::check_owl_dl;
 use wasm_bindgen_test::*;
 
+#[path = "../../sparq-wasm-alloc/testing/steps.rs"]
+mod steps;
+
 const TBOX: &str = r#"
 @prefix : <http://ex/> .
 @prefix owl: <http://www.w3.org/2002/07/owl#> .

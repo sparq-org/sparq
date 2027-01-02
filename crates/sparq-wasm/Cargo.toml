@@ -77,6 +77,7 @@ oxttl = { workspace = true, optional = true }
 # select getrandom's browser backend (crypto.getRandomValues). The matching
 # `--cfg getrandom_backend="wasm_js"` is set in .cargo/config.toml.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+sparq-wasm-alloc = { path = "../sparq-wasm-alloc" }
 getrandom = { version = "0.3", features = ["wasm_js"] }
 # sq-1dd5t: the `canon` feature pulls `sparq-canon`, whose `rdf-canon` ->
 # oxrdf-0.2 bridge transitively pulls getrandom 0.2 (via rand 0.8). getrandom 0.2 uses
