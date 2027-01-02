@@ -3,19 +3,19 @@
   "7797": {
    "cargo": true,
    "failed": {
-    "at": "2027-01-01T22:24:37.948334+00:00",
+    "at": "2027-01-02T09:15:25.640787+00:00",
     "note": "ci-fast ended as failure"
    },
    "message": "This updates quick-xml.\n",
    "note": "ci-fast ended as failure",
    "reason": "",
    "rules": "b7ba30b841b8dfccbfe33a718e33c7e1c180f5bb5342e6cd3f3c606e6af2f772",
-   "sha": "d8ff265817f22ae2d5e2eae1788446df61c1761c"
+   "sha": "e6327be91264b05f425002fa4e97caba284500b7"
   },
   "7798": {
    "cargo": true,
    "failed": {
-    "at": "2027-01-01T22:24:37.948334+00:00",
+    "at": "2027-01-02T09:15:25.640787+00:00",
     "note": "ci-fast ended as failure"
    },
    "message": "This updates itertools.\n",
@@ -38,12 +38,12 @@
    "note": "held for geo (an earlier update changed GeoSPARQL answers)",
    "reason": "held for geo (an earlier update changed GeoSPARQL answers)",
    "rules": "b7ba30b841b8dfccbfe33a718e33c7e1c180f5bb5342e6cd3f3c606e6af2f772",
-   "sha": "81b7daefd084544f6196fc975a47ef3d0d36aad3"
+   "sha": "1bc93d27cb3836d8ac78272d6446fdb473f48922"
   },
   "8062": {
    "cargo": true,
    "failed": {
-    "at": "2027-01-01T22:24:37.948334+00:00",
+    "at": "2027-01-02T09:15:25.640787+00:00",
     "note": "docs-quality ended as failure, it needs an audit record in supply-chain/, which a thread has to add"
    },
    "message": "This updates smallvec.\n",
