@@ -15,6 +15,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **sparq-reason (N3):** the parser no longer gives a node without a label (`[ ]`, a step of a
+  path, an IRI under `@forSome`) a label that the document uses itself, which made two nodes one.
+  `@forSome` declares another node in each formula, and for each IRI with the same local name. A
+  comment ends at a lone carriage return. The parser rejects an unclosed `[`, a line break
+  in a short string, a sign in `\u+123`, `?` without a name and `_a:b`. In an implication
+  premise, only the boolean `true` can stand for an empty formula. (#2874)
+
 - **Link prediction in `sparq-vectors`** (feature `kge`): the harness splits off the test triples
   before it closes the graph, so a test triple no longer leaves its inverse or types in the training
   data. The trainer uses AdaGrad; with a fixed step size most runs on a graph with a schema ended in
