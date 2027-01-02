@@ -13,7 +13,7 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[3]
 WORK: Path | None = None
 OUT: Path | None = None
-OPS = Path("zk/noir-query/core/src/ops_core.nr")
+CORE = Path("zk/noir-query/core/src")
 LIBS = ("zk/noir-query/core", "zk/compose/compose_core", "zk/dual-leaf-v2")
 
 
@@ -69,6 +69,7 @@ def snapshot(name, rows):
 
 
 def workspace(files, edit=None):
+    # `edit` is the name of a core source file and its replacement text.
     # Only reuse compilations within this invocation, keyed by every generated file
     # and any library edit. Never write through a symlink for a mutation.
     root = WORK / sha(dump([files, edit]))
@@ -82,7 +83,8 @@ def workspace(files, edit=None):
         else:
             for lib in LIBS:
                 shutil.copytree(ROOT / lib, root / lib, ignore=shutil.ignore_patterns("target"))
-            (root / OPS).write_text(edit)
+            name, text = edit
+            (root / CORE / name).write_text(text)
     return root
 
 

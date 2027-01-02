@@ -1,8 +1,7 @@
 //! Shared LIVE-toolchain gate for this crate's integration suites.
 //!
 //! The suites in `tests/` split into two halves. The STRUCTURAL half needs no
-//! external tooling: it builds manifests by hand and asserts the verifier's
-//! structural gates reject them before the per-sub-proof crypto loop. The LIVE
+//! external tooling: every outcome it accepts is decided before nargo or bb runs. The LIVE
 //! half shells out to a real `nargo execute` and/or `bb prove`/`bb verify` — and
 //! that half is where the repo's strongest claim (a forged proof is REJECTED)
 //! actually gets exercised.

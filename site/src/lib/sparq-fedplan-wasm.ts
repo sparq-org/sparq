@@ -1,7 +1,7 @@
 // Loader for the federated query planner bundle (crates/sparq-fedplan-wasm →
 // public/wasm/fedplan). A separate bundle fetched only when the federation demo opens. The
 // wasm-pack glue is imported at RUNTIME (webpackIgnore), so it never enters a page bundle.
-import { resolveWasmAsset } from "@sparq/client";
+import { initWasm, resolveWasmAsset } from "@sparq/client";
 
 import { basePath } from "./base-path";
 import {
@@ -12,7 +12,7 @@ import {
 } from "./federation";
 
 interface FedplanModule {
-  default: (opts: { module_or_path: URL }) => Promise<unknown>;
+  default(opts: { module_or_path: string | URL }): Promise<unknown>;
   FederationPlanner: { explain(request: string): string };
 }
 
@@ -38,8 +38,7 @@ async function load(): Promise<Planner> {
     resolveWasmAsset("fedplan/sparq_fedplan_wasm.js", base),
     resolveWasmAsset("fedplan/sparq_fedplan_wasm_bg.wasm", base),
   ]);
-  const mod = (await import(/* webpackIgnore: true */ glue)) as FedplanModule;
-  await mod.default({ module_or_path: new URL(wasm, window.location.origin) });
+  const mod = await initWasm<FedplanModule>(glue, new URL(wasm, window.location.origin));
   return {
     explain: (sources, options) =>
       JSON.parse(mod.FederationPlanner.explain(JSON.stringify(planRequest(sources, options)))),

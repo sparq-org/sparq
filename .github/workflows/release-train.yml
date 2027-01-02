@@ -42,6 +42,7 @@ jobs:
       previous: ${{ steps.decision.outputs.previous }}
       dry_run: ${{ steps.decision.outputs.dry_run }}
       act: ${{ steps.decision.outputs.act }}
+      again: ${{ steps.decision.outputs.again }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -101,8 +102,8 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
-  # Apply the landing label when a due release needs a refresh,
-  # including while the guest compiler is running. Retry tags with the
+  # Apply the landing label when a merge overtook the version PR and it needs another refresh,
+  # so also while the guest compiler is running. Retry tags with the
   # workflow token. Only the App may touch the proposal or merge it.
   merge:
     needs: decide
@@ -199,3 +200,24 @@ jobs:
           ARTIFACT: ${{ needs.build.outputs.artifact }}
           BUILD_ATTEMPT: ${{ needs.build.outputs.attempt }}
         run: python3 scripts/release_train.py propose
+
+  # GitHub can start the schedule hours late, and main may be green only for a short time. So look again
+  # soon while a release is due or on its way. post-merge.yml also has no merge to start it then, and it repeats suites without a verdict.
+  again:
+    needs: [decide, build, merge, propose]
+    # A failed build waits for the next ordinary run. Other failures here are short API errors.
+    if: >-
+      !cancelled() && needs.decide.outputs.again == 'true' && needs.decide.outputs.dry_run == 'false'
+      && (needs.decide.outputs.action != 'REFRESH' || !failure())
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sleep 600
+          start() { gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/$1/dispatches" -f ref=main "${@:2}"; }
+          start release-train.yml -f 'inputs[dry_run]=false'
+          start post-merge.yml

@@ -380,3 +380,50 @@ test("a review after a trap rebuilds the same snapshot without another derive", 
   assert.deepEqual(parsed, ["first", "first"]);
   assert.equal(loads, 2);
 });
+
+test("a late review cannot replace a newer snapshot while it opens", async () => {
+  const { parsed, Workspace } = fixture();
+  const cache = createFormCache(async () => Workspace);
+  await derive(cache, "first");
+  const next = derive(cache, "second");
+  const late = async () => cache.review("edit", "first");
+  await Promise.all([assert.rejects(late, /workspace changed/), next]);
+  assert.deepEqual(parsed, ["first", "second"]);
+  assert.equal(cache.review("edit", "second"), "secondedit");
+  cache.free();
+});
+
+test("an early review cannot cancel a pending derivation of the same snapshot", async () => {
+  const { Workspace, parsed } = fixture();
+  const cache = createFormCache(async () => Workspace);
+  const next = derive(cache, "first");
+  const early = async () => cache.review("edit", "first");
+  await Promise.all([assert.rejects(early, /opening/), next]);
+  assert.equal(cache.review("edit", "first"), "firstedit");
+  assert.deepEqual(parsed, ["first"]);
+  cache.free();
+});
+
+test("blank focus and shape labels reach derivation and review with their prefix", async () => {
+  const focus = { kind: "bnode" as const, value: "item" };
+  const shape = { kind: "bnode" as const, value: "shape" };
+  await deriveFormWith({ ...REQUEST, focus, shape }, {
+    desktopAvailable: false,
+    desktopDerive: async () => assert.fail("unexpected desktop call"),
+    webDerive: (_data, _shapes, node, _format, options) => {
+      assert.equal(node, "_:item");
+      assert.equal(JSON.parse(options).shape, "_:shape");
+      return response();
+    },
+  });
+  await reviewFormWith({ ...REVIEW_REQUEST, focus, shape }, {
+    desktopAvailable: true,
+    desktopReview: async (input) => {
+      const request = JSON.parse(input);
+      assert.equal(request.focus, "_:item");
+      assert.equal(request.form.shape, "_:shape");
+      return REVIEW;
+    },
+    webReview: () => assert.fail("unexpected web call"),
+  });
+});

@@ -106,3 +106,15 @@ fn reverse_direction_reports_removals() {
         ]
     );
 }
+
+#[test]
+fn replacing_an_object_leaves_class_and_predicate_counts_unchanged() {
+    let data = |name: &str| {
+        introspect(&format!(
+            "<urn:s> <{RDF_TYPE}> <{PERSON}> .\n<urn:s> <{NAME}> \"{name}\" .\n"
+        ))
+    };
+    let diff = data("Ann").diff(&data("Anne"));
+    assert!(diff.changed_classes.is_empty());
+    assert!(diff.changed_predicates.is_empty());
+}

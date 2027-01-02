@@ -64,6 +64,8 @@ import { loadReasoner, modeToProfile, type WasmReasoner } from "@/lib/reason-was
 import { classifyQuery, graphOutcome, type GraphOutcome } from "@/lib/query-form";
 import { sameN3Rules } from "@/lib/n3-rules";
 import { FORM_DRAFT_GRAPH_PREFIX, isFormDraftGraph } from "@/lib/form-draft";
+import type { Constraints } from "@/lib/form-description";
+import { acceptedQuery } from "@/lib/term-choices";
 // [FABLE-5] sq-ixc3.20 — canonical triple identity for the inferred-fact affordance (the
 // entailed fact cache the results views consult) + the shared N-Triples term writer (moved out
 // of this file so the click-to-explain path and the snapshot writer share ONE writer).
@@ -281,6 +283,8 @@ export interface ImportRequest {
   text?: string;
   /** For `kind: "url"` — the source URL, recorded so the workspace source is re-fetchable. */
   url?: string;
+  /** The address that `text` came from in the end: the base of its relative IRIs. */
+  base?: string;
 }
 
 /**
@@ -418,6 +422,8 @@ export interface EngineContextValue {
    * One more than {@link FORM_RESOURCE_LIMIT} means there are others that are not listed.
    */
   listFormResources: () => FormResource[];
+  /** The IRIs that a link field with these constraints accepts, or null if it accepts any. */
+  listAcceptedIris: (constraints: Constraints) => ReadonlySet<string> | null;
   /** The working copies of form edits stored in the active workspace. */
   listFormDrafts: () => FormDraftSummary[];
   /**
@@ -1051,7 +1057,7 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
       // already on runs this before the mount warm-up seeds the store. That is a WARMING state,
       // not a reasoner failure: show `loading` and let the storeEpoch bump (fired when the store
       // warms) re-run this effect and retry. Reserve `error` for a genuine bundle-load /
-      // materialisation failure, so the toolbar never flashes "reasoner unavailable" over a
+      // materialisation failure, so the toolbar never flashes "reasoning failed" over a
       // reasoner that is in fact fine.
       if (!storeRef.current || !ctorRef.current) {
         return;
@@ -1241,9 +1247,12 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
         bytes = new Blob([incomingNQuads]).size;
       } else {
         // paste / url — a document body in `req.text`.
-        const text = req.text ?? "";
         report("parse");
         await nextPaint();
+        const given = req.text ?? "";
+        const text = req.base
+          ? (await import("./document-base")).withDocumentBase(given, req.format, req.base)
+          : given;
         const doc: LoadedDocument | null = native
           ? await nativeLoadText(text, req.format, req.preserveGraphs)
           : null;
@@ -1352,9 +1361,9 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
             outcome: {
               kind: "error",
               message:
-                `Inference is set to ${inferenceMode.toUpperCase()}, but the reasoning bundle ` +
-                `could not run: ${message} Turn inference Off to query the asserted data, or ` +
-                `rebuild the reasoner bundle (js: npm run build:reason-wasm).`,
+                `Inference is set to ${inferenceMode.toUpperCase()}, but reasoning failed: ` +
+                `${message}\nTurn inference Off to query the asserted data. The Inference tool ` +
+                `says more about the problem.`,
             },
             latencyMs: 0,
           };
@@ -1582,6 +1591,20 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
     return (parsed.results?.bindings ?? []).flatMap((row) => formResource(row["resource"]) ?? []);
   }, []);
 
+  const acceptedRef = React.useRef<{ epoch: number; query: string; iris: Set<string> } | null>(null);
+  const listAcceptedIris = React.useCallback((constraints: Constraints) => {
+    const query = acceptedQuery(constraints);
+    const store = storeRef.current;
+    if (query === null || !store) return null;
+    // Asked again on every key.
+    const last = acceptedRef.current;
+    if (last?.query === query && last.epoch === storeEpochRef.current) return last.iris;
+    const parsed = JSON.parse(store.query(query)) as SparqlResults;
+    const iris = new Set((parsed.results?.bindings ?? []).flatMap((row) => formResource(row["node"])?.value ?? []));
+    acceptedRef.current = { epoch: storeEpochRef.current, query, iris };
+    return iris;
+  }, []);
+
   const listFormDrafts = React.useCallback((): FormDraftSummary[] => {
     const store = storeRef.current;
     if (!store) return [];
@@ -1624,6 +1647,7 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
       trackIngest,
       nativeLoaderAvailable,
       listFormResources,
+      listAcceptedIris,
       listFormDrafts,
       snapshotStore,
       storeEpoch,
@@ -1656,6 +1680,7 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
       trackIngest,
       nativeLoaderAvailable,
       listFormResources,
+      listAcceptedIris,
       listFormDrafts,
       snapshotStore,
       storeEpoch,

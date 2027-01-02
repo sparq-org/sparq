@@ -276,3 +276,57 @@ pub(super) fn semijoin_reduce(relations: &mut [SjRelation], target: usize, sourc
     // preserves the order of the survivors — so `sorted_by` (if any) stays valid. No reset
     // needed; the generic join re-derives sortedness as required.
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A relation whose columns are all join variables.
+    fn relation(vars: &[&str], rows: &[&[Id]]) -> SjRelation {
+        let vars: Vec<_> = vars.iter().map(|v| Variable::new_unchecked(*v)).collect();
+        SjRelation {
+            join_cols: vars
+                .iter()
+                .cloned()
+                .enumerate()
+                .map(|(i, v)| (v, i))
+                .collect(),
+            bindings: Bindings::unsorted(vars, rows.iter().map(|r| Row::from_slice(r)).collect()),
+        }
+    }
+
+    fn reduced(target: SjRelation, source: SjRelation) -> Vec<Vec<Id>> {
+        let source_rows = source.bindings.rows.clone();
+        let mut relations = [source, target];
+        semijoin_reduce(&mut relations, 1, 0);
+        assert_eq!(
+            relations[0].bindings.rows, source_rows,
+            "only the target changes"
+        );
+        relations[1]
+            .bindings
+            .rows
+            .iter()
+            .map(|r| r.to_vec())
+            .collect()
+    }
+
+    #[test]
+    fn a_reduction_keeps_the_rows_that_have_a_partner() {
+        let target = || {
+            relation(
+                &["a", "b"],
+                &[&[1, 10], &[2, 20], &[2, 21], &[3, 30], &[2, 20]],
+            )
+        };
+        // One shared variable, in another column of the source.
+        let source = relation(&["c", "a"], &[&[7, 2], &[7, 4], &[8, 2]]);
+        assert_eq!(reduced(target(), source), [[2, 20], [2, 21], [2, 20]]);
+        // Two shared variables: both columns have to know the value.
+        let source = relation(&["b", "a"], &[&[20, 2], &[30, 9]]);
+        assert_eq!(reduced(target(), source), [[2, 20], [2, 20]]);
+        // Nothing in common: every row stays.
+        let source = relation(&["c"], &[&[1]]);
+        assert_eq!(reduced(target(), source).len(), 5);
+    }
+}

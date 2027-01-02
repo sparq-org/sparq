@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{descriptions, dump, fixture_names, is_isomorphic, read_fixture};
+use common::{descriptions, dump, fixture_names, is_isomorphic, keywords, read_fixture, EDGES};
 use oxrdf::{Literal, NamedNode, Term, Triple};
 use sparq_shaclc::{parse, write, Profile, DEFAULT_BASE, MAX_NESTING};
 use std::cell::RefCell;
@@ -415,13 +415,13 @@ fn the_printed_grammar_accepts_what_the_parsers_accept() {
     }
     // what the fixtures leave out: every keyword at both levels, and the edges of
     // the character classes
-    let keywords = keywords(GRAMMAR);
-    for k in &keywords {
+    let words = keywords(GRAMMAR);
+    for k in &words {
         docs.push(format!("shape <x> {{ {k}=1 . }}"));
         docs.push(format!("shape <x> {{ <p> {k}=1 . }}"));
         docs.push(format!("shape <x> {{ <p> {k} . }}"));
     }
-    for c in "\0\u{1} !\"#$%&'()*+,-./09:;<=>?@AZ[\\]^_`az{|}~\u{7f}\u{a0}\u{b7}\u{bf}\u{c0}\u{d6}\u{d7}\u{d8}\u{f6}\u{f7}\u{f8}\u{2ff}\u{300}\u{36f}\u{370}\u{37d}\u{37e}\u{37f}\u{1fff}\u{2000}\u{200b}\u{200c}\u{200d}\u{200e}\u{203e}\u{203f}\u{2040}\u{2041}\u{206f}\u{2070}\u{218f}\u{2190}\u{2bff}\u{2c00}\u{2fef}\u{2ff0}\u{3000}\u{3001}\u{d7ff}\u{e000}\u{f8ff}\u{f900}\u{fdcf}\u{fdd0}\u{fdef}\u{fdf0}\u{fffd}\u{fffe}\u{ffff}\u{10000}\u{effff}\u{f0000}".chars() {
+    for c in EDGES.chars() {
         for doc in [
             format!("PREFIX p: <u:> shape p:{c} {{}}"),
             format!("PREFIX p: <u:> shape p:x{c} {{}}"),
@@ -558,7 +558,7 @@ fn the_printed_grammar_accepts_what_the_parsers_accept() {
     }
     assert!(verdicts.iter().flatten().all(|&n| n > 200), "{verdicts:?}");
 
-    assert_eq!(self::keywords(&printed), keywords);
+    assert_eq!(keywords(&printed), words);
 }
 
 #[test]
@@ -590,27 +590,6 @@ fn the_printed_datatype_list_is_the_one_the_parsers_use() {
             "{name}"
         );
     }
-}
-
-/// The quoted words of a grammar's productions, comments left out.
-fn keywords(grammar: &str) -> BTreeSet<String> {
-    let code: String = grammar
-        .split("/*")
-        .map(|part| part.split_once("*/").map_or(part, |(_, code)| code))
-        .collect();
-    code.lines()
-        .flat_map(|line| {
-            line.split("//")
-                .next()
-                .unwrap_or("")
-                .split('\'')
-                .skip(1)
-                .step_by(2)
-        })
-        .filter(|w| w.len() > 1 || *w == "a")
-        .filter(|w| w.chars().all(|c| c.is_ascii_alphabetic()))
-        .map(String::from)
-        .collect()
 }
 
 // ---- a recogniser for the EBNF notation of XML 1.0, section 6 ----------------

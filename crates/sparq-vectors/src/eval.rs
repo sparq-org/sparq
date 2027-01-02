@@ -31,7 +31,8 @@
 //! # Ablation matrix
 //!
 //! [`run_ablation`] runs the 2×2 P0 prior matrix — `{closure on, off} × {type-constrained
-//! negatives, uniform-random negatives}` — training a fresh model per cell on the *same* split and
+//! negatives, uniform-random negatives}`. Each closure setting has its own split. The two
+//! sampling modes share that split. The harness trains a fresh model per cell,
 //! reporting filtered metrics + the long-tail breakdown per cell. The **scoring model** is the
 //! [`ModelKind`](crate::train::ModelKind) on [`EvalConfig::train`]; it is the same for all four
 //! cells of a single run so the deltas isolate the prior.
@@ -53,10 +54,8 @@
 //!
 //! # The model axis is load-bearing (adversarial-review finding)
 //!
-//! The default symmetric DistMult model is **structurally near-random** on a relation whose true
-//! edges are directional — and both synthetic slices here are ~100 % directional. An ablation run
-//! under DistMult therefore lives in a near-random regime where the inter-cell deltas are noise. The
-//! default model is now the **asymmetric** [`ModelKind::ComplEx`](crate::train::ModelKind::ComplEx)
+//! DistMult assigns the same score to an edge and its reverse. The
+//! default model is the **asymmetric** [`ModelKind::ComplEx`](crate::train::ModelKind::ComplEx)
 //! (see [`EvalConfig::small`]); the example runs **both** models so the asymmetry's effect is itself
 //! visible. Any ablation verdict must be read off the asymmetric model, not DistMult.
 //!
@@ -69,10 +68,8 @@
 //! # Paired deltas: the variance-reduction that lets a real effect clear the spread (sq-4891y)
 //!
 //! Reporting two cells as `mean ± std` and eyeballing whether the *means* differ by more than the
-//! *spreads* is the **unpaired** comparison — and it is needlessly noisy here. The four cells of one
-//! seed are trained on the **same split with the same negatives draw and the same init stream**
-//! (common random numbers): the bulk of the per-seed variance is *shared* between the closure-ON and
-//! closure-OFF cells and **cancels in their difference**. The correct statistic is therefore the
+//! spreads is an unpaired comparison. The four cells reuse seeds, but closure can change
+//! the split population and sampling can change the negatives. The harness reports the
 //! **paired** per-seed delta `Δ_s = MRR(closure ON) − MRR(closure OFF)`, aggregated as a mean ± std
 //! over seeds. Its standard error `std(Δ)/√n` shrinks with `n`, and because the shared noise
 //! cancels, `std(Δ)` is typically **far smaller** than `std(cellA) + std(cellB)` — so a real effect
@@ -200,8 +197,11 @@ impl Splits {
     /// ~`(train_frac, valid_frac, 1-the-rest)` by a seeded per-triple hash. A triple lands in exactly
     /// one split (no leakage); the filter set is the union of all three. Schema / structural triples
     /// (`rdf:type`, `subClassOf`, …) are **excluded** from every split — they are not prediction
-    /// targets (see [`SCHEMA_PREDICATES`]). `valid_frac`/`train_frac` are fractions in `[0,1]` with
-    /// `train_frac + valid_frac < 1`.
+    /// targets (see [`SCHEMA_PREDICATES`]).
+    ///
+    /// # Panics
+    ///
+    /// Requires `train_frac > 0`, `valid_frac >= 0` and `train_frac + valid_frac < 1`.
     pub fn split(graph: &Graph, train_frac: f64, valid_frac: f64, seed: u64) -> Splits {
         assert!(train_frac > 0.0 && valid_frac >= 0.0 && train_frac + valid_frac < 1.0);
         let schema_preds = schema_predicate_ids(graph);
@@ -318,10 +318,9 @@ pub struct AblationCell {
     /// serve-time candidate pool of every ranking in this cell; when `false` (the default) the
     /// mask was never constructed and the cell is the byte-identical baseline.
     pub gufo_prior: bool,
-    /// The RDF 1.2 **quoted-terms visibility axis** ([`TermScope`]) — always `false` in
-    /// [`run_ablation`] (the matrix trains with the byte-stable [`TermScope::IriBlank`] default;
-    /// same wiring pattern as `gufo_prior`). The axis is measured by the dedicated paired runner
-    /// [`run_quoted_ablation`], never silently inside the 2×2 matrix.
+    /// True when training uses [`TermScope::Embeddable`]. [`run_ablation`] uses the
+    /// configured scope, which defaults to [`TermScope::IriBlank`].
+    /// [`run_quoted_ablation`] compares both scopes.
     pub quoted_terms: bool,
     /// Filtered metrics over the test split for this cell.
     pub metrics: Metrics,
@@ -757,13 +756,9 @@ pub struct MultiSeedCell {
 
 /// A **paired** per-seed delta of one metric between two cells, aggregated over seeds (sq-4891y).
 ///
-/// Because the four ablation cells of a single seed share the split, init stream, and negative draws
-/// (common random numbers), the per-seed difference `Δ_s = metric(on) − metric(off)` cancels the
-/// shared noise. The mean of `Δ` estimates the true effect; `std(Δ)` is the *paired* spread — almost
-/// always much smaller than the sum of the two cells' unpaired stds — and `se = std(Δ)/√n` is the
-/// standard error of the mean. This is the statistic the firm-up gate ([`significant_at`]) reads:
-/// the effect is evidence only when its mean clears a multiple of its **paired** spread, not the
-/// inflated unpaired one. **No threshold is hard-coded** — the caller chooses `k`.
+/// The per-seed difference `Δ_s = metric(on) − metric(off)` pairs runs by seed.
+/// `std` measures the spread of these differences and `se = std / √n` is the
+/// standard error used by [`Self::significant_at`].
 ///
 /// [`significant_at`]: PairedDelta::significant_at
 #[derive(Clone, Copy, Debug, Default)]
@@ -795,14 +790,7 @@ impl PairedDelta {
         }
     }
 
-    /// Is the (positive) effect significant at `k` standard errors — i.e. `mean − k·se > 0`?
-    ///
-    /// This is the firm-up gate the bead (sq-4891y) requires before adopting the closure prior: the
-    /// *paired* effect must clear `k` standard errors of its own (variance-reduced) spread. With a
-    /// single seed `se == 0`, so any strictly-positive mean is trivially "significant" — which is
-    /// exactly why the gate is meaningful **only** for `n ≥ 2` (assert it in the caller). `k = 1` is
-    /// a one-SE screen; `k = 2` is the conventional ≈95% one-sided bar. The threshold is the
-    /// caller's policy, never baked in.
+    /// Returns `true` only when `n >= 2` and `mean − k·se > 0`.
     pub fn significant_at(&self, k: f64) -> bool {
         self.n >= 2 && self.mean - k * self.se > 0.0
     }
@@ -837,6 +825,10 @@ pub struct PairedAblation {
 /// [`ModelKind::ComplEx`](crate::train::ModelKind::ComplEx) — see the module docs).
 ///
 /// Returns the four cells in the fixed `run_ablation` order, each with overall/head/tail aggregates.
+///
+/// # Panics
+///
+/// Panics if `seeds` is empty or the split fractions violate [`Splits::split`].
 pub fn run_ablation_multiseed(
     text: &str,
     format: &str,
@@ -883,8 +875,7 @@ pub fn run_ablation_multiseed(
 /// Run the 2×2 ablation per seed and return BOTH the per-cell aggregates and the **paired**
 /// per-axis MRR deltas (sq-4891y) — the variance-reduced statistic the firm-up gate reads.
 ///
-/// For each seed the four cells are produced by a single [`run_ablation`] call, so they share the
-/// split / init / negative draws (common random numbers). We therefore form, **per seed**, the
+/// For each seed one [`run_ablation`] call produces the four cells. We form the
 /// paired closure delta (closure ON − OFF, averaged over the two negative settings) and the paired
 /// type-negative delta, then aggregate each over seeds with its own (small) paired spread. The
 /// cell order is the fixed `[(C=F,N=F), (F,T), (T,F), (T,T)]` of [`run_ablation`].
@@ -892,6 +883,10 @@ pub fn run_ablation_multiseed(
 /// Use `template.train.model = ModelKind::ComplEx` (the asymmetric model — DistMult is near-random
 /// on directional slices). Pass several seeds; [`PairedDelta::significant_at`] is meaningful only
 /// for `n ≥ 2`.
+///
+/// # Panics
+///
+/// Panics if `seeds` is empty or the split fractions violate [`Splits::split`].
 pub fn run_ablation_multiseed_paired(
     text: &str,
     format: &str,
@@ -1002,6 +997,10 @@ impl WeightAblation {
 /// provenance-free graph the two arms are byte-identical and the delta is exactly zero (the honest
 /// no-op). [`synthetic_provenance_ttl`] builds a slice where low-assurance edges are deliberately
 /// the *noisier* ones, the only setting where down-weighting them can help.
+///
+/// # Panics
+///
+/// Panics if `seeds` is empty or the split fractions violate [`Splits::split`].
 pub fn run_weight_ablation(
     text: &str,
     format: &str,
@@ -1123,6 +1122,10 @@ impl PoolingAblation {
 /// `blend` scales the pooled sketch before it is added to the entity embedding (`e + blend·pool`).
 /// It is a **sweepable, non-canonical** knob, not a tuned constant; `0.0` makes both arms identical
 /// by construction (a useful degenerate sanity check). A non-finite or negative `blend` is an `Err`.
+///
+/// # Panics
+///
+/// Panics if `seeds` is empty or the split fractions violate [`Splits::split`].
 pub fn run_pooling_ablation(
     text: &str,
     format: &str,
@@ -1280,6 +1283,10 @@ impl QuotedAblation {
 /// cleanest possible estimate of the visibility effect. The graph must carry RDF 1.2 quoted
 /// triples (`rdf:reifies` edges, e.g. [`synthetic_rdf12_ttl`]) for the ON arm to differ from OFF;
 /// over a quote-free graph the two arms are byte-identical and the delta is exactly zero.
+///
+/// # Panics
+///
+/// Panics if `seeds` is empty or the split fractions violate [`Splits::split`].
 pub fn run_quoted_ablation(
     text: &str,
     format: &str,
@@ -1582,6 +1589,10 @@ pub fn synthetic_gufo_ttl_sized(n_people: usize, density: usize, seed: u64) -> S
 /// "hub" entities, many rare ones) so the long-tail breakdown is meaningful. Like the gUFO slice it
 /// is deliberately NOT trivially separable: type-compatible non-edges (decoys) outnumber the true
 /// edges for the sparse relations. Deterministic in `seed`, sized by `n_entities`.
+///
+/// # Panics
+///
+/// With overflow checks enabled, `n_entities < 8` panics when computing the verb count.
 pub fn synthetic_relational_ttl(n_entities: usize, seed: u64) -> String {
     let mut state = seed ^ 0x1357_9BDF;
     let mut next = |m: usize| -> usize { (splitmix64(&mut state) as usize) % m.max(1) };

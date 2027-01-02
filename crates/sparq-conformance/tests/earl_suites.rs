@@ -388,3 +388,104 @@ fn missing_or_incomplete_inputs_never_complete_an_earl_run() {
         }
     }
 }
+
+#[test]
+fn syntax_omits_rejected_tests_and_reads_included_manifests() {
+    let f = earl_fixture::Fixture::new();
+    let prefix = "@prefix mf: <http://www.w3.org/2001/sw/DataAccess/tests/test-manifest#>.
+        @prefix rdft: <http://www.w3.org/ns/rdftest#>.";
+    let path = f.write("manifest.ttl", format!("{prefix}
+        <> a mf:Manifest; mf:entries (<#rejected>); mf:include (<more/manifest.ttl>).
+        <#rejected> a rdft:TestTurtlePositiveSyntax; rdft:approval rdft:Rejected; mf:action <input>."));
+    f.write(
+        "more/manifest.ttl",
+        format!(
+            "{prefix}
+        <> a mf:Manifest; mf:entries (<#valid>).
+        <#valid> a rdft:TestTurtlePositiveSyntax; mf:action <input>."
+        ),
+    );
+    f.write("more/input", "<s> <p> <o>.");
+    let rows = turtle_suite::run_manifest(&path, Some("https://example.org/")).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, "https://example.org/more/manifest.ttl#valid");
+    assert!(matches!(rows[0].1.outcome, Outcome::Pass));
+}
+
+#[test]
+fn inference_keeps_entries_from_every_list_and_document() {
+    let f = earl_fixture::Fixture::new();
+    let prefix = "@prefix mf: <http://www.w3.org/2001/sw/DataAccess/tests/test-manifest#>.";
+    let top = format!(
+        "{prefix} <> a mf:Manifest; mf:entries (<#one>), (<#two>); mf:include (<sub.ttl>)."
+    );
+    let sub = format!("{prefix} <> a mf:Manifest; mf:entries (<#three>).");
+    let path = f.write("manifest.ttl", &top);
+    f.write("sub.ttl", &sub);
+    for path in [
+        "N3Tests/manifest-reasoner.ttl",
+        "N3Tests/manifest-parser.ttl",
+        "N3Tests/manifest-extended.ttl",
+        "TurtleTests/manifest.ttl",
+    ] {
+        f.write(&format!("tests/{path}"), &top);
+    }
+    f.write("tests/N3Tests/sub.ttl", &sub);
+    f.write("tests/TurtleTests/sub.ttl", &sub);
+    let rdf = rdfmt::run_manifest(&path, "https://example.org/").unwrap();
+    let n3 = n3_suite::run_suite_with_ids(f.root()).unwrap();
+    assert_eq!((rdf.len(), n3.len()), (3, 10));
+    assert!(rdf
+        .iter()
+        .chain(&n3)
+        .all(|(_, result)| matches!(result.outcome, Outcome::Fail(_))));
+}
+
+#[test]
+fn escaped_action_keeps_the_published_document_base() {
+    let f = earl_fixture::Fixture::new();
+    let path = f.write(
+        "manifest.ttl",
+        "@prefix mf: <http://www.w3.org/2001/sw/DataAccess/tests/test-manifest#>.
+        <> a mf:Manifest; mf:entries (<#base>).
+        <#base> a <http://www.w3.org/ns/rdftest#TestTurtleEval>;
+            mf:action <a%20b.ttl>; mf:result <expected.nt>.",
+    );
+    f.write("a b.ttl", "<> <urn:p> <urn:o>.");
+    f.write(
+        "expected.nt",
+        "<https://example.org/a%20b.ttl> <urn:p> <urn:o> .",
+    );
+    let rows = turtle_suite::run_manifest(&path, Some("https://example.org/")).unwrap();
+    assert!(matches!(rows[0].1.outcome, Outcome::Pass), "{rows:?}");
+}
+
+#[test]
+fn n3_uses_the_published_base_for_noncanonical_roots() {
+    let f = earl_fixture::Fixture::new();
+    for path in [
+        "N3Tests/manifest-reasoner.ttl",
+        "N3Tests/manifest-parser.ttl",
+        "N3Tests/manifest-extended.ttl",
+        "TurtleTests/manifest.ttl",
+    ] {
+        f.write(
+            &format!("tests/{path}"),
+            "@prefix mf: <http://www.w3.org/2001/sw/DataAccess/tests/test-manifest#>.
+             <> a mf:Manifest; mf:entries (<#base>).
+             <#base> a <https://w3c.github.io/N3/tests/test.n3#TestN3Eval>;
+                mf:action <../input.n3>; mf:result <../expected.n3>.",
+        );
+    }
+    f.write("tests/input.n3", "<> <urn:p> <urn:o>.");
+    f.write(
+        "tests/expected.n3",
+        "<https://w3c.github.io/N3/tests/input.n3> <urn:p> <urn:o>.",
+    );
+    let rows = n3_suite::run_suite_with_ids(&f.root().join("tests/..")).unwrap();
+    assert_eq!(rows.len(), 4);
+    for (id, test) in rows {
+        assert!(matches!(test.outcome, Outcome::Pass), "{id}");
+        assert!(id.starts_with("https://w3c.github.io/N3/tests/"), "{id}");
+    }
+}

@@ -15,7 +15,8 @@
 // never a fixpoint over inclusions.
 //
 // This whole module is `#[cfg(feature = "rbox")]`: the default build (and the lean wasm port)
-// carry zero role-automaton code, and every RBox axiom stays in `Report::skipped_axioms`.
+// carry zero role-automaton code, and an RBox axiom that could matter is counted in
+// `Report::skipped_axioms`.
 
 use crate::normal::{Role, RoleAxiom};
 use rustc_hash::{FxHashMap, FxHashSet};

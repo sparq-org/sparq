@@ -70,8 +70,8 @@
 //! co-binding here binds honest sparq ingest only. The §13 rule set is itself
 //! registered as an OPEN external-audit obligation (gap CR-G8 / sq-qhy4).
 //! Nothing here is a soundness or privacy guarantee. Host half ONLY — the
-//! `filter_value_dl_datetime` circuit member is the paired follow-on bead
-//! (sq-wz99x); no circuit/verifier change lands here.
+//! circuit `filter_value_dl_datetime` (sq-wz99x) is in
+//! <https://github.com/sparq-org/sparq-zk-compose-archive>.
 
 use crate::dual_leaf::{DualLeafComponents, DualLeafError};
 use crate::field::{field_from_hash_bytes, Fr};
@@ -371,6 +371,17 @@ mod tests {
     }
 
     #[test]
+    fn datatype_constants_are_pinned() {
+        // Computed with the Python package `blake3`. Signed leaves contain them.
+        for (constant, pinned) in [
+            (datetime_datatype_const(), "0x000754a77665d9265900bdfb832c4dd562e1a02ad20c26d9bd62b7bf4e838b9e"),
+            (date_datatype_const(), "0x0037875476947e86d9a336818e9ea193b8c0d418fd826105c9c34b31ea6bcad9"),
+        ] {
+            assert_eq!(crate::field::field_to_hex(&constant), pinned);
+        }
+    }
+
+    #[test]
     fn bare_untimezoned_datetime_and_date_are_fail_closed() {
         // §13.2(1): un-timezoned values are order-INDETERMINATE against
         // timezoned ones — never hooked, never given an implicit timezone.
@@ -535,5 +546,55 @@ mod tests {
             encode_date(&dt_lit("2020-01-01T00:00:00Z")),
             Err(DualLeafError::NotValueLane(_))
         ));
+    }
+
+    #[test]
+    fn every_calendar_day_is_one_day_after_the_one_before() {
+        let millis = |text: &str| {
+            let (neg, mag) = canonical_date_scaled(text)?;
+            Some(if neg { -i128::from(mag) } else { i128::from(mag) })
+        };
+        // First and last days, computed with Python's `datetime`. Year 0 has 366 days and
+        // the year before it 365.
+        for (years, first, last) in [
+            (-1..=5, -62_198_755_200_000, -61_977_916_800_000),
+            (1599..=2001, -11_707_632_000_000, 1_009_756_800_000),
+            (9998..=10_000, 253_339_228_800_000, 253_433_836_800_000),
+        ] {
+            let mut days = vec![];
+            for year in years {
+                for (month, day) in (0..=13).flat_map(|m| (0..=32).map(move |d| (m, d))) {
+                    let sign = if year < 0 { "-" } else { "" };
+                    let text = format!("{sign}{:04}-{month:02}-{day:02}Z", i32::abs(year));
+                    days.extend(millis(&text));
+                }
+            }
+            assert_eq!((days[0], days[days.len() - 1]), (first, last));
+            assert!(days.windows(2).all(|d| d[1] == d[0] + 86_400_000));
+        }
+    }
+
+    #[test]
+    fn each_part_of_a_time_has_its_weight_and_its_range() {
+        let millis = |time: &str| canonical_datetime_scaled(&format!("1970-01-01T{time}Z"));
+        for (time, value) in [
+            ("00:00:00", 0),
+            ("23:00:00", 82_800_000),
+            ("00:59:00", 3_540_000),
+            ("00:00:59", 59_000),
+            ("00:00:00.9", 900),
+            ("00:00:00.09", 90),
+            ("00:00:00.009", 9),
+            ("23:59:59.999", 86_399_999),
+        ] {
+            assert_eq!(millis(time), Some((false, value)), "{time}");
+        }
+        for time in [
+            "", "24:00:00", "00:60:00", "00:00:60", "0:00:00", "00:00", "00-00:00", "00:00-00",
+            "+1:00:00", "00:+1:00", "00:00:+1", "00:00:00.", "00:00:00.+1", "00:00:00,5",
+            "00:00:00Z", "00:00:0é",
+        ] {
+            assert_eq!(millis(time), None, "{time}");
+        }
     }
 }

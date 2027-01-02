@@ -55,7 +55,9 @@ let shacl = ix.to_shacl();                      // characteristic sets → SHACL
 # Ok::<(), String>(())
 ```
 
-NL→SPARQL, offline via a recorded fixture (the CI path):
+For offline replay, run from `crates/sparq-nlq` so the fixture path resolves.
+Set `text` to the contents of `bench/qlever-olympics/olympics.nt` from the repository
+root (see the [dataset instructions](../../bench/qlever-olympics/README.md)).
 
 ```rust
 use sparq_core::Graph;
@@ -148,7 +150,8 @@ sparq_introspect::characteristic_set_ids(graph: &Graph) -> Vec<CsIdSet>
 //   CsIdSet { predicates: Box<[Id]>, subjects: u64, predicate_triples: Box<[u64]> }
 
 // One-call faceted browsing counts. Candidate subjects match the optional class
-// and every `(predicate IRI, object N-Triples term)` constraint. Results are ordered
+// and every constraint. Supply a predicate IRI and a single N-Triples object term.
+// A full statement or a trailing comment gives no matches. Results are ordered
 // by count descending then value ascending; `top_k` bounds each distribution.
 sparq_introspect::facets(graph: &Graph, request: &FacetRequest) -> FacetResponse
 // FacetResponse { candidates, types, predicates, values }
@@ -172,12 +175,12 @@ use sparq_nlq::policy::{
     classify_query, classify_update, query_form, QueryForm, QueryPolicy,
 };
 
-let parser = SparqlParser::new();
-let query = parser.parse_query("SELECT * WHERE { ?s ?p ?o }")?;
+// Parsing consumes the parser, so each text gets its own.
+let query = SparqlParser::new().parse_query("SELECT * WHERE { ?s ?p ?o }")?;
 assert_eq!(classify_query(&query), QueryPolicy::ReadOnly);
 assert_eq!(query_form(&query), QueryForm::Select);
 
-let update = parser.parse_update("CLEAR DEFAULT")?;
+let update = SparqlParser::new().parse_update("CLEAR DEFAULT")?;
 assert_eq!(classify_update(&update), QueryPolicy::Mutating);
 # Ok::<(), spargebra::SparqlSyntaxError>(())
 ```
@@ -202,6 +205,7 @@ RecordingLlm::new(inner: L)                               // wraps any Llm; .sav
 Nlq::new(graph: &Graph, llm: Box<dyn Llm>) -> Nlq
 Nlq::with_config(graph: &Graph, llm: Box<dyn Llm>, config: NlqConfig) -> Nlq
 Nlq::ask(&self, question: &str) -> Result<Answer, NlqError>
+Nlq::translate(&self, question: &str) -> Result<Translation, NlqError>  // same checks and repairs, runs nothing
 Nlq::prompt_for(&self, question: &str) -> String          // deterministic; for building fixtures
 Nlq::repair_prompt_for(&self, question, failed_sparql, error) -> String
 
@@ -238,6 +242,7 @@ EntityLinker::build(graph, expand_k, max_links).with_values()   // one object-so
 // prefix, not the whole store.
 
 // Answer { sparql: String, result: QueryResult, repairs: usize, transcript: Vec<Turn> }
+// Translation { sparql: String, repairs: usize, transcript: Vec<Turn> }  // last outcome: Ok { rows: 0 }
 // NlqError { message: String, transcript: Vec<Turn> }  (impls Error/Display)
 // QueryResult { vars: Vec<Variable>, rows: Vec<Vec<Option<Term>>> } — re-exported by sparq-nlq.
 ```
@@ -392,10 +397,9 @@ match nlq.ask("a hard question") {
 **3b. Cite an answer from provenance (`--features citations`, default off).** When the
 graph carries PROV-O provenance (e.g. the PKG's Findings with `prov:wasDerivedFrom` +
 `dcterms:source` + `pkg:confidence`/`pkg:assurance`), `Answer::citations(&graph)` resolves
-each answer-row binding to a numbered footnote. Citations are **emitted from provenance,
-never generated** — every one resolves to a real in-graph source (resolution rate 1.0,
-zero fabricated refs), and a binding with no provenance is reported as "no source
-recorded", never guessed. sq-2489d.1
+each distinct IRI binding. Each distinct source link for that IRI, including its
+optional anchor, gets a numbered footnote.
+An IRI without provenance is reported as "no source recorded".
 
 ```rust
 let answer = nlq.ask("which findings are about the merge discipline?")?;
@@ -415,8 +419,8 @@ same Phase-1 provenance join also drives **answer-qualification**: fold the answ
 supporting `pkg:assurance`/`pkg:confidence` **weakest-link** into a verb hedge + verbal
 band, and below a `min_confidence` floor **abstain**. The knob lives on `NlqConfig::qualify`
 and `Nlq::ask_qualified` returns the `Answer` plus an `AnswerQualification`. The band
-*reflects asserted assurance* — it is **NOT** a calibrated confidence; no reliability
-measurement exists yet, and none is claimed. sq-2489d.2
+*reflects asserted assurance* — it is **NOT** a calibrated confidence. `bench/confidence-calibration/`
+can measure calibration; until its `RESULTS.md` has a `PASS`, none is claimed. sq-2489d.2
 
 ```rust
 use sparq_nlq::{NlqConfig, qualify::QualifyConfig};
@@ -441,7 +445,8 @@ subset), so it re-parses with either parser:
 let void_nt = Introspection::build(&graph).to_void("http://ex.org/dataset");
 // void:Dataset with void:triples / void:entities / void:distinctSubjects /
 // void:classes / void:properties, plus one classPartition per class and one
-// propertyPartition per predicate. NOTE: void:distinctObjects is NOT emitted.
+// propertyPartition per predicate (void:triples, void:distinctSubjects,
+// void:distinctObjects). The dataset itself has no void:distinctObjects.
 ```
 
 **4b. Bootstrap SHACL shapes from the effective schema.** Each characteristic set becomes
@@ -490,7 +495,7 @@ use sparq_nlq::{NlqConfig, ReplayLlm};
 
 let cases = vec![
     EvalCase::new("How many athletes are on each team?",
-                  "SELECT ?t (COUNT(?a) AS ?n) WHERE { ?a :team ?t } GROUP BY ?t"),
+                  "PREFIX : <http://ex/> SELECT ?t (COUNT(?a) AS ?n) WHERE { ?a :team ?t } GROUP BY ?t"),
     // … more (question, GOLD query) pairs
 ];
 // `ground` flips per cell; the closure hands out a fresh fixture per end-to-end call.
@@ -523,8 +528,10 @@ PR #1074) is a **pre-parse transpiler** layered over this stack: it lets an agen
 conformant SPARQL. It **never** touches the vendored `spargebra` grammar — the engine sees
 standard SPARQL it can inspect ("a convenience that shows its work, not an oracle").
 
-```rust,ignore
-use sparq_terse::{terse_to_sparql, terse_to_sparql_with, ResolveCtx, Method, legend_card};
+Enable the `vectors` feature on `sparq-terse` to run the full example.
+
+```rust
+use sparq_terse::{terse_to_sparql, terse_to_sparql_with, ResolveCtx, Method};
 use sparq_core::Graph;
 
 // Phase 1 (default build, lean: only spargebra). Canonical SPARQL passes through
@@ -542,13 +549,16 @@ let exp = terse_to_sparql("SELECT ?f WHERE { ?f K:type K:Finding ; K:derivedFrom
 assert!(exp.canonical_sparql.contains("<http://www.w3.org/ns/prov#wasDerivedFrom>"));
 
 // Phase 2 (feature = "vectors"). V("phrase") concept resolution, lexical-FIRST.
-let graph = Graph::load_str(turtle, "turtle")?;
+let turtle = r#"<urn:topic> <http://www.w3.org/2000/01/rdf-schema#label> "cardinality estimation" ."#;
+let graph = Graph::load_str(turtle, "turtle").expect("valid example graph");
 let ctx = ResolveCtx::lexical(&graph);                 // no model, no network (the default)
 let exp = terse_to_sparql_with(
     "SELECT ?f WHERE { ?f <http://ex/about> V(\"cardinality estimation\") }",
     &ctx,
     |_phrase| None,                                    // embedder: vector fallback only
 )?;
+assert_eq!(exp.canonical_sparql, "SELECT ?f WHERE { ?f <http://ex/about> <urn:topic> }");
+assert_eq!(exp.resolutions[0].method, Method::Lexical);
 for r in &exp.resolutions {                            // every bind is echoed for the agent
     println!("V(\"{}\") -> <{}>  score {:.3} conf {:.3} via {}",
              r.phrase, r.iri, r.score, r.confidence, r.method.as_str());
@@ -568,15 +578,28 @@ lever-2 anti-pattern); a `K:<name>` clashing with a real `PREFIX K:` is
 The token win is a **caching** property — place `legend_card()` once behind the prompt-cache
 breakpoint, do not re-bill it per turn.
 
+`K:` and `V()` must be standalone tokens. Strings, IRIs and comments pass through unchanged.
+Use SPARQL string escapes in single- or double-quoted phrases. The vector fallback compares
+the two best IRIs even when literals rank higher. A dimension mismatch, an undefined
+similarity or a NaN threshold returns `TerseError::Unresolved`.
+
 The **§6 soundness envelope** is enforced, all opt-in and none silent: always-canonical
 output (the silent-rewrite canary); echo IRI + score + runner-up + confidence + method;
 **confidence-gated** (below the floor or inside the ambiguity margin `V()` returns
 `TerseError::Unresolved` with candidates — loud-fail beats silent-wrong, never auto-accept
 the uncertain); **lexical-first, vector-fallback** (the `sparq-nlq` lexical linker is
 primary; the staleness-guarded `sparq-vectors` search is the fuzzy fallback); and a
-**mandatory staleness guard** (a store built against a different graph generation is a hard
-`TerseError::StaleStore`). It reuses, not reinvents: `sparq-nlq::link::EntityLinker`
-(lexical) + `VectorStore::check_graph` + `ann::nearest_exact` (vector).
+**mandatory staleness guard**. A graph fingerprint mismatch returns `TerseError::StaleStore`.
+The check cannot detect reassigned term ids. Use the exact persisted graph the store was built
+from and rebuild the store after writes, imports or restores. The resolver uses
+`sparq-nlq::link::LabelIndex` for labels and `VectorStore::check_graph` and `ann::nearest_exact`
+for vector lookup.
+
+Two entities with the same label, or with the same phrase in their labels, are ambiguous: the
+error names both. For many queries over one graph keep a `ResolveIndex` (the labels, the store and
+the result of its check) and make each context with `ResolveCtx::with_index`. `phrases(src)` lists
+the phrases of a query, for example to embed them first. `sparq-server` and `sparq-cli` resolve
+phrases with the feature `terse-vectors` (see the `http-server` and `cli` skills).
 
 **Adoption verdict (MEASURED, non-sycophantic — bead `sq-bzign`, the adoption gate, PR #1174).**
 A pre-registered, falsifiable query-authoring A/B over the real PKG (30 frozen stratified tasks,
@@ -605,7 +628,7 @@ The **read-path** sibling of the terse write-path: where `K:`/`V()` help the age
 query, `sparq_vectors::compose` decides how an answer-row binding is *presented back*. It takes
 the IRIs the exact engine produced and renders each one under one of two views — `View::UriVisible`
 (the raw IRI, the NL→SPARQL incumbent) or `View::UriHidden` (a label/grounded view + a
-`ResolutionEcho`, so the IRI never reaches the agent). It reuses the `verbalize` label machinery
+`ResolutionEcho`, with a raw IRI fallback below the confidence floor). It reuses the `verbalize` label machinery
 (the feature implies `structure`), adds no new dependency, calls no model, and is **off the default
 build** (`compose` feature). sq-mztg8.1, design `research/fo-llm-bridge.md` §2.3/§3.3/§6.
 
@@ -657,7 +680,7 @@ in `bench/compose/RESULTS.md` and `bench/compose/k4/` (work-box, NON-CANONICAL).
   `sparq-nlq` explicitly. They depend only on `sparq-core`'s public scan API, so they
   work against every storage mode (raw, mmap'd, compressed).
 - **`live` feature (sparq-nlq).** OFF by default — without it there is no
-  `live::AnthropicLlm` and no network code. With it, `AnthropicLlm` reads
+  `live::AnthropicLlm`. This feature is independent of `nlq-endpoint`. `AnthropicLlm` reads
   `ANTHROPIC_API_KEY`, POSTs `https://api.anthropic.com/v1/messages` (blocking, 120 s
   timeout), default model `claude-sonnet-4-6` (configurable via `with_model`). CI
   only compile-checks this path; no test calls the network.
@@ -671,26 +694,28 @@ in `bench/compose/RESULTS.md` and `bench/compose/k4/` (work-box, NON-CANONICAL).
   bring their own cheap-model endpoint (Ollama / vLLM / llama.cpp / OpenAI / …). **Answer
   quality depends ENTIRELY on the user-chosen model** — this crate makes no accuracy claim.
   Unlike `live`, the loopback-stub tests exercise the real request/parse path **offline**
-  (no live network), so this lane gates in the feature matrix.
+  (no live network), so this lane gates in the feature matrix. On the command line it is
+  `sparq-cli ask` (opt-in feature `ask`, see the [`cli`](../cli/SKILL.md) skill).
 - **`citations` feature (sparq-nlq).** OFF by default — without it the `cite` /
   `provenance` modules and `Answer::citations` are not compiled, and the lean loop carries
   zero provenance machinery. The renderer is read-only and **never invents a citation**:
   it emits only `prov:wasDerivedFrom` sources the graph actually asserts (so resolution
-  rate is 1.0 by construction), and reports un-sourced bindings as "no source recorded".
+  rate is 1.0 by construction), and reports un-sourced IRIs as "no source recorded".
   It works on any PROV-O-annotated graph; the PKG is the lowest-friction case.
 - **`citations` feature ALSO gates answer-qualification** (`qualify` module,
   `Nlq::ask_qualified`, `NlqConfig::qualify`). Reuses the SAME provenance join — no second
   machinery. Weakest-link by design: `min` confidence + weakest assurance, so an extra
   low/un-provenanced binding can only lower the qualification. The verbal band **reflects
   asserted assurance — it is NOT a calibrated confidence**; a "calibrated confidence" claim
-  needs a reliability-diagram measurement on calibrated confidences, which does not exist
-  yet (deferred, `research/provenance-driven-genai-kb.md` §5 Phase 2). Qualification is
+  needs a `PASS` in `bench/confidence-calibration/RESULTS.md`, for the findings and the
+  confidence bins of that entry. There is none yet. Qualification is
   post-hoc + read-only (the prompt/query/transcript are unchanged), so it is
   fixture-compatible — flipping it on needs no re-record. sq-2489d.2
 - **`ReplayLlm` is exact-prompt match.** Prompts are deterministic functions of the
   graph + `NlqConfig` + examples, so a miss means the prompt template, the default
   `NlqConfig`, or the dataset drifted — re-record (e.g.
-  `cargo run -p sparq-nlq --example record_olympics --release`). The miss error
+  `cargo run -p sparq-nlq --example record_olympics --release`). Set `SPARQ_OLYMPICS_NT`
+  if the dataset is elsewhere. Without the file the recorder exits without writing. The miss error
   surfaces the question lines that *are* recorded.
 - **Generated SPARQL is untrusted.** `ask` always executes under a `QueryBudget`
   (default 10 s wall clock + 1M rows). Budget trips surface as `TurnOutcome::ExecError`
@@ -709,10 +734,11 @@ in `bench/compose/RESULTS.md` and `bench/compose/k4/` (work-box, NON-CANONICAL).
   `#[cfg(feature = "live")]` **and** `#[ignore]`'d — it is never in the gate, so the
   scored numbers in CI come only from scripted/recorded completions. Treat them as a
   harness/mechanism check, not a model-quality benchmark.
-- **Summary hints are hints.** In `to_text_summary`, per-class counts/coverage are
-  exact, but the trailing `→ range, e.g. sample` come from the predicate's *global*
-  profile. `schema_summary_for` is struct-level scoping (filters already-mined
-  profiles by IRI) — it does NOT re-scan, so it won't chase a seed entity's instances.
+- **Schema summaries** use global range hints and prefer class-specific examples.
+  Sample labels are distinct after escaping and truncation. Join hints count IRI
+  objects only. Both summaries stop at the first line that does not fit.
+  `schema_summary_for` filters existing profiles by IRI. A seed matching both a
+  class and a predicate counts once and shows both profiles.
 - **Cost.** Introspection is `O(|G| + |dict|)` (sorted scans, no GROUP BY). LLM-excluded
   `ask` latency is the engine's query time — the LLM round trip typically dominates wall clock.
 - **Graph scoping (sq-quuu).** `Introspection::build(&graph)` describes the **store of

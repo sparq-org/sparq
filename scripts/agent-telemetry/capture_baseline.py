@@ -68,6 +68,10 @@ def main(argv: list[str] | None = None) -> int:
         except mr.CollectorError as exc:
             print(f"PR {pr}: SKIP ({exc})", file=sys.stderr)
 
+    if not rows or len(rows) != len(prs):
+        print("incomplete capture, leaving baseline unchanged", file=sys.stderr)
+        return 1
+
     # Sort by PR number for a stable, diff-friendly committed file.
     rows.sort(key=lambda r: r["pr"])
     with open(args.out, "w", encoding="utf-8") as fh:

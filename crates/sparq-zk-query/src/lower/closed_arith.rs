@@ -20,6 +20,15 @@ pub(super) fn has_arithmetic(e: &E) -> bool {
         _ => false,
     }
 }
+/// Whether a condition contains a comparison with arithmetic. Any other
+/// arithmetic is a value like the result of a function.
+pub(super) fn has_exact_comparison(e: &E) -> bool {
+    match e {
+        E::And(a, b) | E::Or(a, b) => has_exact_comparison(a) || has_exact_comparison(b),
+        E::Not(a) => has_exact_comparison(a),
+        _ => super::scalar::comparison(e).is_some() && has_arithmetic(e),
+    }
+}
 impl Builder {
     fn closed_integer(&mut self, e: &E) -> Result<Integer, Error> {
         Ok(match e {

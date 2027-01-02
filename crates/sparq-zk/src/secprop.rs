@@ -495,12 +495,10 @@ pub fn production_method_iris() -> Vec<&'static str> {
 /// `research/zk-field-native-encoding.md` §14.1 reserved-tag requirement (a
 /// domain-separated constant asserted outside that band). V2 derives both
 /// differently and discharges it on the HOST side. The in-circuit half of that
-/// requirement has shipped for V2: the `zk/dual-leaf-v2` Noir library carries the
+/// requirement is written for V2: the `zk/dual-leaf-v2` Noir library carries the
 /// sentinel and the band predicate as `global`s, and
 /// `compose_core::dual_leaf_v2_leaf::recompute_term` applies the band check and the
-/// `LANG_NONE` reserved-tag check at the witnessed component sites of the
-/// `scan_v2dl_k1_n16_r4` / `join_eq_v2dl_na16_nb16` members. Dedicated `CircuitId` variants select
-/// them only for `DualLeafV2` commitments. V1 has no in-circuit sentinel assert. This is a
+/// `LANG_NONE` reserved-tag check, but no program in this repository uses it. V1 has no in-circuit sentinel assert. This is a
 /// recorded UNMET REQUIREMENT of the V1
 /// derivation, not a claim about either method's audited security: both carry the
 /// same INV-VL downgrade and the estate is NOT externally audited (sq-qhy4).
@@ -510,9 +508,8 @@ pub const fn dual_leaf_v1_posture() -> &'static str {
      credentials. Its value-lane constants are plain folds of the datatype bytes and its \
      reserved no-value sentinel lies INSIDE the reachable value-handle band, so the \
      research/zk-field-native-encoding.md §14.1 reserved-tag requirement is UNMET; v2 \
-     discharges it on the host side, and v2's in-circuit half has shipped in the \
-     component-witnessed scan_v2dl / join_eq_v2dl members, selected by dedicated CircuitIds \
-     only for DualLeafV2 commitments. V1 has no in-circuit sentinel assert. Same INV-VL downgrade as \
+     discharges it on the host side, and v2's in-circuit half is a \
+     library function that no compiled program uses. V1 has no in-circuit sentinel assert. Same INV-VL downgrade as \
      v2; NOT externally audited (sq-qhy4)"
 }
 
@@ -636,6 +633,11 @@ mod tests {
         let prod = production_method_iris();
         let v = completeness_violations(&ann, &prod);
         assert!(v.is_empty(), "completeness violations: {:?}", v);
+        // A scheme without annotations is reported.
+        let v = completeness_violations(&ann, &[prod[0], "urn:scheme"]);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].method, "urn:scheme");
+        assert_eq!(v[0].kind, ViolationKind::MissingAnnotation);
     }
 
     /// **Guard 1 holds**: no positive property is `Proven` while sq-qhy4 is open.
@@ -645,6 +647,60 @@ mod tests {
         let ann = parse_annotations();
         let v = audit_overclaim_violations(&ann);
         assert!(v.is_empty(), "over-claim violations: {:?}", v);
+    }
+
+    /// Guard 1 notices an over-claim: every positive property that is `Proven` is
+    /// reported, and a settled negative one is not.
+    #[test]
+    fn a_proven_positive_property_is_reported() {
+        let claim = |level: Option<&str>, assurance| PropertyAssertion {
+            property: "urn:property".to_owned(),
+            level: level.map(str::to_owned),
+            assurance,
+            audit_status: None,
+            assumption: None,
+            scope: Scope::QueryProofLayer,
+        };
+        let reported = |assertions| {
+            let method = "urn:method".to_owned();
+            let ann = MethodAnnotations { method: method.clone(), assertions };
+            audit_overclaim_violations(&BTreeMap::from([(method, ann)]))
+        };
+        for level in [Some("urn:level"), None] {
+            let found = reported(vec![
+                claim(level, Assurance::Claimed),
+                claim(level, Assurance::Proven),
+                claim(level, Assurance::Conjectured),
+            ]);
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].method, "urn:method");
+            assert_eq!(found[0].kind, ViolationKind::ProvenPositiveWhileAuditOpen);
+        }
+        for level in [SECX_PQ_FORGEABLE, SECX_REPLAYABLE, SECX_SCHEME_REVEALED] {
+            assert!(reported(vec![claim(Some(level), Assurance::Proven)]).is_empty());
+        }
+    }
+
+    /// Every term an annotation may use is read, and nothing else.
+    #[test]
+    fn assurance_and_scope_terms_are_read() {
+        let assurances = [
+            (SECX_PROVEN, Some(Assurance::Proven)),
+            (SECX_CLAIMED, Some(Assurance::Claimed)),
+            (SECX_CONJECTURED, Some(Assurance::Conjectured)),
+            (SECX_SOURCE_LAYER_ONLY, None),
+        ];
+        for (iri, value) in assurances {
+            assert_eq!(Assurance::from_iri(iri), value);
+        }
+        let scopes = [
+            (SECX_QUERY_PROOF_LAYER, Some(Scope::QueryProofLayer)),
+            (SECX_SOURCE_LAYER_ONLY, Some(Scope::SourceLayerOnly)),
+            (SECX_PROVEN, None),
+        ];
+        for (iri, value) in scopes {
+            assert_eq!(Scope::from_iri(iri), value);
+        }
     }
 
     /// And the settled NEGATIVE facts ARE `Proven` (the rule is two-sided: negatives
@@ -725,6 +781,9 @@ mod tests {
         );
         assert_eq!(v.len(), 1, "expected exactly one transfer violation: {:?}", v);
         assert_eq!(v[0].kind, ViolationKind::SourceLayerTransfer);
+        // A property that the method does not claim at all is no transfer.
+        let v = source_layer_transfer_violations(&ann, &[(ILLUSTRATIVE_SOURCE, "urn:property", None)]);
+        assert!(v.is_empty(), "{:?}", v);
     }
 
     /// A query-proof-layer property on a real method DOES transfer (the positive
@@ -824,20 +883,16 @@ mod tests {
                 "the v1 posture must state {fragment:?}: {posture}"
             );
         }
-        // The in-circuit half of the §14.1 requirement HAS shipped for v2 (the
-        // `zk/dual-leaf-v2` library plus the band / LANG_NONE asserts that
-        // `compose_core::dual_leaf_v2_leaf::recompute_term` applies at the
-        // `scan_v2dl_*` / `join_eq_v2dl_*` witnessed component sites), so the
-        // posture must no longer describe it as open...
-        for stale in ["in-circuit half is still open", "still open", "has not shipped"] {
+        // The in-circuit half of the §14.1 requirement exists for v2 as the
+        // `zk/dual-leaf-v2` library and `compose_core::dual_leaf_v2_leaf::recompute_term`,
+        // but no compiled program uses it, so the posture must not call it shipped.
+        for stale in ["has shipped", "selected by dedicated CircuitIds"] {
             assert!(
                 !posture.contains(stale),
-                "the v1 posture must not still say {stale:?} of the in-circuit half, \
-                 which shipped with the component-witnessed V2 members: {posture}"
+                "the v1 posture must not say {stale:?} of the in-circuit half: {posture}"
             );
         }
-        // V2 dispatch coverage uses dedicated ids and an explicit method pairing.
-        for fragment in ["in-circuit half has shipped", "only for DualLeafV2 commitments"] {
+        for fragment in ["no compiled program uses"] {
             assert!(
                 posture.contains(fragment),
                 "the v1 posture must state {fragment:?}: {posture}"
@@ -851,16 +906,14 @@ mod tests {
             "the annotation graph must record v1's unmet reserved-tag requirement"
         );
         // The Turtle comment and the prose posture must not drift apart on that
-        // point: neither may call the in-circuit half open, and both name the
-        // V2-only method pairing.
+        // point.
         assert!(
-            !METHODS_TTL.contains("in-circuit half is still open")
-                && !METHODS_TTL.contains("in-circuit half of that requirement has not shipped"),
-            "the annotation graph must not still describe the in-circuit half as open"
+            !METHODS_TTL.contains("in-circuit half has shipped"),
+            "the annotation graph must not call the in-circuit half shipped"
         );
         assert!(
-            METHODS_TTL.contains("only for DualLeafV2 commitments"),
-            "the annotation graph must record the dedicated V2 method pairing"
+            METHODS_TTL.contains("no compiled program uses"),
+            "the annotation graph must say that no program uses the in-circuit half"
         );
         // v1 is no longer required by the completeness guard; v2 is.
         let required = production_method_iris();

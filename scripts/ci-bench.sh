@@ -247,6 +247,16 @@ measure_parse() {
   fi
 }
 
+# Only an explicit request runs the full compressed DBpedia file.
+if [ "$SUITE" = dbpsb-ec2 ]; then
+  DBPSB_CLI="$CLI" python3 bench/dbpsb/run-ec2.py > "$TMP/dbpsb-ec2.tsv"
+  while IFS=$'\t' read -r name _count us; do
+    add "$name" us "$us"
+  done < "$TMP/dbpsb-ec2.tsv"
+  emit_json > "$OUT"
+  exit 0
+fi
+
 # (sq-dzfu) --parse-only: measure ONLY the TIMING metric and emit it, then exit. This is the
 # cheap re-measure path the perf-gate shells out to (best-of-N) — it deliberately skips the big corpus,
 # the wasm build, and every well-known suite so a re-measure of the noisy parse metric is fast.
@@ -999,8 +1009,6 @@ fi
 # unset; SKIPPED on the PR tier) to keep the criterion build+run off per-PR CI. A short
 # measurement window (criterion --measurement-time) bounds the cost. NON-CANONICAL timing:
 # the values are cross-commit TREND signals, never hard-coded into docs/tests.
-# The zk-compose prove+verify suite (bench/zk-compose/scripts/prove_verify.sh) is wall-clock
-# and needs nargo+bb, so it has NO CI-runnable bench — intentionally NOT emitted here.
 ZK_GATES_JSON=bench/zk-compose/gate_counts_latest.json
 if [ -z "$SUITE" ] && [ -f "$ZK_GATES_JSON" ]; then
   # Deterministic gate counts from the committed JSON -> zk_compose_<member>_gates.

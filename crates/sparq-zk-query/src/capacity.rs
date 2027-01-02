@@ -66,7 +66,10 @@ pub enum OpeningProfile {
     Solid,
     LongObjects,
     Extended,
-    /// Indexed suite, full object backing for lexical key checks. Presence admits true positive ASK only.
+    /// Resource, object and datatype IRIs use up to 256 bytes, language tags up to 128.
+    Wide,
+    /// Indexed suite. Selector and value reads use the full object backing. Presence admits
+    /// true positive ASK only.
     Indexed {
         run: u32,
         presence: bool,
@@ -124,6 +127,7 @@ impl OpeningProfile {
             Self::Solid => "solid",
             Self::LongObjects => "long-objects",
             Self::Extended => "extended",
+            Self::Wide => "wide",
             Self::Indexed {
                 presence: false, ..
             } => "indexed",
@@ -136,7 +140,16 @@ impl OpeningProfile {
             Self::Solid | Self::Indexed { .. } => (64, 65, 32),
             Self::LongObjects => (64, 137, 32),
             Self::Extended => (128, 160, 128),
+            Self::Wide => (256, 256, 128),
             Self::EcdsaRdfc2019(_) => (64, 65, 128),
+        };
+        let (datatype, language) = match self {
+            Self::Wide => (256, 128),
+            Self::EcdsaRdfc2019(_) => (53, 16),
+            _ => (
+                crate::credential::DATATYPE_CAPACITY as u32,
+                crate::credential::LANGUAGE_CAPACITY as u32,
+            ),
         };
         OpeningLimits {
             resource,
@@ -146,16 +159,8 @@ impl OpeningProfile {
             } else {
                 32
             },
-            datatype: if matches!(self, Self::EcdsaRdfc2019(_)) {
-                53
-            } else {
-                41
-            },
-            language: if matches!(self, Self::EcdsaRdfc2019(_)) {
-                16
-            } else {
-                1
-            },
+            datatype,
+            language,
             created: 32,
             method,
         }
@@ -180,6 +185,8 @@ pub struct Capacity {
 
 /// Maximum number of credential slots supported by the query method.
 pub const MAX_CREDENTIALS: u32 = 4;
+pub(crate) const MAX_QUADS: u32 = 256;
+pub(crate) const MAX_ROWS: u32 = 64;
 
 fn bucket(value: u32, choices: &[u32], name: &str) -> Result<u32, Error> {
     choices
@@ -190,7 +197,7 @@ fn bucket(value: u32, choices: &[u32], name: &str) -> Result<u32, Error> {
 }
 
 pub(crate) fn row_bucket(rows: u32) -> Result<u32, Error> {
-    bucket(rows, &[2, 4, 8, 16, 32], "rows per table")
+    bucket(rows, &[2, 4, 8, 16, 32, MAX_ROWS], "rows per table")
 }
 
 impl Bounds {
@@ -200,7 +207,7 @@ impl Bounds {
             credentials: bucket(self.credentials, &[1, 2, MAX_CREDENTIALS], "credentials")?,
             quads_per_credential: bucket(
                 self.quads_per_credential,
-                &[4, 8, 16, 64],
+                &[4, 8, 16, 32, 64, 128, MAX_QUADS],
                 "quads per credential",
             )?,
             rows_per_table: row_bucket(self.rows_per_table)?,

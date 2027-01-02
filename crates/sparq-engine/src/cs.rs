@@ -295,4 +295,41 @@ mod tests {
         });
         assert!(active().is_none());
     }
+
+    #[test]
+    fn a_table_counts_its_sets() {
+        let none = CsTable::new([]);
+        assert_eq!((none.len(), none.is_empty()), (0, true));
+        let three = CsTable::new([
+            set(&[1], 1, &[1]),
+            set(&[2], 1, &[1]),
+            set(&[1, 2], 1, &[1, 1]),
+        ]);
+        assert_eq!((three.len(), three.is_empty()), (3, false));
+    }
+
+    #[test]
+    fn the_subjects_of_a_star_shrink_with_each_joined_predicate() {
+        let table = Arc::new(CsTable::new([
+            set(&[1, 2], 100, &[100, 200]),
+            set(&[1, 3], 50, &[50, 50]),
+        ]));
+        let s = Variable::new_unchecked("s");
+        let other = Variable::new_unchecked("other");
+        let star = |v: &Variable, p| Some((v.clone(), p));
+        let mut ctx = StarCtx::new(
+            table,
+            [star(&s, 1), star(&s, 2), star(&s, 3), star(&other, 3), None].into_iter(),
+        );
+        assert_eq!(ctx.subject_ndv(0), None, "nothing is joined yet");
+        ctx.note_done(0);
+        assert_eq!(ctx.subject_ndv(0), Some(150.0));
+        ctx.note_done(1);
+        assert_eq!(ctx.subject_ndv(1), Some(100.0));
+        assert_eq!(ctx.subject_ndv(3), None, "a star of its own");
+        assert_eq!(ctx.subject_ndv(4), None, "no star pattern");
+        // No subject has all three predicates, so the table can't say anything.
+        ctx.note_done(2);
+        assert_eq!(ctx.subject_ndv(2), None);
+    }
 }

@@ -82,6 +82,40 @@ fn xsd_string_from_decimal() {
     );
 }
 
+/// `xsd:string` from a double or float: plain digits from 0.000001 up to below a million,
+/// the canonical form otherwise (XPath F&O §19.1.2.2, checked with the W3C XPath tests).
+#[test]
+fn xsd_string_from_double_and_float() {
+    for (value, text) in [
+        ("1e0", "1"),
+        ("-15e-1", "-1.5"),
+        ("0e5", "0"),
+        ("-0e0", "-0"),
+        ("999999e0", "999999"),
+        ("999999.9e0", "999999.9"),
+        ("1e6", "1.0E6"),
+        ("-1e6", "-1.0E6"),
+        ("1234567.5e0", "1.2345675E6"),
+        ("1e-6", "0.000001"),
+        ("9.99e-7", "9.99E-7"),
+        ("1.7976931348623157e308", "1.7976931348623157E308"),
+        ("\"INF\"^^xsd:double", "INF"),
+        ("\"NaN\"^^xsd:double", "NaN"),
+        ("\"1e6\"^^xsd:float", "1.0E6"),
+        ("\"1e-6\"^^xsd:float", "0.000001"),
+        ("\"3.4028235e38\"^^xsd:float", "3.4028235E38"),
+        ("\"-INF\"^^xsd:float", "-INF"),
+        // Computed values too.
+        ("1e3 * 1e3", "1.0E6"),
+    ] {
+        assert_eq!(
+            sel(&format!("PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT (xsd:string({value}) AS ?v) {{}}")),
+            Some(format!("\"{text}\"")),
+            "{value}"
+        );
+    }
+}
+
 /// `xsd:string` from an IRI (value_str fallback): the IRI's string form (no
 /// angle brackets) is wrapped in a typed xsd:string literal.
 #[test]
@@ -636,6 +670,27 @@ fn xsd_boolean_from_invalid_bool_literal() {
 }
 
 // ─── XSD dateTime cast: pass-through and error ───────────────────────────────
+
+/// `xsd:dateTime` from a date is its midnight, in its time zone (XPath F&O §19.1.6).
+#[test]
+fn xsd_datetime_from_date() {
+    for (date, date_time) in [
+        ("2024-02-29", Some("2024-02-29T00:00:00")),
+        ("2024-02-29Z", Some("2024-02-29T00:00:00Z")),
+        ("2024-02-29-05:30", Some("2024-02-29T00:00:00-05:30")),
+        ("-0044-03-15+01:00", Some("-0044-03-15T00:00:00+01:00")),
+        ("12024-01-01", Some("12024-01-01T00:00:00")),
+        ("2023-02-29", None),
+    ] {
+        assert_eq!(
+            sel(&format!(
+                "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT (xsd:dateTime(\"{date}\"^^xsd:date) AS ?v) {{}}"
+            )),
+            date_time.map(|lexical| typed_lit(lexical, "dateTime")),
+            "{date}"
+        );
+    }
+}
 
 /// `xsd:dateTime` from an existing xsd:dateTime literal — pass-through arm.
 #[test]

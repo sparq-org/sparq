@@ -36,7 +36,7 @@ sys.path.insert(0, str(ROOT / "crates/sparq-zk-acir/examples"))
 import measure as M  # noqa: E402  (the repository's campaign driver)
 
 MARK = "SPARQ-BENCH-RESULT "
-METHOD = "urn:sparq:vcq:method:noir-query:v1"
+METHOD = "urn:sparq:vcq:method:noir-query:v2"
 ROWS = (4, 8, 16, 32)
 PROFILES = (None, "long-objects", "extended")
 LABEL = os.environ.get("SPARQ_BENCH_LABEL")

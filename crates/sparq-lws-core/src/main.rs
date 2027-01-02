@@ -34,7 +34,8 @@
 //! Native storage selects filesystem bytes by default in a data directory, or the optional
 //! object backend through `SOLID_SERVER_BLOB_URL`; see `storage_runtime`.
 //! Set `SOLID_SERVER_SNAPSHOT_TOKEN` to enable `POST /admin/snapshot`.
-//! With the server stopped, run `sparq-lws-core restore-snapshot <timestamp>`.
+//! With the server stopped, run `sparq-lws-core restore-snapshot <timestamp>`. On the object
+//! backend, `sparq-lws-core forget-snapshot <timestamp>` expires a snapshot moved away.
 //!
 //! ## Still seamed (not in this slice)
 //! - WAC authorization (gated on sparq#992 — the LDP layer is fail-closed: mutations need an
@@ -94,6 +95,7 @@ use solid_oidc_verifier::replay::{InMemoryReplayStore, ReplayStore};
 use solid_oidc_verifier::verifier::Verifier;
 use solid_oidc_verifier::webid::{BidirectionalMode, NetworkWebIdResolver};
 use sparq_lws_core::acl_cache::{AclCache, DEFAULT_ACL_CACHE_CAPACITY};
+use sparq_lws_core::authz::AccessControl;
 use sparq_lws_core::app::{
     build_router_with_overload, with_overload_layers_over_store, AppState, OverloadConfig,
 };
@@ -227,6 +229,10 @@ const ENV_TOKEN_CACHE_CAPACITY: &str = "SOLID_SERVER_TOKEN_CACHE_CAPACITY";
 /// etag/`meta` gate). Set to `0` to DISABLE the cache (every read re-reads + re-parses each ACL — the
 /// pre-cache path). Conformance-neutral. See [`sparq_lws_core::acl_cache`].
 const ENV_ACL_CACHE_CAPACITY: &str = "SOLID_SERVER_ACL_CACHE_CAPACITY";
+/// Which access control system decides requests on the Solid surface: `wac` (`.acl` documents; the
+/// default) or `acp` (`.acr` documents; needs the `acp` feature). Any other value stops the boot. See
+/// [`sparq_lws_core::authz::AccessControl`].
+const ENV_ACCESS_CONTROL: &str = "SOLID_SERVER_ACCESS_CONTROL";
 /// Blob-body cache byte budget (read-4 — `research/lws-design-records.md` §7). Unset =>
 /// [`DEFAULT_BODY_CACHE_BYTES`]. The cache holds resource BODIES keyed by `(blob_key, etag)` in
 /// front of the blob store, so a hot UNCHANGED resource's repeat read pays ZERO blob round-trips —
@@ -326,11 +332,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!("Restored snapshot {id}");
                 return Ok(());
             }
+            #[cfg(feature = "blob-object")]
+            if command == "forget-snapshot" {
+                let id = id.to_str().ok_or("expected a decimal snapshot timestamp")?;
+                StorageConfig::from_env()?.forget_snapshot(id).await?;
+                eprintln!("Forgot snapshot {id}. The next start no longer keeps its bytes.");
+                return Ok(());
+            }
         }
         #[cfg(feature = "log-shipping")]
-        return Err("usage: sparq-lws-core [restore-snapshot <timestamp> | bootstrap-replica <image-directory>]".into());
+        return Err("usage: sparq-lws-core [restore-snapshot <timestamp> | forget-snapshot <timestamp> | bootstrap-replica <image-directory>]".into());
         #[cfg(not(feature = "log-shipping"))]
-        return Err("usage: sparq-lws-core [restore-snapshot <timestamp>] (requires embedded-sparq)".into());
+        return Err("usage: sparq-lws-core [restore-snapshot <timestamp> | forget-snapshot <timestamp> (requires blob-object)] (requires embedded-sparq)".into());
     }
 
     let base_url =
@@ -1131,6 +1144,7 @@ fn drain_from_env() -> Result<Drain, &'static str> {
     let token = std::env::var_os(ENV_DRAIN_TOKEN)
         .map(|v| v.into_string().map_err(|_| "SOLID_SERVER_DRAIN_TOKEN must be ASCII"))
         .transpose()?;
+    #[cfg(unix)]
     if env_flag(ENV_DRAIN_ON_SIGTERM) {
         eprintln!("  HANDOVER: SIGTERM starts a drain ({ENV_DRAIN_ON_SIGTERM})");
     }
@@ -1317,11 +1331,32 @@ where
     R: ReplayStore + Send + Sync + 'static,
 {
     let cors = sparq_lws_core::ldp::cors::CorsPolicy::from_env()?;
+    let acl_cache_capacity = parse_cache_capacity_for(
+        std::env::var(ENV_ACL_CACHE_CAPACITY).ok(),
+        DEFAULT_ACL_CACHE_CAPACITY,
+    );
+    let acl_cache_ttl_secs = jwks_cache_ttl.as_secs() as i64;
+    // Before anything is written or served: a server never runs under another system than the one
+    // asked for.
+    let access_control = match std::env::var(ENV_ACCESS_CONTROL) {
+        Ok(name) => AccessControl::from_setting(&name, acl_cache_capacity, acl_cache_ttl_secs),
+        Err(std::env::VarError::NotPresent) => Ok(AccessControl::Wac),
+        Err(error) => Err(error.to_string()),
+    }
+    .map_err(|e| format!("{ENV_ACCESS_CONTROL}: {e}"))?;
+    let is_wac = access_control.name() == AccessControl::Wac.name();
     // Linked Web Storage (`SOLID_SERVER_PROTOCOL=lws`): the LWS 1.0 surface replaces the Solid
     // router on the same store. Its own `SOLID_SERVER_LWS_*` settings configure it.
     if std::env::var(ENV_PROTOCOL).is_ok_and(|v| v.trim().eq_ignore_ascii_case("lws")) {
         if store.lifecycle().is_replica() {
             return Err("replicas require Solid protocol mode".into());
+        }
+        if !is_wac {
+            return Err(format!(
+                "{ENV_ACCESS_CONTROL} is for the Solid surface: the LWS surface has access control \
+                 of its own"
+            )
+            .into());
         }
         let mount_base_path = match std::env::var(ENV_LWS_MOUNT_BASE_PATH) {
             Ok(value) => native_routing::parse_mount_base_path(Some(&value))?,
@@ -1385,6 +1420,12 @@ where
         )
         .await
         .map_err(|e| format!("conformance seeding failed: {e:?}"))?;
+        #[cfg(feature = "acp")]
+        if !is_wac {
+            sparq_lws_core::seed::seed_conformance_acrs(&store, base_url, identity.as_ref())
+                .await
+                .map_err(|e| format!("conformance seeding failed: {e:?}"))?;
+        }
         match &identity {
             Some(config) => eprintln!(
                 "  SEEDED conformance users {:?} (id-host WebIDs {}/<handle>#me + demoted in-pod \
@@ -1397,6 +1438,11 @@ where
                 sparq_lws_core::seed::SEED_USERS
             ),
         }
+    }
+
+    // The bench and demo fixtures are open by their `.acl`s, which decide nothing under ACP.
+    if !is_wac && (bench_seed_count(ENV_SEED_BENCH).is_some() || env_flag(ENV_SEED_DEMO)) {
+        return Err(format!("the bench and demo seeds need {ENV_ACCESS_CONTROL}=wac").into());
     }
 
     // Dev/benchmark seeding (gated): purely additive fixtures for the HTTPS load benchmark. Like the
@@ -1438,10 +1484,6 @@ where
     // across reads (keyed by `(acl-iri, etag)`) — it can never serve a rotated/removed ACL stale, so
     // it never changes a decision. The validation TTL is bound by the JWKS cache TTL (same freshness
     // window the auth caches use) so a misbehaving etag can never mask a change indefinitely.
-    let acl_cache_capacity = parse_cache_capacity_for(
-        std::env::var(ENV_ACL_CACHE_CAPACITY).ok(),
-        DEFAULT_ACL_CACHE_CAPACITY,
-    );
     let acl_cache = if acl_cache_capacity == 0 {
         eprintln!("  AUTHZ: ETag-keyed parsed-ACL cache DISABLED (re-read + re-parse every ACL).");
         AclCache::disabled()
@@ -1450,9 +1492,11 @@ where
             "  AUTHZ: ETag-keyed parsed-ACL cache ENABLED (capacity {acl_cache_capacity} ACLs; \
              reuses an UNCHANGED ACL's parse, never authoritative)."
         );
-        AclCache::with_max_entry_ttl(acl_cache_capacity, jwks_cache_ttl.as_secs() as i64)
+        AclCache::with_max_entry_ttl(acl_cache_capacity, acl_cache_ttl_secs)
     };
     ldp.set_acl_cache(acl_cache);
+    eprintln!("  AUTHZ: access control system `{}`.", access_control.name());
+    ldp.set_access_control(access_control);
     #[cfg(feature = "sparql-endpoint")]
     {
         use sparq_lws_core::SparqlLimits;

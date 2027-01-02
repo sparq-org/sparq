@@ -132,9 +132,16 @@ fn empty_status() -> Value {
 pub(super) fn raw_credential(
     c: Option<&Credential>,
     e: Option<&CredentialEvidence>,
+    created: Option<&Term>,
     capacity: usize,
     features: EnvelopeFeatures,
 ) -> Result<Value, Error> {
+    // The proof fields bind the creation time by digest. A time check reads it.
+    let created = match created {
+        Some(Term::Literal(l)) if features.validity || features.freshness => l.value(),
+        _ => "",
+    };
+    let (created, created_len) = bytes(created, crate::credential::CREATION_CAPACITY)?;
     let mut status = vec![empty_status(); capacity];
     let mut from = String::new();
     let mut until = String::new();
@@ -213,7 +220,7 @@ pub(super) fn raw_credential(
     let (from, from_len) = bytes(&from, 32)?;
     let (until, until_len) = bytes(&until, 32)?;
     Ok(
-        json!({"holder_slot":e.map_or(0,|e|e.holder_slot),"status":slots,
+        json!({"created":created,"created_len":created_len,"holder_slot":e.map_or(0,|e|e.holder_slot),"status":slots,
         "validity":{"from":from,"from_len":from_len,"until":until,"until_len":until_len}}),
     )
 }
@@ -250,6 +257,7 @@ pub fn prover_toml_enveloped(
     salt: Word,
     input: EnvelopeInput<'_>,
 ) -> Result<String, Error> {
+    plan.check_final_shape()?;
     let EnvelopeInput {
         policy,
         evidence,
@@ -288,6 +296,7 @@ pub(crate) fn render_canonical(
     salt: Word,
     input: CanonicalInput<'_>,
 ) -> Result<String, Error> {
+    plan.check_final_shape()?;
     plan.envelope_features().check(input.public)?;
     authenticated_issuers(credentials, input.public)?;
     render_authorized(plan, credentials, trace, digest, salt, input)
@@ -367,12 +376,17 @@ pub(crate) fn render_authorized(
             json_toml(&raw_credential(
                 credentials.get(i),
                 evidence.credentials.get(i),
+                credentials
+                    .get(i)
+                    .map(Credential::metadata)
+                    .transpose()?
+                    .and_then(|m| m.created)
+                    .as_ref(),
                 n as usize,
                 plan.envelope_features(),
             )?)
         ));
     }
-    crate::witness_closed::append_authenticated(plan, credentials, trace, &mut out)?;
     Ok(out)
 }
 

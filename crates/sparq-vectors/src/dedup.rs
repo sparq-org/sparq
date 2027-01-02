@@ -131,7 +131,7 @@ fn validate(vectors: &[(Id, Vec<f32>)]) -> Result<usize, String> {
 /// Approximate top-`k` ids by cosine similarity to `query`, best first (free-function
 /// form of [`ConceptAnnIndex::knn`], the issue-#2251 surface).
 ///
-/// **APPROXIMATE** — recall `< 1.0`. `k` is clamped by the build policy's `ef_search`.
+/// Search may miss neighbours. The build policy sets `ef_search`.
 /// An all-zero `query` returns no results (same contract as
 /// [`nearest_exact`](crate::nearest_exact)); a dimension mismatch panics (a programming
 /// error, consistent with [`VectorIndex::nearest`](crate::VectorIndex::nearest)).
@@ -141,6 +141,10 @@ pub fn knn(index: &ConceptAnnIndex, query: &[f32], k: usize) -> Vec<(Id, f32)> {
 
 impl ConceptAnnIndex {
     /// Approximate top-`k` ids by cosine similarity to `query`, best first. See [`knn`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `query.len()` differs from the index dimension.
     pub fn knn(&self, query: &[f32], k: usize) -> Vec<(Id, f32)> {
         assert_eq!(
             query.len(),
@@ -214,7 +218,8 @@ pub struct GroundTruth {
 
 impl GroundTruth {
     /// Wraps an externally-computed exact ground truth: `neighbors` maps each query id to
-    /// its true top-`k` neighbour ids (best first or any order — recall is set-based),
+    /// its true top-`k` neighbour ids in any order. Repeated neighbours count repeatedly in
+    /// the recall calculation. Supply distinct ids with
     /// self excluded. `Err` on an empty ground truth, `k == 0`, a list longer than `k`,
     /// a self-referential list, or a duplicate query id — a malformed oracle must not
     /// silently weaken the gate.
@@ -345,9 +350,9 @@ pub struct DedupReport {
 ///
 /// Errors (fail-closed, never a silent skip): a gate failure; a `ground_truth` query id
 /// absent from the index (an oracle/index mismatch would make the recall measurement
-/// meaningless); a `policy.k` or `ground_truth.k() + 1` exceeding the index's build
-/// `ef_search` (the beam could not surface enough candidates, silently deflating recall);
-/// a non-finite or out-of-range gate/threshold.
+/// meaningless). Also errors for zero `policy.k`, no expected neighbours, a non-finite
+/// or out-of-range gate or threshold, or `ef_search` below
+/// `max(policy.k, ground_truth.k()) + 1` (including the self-hit).
 ///
 /// The measured recall is evidence **for this index over this ground truth's corpus** —
 /// re-gate after any re-vectorisation, and report per-rung metrics under one frozen

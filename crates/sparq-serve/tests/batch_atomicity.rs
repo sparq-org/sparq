@@ -7,11 +7,11 @@
 //! `ring.current()` only ever observes the base size or the fully-applied size.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
 
 use sparq_core::Graph;
-use sparq_serve::{GenerationRing, GraphApplier, PodId, Writer, WriterConfig};
+use sparq_serve::{ApplyUpdates, GenerationRing, GraphApplier, PodId, Writer, WriterConfig};
 
 const BASE: usize = 1_000;
 const BULK: usize = 50_000;
@@ -38,7 +38,7 @@ fn bulk_insert() -> String {
 /// A concurrent sampler hammering `ring.current().snapshot().len()` while a 50k
 /// bulk update commits sees ONLY the base size or the fully-applied size — never
 /// an in-between (a torn / partially-applied generation would show an
-/// intermediate count), and never blocks (every sample completes promptly).
+/// intermediate count).
 #[test]
 fn reader_sees_zero_or_all_of_a_bulk_update() {
     let ring = Arc::new(GenerationRing::new(graph_with(BASE)));
@@ -55,7 +55,6 @@ fn reader_sees_zero_or_all_of_a_bulk_update() {
     let stop = Arc::new(AtomicBool::new(false));
     let torn = Arc::new(AtomicUsize::new(0)); // count of intermediate observations
     let samples = Arc::new(AtomicUsize::new(0));
-    let max_sample_ns = Arc::new(AtomicUsize::new(0));
 
     // Sampler thread: only BASE or BASE+BULK are legal sizes.
     let sampler = {
@@ -63,13 +62,9 @@ fn reader_sees_zero_or_all_of_a_bulk_update() {
         let stop = stop.clone();
         let torn = torn.clone();
         let samples = samples.clone();
-        let max_sample_ns = max_sample_ns.clone();
         std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
-                let t = Instant::now();
                 let len = ring.current().snapshot().len();
-                let dt = t.elapsed().as_nanos() as usize;
-                max_sample_ns.fetch_max(dt, Ordering::Relaxed);
                 samples.fetch_add(1, Ordering::Relaxed);
                 if len != BASE && len != BASE + BULK {
                     torn.fetch_add(1, Ordering::Relaxed);
@@ -106,12 +101,50 @@ fn reader_sees_zero_or_all_of_a_bulk_update() {
     assert!(samples.load(Ordering::Relaxed) > 1_000, "sampler ran hot");
     // The pinned pre-commit generation is unchanged (snapshot isolation).
     assert_eq!(before.snapshot().len(), BASE);
-    // Non-blocking: no single `current()` read stalled behind the 50k apply.
-    let worst = max_sample_ns.load(Ordering::Relaxed);
-    assert!(
-        worst < 50_000_000,
-        "a read blocked on the write path (worst sample {worst} ns)"
-    );
+}
+
+/// The production applier, but an update is done only when another thread has read the ring
+/// in the meantime.
+struct ReadDuringApply {
+    applier: GraphApplier,
+    ring: Arc<GenerationRing<Graph>>,
+}
+
+impl ApplyUpdates for ReadDuringApply {
+    type Snapshot = Graph;
+    type Working = <GraphApplier as ApplyUpdates>::Working;
+    type Update = String;
+
+    fn fork(&mut self, base: &Graph) -> Result<Self::Working, String> {
+        self.applier.fork(base)
+    }
+
+    fn apply(&mut self, working: &mut Self::Working, update: &String) -> Result<(), String> {
+        self.applier.apply(working, update)?;
+        let ring = self.ring.clone();
+        let (read, seen) = mpsc::channel();
+        std::thread::spawn(move || read.send(ring.current().snapshot().len()));
+        match seen.recv_timeout(Duration::from_secs(60)) {
+            Ok(BASE) => Ok(()),
+            other => Err(format!("a read during the update gave {other:?}")),
+        }
+    }
+
+    fn seal(&mut self, working: Self::Working) -> Result<Graph, String> {
+        self.applier.seal(working)
+    }
+}
+
+/// A reader never waits for the writer: it gets the generation before the update while the
+/// update is being applied.
+#[test]
+fn a_read_does_not_wait_for_an_update() {
+    let ring = Arc::new(GenerationRing::new(graph_with(BASE)));
+    let applier = ReadDuringApply { applier: GraphApplier::new(), ring: ring.clone() };
+    let writer = Writer::spawn(ring.clone(), applier, WriterConfig::default());
+    let insert = "INSERT DATA { <http://ex/new> <http://ex/p> 1 }".to_string();
+    assert_eq!(writer.submit(insert, []), Ok(1));
+    assert_eq!(ring.current().snapshot().len(), BASE + 1);
 }
 
 /// Retention / pinning under sustained writes: a reader that pins a generation

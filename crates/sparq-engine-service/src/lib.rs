@@ -1,19 +1,14 @@
 //! (sq-6vshe.4) Internal SPARQL-1.1-federated-query (`SERVICE`) sub-crate of
 //! `sparq-engine`.
 //!
-//! **Unstable-internal.** This crate is an implementation detail of `sparq-engine`
-//! (seam A2 of the staged facade split, RFC `research/engine-split-rfc.md` §4 Option A /
-//! §7 Phase A2). It is `publish = false` and carries **no stability guarantee** of its
-//! own: depend on `sparq-engine` (whose `service` feature forwards here and whose public
-//! `with_service_egress_allow` / `SERVICE_EGRESS_REFUSED_MARKER` / `allowlist_entry_permits`
-//! / … re-exports are unchanged by the split) instead of on this crate directly.
+//! This publishable crate is an implementation detail of `sparq-engine` and has no
+//! independent stability guarantee. Use `sparq-engine` with its `service` feature.
 //!
 //! It holds the `SERVICE <endpoint> { pattern }` client that used to live in
 //! `sparq-engine`'s `service` module — the `service::Transport` HTTP seam and the
 //! production ureq `service::HttpTransport`, the streaming SPARQL-Results JSON/XML
 //! parsers, the bound-join `VALUES` batching, and the SSRF egress-policy allowlist. The
-//! executor (`sparq-engine`) drives it per-SERVICE-call through the one allowlisted
-//! `Box<dyn Transport>` install point — never on a per-row path (RFC §3.4-#, §D4).
+//! executor reads responses through `service::ReaderTransport`.
 //!
 //! ## Feature gating (mirrors the original in-engine gating)
 //!

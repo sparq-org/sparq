@@ -30,6 +30,26 @@ The native client executes those plans.
   and `sparq-engine` for the rest of the query, and prints the answer as JSON.
   `tests/federate.rs` compares it with the engine over the merged data on random queries
   and random partitions.
+- **Private sources** (`signed`): `SignedHttp` is a `Transport` and a `Fetcher` that signs in,
+  for example to Solid pods. Give it one `Storage` for each base URL with credentials:
+
+  ```rust
+  let http = SignedHttp::from_guard(&guard).with_storage(
+      Storage::new("https://pods.example/alice/")?
+          .bearer(token)
+          .default_graph(UNION_DEFAULT_GRAPH),
+  );
+  let source = http.endpoint("https://pods.example/alice/sparql");
+  let found = discover("https://pods.example/alice/sparql", &http)?;
+  ```
+
+  Credentials go only to URLs under their base URL. A redirect out of it is an error, and a
+  request that starts outside every storage stays without credentials. `default_graph` sends
+  `default-graph-uri`: a Solid server keeps each document in its own graph, so patterns
+  outside `GRAPH` need `UNION_DEFAULT_GRAPH`. `Storage::sign_with` takes a function of the
+  method and the URL instead of a token, for tokens that expire and for DPoP proofs. The
+  module doesn't log in and doesn't answer a server's DPoP nonce. Without credentials a pod
+  answers from its public data, so a forgotten `Storage` gives fewer results, not an error.
 - **Multi-source UNION-per-leaf fan-out** (`sq-7yf0`) — `materialize_multi_source` /
   `stream_multi_source` lift the single-source `InterpError::MultiSource` guard: a leaf the
   planner retained >1 source for is answered as the **bag-union** of every retained source's

@@ -24,7 +24,7 @@ DBPSB is to run realistic queries over *real* DBpedia. Registry entry: `dbpsb` i
 | **sha256** | `1cd51b2f3673196764f356943627e087f949eb24d7f7494a391a7f8154f7ad7b` |
 | **bytes (compressed)** | `119919822` (~120 MB bzip2) |
 | **account / group / artifact / version** | `dbpedia` / `mappings` / `mappingbased-objects` / `2019.09.01` (English) |
-| **full triple count** | ~11.8M object-property triples (EC2/nightly tier) |
+| **full triple count** | ~11.8M object-property triples (manual EC2 tier) |
 | **per-commit cut** | deterministic **head of 750,000 triples** (`fetch.sh 750000`) |
 
 **Format note (load-bearing).** Despite the `.ttl.bz2` extension the file is plain
@@ -39,7 +39,7 @@ DBPSB is to run realistic queries over *real* DBpedia. Registry entry: `dbpsb` i
 
 The fused-decompress path means the CLI also accepts the `.bz2` directly
 (`sparq-cli bench slice.ttl.bz2 ntriples …`) for the **full** artifact at the EC2 tier; the
-per-commit path uses the smaller `.nt` cut so the run is hermetic and fast.
+per-commit path uses the smaller `.nt` cut so a warm cache needs no download.
 
 ### Why this artifact (vs `instance-types`)
 
@@ -52,12 +52,14 @@ and would not support that breadth.
 
 ## Layout
 
-```
+```text
 bench/dbpsb/
 ├── fetch.sh             download + sha256-verify ONE pinned slice; emit a deterministic cut
+├── run-ec2.py           full-file runner with a deadline per query
+├── expected-counts-ec2.tsv  full-file reference counts
 ├── expected-rows.tsv    deterministic per-commit solution counts (correctness diff)
 ├── queries/            13 per-commit-safe FEASIBLE/DBPSB queries (sub-second at 750k)
-└── queries-heavy/       3 intentionally-unselective queries → EC2/nightly tier
+└── queries-heavy/       3 intentionally-unselective queries → manual EC2 tier
 ```
 
 ### Per-commit queries (all confirmed non-empty + deterministic on the 750k cut)
@@ -81,6 +83,35 @@ bench/dbpsb/
 (`rows` is the count-mode **solution count** — q10 is `1` because it is a single scalar row;
 its `COUNT(*)` value is 50394.)
 
+## Full DBPSB on demand
+
+Choose `dbpsb` in the manual EC2 benchmark workflow. The workflow and the
+`BENCH_DBPSB_EC2=1` path in `scripts/ec2-bench.sh` both check the reference
+counts before provisioning. The default and full-suite lanes keep the per-commit cut.
+
+The full reference counts are unknown. The runner fails until
+`expected-counts-ec2.tsv` contains a tab-separated query name and independently
+verified count for each query on the pinned file. Use the scalar `COUNT(*)` for
+h01 (co-birthplace pairs) and h02 (three-pattern chain). Use the number of distinct
+rows for h03 (place self-join).
+
+```sh
+python3 bench/dbpsb/run-ec2.py --check-references
+python3 bench/dbpsb/run-ec2.py
+```
+
+`fetch.sh --full` returns the verified compressed file. Each query runs in isolation
+with `bench` in N-Triples count mode. For h01 and h02 a second invocation reads the
+aggregate value. The same deadline covers both invocations, including loads.
+`DBPSB_QUERY_TIMEOUT_SECONDS` defaults to 300. The runner prints the metric name,
+checked count and query time in microseconds only after all checks pass.
+The workflow logs the `dbpsb_full_<query>_count_us` metrics.
+
+For a local compressed fixture, pass both `--data sample.nt.bz2` and
+`--expected sample.tsv`. Set `DBPSB_CLI` to override `target/release/sparq-cli`.
+Run `python3 bench/dbpsb/test_ec2.py` after building the development CLI to try
+the fixture and failure cases offline.
+
 ## Run it
 
 ```sh
@@ -90,9 +121,9 @@ target/release/sparq-cli bench "$CUT" ntriples bench/dbpsb/queries 3 count   # a
 ```
 
 CI wires the per-commit subset through `scripts/ci-bench.sh` (iters=3) as metrics
-`dbpsb_<query>_<mode>_us` — **trend-only** (NOT in the deterministic hard perf-gate,
-`scripts/perf-gate.py`), with a hard **expected-rows equality** check (`expected-rows.tsv`) on
-count mode so a correctness regression fails the build even though latency is trend-only.
+`dbpsb_<query>_<mode>_us`. The count-mode check against `expected-rows.tsv`
+fails on a mismatch. Latency has no floor in `scripts/perf-gate.py`. On main,
+`scripts/bench_hardzone.py` separately checks timings against published history.
 
 ## Tiering — per-commit vs EC2/nightly
 
@@ -104,28 +135,20 @@ count mode so a correctness regression fails the build even though latency is tr
   full artifact (`sparq-cli bench .../mappingbased-objects_lang=en.ttl.bz2 ntriples …`, the
   `.bz2` ingested directly via the fused-decompress path). Run with per-query timeouts +
   result-size assertions there. The whole DBpedia **'latest-core' (~1B triples)** belongs to
-  the nightly/EC2 tier only.
+  the nightly/EC2 tier only. Run these larger workloads manually.
 
-### CI wiring (per-commit, not applied in this branch — assembled centrally)
+### CI wiring
 
-The GitHub Actions job caches the pinned slice keyed by URL+sha so steady-state runs do no
-network, then builds + runs `scripts/ci-bench.sh` (which contains the guarded `dbpsb` hook):
-
-```yaml
-  - name: Cache pinned DBpedia slice
-    uses: actions/cache@v4
-    with:
-      path: /tmp/dbpsb
-      # key is the pinned URL+sha256 — a re-pin (new slice) busts the cache automatically.
-      key: dbpsb-mappingbased-objects-en-2019.09.01-1cd51b2f
-  - run: cargo build --release -p sparq-cli -p sparq-bench
-  - run: bash scripts/ci-bench.sh   # emits dbpsb_<query>_<mode>_us + the hard expected-rows diff
-```
+`.github/workflows/bench.yml` caches `/tmp/dbpsb` by runner OS and the hash of
+`bench/dbpsb/fetch.sh`. The fetcher checks the compressed file with `sha256sum`,
+uses `curl` on a miss and reuses a non-empty cut. `scripts/ci-bench.sh` skips DBPSB
+if the slice is unavailable. It uses `DBPSB_TRIPLES` for the cut and runs count,
+materialize and json. Only the default cut matches the committed expectations.
 
 ## Disk discipline
 
 `fetch.sh` scratches under `/tmp/dbpsb` (override with `DBPSB_CACHE`). It keeps the ~120 MB
 compressed slice (so re-cutting at another size needs no re-download) and the ~100 MB cut, but
 **never** materialises the full decompressed text (~1.6 GB) — the cut is produced by a streaming
-`bzcat | head`. Set `DBPSB_KEEP_SLICE=0` to delete the compressed slice after cutting. All
-`bench/*` scratch is gitignored + regenerable.
+`bzcat | head`. Set `DBPSB_KEEP_SLICE=0` to delete the compressed slice after cutting. The next fetch
+will download it again even if the cut still exists.

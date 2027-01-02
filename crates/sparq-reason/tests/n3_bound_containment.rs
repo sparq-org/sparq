@@ -85,6 +85,19 @@ fn a_ground_bound_pattern_is_matched_as_written_inline() {
     }
 }
 
+/// The empty formula `{}` is a formula scope as well: it holds none of the patterns.
+#[test]
+fn the_empty_formula_holds_no_bound_pattern() {
+    for op in ["includes", "notIncludes", "supports"] {
+        let want = if op == "notIncludes" { fired(op, "hit") } else { none() };
+        for bound in [true, false] {
+            let src = doc(&rule(op, "hit", "{}", bound));
+            assert_eq!(text(&src, NegationCycles::Reject).expect("text"), want, "{src}");
+            assert_eq!(incremental(&src).expect("incremental"), want, "{src}");
+        }
+    }
+}
+
 /// With the store as the scope a bound pattern keeps the empty-pattern match, under every
 /// negation-cycle mode: `log:includes` / `log:supports` hold and `log:notIncludes` fails,
 /// whatever the pattern (GH #6943). The inline pattern is matched.

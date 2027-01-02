@@ -9,7 +9,7 @@
 //!
 //! `DisclosurePlan` contains PRIVATE credential/leaf attribution. It deliberately
 //! has no serialization implementation and must not be copied into a public
-//! manifest. Its counts and explanation can also reveal witness structure and
+//! presentation. Its counts and explanation can also reveal witness structure and
 //! belong in local diagnostics unless the disclosure policy permits them.
 //!
 //! The admitted fragment is SELECT DISTINCT / true ASK with a nonempty positive
@@ -19,7 +19,7 @@
 //! nodes retain per-credential scope during joins. This module is research-grade
 //! and has not been externally audited.
 
-use crate::manifest::FilterOp;
+use crate::types::FilterOp;
 use oxrdf::{Term, Triple};
 use spargebra::algebra::{Expression, GraphPattern};
 use spargebra::term::{NamedNodePattern, TermPattern};

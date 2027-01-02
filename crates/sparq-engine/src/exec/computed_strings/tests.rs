@@ -505,6 +505,29 @@ fn nested_exists_does_not_copy_the_outer_strings_at_each_level() {
     }
 }
 
+/// A group that runs once for all solutions copies their terms, unless they are very long or
+/// the copies could exceed the bound.
+#[test]
+fn a_group_for_all_solutions_copies_few_long_strings() {
+    use crate::exec::exists_group::KEYED;
+    let g = graph();
+    let rows = (0..40).map(|i| i.to_string()).collect::<Vec<_>>().join(" ");
+    let run = |length: usize, max: usize| {
+        let q = format!(
+            "SELECT * {{ VALUES ?i {{ {rows} }} BIND(CONCAT('{}', STR(?i)) AS ?a) \
+             FILTER EXISTS {{ ?s ?p ?o OPTIONAL {{ ?s ?p ?n FILTER(CONCAT(?a, STR(?i)) != ?a) }} FILTER(BOUND(?n)) }} }}",
+            "x".repeat(length)
+        );
+        KEYED.set(0);
+        let r = with_bound(max << 10, || crate::query(&g, &q)).unwrap();
+        assert_eq!(r.rows.len(), 40);
+        KEYED.get()
+    };
+    // The vocabulary has each string twice.
+    assert_eq!((run(1 << 10, 1 << 20), run(1 << 10, 150), run(1 << 10, 120)), (1, 1, 0));
+    assert_eq!((run(2 << 10, 1 << 20), run(3 << 10, 1 << 20)), (1, 0));
+}
+
 /// An expression inside EXISTS shares a long outer term too, with the same answer.
 #[test]
 fn a_captured_long_string_is_shared_by_its_uses() {
@@ -821,11 +844,13 @@ fn many_medium_strings_are_refused_together() {
     let rows = |n: usize| (0..n).map(|i| i.to_string()).collect::<Vec<_>>().join(" ");
     let column = format!("BIND('{medium}' AS ?x) VALUES ?i {{ {} }}", rows(400));
     let binds = (0..10).map(|c| format!("BIND(CONCAT(?x, STR(?i), '-{c}') AS ?c{c}) ")).collect::<String>();
+    // Something has to read the values, or they are not computed.
+    let bound = (0..10).map(|c| format!("BOUND(?c{c}) && ")).collect::<String>();
     let keys = (0..10).map(|c| format!("CONCAT(?x, STR(?i), '-{c}') ")).collect::<String>();
     let maxes = (0..10).map(|c| format!("(MAX(CONCAT(?x, STR(?i), '-{c}')) AS ?m{c})")).collect::<String>();
     let copies = (0..10).map(|c| format!("(?x AS ?c{c})")).collect::<String>();
     for (q, kib) in [
-        (format!("SELECT (COUNT(*) AS ?n) {{ VALUES ?i {{ {} }} BIND('{medium}' AS ?x) {binds} }}", rows(40)), 300),
+        (format!("SELECT (COUNT(*) AS ?n) {{ VALUES ?i {{ {} }} BIND('{medium}' AS ?x) {binds} FILTER({bound} true) }}", rows(40)), 300),
         (format!("SELECT ?i {{ {column} }} ORDER BY {keys}"), 1000),
         (format!("SELECT ?i {{ {column} BIND(CONCAT(?x, STR(?i)) AS ?y) }} ORDER BY ENCODE_FOR_URI(?y)"), 900),
         (format!("SELECT (COUNT(ENCODE_FOR_URI(CONCAT(?x, STR(?i)))) AS ?n) {{ {column} }}"), 200),

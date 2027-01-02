@@ -15,17 +15,13 @@ use sparq_engine::QueryResult;
 
 use crate::{FIELD_DATATYPE, FIELD_DIRECTION, FIELD_KIND, FIELD_LANGUAGE, FIELD_VALUE};
 
-/// Failure converting a [`QueryResult`] to Arrow or Parquet output.
-///
-/// The only failure modes are an invalid SELECT projection (a duplicate variable name,
-/// which would make two Arrow fields collide) and an Arrow-side construction error
-/// (e.g. a column length mismatch — should not happen for a well-formed result, but is
-/// surfaced rather than panicked). Constructed honestly so the caller can `?` it.
+/// Failure exporting a [`QueryResult`] as an Arrow batch, IPC stream, Parquet file or CSV.
+/// Duplicate variable names are rejected in every format. CSV also rejects zero variables.
 #[derive(Debug)]
 pub enum ArrowExportError {
     /// Two SELECT variables share a name, so they cannot be distinct Arrow columns.
     DuplicateVariable(String),
-    /// The Arrow or Parquet library rejected the assembled output.
+    /// Batch construction or serialization failed, including a zero-variable CSV export.
     Arrow(ArrowError),
 }
 
@@ -201,7 +197,8 @@ impl ColumnBuilder {
 /// The batch has one column per SELECT variable (named after the variable), each of the
 /// [`term_struct_type`] struct type; an unbound binding is a `null` struct slot. The
 /// mapping from RDF terms to the struct's fields is documented at the crate root. The
-/// batch has exactly `result.rows.len()` rows.
+/// batch has exactly `result.rows.len()` rows. Rows keep their input order, even with zero
+/// variables. Missing cells become unbound and extra cells are ignored.
 ///
 /// # Errors
 /// Returns [`ArrowExportError::DuplicateVariable`] if two SELECT variables share a name,

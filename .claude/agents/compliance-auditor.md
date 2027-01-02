@@ -33,7 +33,7 @@ know what was *already* done vs what the engineer must add).
   internal re-audit (`research/zk-verifier-reaudit.md`, `sq-gbp4`) found it "sound as landed for the
   assumed threat model" — BUT external accredited-cryptographer sign-off is still PENDING (`sq-qhy4`,
   P0) and there is NO production security/privacy/integrity guarantee** (`SECURITY.md` §"`sparq-zk`
-  and `sparq-zk-compose` — ZK verifier: remediated, but NOT externally audited";
+  and `sparq-zk-compose`: research code, NOT externally audited";
   `research/zk-soundness-audit.md` is the original audit, preserved as history). `sparq-mpc` provides
   **no** guarantee (semi-honest-only). **The tripwire stands:** any control, evidence, or CDMC score
   that presents the ZK/MPC estate as a *delivered production cryptographic guarantee*, that cites the

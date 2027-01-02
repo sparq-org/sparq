@@ -104,6 +104,9 @@ impl ServiceAllowlist {
             // Engine form: leading dot. Matches the apex + any subdomain. A trailing
             // `:port` (sq-a7jw4) is carried through so the wildcard is
             // port-scoped too (`.suffix:port`); `split_entry` parses it on the engine side.
+            let Some(suffix) = Self::normalize_host(suffix) else {
+                return Err(Self::not_a_host(raw));
+            };
             self.suffix.insert(format!(".{suffix}"));
             return Ok(());
         }
@@ -112,59 +115,48 @@ impl ServiceAllowlist {
                 "invalid host pattern {raw:?}: '*' is only supported as a leading '*.' suffix wildcard"
             ));
         }
-        self.exact.insert(Self::normalize_host(&e));
+        let Some(host) = Self::normalize_host(&e) else {
+            return Err(Self::not_a_host(raw));
+        };
+        self.exact.insert(host);
         Ok(())
     }
 
-    /// sq-4w18 / sq-a7jw4: normalise an exact-host entry to the EXACT string
-    /// the engine's egress resolver compares the SERVICE IRI authority against.
+    fn not_a_host(raw: &str) -> String {
+        format!("invalid host {raw:?}: expected a host or host:port, not a URL")
+    }
+
+    /// The engine's form of an entry, or `None` for one that names no host.
     ///
-    /// The engine ([`sparq_engine`]'s `EgressFilterResolver` + `egress_policy::split_entry`)
-    /// looks up the bare host (IPv6 brackets stripped, lower-cased) AND, for a port-scoped
-    /// entry, the authority's port. An allowlist entry must therefore be in the engine's
-    /// `host` (host-level) or `host:port` / `[ipv6]:port` (port-scoped) form. We normalise so
-    /// an operator can paste an authority verbatim:
+    /// The engine compares the host of a SERVICE IRI without the brackets of an IPv6 address, and
+    /// its port where the entry has one:
     ///
-    ///   * `example.org`       -> `example.org`        (host-level; unchanged)
-    ///   * `[::1]`             -> `::1`                 (brackets stripped; host-level)
-    ///   * `::1` (bare IPv6)   -> `::1`                 (unchanged — NOT mangled; host-level)
-    ///   * `example.org:443`   -> `example.org:443`    (sq-a7jw4 PORT PRESERVED)
-    ///   * `192.0.2.10:8080`   -> `192.0.2.10:8080`    (port preserved — exact port only)
-    ///   * `[::1]:8053`        -> `[::1]:8053`          (brackets kept so the engine parses the IPv6 host out from the port)
+    ///   * `example.org`, `::1`: the host, on every port
+    ///   * `[::1]`: the same as `::1`
+    ///   * `example.org:443`, `[::1]:8053`: the host on this port only (sq-a7jw4)
     ///
-    /// **sq-a7jw4 — this TIGHTENS scoping.** Previously a `host:port` entry had
-    /// its port STRIPPED, silently widening it to "every port on that host" (a fail-open
-    /// footgun). It now means EXACTLY that port — strictly narrower. A bare host (no `:port`)
-    /// is unchanged (every port), so an existing port-less config is byte-for-byte
-    /// unaffected. A `:port` is only honoured when the entry is unambiguously `host:port`
-    /// (bracketed `[...]:port`, or a single-colon `host:digits`); a bare IPv6 literal
-    /// (multiple colons, unbracketed) keeps its last hextet.
-    fn normalize_host(e: &str) -> String {
-        // Bracketed IPv6: `[addr]` or `[addr]:port`.
-        if let Some(rest) = e.strip_prefix('[') {
-            if let Some((inner, after)) = rest.split_once(']') {
-                // A trailing `:port` (port-scoped) is KEPT, bracketed, so the engine's
-                // `split_entry` can separate the IPv6 host from the port; a bare `[addr]`
-                // is host-level and stored with brackets stripped.
-                if let Some(port) = after.strip_prefix(':') {
-                    if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
-                        return format!("[{inner}]:{port}");
-                    }
-                }
-                return inner.to_string();
-            }
-            // Malformed (no closing bracket) — leave verbatim; it just won't match.
-            return e.to_string();
+    /// A port that is not a port is refused: without it the entry would allow the whole host, or
+    /// none at all.
+    fn normalize_host(entry: &str) -> Option<String> {
+        let is_ipv6 = |address: &str| address.parse::<std::net::Ipv6Addr>().is_ok();
+        let is_name = |host: &str| !host.is_empty() && !host.contains('/');
+        let is_port = |port: &str| {
+            port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+        };
+        if let Some(rest) = entry.strip_prefix('[') {
+            let (address, after) = rest.split_once(']').filter(|(address, _)| is_ipv6(address))?;
+            return match after.strip_prefix(':') {
+                Some(port) if is_port(port) => Some(entry.to_string()),
+                None if after.is_empty() => Some(address.to_string()),
+                _ => None,
+            };
         }
-        // Unbracketed. Only a single-colon `host:port` is a port-bearing authority;
-        // anything with more than one colon is a bare IPv6 literal we must NOT touch.
-        if let Some((host, port)) = e.split_once(':') {
-            if !host.contains(':') && !port.contains(':') && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
-                // sq-a7jw4: PRESERVE the port (port-scoped, exact port only).
-                return e.to_string();
-            }
-        }
-        e.to_string()
+        let known = match entry.split_once(':') {
+            None => is_name(entry),
+            Some((host, port)) if !port.contains(':') => is_name(host) && is_port(port),
+            Some(_) => is_ipv6(entry),
+        };
+        known.then(|| entry.to_string())
     }
 
     /// Builds an allowlist from the CLI flag values, an optional file, and the
@@ -399,29 +391,38 @@ mod tests {
         assert!(err.contains("service-allow-file"));
     }
 
-    // sq-qcnn.37: direct tests for the normalize_host branches and from_sources wrapper
-    // that the existing tests leave uncovered. Tests exercise the REAL normalisation logic.
-
+    /// A mistyped entry must not allow more than was meant, or silently nothing.
     #[test]
-    fn normalize_host_ipv6_with_non_digit_port_strips_brackets() {
-        // [addr]:nondigits — the inner condition `port.bytes().all(ascii_digit)` is FALSE,
-        // so normalize_host falls through to `return inner.to_string()` (strips brackets).
-        let mut a = ServiceAllowlist::default();
-        a.add("[::1]:abc").unwrap(); // non-digit port → normalize to bare ipv6 "::1"
-        assert_eq!(a.engine_entries(), vec!["::1".to_string()]);
-        // Empty port after the colon also takes the false branch.
-        let mut b = ServiceAllowlist::default();
-        b.add("[::1]:").unwrap(); // empty port → normalize to bare "::1"
-        assert_eq!(b.engine_entries(), vec!["::1".to_string()]);
-    }
-
-    #[test]
-    fn normalize_host_malformed_ipv6_no_closing_bracket() {
-        // Bracketed IPv6 with no closing `]` — split_once(']') returns None, so we fall to
-        // `return e.to_string()` (leave verbatim; the entry just won't match any real host).
-        let mut a = ServiceAllowlist::default();
-        a.add("[::1").unwrap(); // malformed — no ']' — stored verbatim
-        assert_eq!(a.engine_entries(), vec!["[::1".to_string()]);
+    fn an_entry_without_a_proper_host_and_port_is_refused() {
+        for entry in [
+            "[::1]:abc",
+            "[::1]:",
+            "[::1]:+80",
+            "[::1]:65536",
+            "[::1]8053",
+            "[::1",
+            "example.org:",
+            "example.org:80x",
+            "example.org:+80",
+            "example.org:65536",
+            "*.example.org:80x",
+            "[example.org]:80",
+            "a:b:80",
+            ":80",
+            "example.org/sparql",
+            "example.org/a:80",
+            "https://example.org",
+            "https://example.org:8443/sparql",
+        ] {
+            let mut allowed = ServiceAllowlist::default();
+            assert_eq!(
+                allowed.add(entry).unwrap_err(),
+                format!(
+                    "invalid host {entry:?}: expected a host or host:port, not a URL"
+                )
+            );
+            assert!(allowed.is_empty());
+        }
     }
 
     #[test]

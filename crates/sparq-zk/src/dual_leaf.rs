@@ -1,6 +1,9 @@
 //! Dual-leaf value-lane host encoding (sq-xojl) — the host mirror of the
 //! `filter_value_dl_int` Noir circuit member.
 //!
+//! The `filter_value_dl_*` circuits named here are no longer in this repository. They are in
+//! <https://github.com/sparq-org/sparq-zk-compose-archive>.
+//!
 //! OPT-IN, behind the `dual-leaf` cargo feature (OFF by default). This module is
 //! compiled out of a normal build: the default `string-canonical` commitment
 //! pipeline (`encode.rs`/`commit.rs`) is byte-unchanged.
@@ -860,6 +863,8 @@ mod tests {
             encode_literal(&int_lit("-5")),
             Err(DualLeafError::NonCanonicalValue(_))
         ));
+        // `u64` would read this one.
+        assert_eq!(canonical_nonneg_u64("+5"), None);
         let huge = "99999999999999999999999999"; // > u64::MAX
         assert!(matches!(
             encode_literal(&int_lit(huge)),
@@ -958,6 +963,9 @@ mod tests {
         for lexical in [
             "inf", "Infinity", "+INF", "1.", "+.5", "01.5", "1e3", "1.0E+3",
             "1.0E03", "0.5E0", "1.00E0", "1.0E9999", "1.0E-9999",
+            // One rule each: digits before the point, a digit after it, no sign
+            // in place of the digit, and one spelling of zero.
+            "12.5E0", "1.E0", "+.5E0", "0.00E0", "0.0E1", "1.5E", "1.5E-", "1.5E-0", "1.5E+1",
         ] {
             assert!(
                 matches!(
@@ -1046,6 +1054,10 @@ mod tests {
             encode_decimal(&dec_lit("05.0")),
             Err(DualLeafError::NonCanonicalValue(_))
         ));
+        // A sign in place of a digit is not one, although `u64` would read it.
+        for signed in ["+5.0", "5.+1", "--5.0"] {
+            assert_eq!(canonical_decimal_scaled(signed), None, "{signed}");
+        }
         // "-0.0" is rejected (no negative zero).
         assert!(matches!(
             encode_decimal(&dec_lit("-0.0")),

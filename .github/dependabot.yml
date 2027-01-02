@@ -67,6 +67,7 @@ updates:
           - "memmap2"
           - "merlin"
           - "ml-dsa"
+          - "num-bigint"
           - "object_store"
           - "oxiri"
           - "oxjsonld"
@@ -83,6 +84,7 @@ updates:
           - "rand_chacha"
           - "rand_core"
           - "rdf-canon"
+          - "regex-automata"
           - "rfc6979"
           - "ring"
           - "risc0-bigint2"
@@ -236,7 +238,7 @@ updates:
   # the only tracked lock FOR THE WORKSPACE and it spans all nine members. (The
   # other tracked locks in the repo — bench/wasm-compare/browser,
   # crates/sparq-shacl/tests/diff_fuzz, the crdt-interop fixture of
-  # crates/sparq-lws-core, js/zk-query, js/zk-result and
+  # crates/sparq-lws-core, js/zk-query, js/zk-result, packages/comunica-compat/suite and
   # zk/noir-query/compiler-agreement — stand alone outside the workspace; see
   # scripts/tests/test_dependabot_coverage.py for why they are deliberately
   # excluded. scripts/js-sbom has an entry of its own below.) So the member-directory entry had no lock to resolve against, and
@@ -298,7 +300,7 @@ updates:
           - version-update:semver-patch
       # The ZK verifier is pinned to Barretenberg 5.0.0-nightly.20260324 (see
       # skills/zk-query-proofs/SKILL.md); other bb.js versions can change the proof
-      # and public-input layout the site's in-tab verify relies on. Bump it by hand
+      # and public-input layout a proof made or checked in JavaScript relies on. Bump it by hand
       # with the Noir toolchain. Security updates still come through.
       - dependency-name: "@aztec/bb.js"
         update-types:

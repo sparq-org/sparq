@@ -11,8 +11,8 @@
 //!   list it holds.
 //! - [`merkle_witness`] builds the prover's private witness (the leaf bit + the
 //!   authentication path of siblings) for a given index.
-//! - [`revoke_prover_toml`] renders the `Prover.toml` for the
-//!   `revoke_unset_d{depth}` member.
+//!
+//! `sparq-zk-unlinkable` uses both for its circuits.
 //!
 //! # Leaf / tree layout (MUST match `revoke.nr`)
 //! - A status list of `2^D` slots. Bit `i` (LSB-first within each byte, the
@@ -50,33 +50,14 @@
 //! / [`accepted_set_witness`] are the host mirror of the sub-option-A accepted-set
 //! commitment in `research/zk-statuslist-hide-iri-version.md` §3 — the relying
 //! party commits every `(list, version, status_list_root)` triple it currently
-//! trusts to ONE Merkle root, so the fully-hidden circuit can prove "some accepted
-//! `(list, version)` has my hidden index unset" without the verifier learning WHICH
-//! list/version. [`HiddenRefWitness`] / [`hidden_ref_witness`] assemble the
-//! prover's private witness for that circuit (the accepted-set slot + path + the
-//! privately-bound `status_list_root`, plus the status-list half), and
-//! [`revoke_hidden_ref_prover_toml`] renders its `Prover.toml`.
-//!
-//! sq-kndw closed the loop: the member `revoke_hidden_ref_d10_a4` is COMPILED, the
-//! manifest carries a fully-hidden [`crate::manifest::RevocationStatus`] mode, and
-//! `crate::verifier::bind_fully_hidden_revocation` consumes the anchor — so on that
-//! mode the status-list IRI and version are NOT disclosed. The committed-index path
-//! below is unchanged and still discloses both. Nothing here is externally audited
-//! (sq-qhy4).
-//!
-//! # Residual scope (honest)
-//! Only the `revoke_unset_d10` circuit member is currently COMPILED, so although
-//! the host builder now scales, an end-to-end hidden-revocation PROOF is still
-//! bounded by the compiled member's depth (compiling a larger member —
-//! `revoke_unset_d17` etc. — is mechanical: the relation is depth-generic; tracked
-//! as follow-up). The same holds for the fully-hidden member, of which only the
-//! `(D=10, A=4)` bucket is compiled. And the status-list IRI + version are still
-//! disclosed in the clear on the COMMITTED-INDEX path (use the fully-hidden mode to
-//! hide them). See the crate verifier docs (`bind_hidden_revocation` /
-//! `bind_fully_hidden_revocation`).
+//! trusts to ONE Merkle root, so a circuit can prove "some accepted `(list, version)`
+//! has my hidden index unset" without the verifier learning WHICH list/version.
+//! [`HiddenRefWitness`] / [`hidden_ref_witness`] assemble the prover's private
+//! witness for it (the accepted-set slot + path + the privately-bound
+//! `status_list_root`, plus the status-list half). Not externally audited (sq-qhy4).
 
-use crate::manifest::StatusListSnapshot;
-use sparq_zk::field::{field_to_hex, Fr};
+use crate::types::StatusListSnapshot;
+use sparq_zk::field::Fr;
 use sparq_zk::poseidon2;
 use sparq_zk::sig;
 
@@ -268,7 +249,7 @@ fn dense_merkle_root(snapshot: &StatusListSnapshot, depth: u32) -> Option<Fr> {
 
 /// The hidden-index revocation witness for `index`: the leaf bit and the
 /// authentication path (sibling at each level, BOTTOM-UP — level 0 first), the
-/// private inputs the `revoke_unset_d{depth}` circuit folds. Mirrors `revoke.nr`'s
+/// private inputs the circuit folds. Mirrors `revoke.nr`'s
 /// `(bit, siblings)` exactly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MerkleWitness {
@@ -316,63 +297,24 @@ pub fn merkle_witness(snapshot: &StatusListSnapshot, depth: u32, index: u64) -> 
     Some(MerkleWitness { bit, siblings })
 }
 
-/// Render the `Prover.toml` body for the `revoke_unset_d{depth}` member. Order
-/// MUST match `revoke_unset_d{depth}/src/main.nr`: challenge, root,
-/// index_commitment (public); index, bit, blinding, siblings (private).
-///
-/// sq-ayv: the member now binds a HIDING index commitment. The
-/// `index_commitment` PUBLIC input is recomputed in-circuit from `index` +
-/// `blinding` and byte-matched by the verifier against the ISSUER-SIGNED
-/// commitment, so the index proven unset is provably the one the issuer committed
-/// to. `index_commitment` MUST equal `sparq_zk::sig::status_index_commitment(index,
-/// blinding)` (the issuer-signed value); the host computes it that way.
-pub fn revoke_prover_toml(
-    challenge: &Fr,
-    root: &Fr,
-    index_commitment: &Fr,
-    index: u64,
-    blinding: &Fr,
-    witness: &MerkleWitness,
-) -> String {
-    let mut s = String::new();
-    s.push_str(&format!("challenge = \"{}\"\n", field_to_hex(challenge)));
-    s.push_str(&format!("root = \"{}\"\n", field_to_hex(root)));
-    s.push_str(&format!("index_commitment = \"{}\"\n", field_to_hex(index_commitment)));
-    s.push_str(&format!("index = \"{index}\"\n"));
-    s.push_str(&format!("bit = \"{}\"\n", field_to_hex(&witness.bit)));
-    s.push_str(&format!("blinding = \"{}\"\n", field_to_hex(blinding)));
-    let sibs: Vec<String> = witness
-        .siblings
-        .iter()
-        .map(|s| format!("\"{}\"", field_to_hex(s)))
-        .collect();
-    s.push_str(&format!("siblings = [{}]\n", sibs.join(", ")));
-    s
-}
-
 // =====================================================================
 // sq-6qe: the ACCEPTED-SET commitment (host side).
 //
 // The relying party's set of `(status list IRI, version, status-list Merkle root)`
 // triples it currently trusts, committed as ONE Poseidon2 Merkle root. This is the
 // trust anchor of `research/zk-statuslist-hide-iri-version.md` §3 sub-option A:
-// the FUTURE `revoke_hidden_ref_d{D}_a{A}` member proves, in zero knowledge, that
-// the credential's HIDDEN `(list, version)` is a member of this set — which also
-// PRIVATELY binds the `status_list_root` the bit-unset fold then runs against — so
-// the relying party publishes only the SET root and never learns which list,
-// version, or root the presentation pertains to.
-//
-// SCOPE (honest): anchor derivation + the prover's membership path ONLY. No
-// circuit member, manifest mode, or verifier gate consumes this yet, so the
-// IRI/version disclosure on the committed-index path is UNCHANGED. Not externally
-// audited (sq-qhy4).
+// a circuit proves, in zero knowledge, that the credential's HIDDEN `(list,
+// version)` is a member of this set — which also PRIVATELY binds the
+// `status_list_root` the bit-unset fold then runs against — so the relying party
+// publishes only the SET root and never learns which list, version, or root the
+// presentation pertains to. Not externally audited (sq-qhy4).
 // =====================================================================
 
 /// sq-6qe: one entry of the relying party's ACCEPTED SET — a
 /// `(status list IRI, version, status-list Merkle root)` triple it trusts.
 ///
 /// The relying party builds these from its OWN authoritative, freshness-curated
-/// snapshots (`RevocationPolicy::accepted_entries`), so the accepted set moves the
+/// snapshots, so the accepted set moves the
 /// audit-#12 trust anchor BEHIND a commitment without introducing a new trust
 /// assumption: the roots are still the relying party's own, derived from
 /// [`merkle_root`] over bitstrings it resolved and authenticated out of band.
@@ -435,11 +377,9 @@ fn accepted_leaves(entries: &[AcceptedStatusEntry], set_depth: u32) -> Option<Ve
 /// input the future fully-hidden revocation proof is bound to.
 ///
 /// `entries` MUST be in the CANONICAL leaf order both sides agree on: sorted by
-/// `(status_list, version)`, which is exactly what
-/// `RevocationPolicy::accepted_entries` emits (its `BTreeMap` iteration order).
+/// `(status_list, version)`.
 /// The relying party derives the anchor from its own entries; the prover builds
-/// its membership path over the same order, so the roots agree — the same
-/// canonical-order discipline `KeySet::hidden_issuer_root` uses.
+/// its membership path over the same order, so the roots agree.
 ///
 /// Uses the shared SPARSE fold, so the cost is `O(n·set_depth)` in the number of
 /// accepted `(list, version)` pairs, never `O(2^set_depth)`. `None` if
@@ -476,7 +416,7 @@ pub fn accepted_set_witness(
 }
 
 /// sq-kndw: the PROVER's complete private witness for the fully-hidden
-/// revocation member `revoke_hidden_ref_d{depth}_a{set_depth}` — the accepted-set
+/// revocation relation `revoke.nr::revoke_hidden_ref_check` — the accepted-set
 /// half (which slot the credential's `(list, version)` occupies, its path, and the
 /// `status_list_root` the leaf binds) plus the status-list half (the leaf bit and
 /// its path), assembled so the two trees are provably consistent BEFORE proving.
@@ -498,8 +438,7 @@ pub struct HiddenRefWitness {
 
 /// sq-kndw: build the [`HiddenRefWitness`] for `index` in `snapshot`,
 /// against the relying party's accepted-set `entries` (which MUST be the canonical,
-/// freshness-curated order the anchor was derived from —
-/// `RevocationPolicy::accepted_entries`).
+/// freshness-curated order the anchor was derived from).
 ///
 /// Fails closed (`None`) when:
 /// - `snapshot`'s `(status_list, version)` is NOT a curated accepted-set member
@@ -539,73 +478,9 @@ pub fn hidden_ref_witness(
     })
 }
 
-/// sq-kndw: render the `Prover.toml` body for the
-/// `revoke_hidden_ref_d{depth}_a{set_depth}` member. Order MUST match
-/// `revoke_hidden_ref_d{depth}_a{set_depth}/src/main.nr`:
-///
-/// PUBLIC:  `challenge`, `ref_commitment`, `index_commitment`,
-///          `accepted_set_root`, `min_version`
-/// PRIVATE: `list_id`, `version`, `ref_blinding`, `status_list_root`, `set_index`,
-///          `set_siblings`, `index`, `bit`, `blinding`, `siblings`
-///
-/// `ref_commitment` MUST equal [`sparq_zk::sig::status_ref_commitment`]`(list_id,
-/// version, ref_blinding)` and `index_commitment`
-/// [`sparq_zk::sig::status_index_commitment`]`(index, blinding)` — the two
-/// ISSUER-SIGNED values. The circuit recomputes both from the private witness, so a
-/// mismatch here is unprovable rather than silently accepted.
-///
-/// `version` / `min_version` / `index` / `set_index` are integer-typed in the
-/// circuit and are rendered as DECIMAL strings, the form `nargo` parses for
-/// integer inputs; the field elements are rendered as `0x`-hex.
-///
-/// ⚠️ `ref_blinding` and `blinding` MUST be freshly sampled PER PRESENTATION (and
-/// the issuer must re-sign the resulting commitments). Reusing them makes the two
-/// public commitments a stable cross-presentation correlation handle and voids the
-/// privacy guarantee — see [`crate::manifest::FullyHiddenRevocation`].
-#[allow(clippy::too_many_arguments)]
-pub fn revoke_hidden_ref_prover_toml(
-    challenge: &Fr,
-    ref_commitment: &Fr,
-    index_commitment: &Fr,
-    accepted_set_root: &Fr,
-    min_version: u64,
-    list_id: &Fr,
-    version: u64,
-    ref_blinding: &Fr,
-    index: u64,
-    blinding: &Fr,
-    witness: &HiddenRefWitness,
-) -> String {
-    let list = |v: &[Fr]| {
-        let parts: Vec<String> = v.iter().map(|s| format!("\"{}\"", field_to_hex(s))).collect();
-        format!("[{}]", parts.join(", "))
-    };
-    let mut s = String::new();
-    // -- public, in main() declaration order --
-    s.push_str(&format!("challenge = \"{}\"\n", field_to_hex(challenge)));
-    s.push_str(&format!("ref_commitment = \"{}\"\n", field_to_hex(ref_commitment)));
-    s.push_str(&format!("index_commitment = \"{}\"\n", field_to_hex(index_commitment)));
-    s.push_str(&format!("accepted_set_root = \"{}\"\n", field_to_hex(accepted_set_root)));
-    s.push_str(&format!("min_version = \"{min_version}\"\n"));
-    // -- private --
-    s.push_str(&format!("list_id = \"{}\"\n", field_to_hex(list_id)));
-    s.push_str(&format!("version = \"{version}\"\n"));
-    s.push_str(&format!("ref_blinding = \"{}\"\n", field_to_hex(ref_blinding)));
-    s.push_str(&format!(
-        "status_list_root = \"{}\"\n",
-        field_to_hex(&witness.status_list_root)
-    ));
-    s.push_str(&format!("set_index = \"{}\"\n", witness.set_index));
-    s.push_str(&format!("set_siblings = {}\n", list(&witness.set_siblings)));
-    s.push_str(&format!("index = \"{index}\"\n"));
-    s.push_str(&format!("bit = \"{}\"\n", field_to_hex(&witness.merkle.bit)));
-    s.push_str(&format!("blinding = \"{}\"\n", field_to_hex(blinding)));
-    s.push_str(&format!("siblings = {}\n", list(&witness.merkle.siblings)));
-    s
-}
-
 #[cfg(test)]
 mod tests {
+    use sparq_zk::field::field_to_hex;
     use super::*;
 
     fn snap(bits: Vec<u8>) -> StatusListSnapshot {
@@ -788,7 +663,7 @@ mod tests {
     // The final representable bit binds the root; any appended byte is
     // rejected, even if the requested witness still lies in the old prefix.
     #[test]
-    fn status_snapshot_capacity_binds_roots_witnesses_and_legacy_policy() {
+    fn status_snapshot_capacity_binds_roots_and_witnesses() {
         let mut snapshot = snap(vec![0; 128]);
         let root = merkle_root(&snapshot, 10).unwrap();
         let witness = merkle_witness(&snapshot, 10, 1023).unwrap();
@@ -796,16 +671,11 @@ mod tests {
         snapshot.bits[127] = 0x80;
         assert_ne!(merkle_root(&snapshot, 10), Some(root));
         assert_eq!(merkle_witness(&snapshot, 10, 1023).unwrap().bit, Fr::from(1u64));
-        let policy = crate::verifier::RevocationPolicy::accept_version(1)
-            .with_hidden_index_depth(10)
-            .with_snapshot(snapshot.clone());
-        assert!(policy.accepted_entries().is_some());
         for suffix in [0, 0xFF] {
             let mut oversized = snapshot.clone();
             oversized.bits.push(suffix);
             assert_eq!(merkle_root(&oversized, 10), None);
             assert_eq!(merkle_witness(&oversized, 10, 0), None);
-            assert!(policy.clone().with_snapshot(oversized).accepted_entries().is_none());
         }
         for depth in 0..3 {
             assert!(merkle_root(&snap(vec![0]), depth).is_none());
@@ -919,8 +789,7 @@ mod tests {
 
     // sq-6qe: the canonical LEAF ORDER is load-bearing — the relying
     // party and the prover must commit the same order or the roots disagree.
-    // Reordering the same entries yields a different anchor, which is why
-    // `RevocationPolicy::accepted_entries` emits the sorted `BTreeMap` order.
+    // Reordering the same entries yields a different anchor.
     #[test]
     fn accepted_set_root_depends_on_leaf_order() {
         let depth = 3;

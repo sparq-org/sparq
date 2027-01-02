@@ -130,6 +130,49 @@ fn open_work_does_not_grow_with_the_number_of_named_graphs() {
     );
 }
 
+/// A store lists every named graph it holds, so one that nothing reads has to stay small.
+#[test]
+fn a_closed_named_graph_takes_little_memory() {
+    let listed = std::mem::size_of::<(Term, NamedGraph)>();
+    let pending = std::mem::size_of::<named_slot::PendingSlot>();
+    assert!(
+        (listed + pending) * 4 < std::mem::size_of::<Graph>(),
+        "{listed} bytes in the list and {pending} beside it"
+    );
+
+    let tmp = tempdir();
+    drop(create(&tmp.0, 8));
+    let mut graph = Graph::open(&tmp.0).unwrap();
+    let dirs: Vec<_> = graph
+        .named()
+        .iter()
+        .map(|(_, sub)| &sub.pending().unwrap().named_dir)
+        .collect();
+    assert!(
+        dirs.iter().all(|dir| std::sync::Arc::ptr_eq(dir, dirs[0])),
+        "the closed graphs of a store share the path of their directory"
+    );
+    let named_dir = tmp.0.join("named");
+    assert_eq!(graph.named()[3].1.slot_in(&named_dir), Some(3));
+    assert_eq!(graph.named()[3].1.slot_in(&tmp.0), None, "another store");
+    graph.detach("a reason to freeze");
+    let whys: Vec<_> = graph
+        .named()
+        .iter()
+        .map(|(_, sub)| sub.pending().unwrap().frozen.as_ref().unwrap())
+        .collect();
+    assert!(whys.iter().all(|why| std::sync::Arc::ptr_eq(why, whys[0])));
+}
+
+/// Wrapping loaded graphs must not keep the allocation that held them unwrapped.
+#[test]
+fn a_loaded_dataset_keeps_no_room_for_the_graphs_it_moved() {
+    let graphs: Vec<_> = (0..64).map(|i| (graph_name(i), Graph::new())).collect();
+    let named = wrap_named(graphs);
+    assert_eq!(named.len(), 64);
+    assert!(named.capacity() < 128, "room for {} graphs", named.capacity());
+}
+
 #[test]
 fn a_reopen_after_a_crash_serves_every_lazily_opened_graph() {
     for persist in [1_u64, 7, 42] {
@@ -329,6 +372,68 @@ fn a_damaged_slot_fails_alone_and_keeps_the_store_writable() {
         &read_marker(&damaged).unwrap().unwrap().id.unwrap(),
     )
     .unwrap();
+}
+
+/// Slot work done so far by each thread of `pool`.
+#[cfg(feature = "parallel")]
+fn visits_in(pool: &rayon::ThreadPool) -> Vec<usize> {
+    pool.broadcast(|_| named_slot::slot_visits::get())
+}
+
+#[cfg(feature = "parallel")]
+type Rewrite = fn(&mut Graph) -> Result<(), String>;
+#[cfg(feature = "parallel")]
+const REWRITES: [(&str, Rewrite); 2] = [("compact", Graph::compact), ("vacuum", Graph::vacuum)];
+
+#[test]
+#[cfg(feature = "parallel")]
+fn a_rewrite_of_the_store_opens_its_slots_on_several_threads() {
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+    for (what, rewrite) in REWRITES {
+        let tmp = tempdir();
+        let (graph, model) = create(&tmp.0, 64);
+        drop(graph);
+        // One thread can be done before the other has woken up: then try again.
+        let shared = (0..100).any(|_| {
+            let mut graph = Graph::open(&tmp.0).unwrap();
+            let before = visits_in(&pool);
+            pool.install(|| rewrite(&mut graph)).unwrap();
+            let after = visits_in(&pool);
+            assert_matches(&graph, &model);
+            before.iter().zip(&after).all(|(before, after)| after > before)
+        });
+        assert!(shared, "{what}: one thread opened every slot");
+    }
+}
+
+#[test]
+#[cfg(feature = "parallel")]
+fn a_rewrite_of_the_store_reports_the_first_slot_that_cannot_open() {
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+    for (what, rewrite) in REWRITES {
+        let tmp = tempdir();
+        let (graph, mut model) = create(&tmp.0, 64);
+        drop(graph);
+        let damaged: Vec<_> = (5..64).map(|slot| Damaged::new(&tmp.0, slot)).collect();
+        let first = tmp.0.join(NAMED_SUBDIR).join("5");
+        let first = format!("the named graph in {} could not", first.display());
+        for _ in 0..20 {
+            let mut graph = Graph::open(&tmp.0).unwrap();
+            let err = pool.install(|| rewrite(&mut graph)).unwrap_err();
+            assert!(err.starts_with(&first), "{what}: {err}");
+            // Nothing was changed, and the store goes on.
+            assert!(!graph.is_frozen(), "{what}");
+            write(&mut graph, 1, 7);
+            model.get_mut(&1).unwrap().insert(7);
+        }
+        let mut graph = Graph::open(&tmp.0).unwrap();
+        pool.install(|| rewrite(&mut graph)).unwrap_err();
+        drop(damaged);
+        pool.install(|| rewrite(&mut graph)).unwrap();
+        assert_matches(&graph, &model);
+        drop(graph);
+        assert_matches(&Graph::open(&tmp.0).unwrap(), &model);
+    }
 }
 
 #[test]
