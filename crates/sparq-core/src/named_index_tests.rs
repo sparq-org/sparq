@@ -324,12 +324,22 @@ fn a_store_that_lives_long_does_not_collect_removed_graphs() {
     let one = graph.named_index.heap_bytes();
     assert!(one > new, "the size has the removed graphs");
 
-    let mut graph = many(16);
+    // Leave room for hashbrown to reuse deleted buckets in place. An initially
+    // full table can grow once at a platform-dependent step during churn, even
+    // when the number of stored names stays fixed. Keep the original 16 names.
+    let mut graph = many(40);
+    for i in (16..40).rev() {
+        graph.remove_named_at(i);
+    }
+    let already_removed = graph.named_index.removed_count();
     let mut most = 0;
     for step in 0..if cfg!(miri) { 64 } else { 2000 } {
         graph.remove_named_at(step % 16);
         let name = NamedNode::new(format!("urn:new:{step}")).unwrap();
         graph.add_named(name.into(), Graph::new()).unwrap();
+        // Renumber on every sixteenth removal. Check the history on every
+        // step as well as the existing bound on total allocated bytes.
+        assert_eq!(graph.named_index.removed_count(), (already_removed + step + 1) % 16);
         let bytes = graph.named_index.heap_bytes();
         most = if step < 32 { bytes.max(most) } else { most };
         assert!(bytes <= most, "{bytes} bytes after {step} steps");

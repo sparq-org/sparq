@@ -147,6 +147,11 @@ impl NamedIndex {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn removed_count(&self) -> usize {
+        self.removed.len()
+    }
+
     pub fn heap_bytes(&self) -> usize {
         self.table.allocation_size()
             + self.removed.capacity() * std::mem::size_of::<usize>()
