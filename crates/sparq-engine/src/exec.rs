@@ -194,6 +194,8 @@ pub(crate) mod distinct_pushdown;
 
 mod sip_rewrite;
 use self::sip_rewrite::*;
+#[cfg(feature = "algebra-rewrite")]
+pub(crate) use self::sip_rewrite::{can_skip_call, is_cast};
 
 // ---- Extension-function registry (SPARQL 17.6) --------------------------------
 //
