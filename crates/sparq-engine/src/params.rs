@@ -322,10 +322,14 @@ impl<'a> Subst<'a> {
             Expression::UnaryPlus(i) | Expression::UnaryMinus(i) | Expression::Not(i) => {
                 self.expr(i)
             }
-            // The value is there, but the column is not.
+            // A supplied parameter is bound even before projection. Validate its
+            // expression slot just as we would for a direct variable reference.
             Expression::Bound(v) if self.matches(v) => {
                 self.hit = true;
-                *e = Expression::Literal(true.into());
+                match self.bound.expression(self.name) {
+                    Ok(_) => *e = Expression::Literal(true.into()),
+                    Err(e) => self.fail(e),
+                }
             }
             Expression::Bound(_) => {}
             Expression::If(a, b, c) => {
@@ -550,81 +554,26 @@ fn subst_update(mut update: Update, name: &str, bound: &Bound) -> Result<Update,
     Ok(update)
 }
 
-/// Collects the *computed-result* variables of a query — names produced by a
-/// COMPUTATION (`BIND`/`GROUP BY` key/aggregate output) or fixed by a `VALUES`
-/// table, which if rebound to a constant would silently discard that computation
-/// (or conflict with the inline table) rather than pin a value. We refuse to bind
-/// any of these.
-///
-/// We deliberately do NOT reject a plain SELECT *projection* variable: binding a
-/// projected BGP variable to a constant is the normal, intended use (exactly
-/// RDF4J's `setBinding`), and the parser also wraps ASK / CONSTRUCT / `SELECT *`
-/// in a synthetic `Project` over every in-scope variable — rejecting those would
-/// block the common case. So a `Project`'s variable list is traversed but not
-/// treated as off-limits.
-fn result_variables(query: &Query) -> Vec<String> {
-    let mut out = Vec::new();
-    let pattern = match query {
-        Query::Select { pattern, .. }
-        | Query::Ask { pattern, .. }
-        | Query::Describe { pattern, .. }
-        | Query::Construct { pattern, .. } => pattern,
-    };
-    collect_result_vars(pattern, &mut out);
-    out
-}
+/// Reject computed and VALUES outputs wherever substitution would visit them,
+/// including EXISTS inside expressions. Plain SELECT projections remain bindable.
+fn is_result_variable(pattern: &GraphPattern, name: &str) -> bool {
+    struct Check<'a>(&'a str);
 
-fn collect_result_vars(gp: &GraphPattern, out: &mut Vec<String>) {
-    match gp {
-        GraphPattern::Project { inner, .. } => {
-            // Projection columns are bindable (see the doc comment above); recurse
-            // only to surface genuine computed/VALUES outputs below.
-            collect_result_vars(inner, out);
-        }
-        GraphPattern::Extend {
-            inner, variable, ..
-        } => {
-            out.push(variable.as_str().to_string());
-            collect_result_vars(inner, out);
-        }
-        GraphPattern::Group {
-            inner,
-            variables,
-            aggregates,
-        } => {
-            for v in variables {
-                out.push(v.as_str().to_string());
-            }
-            for (v, _) in aggregates {
-                out.push(v.as_str().to_string());
-            }
-            collect_result_vars(inner, out);
-        }
-        GraphPattern::Values { variables, .. } => {
-            for v in variables {
-                out.push(v.as_str().to_string());
+    impl crate::algebra_walk::Visitor for Check<'_> {
+        fn pattern(&mut self, pattern: &GraphPattern) -> bool {
+            let other = |v: &Variable| v.as_str() != self.0;
+            match pattern {
+                GraphPattern::Extend { variable, .. } => other(variable),
+                GraphPattern::Group { variables, aggregates, .. } => {
+                    variables.iter().all(other) && aggregates.iter().all(|(v, _)| other(v))
+                }
+                GraphPattern::Values { variables, .. } => variables.iter().all(other),
+                _ => true,
             }
         }
-        GraphPattern::Join { left, right }
-        | GraphPattern::Union { left, right }
-        | GraphPattern::Minus { left, right }
-        | GraphPattern::LeftJoin { left, right, .. } => {
-            collect_result_vars(left, out);
-            collect_result_vars(right, out);
-        }
-        GraphPattern::Lateral { left, right } => {
-            collect_result_vars(left, out);
-            collect_result_vars(right, out);
-        }
-        GraphPattern::Filter { inner, .. }
-        | GraphPattern::Graph { inner, .. }
-        | GraphPattern::Distinct { inner }
-        | GraphPattern::Reduced { inner }
-        | GraphPattern::Slice { inner, .. }
-        | GraphPattern::OrderBy { inner, .. }
-        | GraphPattern::Service { inner, .. } => collect_result_vars(inner, out),
-        GraphPattern::Bgp { .. } | GraphPattern::Path { .. } => {}
     }
+
+    !crate::algebra_walk::all_pattern(pattern, &mut Check(name))
 }
 
 /// Validates and binds `name` -> `term` into a parsed `Query`. Internal driver
@@ -635,7 +584,13 @@ pub(crate) fn bind_query(
     term: Term,
 ) -> Result<PreparedQuery, BindError> {
     let name = strip_qmark(name);
-    if result_variables(query).iter().any(|v| v == name) {
+    let pattern = match query {
+        Query::Select { pattern, .. }
+        | Query::Ask { pattern, .. }
+        | Query::Describe { pattern, .. }
+        | Query::Construct { pattern, .. } => pattern,
+    };
+    if is_result_variable(pattern, name) {
         return Err(BindError::ResultVariable(name.to_string()));
     }
     let bound = Bound::new(term);
@@ -653,22 +608,14 @@ pub(crate) fn bind_update(
     let name = strip_qmark(name);
     // An UPDATE's WHERE pattern projects nothing externally, but a BIND/GROUP
     // output in the WHERE is still a result variable we must not silently pin.
-    if update_result_variables(update).iter().any(|v| v == name) {
+    if update.operations.iter().any(|op| {
+        matches!(op, GraphUpdateOperation::DeleteInsert { pattern, .. } if is_result_variable(pattern, name))
+    }) {
         return Err(BindError::ResultVariable(name.to_string()));
     }
     let bound = Bound::new(term);
     let rewritten = subst_update(update.clone(), name, &bound)?;
     Ok(PreparedUpdate::from_algebra(rewritten))
-}
-
-fn update_result_variables(update: &Update) -> Vec<String> {
-    let mut out = Vec::new();
-    for op in &update.operations {
-        if let GraphUpdateOperation::DeleteInsert { pattern, .. } = op {
-            collect_result_vars(pattern, &mut out);
-        }
-    }
-    out
 }
 
 /// Accepts a placeholder written either as `name` or `?name` / `$name`.
@@ -1061,6 +1008,35 @@ mod tests {
         .bind("s", alice)
         .unwrap();
         assert_eq!(update_prepared(&g(), &update).unwrap().len(), g().len());
+    }
+
+    #[test]
+    fn bound_filter_alone_still_checks_the_term() {
+        let q = PreparedQuery::parse("ASK { FILTER(BOUND(?p)) }").unwrap();
+        let error = q.bind("p", value::blank("b").unwrap()).unwrap_err();
+        assert!(error.contains("blank node"), "{error}");
+        let q = q.bind("p", value::iri("http://ex/alice").unwrap()).unwrap();
+        assert!(crate::ask_prepared(&g(), &q).unwrap());
+    }
+
+    #[test]
+    fn exists_result_columns_are_not_parameters() {
+        for source in ["VALUES ?p { UNDEF }", "BIND(1 AS ?p)"] {
+            let clause = format!("WHERE {{ FILTER EXISTS {{ {source} FILTER(BOUND(?p)) }} }}");
+            let alice = value::iri("http://ex/alice").unwrap();
+            let error = PreparedQuery::parse(&format!("ASK {clause}"))
+                .unwrap()
+                .bind("p", alice.clone())
+                .unwrap_err();
+            assert!(error.contains("result variable"), "{error}");
+            let error = PreparedUpdate::parse(&format!(
+                "INSERT {{ <http://ex/out> <http://ex/value> 1 }} {clause}"
+            ))
+            .unwrap()
+            .bind("p", alice)
+            .unwrap_err();
+            assert!(error.contains("result variable"), "{error}");
+        }
     }
 
     // Fail-closed: binding an AGGREGATE output variable is rejected (it is computed).

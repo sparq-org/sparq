@@ -411,9 +411,9 @@ Prepared (parse/plan once, execute many):
   holds the value. Nested `SELECT` queries that use the placeholder also return the value
   in their projected column, so two such queries can still share that column in `MINUS`.
   Projecting the same name in an unrelated subquery does not bind it there.
-  Fail-closed (rejects an unknown placeholder, a `BIND`/aggregate/`VALUES`
-  output, or a blank node anywhere but in a CONSTRUCT or INSERT template: in a pattern
-  SPARQL reads it as a variable). The placeholder name may be written
+  The binder rejects unknown placeholders and `BIND`, `GROUP BY`, aggregate and `VALUES`
+  outputs, including inside `EXISTS`. A blank node is accepted only in a `CONSTRUCT` or
+  `INSERT` template. This restriction also applies to `BOUND(?p)`. The placeholder name may be written
   `who`, `?who`, or `$who`. **Always prefer this over building a query string from untrusted input.**
 
 Extension functions (SPARQL 17.6) and dataset views:
