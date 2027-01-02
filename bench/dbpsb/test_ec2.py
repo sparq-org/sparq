@@ -74,6 +74,41 @@ class HeavyQueries(unittest.TestCase):
         )
         self.assert_failure(result, "missing reference for h01, h02, h03")
 
+    def test_launcher_checks_references_before_setup(self):
+        # Isolate the launcher from real provisioning tools. Stop at the first
+        # setup command even when the references are complete.
+        scripts = self.work / "scripts"
+        scripts.mkdir()
+        launcher = scripts / "ec2-bench.sh"
+        shutil.copy(ROOT / "scripts/ec2-bench.sh", launcher)
+        suite = self.work / "bench/dbpsb"
+        suite.mkdir(parents=True)
+        shutil.copy(HERE / "run-ec2.py", suite)
+        counts = suite / "expected-counts-ec2.tsv"
+        tools = self.work / "bin"
+        tools.mkdir()
+        (tools / "python3").symlink_to(sys.executable)
+        (tools / "dirname").symlink_to(shutil.which("dirname"))
+        stop = tools / "mktemp"
+        stop.write_text("#!/bin/sh\necho 'setup reached' >&2\nexit 42\n")
+        stop.chmod(0o755)
+
+        def launch():
+            return subprocess.run(
+                [shutil.which("bash"), launcher], cwd=self.work,
+                env={"PATH": str(tools), "GITHUB_SHA": "fixture", "BENCH_DBPSB_EC2": "1"},
+                text=True, capture_output=True, timeout=10,
+            )
+
+        counts.write_text("# Unknown counts\n")
+        result = launch()
+        self.assert_failure(result, "missing reference for h01, h02, h03")
+        self.assertNotIn("setup reached", result.stderr)
+        counts.write_text(EXPECTED)
+        result = launch()
+        self.assertEqual(result.returncode, 42, result.stderr)
+        self.assertIn("setup reached", result.stderr)
+
     def test_query_errors(self):
         cli = self.work / "cli"
         for body, message in [

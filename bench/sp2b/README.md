@@ -16,7 +16,7 @@ DISTINCT, ORDER BY, LIMIT/OFFSET, and ASK. Registry entry: `sp2b` in
 
 ## Layout
 
-```
+```text
 bench/sp2b/
 ├── gen.sh                 build-once-and-cache the real sp2b_gen, emit a FIXED corpus
 ├── expected-rows.tsv      deterministic per-commit solution counts (correctness diff)

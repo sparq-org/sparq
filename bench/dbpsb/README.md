@@ -52,7 +52,7 @@ and would not support that breadth.
 
 ## Layout
 
-```
+```text
 bench/dbpsb/
 ├── fetch.sh             download + sha256-verify ONE pinned slice; emit a deterministic cut
 ├── run-ec2.py           full-file runner with a deadline per query
@@ -85,8 +85,9 @@ its `COUNT(*)` value is 50394.)
 
 ## Full DBPSB on demand
 
-Choose `dbpsb` in the manual EC2 benchmark workflow. It checks references before
-launching the instance. The default and full-suite lanes keep the per-commit cut.
+Choose `dbpsb` in the manual EC2 benchmark workflow. The workflow and the
+`BENCH_DBPSB_EC2=1` path in `scripts/ec2-bench.sh` both check the reference
+counts before provisioning. The default and full-suite lanes keep the per-commit cut.
 
 The full reference counts are unknown. The runner fails until
 `expected-counts-ec2.tsv` contains a tab-separated query name and independently

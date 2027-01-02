@@ -206,12 +206,13 @@ sb_http_inputs() {
 
 _sb_adapter() {
   local engine=$1 url=$2 runs=$3 cap=$4 mode=$5 q=$6
-  local -a flags=()
+  # Keep the array nonempty under nounset on older Bash.
+  local -a flags=(--engine "$engine" --iters "$runs")
   local scalar=0
   if [[ $q == "$TMP/q04_count.rq" ]]; then scalar=1; fi
   case "$mode" in
-    profile) flags=(--profile) ;;
-    count) flags=(--json) ;;
+    profile) flags+=(--profile) ;;
+    count) flags+=(--json) ;;
     decimal)
       # QLever times each prepared POST through JSON decoding. The adapter CLI
       # excludes decoding and rounds to whole microseconds. Use its parser directly.
@@ -239,7 +240,7 @@ PY
   esac
   if [[ $scalar == 1 ]]; then flags+=(--count-value); fi
   sb_timed "$cap" python3 "$ADAPTER" --endpoint "$url" --query-file "$q" \
-    --engine "$engine" --iters "$runs" "${flags[@]}"
+    "${flags[@]}"
 }
 
 # sb_query ENGINE ENDPOINT ITERS CAP MODE NAME FILE

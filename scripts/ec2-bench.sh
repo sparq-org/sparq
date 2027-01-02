@@ -10,6 +10,11 @@
 # generated per run and deleted in cleanup.
 set -euo pipefail
 
+# Direct invocations need the same preflight as the manual workflow.
+if [ "${BENCH_DBPSB_EC2:-0}" = 1 ]; then
+  python3 "$(dirname "$0")/../bench/dbpsb/run-ec2.py" --check-references
+fi
+
 REGION="${AWS_REGION:-eu-west-2}"
 ITYPE="${BENCH_INSTANCE_TYPE:-c7g.4xlarge}"     # arm64 spot; 16 vCPU, far more than a GH runner
 SCALE="${BENCH_SCALE:-2000000}"                 # ~10x the in-CI scale
