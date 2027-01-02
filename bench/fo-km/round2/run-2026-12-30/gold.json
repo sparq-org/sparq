@@ -1,0 +1,157 @@
+{
+ "answers": {
+  "cc01": [
+   "doc-agents-md",
+   "doc-research-trust-graph-authorisation-2026-07"
+  ],
+  "cc02": {
+   "doc-agents-md": 11,
+   "doc-research-trust-graph-authorisation-2026-07": 4
+  },
+  "cc03": [
+   "skill-genai-retrieval",
+   "skill-http-server",
+   "skill-shacl-validation",
+   "skill-sparql-query",
+   "skill-vector-search"
+  ],
+  "cc04": 212,
+  "cc05": 64,
+  "cc06": 7,
+  "cc07": 67,
+  "cc08": 11,
+  "cc09": [
+   "topic-merge-discipline",
+   "topic-subagent-rules",
+   "topic-trust-graph-authz"
+  ],
+  "cc10": [
+   "find-merge-ci-summary-gate",
+   "find-subagent-no-push-selfid",
+   "find-subagent-proceed-no-greenlight",
+   "find-subagent-provenance-honesty",
+   "find-subagent-shared-contract",
+   "find-subagent-staging",
+   "find-subagent-worktree-isolation",
+   "find-trust-graph-clear-path",
+   "find-trust-graph-closure-decision-record",
+   "find-trust-graph-mpc-semi-honest",
+   "find-trust-graph-unlinkability-not-v1",
+   "find-zk-arming-model",
+   "find-zk-circuit-gate",
+   "find-zk-privacy-claims-gate"
+  ],
+  "cc11": 61,
+  "cc12": {
+   "closed": 145,
+   "not-closed": 67
+  },
+  "er01": 86,
+  "er02": [
+   "doc-agents-md",
+   "find-merge-ci-summary-gate",
+   "find-subagent-shared-contract",
+   "find-trust-graph-clear-path",
+   "find-trust-graph-mpc-semi-honest",
+   "find-trust-graph-unlinkability-not-v1",
+   "find-zk-privacy-claims-gate"
+  ],
+  "er03": 1333,
+  "er04": [
+   "task-sq-5oru9",
+   "task-sq-bhgve",
+   "task-sq-oy1f_4"
+  ],
+  "er05": [
+   "task-sq-6qkq",
+   "task-sq-fvz8",
+   "task-sq-hbg7",
+   "task-sq-nge6",
+   "task-sq-qhy4",
+   "task-sq-qmth"
+  ],
+  "er06": 22,
+  "er07": 1333,
+  "er08": 413,
+  "er09": 46,
+  "er10": {
+   "0": 6,
+   "1": 175,
+   "2": 544,
+   "3": 466,
+   "4": 71
+  },
+  "er11": [
+   "find-subagent-worktree-isolation",
+   "find-zk-member-checklist"
+  ],
+  "er12": [
+   "skill-genai-retrieval",
+   "skill-http-server",
+   "skill-shacl-validation",
+   "skill-sparql-query",
+   "skill-vector-search"
+  ],
+  "th01": 1262,
+  "th02": 91,
+  "th03": [
+   "find-merge-ci-summary-gate",
+   "find-subagent-no-push-selfid",
+   "find-subagent-proceed-no-greenlight",
+   "find-subagent-provenance-honesty",
+   "find-subagent-shared-contract",
+   "find-subagent-staging",
+   "find-subagent-worktree-isolation",
+   "find-trust-graph-clear-path",
+   "find-trust-graph-closure-decision-record",
+   "find-trust-graph-mpc-semi-honest",
+   "find-trust-graph-unlinkability-not-v1",
+   "find-zk-arming-model",
+   "find-zk-circuit-gate",
+   "find-zk-member-checklist",
+   "find-zk-privacy-claims-gate"
+  ],
+  "th04": [
+   "surface-genai-retrieval",
+   "surface-http-server",
+   "surface-shacl-validation",
+   "surface-sparql-query",
+   "surface-vector-search"
+  ],
+  "th05": 71,
+  "th06": 1353,
+  "th07": [
+   "find-merge-ci-summary-gate",
+   "find-subagent-no-push-selfid",
+   "find-subagent-proceed-no-greenlight",
+   "find-subagent-provenance-honesty",
+   "find-subagent-shared-contract",
+   "find-subagent-staging",
+   "find-subagent-worktree-isolation",
+   "find-trust-graph-clear-path",
+   "find-trust-graph-closure-decision-record",
+   "find-trust-graph-mpc-semi-honest",
+   "find-trust-graph-unlinkability-not-v1",
+   "find-zk-arming-model",
+   "find-zk-circuit-gate",
+   "find-zk-member-checklist",
+   "find-zk-privacy-claims-gate",
+   "surface-genai-retrieval",
+   "surface-http-server",
+   "surface-shacl-validation",
+   "surface-sparql-query",
+   "surface-vector-search"
+  ],
+  "th08": {
+   "knowledge": 91,
+   "over-time": 1262
+  },
+  "th09": {
+   "approach": 5,
+   "held-true": 15,
+   "to-read": 71
+  },
+  "th10": 76
+ },
+ "plan": "d3fafdbe8cb6220b4f2e312ad0aea5a2d23e8c401963bd78f0d3b5bd7a55c63a"
+}

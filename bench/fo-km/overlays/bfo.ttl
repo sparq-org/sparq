@@ -1,0 +1,39 @@
+# bfo.ttl: the overlay for BFO 2020 (Basic Formal Ontology, ISO/IEC 21838-2), round 2.
+#
+# Source: https://github.com/BFO-ontology/BFO-2020 at commit d8144f41, file
+# 21838-2/owl/bfo-core.ttl, 36 classes, CC BY 4.0. Labels, subclass axioms and the
+# disjointness below are copied from it. BFO names its classes with numbers, so the labels
+# are the only readable part.
+#
+# Mapping. The Information Artifact Ontology, which extends BFO, puts information content
+# under "generically dependent continuant", so findings, sources and techniques go there.
+# BFO itself has no class that tells the three apart. A task is a process. A strict reading
+# of BFO has only processes that take place, so a task that nobody has started is the weak
+# point of this mapping.
+
+@prefix pkg:   <https://sparq.dev/ns/pkg#> .
+@prefix pkgfo: <https://sparq.dev/ns/pkg/fo#> .
+@prefix owl:   <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs:  <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix obo:   <http://purl.obolibrary.org/obo/> .
+
+pkgfo:bfo-overlay a owl:Ontology ;
+  rdfs:label "BFO 2020 overlay for the PKG"@en-GB ;
+  rdfs:comment "Types the PKG classes under BFO 2020 and holds the few BFO axioms that the closure needs."@en-GB ;
+  rdfs:seeAlso <http://purl.obolibrary.org/obo/bfo.owl> .
+
+obo:BFO_0000001 a owl:Class ; rdfs:label "entity"@en .
+obo:BFO_0000002 a owl:Class ; rdfs:label "continuant"@en ;
+  rdfs:subClassOf obo:BFO_0000001 ;
+  owl:disjointWith obo:BFO_0000003 .
+obo:BFO_0000003 a owl:Class ; rdfs:label "occurrent"@en ;
+  rdfs:subClassOf obo:BFO_0000001 .
+obo:BFO_0000015 a owl:Class ; rdfs:label "process"@en ;
+  rdfs:subClassOf obo:BFO_0000003 .
+obo:BFO_0000031 a owl:Class ; rdfs:label "generically dependent continuant"@en ;
+  rdfs:subClassOf obo:BFO_0000002 .
+
+pkg:Task      rdfs:subClassOf obo:BFO_0000015 .
+pkg:Finding   rdfs:subClassOf obo:BFO_0000031 .
+pkg:Source    rdfs:subClassOf obo:BFO_0000031 .
+pkg:Technique rdfs:subClassOf obo:BFO_0000031 .

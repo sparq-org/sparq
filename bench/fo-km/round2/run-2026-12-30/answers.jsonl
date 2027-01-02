@@ -1,0 +1,306 @@
+{"arm": "schema-org", "task": "cc12", "answer": {"closed": 145, "not-closed": 67}}
+{"arm": "gufo", "task": "er08", "answer": 413}
+{"arm": "gist", "task": "er09", "answer": 199}
+{"arm": "no-fo", "task": "er03", "answer": 72}
+{"arm": "gfo", "task": "cc07", "answer": 212}
+{"arm": "gist", "task": "th04", "answer": ["surface-sparql-query", "surface-shacl-validation", "surface-vector-search", "surface-http-server", "surface-genai-retrieval"]}
+{"arm": "bfo", "task": "th05", "answer": 71}
+{"arm": "gufo", "task": "cc05", "answer": 64}
+{"arm": "no-fo", "task": "cc01", "answer": ["doc-agents-md", "doc-research-trust-graph-authorisation-2026-07"]}
+{"arm": "no-fo", "task": "cc08", "answer": 11}
+{"arm": "bfo", "task": "cc04", "answer": 212}
+{"arm": "schema-org", "task": "er12", "answer": ["skill-genai-retrieval", "skill-http-server", "skill-shacl-validation", "skill-sparql-query", "skill-vector-search"]}
+{"arm": "gfo", "task": "cc04", "answer": 212}
+{"arm": "proton", "task": "th06", "answer": 1353}
+{"arm": "bfo", "task": "er04", "answer": ["task-sq-5oru9", "task-sq-bhgve", "task-sq-oy1f_4"]}
+{"arm": "gufo", "task": "er02", "answer": ["doc-agents-md", "find-merge-ci-summary-gate", "find-zk-privacy-claims-gate", "find-subagent-shared-contract", "find-trust-graph-clear-path", "find-trust-graph-unlinkability-not-v1", "find-trust-graph-mpc-semi-honest"]}
+{"arm": "gfo", "task": "th07", "answer": ["find-merge-ci-summary-gate", "find-subagent-no-push-selfid", "find-subagent-proceed-no-greenlight", "find-subagent-provenance-honesty", "find-subagent-shared-contract", "find-subagent-staging", "find-subagent-worktree-isolation", "find-trust-graph-clear-path", "find-trust-graph-closure-decision-record", "find-trust-graph-mpc-semi-honest", "find-trust-graph-unlinkability-not-v1", "find-zk-arming-model", "find-zk-circuit-gate", "find-zk-member-checklist", "find-zk-privacy-claims-gate"]}
+{"arm": "sumo", "task": "cc06", "answer": 7}
+{"arm": "proton", "task": "th09", "answer": {"held-true": 15, "to-read": 71, "approach": 5}}
+{"arm": "no-fo", "task": "cc09", "answer": ["topic-merge-discipline", "topic-subagent-rules", "topic-trust-graph-authz"]}
+{"arm": "gfo", "task": "er07", "answer": 1334}
+{"arm": "gist", "task": "th10", "answer": 76}
+{"arm": "no-fo", "task": "er06", "answer": 22}
+{"arm": "sumo", "task": "th04", "answer": ["surface-sparql-query", "surface-shacl-validation", "surface-vector-search", "surface-http-server", "surface-genai-retrieval"]}
+{"arm": "dolce-dul", "task": "er10", "answer": {"0": 6, "1": 175, "2": 544, "3": 466, "4": 71}}
+{"arm": "gfo", "task": "cc09", "answer": ["topic-merge-discipline", "topic-subagent-rules", "topic-trust-graph-authz"]}
+{"arm": "dolce-dul", "task": "er08", "answer": 413}
+{"arm": "no-fo", "task": "cc02", "answer": {"doc-agents-md": 11, "doc-research-trust-graph-authorisation-2026-07": 4}}
+{"arm": "proton", "task": "er01", "answer": 86}
+{"arm": "dolce-dul", "task": "cc11", "answer": 61}
+{"arm": "gfo", "task": "cc10", "answer": ["find-merge-ci-summary-gate", "find-subagent-no-push-selfid", "find-subagent-proceed-no-greenlight", "find-subagent-provenance-honesty", "find-subagent-shared-contract", "find-subagent-staging", "find-subagent-worktree-isolation", "find-trust-graph-clear-path", "find-trust-graph-closure-decision-record", "find-trust-graph-mpc-semi-honest", "find-trust-graph-unlinkability-not-v1", "find-zk-arming-model", "find-zk-circuit-gate", "find-zk-privacy-claims-gate"]}
+{"arm": "proton", "task": "th01", "answer": 1262}
+{"arm": "bfo", "task": "cc12", "answer": {"closed": 145, "not-closed": 67}}
+{"arm": "schema-org", "task": "er08", "answer": 413}
+{"arm": "proton", "task": "cc11", "answer": 61}
+{"arm": "sumo", "task": "th05", "answer": 71}
+{"arm": "dolce-dul", "task": "er11", "answer": ["find-subagent-worktree-isolation", "find-zk-member-checklist"]}
+{"arm": "gufo", "task": "th06", "answer": 1353}
+{"arm": "gist", "task": "cc07", "answer": 67}
+{"arm": "dolce-dul", "task": "cc07", "answer": 67}
+{"arm": "sumo", "task": "th03", "answer": ["find-merge-ci-summary-gate", "find-subagent-no-push-selfid", "find-subagent-proceed-no-greenlight", "find-subagent-provenance-honesty", "find-subagent-shared-contract", "find-subagent-staging", "find-subagent-worktree-isolation", "find-trust-graph-clear-path", "find-trust-graph-closure-decision-record", "find-trust-graph-mpc-semi-honest", "find-trust-graph-unlinkability-not-v1", "find-zk-arming-model", "find-zk-circuit-gate", "find-zk-member-checklist", "find-zk-privacy-claims-gate"]}
+{"arm": "schema-org", "task": "er01", "answer": 86}
+{"arm": "sumo", "task": "er11", "answer": ["find-subagent-worktree-isolation", "find-zk-member-checklist"]}
+{"arm": "proton", "task": "th03", "answer": ["find-merge-ci-summary-gate", "find-subagent-no-push-selfid", "find-subagent-proceed-no-greenlight", "find-subagent-provenance-honesty", "find-subagent-shared-contract", "find-subagent-staging", "find-subagent-worktree-isolation", "find-trust-graph-clear-path", "find-trust-graph-closure-decision-record", "find-trust-graph-mpc-semi-honest", "find-trust-graph-unlinkability-not-v1", "find-zk-arming-model", "find-zk-circuit-gate", "find-zk-member-checklist", "find-zk-privacy-claims-gate"]}
+{"arm": "proton", "task": "cc06", "answer": 7}
+{"arm": "no-fo", "task": "er05", "answer": ["task-sq-6qkq", "task-sq-fvz8", "task-sq-hbg7", "task-sq-nge6", "task-sq-qhy4", "task-sq-qmth"]}
+{"arm": "sumo", "task": "er04", "answer": ["task-sq-oy1f_4", "task-sq-bhgve", "task-sq-5oru9"]}
+{"arm": "no-fo", "task": "cc07", "answer": 67}
+{"arm": "bfo", "task": "er10", "answer": {"0": 6, "1": 175, "2": 544, "3": 466, "4": 71}}
+{"arm": "gufo", "task": "er05", "answer": ["task-sq-6qkq", "task-sq-fvz8", "task-sq-hbg7", "task-sq-nge6", "task-sq-qhy4", "task-sq-qmth"]}
+{"arm": "dolce-dul", "task": "er07", "answer": 1334}
+{"arm": "sumo", "task": "th02", "answer": 91}
+{"arm": "bfo", "task": "th10", "answer": 76}
+{"arm": "gist", "task": "th06", "answer": 1353}
+{"arm": "dolce-dul", "task": "er05", "answer": ["task-sq-6qkq", "task-sq-fvz8", "task-sq-hbg7", "task-sq-nge6", "task-sq-qhy4", "task-sq-qmth"]}
+{"arm": "sumo", "task": "cc10", "answer": ["find-merge-ci-summary-gate", "find-subagent-no-push-selfid", "find-subagent-proceed-no-greenlight", "find-subagent-provenance-honesty", "find-subagent-shared-contract", "find-subagent-staging", "find-subagent-worktree-isolation", "find-zk-arming-model", "find-zk-circuit-gate", "find-zk-privacy-claims-gate"]}
+{"arm": "gufo", "task": "er10", "answer": {"0": 6, "1": 175, "2": 544, "3": 466, "4": 71}}
+{"arm": "sumo", "task": "er08", "answer": 413}
+{"arm": "no-fo", "task": "th05", "answer": 71}
+{"arm": "schema-org", "task": "th01", "answer": 1262}
+{"arm": "gfo", "task": "er11", "answer": ["find-subagent-worktree-isolation", "find-zk-member-checklist"]}
+{"arm": "bfo", "task": "cc11", "answer": 61}
+{"arm": "gist", "task": "er01", "answer": 86}
+{"arm": "proton", "task": "cc02", "answer": {"doc-agents-md": 11, "doc-research-trust-graph-authorisation-2026-07": 4}}
+{"arm": "dolce-dul", "task": "er12", "answer": ["skill-genai-retrieval", "skill-http-server", "skill-shacl-validation", "skill-sparql-query", "skill-vector-search"]}
+{"arm": "gufo", "task": "cc07", "answer": 67}
+{"arm": "proton", "task": "er07", "answer": 1334}
+{"arm": "bfo", "task": "cc08", "answer": 11}
+{"arm": "gufo", "task": "er06", "answer": 22}
+{"arm": "gfo", "task": "er04", "answer": ["task-sq-5oru9", "task-sq-bhgve", "task-sq-oy1f_4"]}
+{"arm": "gfo", "task": "th02", "answer": 91}
+{"arm": "schema-org", "task": "th09", "answer": {"held-true": 15, "to-read": 71, "approach": 5}}
+{"arm": "no-fo", "task": "cc10", "answer": ["find-merge-ci-summary-gate", "find-subagent-no-push-selfid", "find-subagent-proceed-no-greenlight", "find-subagent-provenance-honesty", "find-subagent-shared-contract", "find-subagent-staging", "find-subagent-worktree-isolation", "find-trust-graph-clear-path", "find-trust-graph-closure-decision-record", "find-trust-graph-mpc-semi-honest", "find-trust-graph-unlinkability-not-v1", "find-zk-arming-model", "find-zk-circuit-gate", "find-zk-privacy-claims-gate"]}
+{"arm": "dolce-dul", "task": "cc12", "answer": {"closed": 145, "not-closed": 67}}
+{"arm": "gufo", "task": "er03", "answer": 72}
+{"arm": "proton", "task": "cc05", "answer": 64}
+{"arm": "sumo", "task": "er10", "answer": {"0": 6, "1": 175, "2": 544, "3": 466, "4": 71}}
+{"arm": "gfo", "task": "th05", "answer": 71}
+{"arm": "schema-org", "task": "er07", "answer": 1334}
+{"arm": "bfo", "task": "er02", "answer": ["doc-agents-md", "find-merge-ci-summary-gate", "find-subagent-shared-contract", "find-trust-graph-clear-path", "find-trust-graph-mpc-semi-honest", "find-trust-graph-unlinkability-not-v1", "find-zk-privacy-claims-gate"]}
+{"arm": "bfo", "task": "th04", "answer": ["surface-sparql-query", "surface-shacl-validation", "surface-vector-search", "surface-http-server", "surface-genai-retrieval"]}
+{"arm": "schema-org", "task": "er05", "answer": ["task-sq-qhy4", "task-sq-qmth", "task-sq-6qkq", "task-sq-hbg7", "task-sq-nge6", "task-sq-fvz8"]}
+{"arm": "gufo", "task": "th01", "answer": 1262}
+{"arm": "gist", "task": "er02", "answer": ["doc-agents-md", "find-merge-ci-summary-gate", "find-subagent-shared-contract", "find-trust-graph-clear-path", "find-trust-graph-mpc-semi-honest", "find-trust-graph-unlinkability-not-v1", "find-zk-privacy-claims-gate"]}
+{"arm": "gfo", "task": "er05", "answer": ["task-sq-qhy4", "task-sq-qmth", "task-sq-6qkq", "task-sq-hbg7", "task-sq-nge6", "task-sq-fvz8"]}
+{"arm": "schema-org", "task": "th08", "answer": {"over-time": 1262, "knowledge": 91}}
+{"arm": "gist", "task": "cc02", "answer": {"doc-agents-md": 11, "doc-research-trust-graph-authorisation-2026-07": 4}}
+{"arm": "proton", "task": "er12", "answer": ["skill-genai-retrieval", "skill-http-server", "skill-shacl-validation", "skill-sparql-query", "skill-vector-search"]}
+{"arm": "sumo", "task": "th06", "answer": 1353}
+{"arm": "proton", "task": "cc09", "answer": ["topic-merge-discipline", "topic-subagent-rules", "topic-trust-graph-authz"]}
+{"arm": "schema-org", "task": "er06", "answer": 22}
+{"arm": "no-fo", "task": "th01", "answer": 1262}
+{"arm": "bfo", "task": "cc03", "answer": ["skill-genai-retrieval", "skill-http-server", "skill-shacl-validation", "skill-sparql-query", "skill-vector-search"]}
+{"arm": "sumo", "task": "cc09", "answer": ["topic-merge-discipline", "topic-subagent-rules", "topic-trust-graph-authz"]}
+{"arm": "dolce-dul", "task": "cc01", "answer": ["doc-agents-md", "doc-research-trust-graph-authorisation-2026-07"]}
+{"arm": "schema-org", "task": "er02", "answer": ["doc-agents-md", "find-merge-ci-summary-gate", "find-subagent-shared-contract", "find-trust-graph-clear-path", "find-trust-graph-mpc-semi-honest", "find-trust-graph-unlinkability-not-v1", "find-zk-privacy-claims-gate"]}
+{"arm": "sumo", "task": "er01", "answer": 86}
+{"arm": "dolce-dul", "task": "cc08", "answer": 11}
+{"arm": "schema-org", "task": "cc01", "answer": ["doc-agents-md", "doc-research-trust-graph-authorisation-2026-07"]}
+{"arm": "no-fo", "task": "th08", "answer": {"over-time": 1262, "knowledge": 91}}
+{"arm": "bfo", "task": "cc06", "answer": 7}
+{"arm": "no-fo", "task": "th09", "answer": {"held-true": 15, "to-read": 71, "approach": 5}}
+{"arm": "gfo", "task": "th03", "answer": ["find-merge-ci-summary-gate", "find-subagent-no-push-selfid", "find-subagent-proceed-no-greenlight", "find-subagent-provenance-honesty", "find-subagent-shared-contract", "find-subagent-staging", "find-subagent-worktree-isolation", "find-trust-graph-clear-path", "find-trust-graph-closure-decision-record", "find-trust-graph-mpc-semi-honest", "find-trust-graph-unlinkability-not-v1", "find-zk-arming-model", "find-zk-circuit-gate", "find-zk-member-checklist", "find-zk-privacy-claims-gate"]}
+{"arm": "gfo", "task": "er02", "answer": ["doc-agents-md", "find-merge-ci-summary-gate", "find-subagent-shared-contract", "find-trust-graph-clear-path", "find-trust-graph-mpc-semi-honest", "find-trust-graph-unlinkability-not-v1", "find-zk-privacy-claims-gate"]}
+{"arm": "bfo", "task": "th03", "answer": ["find-merge-ci-summary-gate", "find-subagent-no-push-selfid", "find-subagent-proceed-no-greenlight", "find-subagent-provenance-honesty", "find-subagent-shared-contract", "find-subagent-staging", "find-subagent-worktree-isolation", "find-trust-graph-clear-path", "find-trust-graph-closure-decision-record", "find-trust-graph-mpc-semi-honest", "find-trust-graph-unlinkability-not-v1", "find-zk-arming-model", "find-zk-circuit-gate", "find-zk-member-checklist", "find-zk-privacy-claims-gate"]}
+{"arm": "gfo", "task": "th10", "answer": 76}
+{"arm": "proton", "task": "th07", "answer": ["find-merge-ci-summary-gate", "find-subagent-no-push-selfid", "find-subagent-proceed-no-greenlight", "find-subagent-provenance-honesty", "find-subagent-shared-contract", "find-subagent-staging", "find-subagent-worktree-isolation", "find-trust-graph-clear-path", "find-trust-graph-closure-decision-record", "find-trust-graph-mpc-semi-honest", "find-trust-graph-unlinkability-not-v1", "find-zk-arming-model", "find-zk-circuit-gate", "find-zk-member-checklist", "find-zk-privacy-claims-gate", "surface-genai-retrieval", "surface-http-server", "surface-shacl-validation", "surface-sparql-query", "surface-vector-search"]}
+{"arm": "no-fo", "task": "th07", "answer": ["find-merge-ci-summary-gate", "find-subagent-no-push-selfid", "find-subagent-proceed-no-greenlight", "find-subagent-provenance-honesty", "find-subagent-shared-contract", "find-subagent-staging", "find-subagent-worktree-isolation", "find-trust-graph-clear-path", "find-trust-graph-closure-decision-record", "find-trust-graph-mpc-semi-honest", "find-trust-graph-unlinkability-not-v1", "find-zk-arming-model", "find-zk-circuit-gate", "find-zk-member-checklist", "find-zk-privacy-claims-gate", "surface-genai-retrieval", "surface-http-server", "surface-shacl-validation", "surface-sparql-query", "surface-vector-search"]}
+{"arm": "gfo", "task": "cc12", "answer": {"closed": 145, "not-closed": 67}}
+{"arm": "no-fo", "task": "er07", "answer": 1334}
+{"arm": "dolce-dul", "task": "th06", "answer": 1353}
+{"arm": "bfo", "task": "er11", "answer": ["find-subagent-worktree-isolation", "find-zk-member-checklist"]}
+{"arm": "no-fo", "task": "th10", "answer": 76}
+{"arm": "schema-org", "task": "th06", "answer": 1353}
+{"arm": "schema-org", "task": "cc06", "answer": 69}
+{"arm": "gfo", "task": "th01", "answer": 1262}
+{"arm": "dolce-dul", "task": "cc04", "answer": 212}
+{"arm": "bfo", "task": "th07", "answer": ["find-merge-ci-summary-gate", "find-subagent-no-push-selfid", "find-subagent-proceed-no-greenlight", "find-subagent-provenance-honesty", "find-subagent-shared-contract", "find-subagent-staging", "find-subagent-worktree-isolation", "find-trust-graph-clear-path", "find-trust-graph-closure-decision-record", "find-trust-graph-mpc-semi-honest", "find-trust-graph-unlinkability-not-v1", "find-zk-arming-model", "find-zk-circuit-gate", "find-zk-member-checklist", "find-zk-privacy-claims-gate", "surface-genai-retrieval", "surface-http-server", "surface-shacl-validation", "surface-sparql-query", "surface-vector-search"]}
+{"arm": "gist", "task": "er08", "answer": 413}
+{"arm": "dolce-dul", "task": "th02", "answer": 91}
+{"arm": "gist", "task": "th08", "answer": {"over-time": 1262, "knowledge": 91}}
+{"arm": "gfo", "task": "er03", "answer": 1333}
+{"arm": "proton", "task": "cc10", "answer": ["find-merge-ci-summary-gate", "find-subagent-no-push-selfid", "find-subagent-proceed-no-greenlight", "find-subagent-provenance-honesty", "find-subagent-shared-contract", "find-subagent-staging", "find-subagent-worktree-isolation", "find-trust-graph-clear-path", "find-trust-graph-closure-decision-record", "find-trust-graph-mpc-semi-honest", "find-trust-graph-unlinkability-not-v1", "find-zk-arming-model", "find-zk-circuit-gate", "find-zk-privacy-claims-gate"]}
+{"arm": "gist", "task": "er11", "answer": ["find-subagent-worktree-isolation", "find-zk-member-checklist"]}
+{"arm": "no-fo", "task": "cc06", "answer": 7}
+{"arm": "gist", "task": "er10", "answer": {"0": 6, "1": 175, "2": 544, "3": 466, "4": 71}}
+{"arm": "schema-org", "task": "th05", "answer": 71}
+{"arm": "schema-org", "task": "er03", "answer": 72}
+{"arm": "bfo", "task": "er09", "answer": 46}
+{"arm": "proton", "task": "cc04", "answer": 212}
+{"arm": "proton", "task": "th05", "answer": 71}
+{"arm": "schema-org", "task": "cc08", "answer": 0}
+{"arm": "bfo", "task": "cc07", "answer": 67}
+{"arm": "gfo", "task": "er12", "answer": ["skill-genai-retrieval", "skill-http-server", "skill-sparql-query", "skill-shacl-validation", "skill-vector-search"]}
+{"arm": "gist", "task": "cc11", "answer": 61}
+{"arm": "schema-org", "task": "cc05", "answer": 2}
+{"arm": "no-fo", "task": "cc03", "answer": ["skill-genai-retrieval", "skill-http-server", "skill-shacl-validation", "skill-sparql-query", "skill-vector-search"]}
+{"arm": "sumo", "task": "cc11", "answer": 61}
+{"arm": "gufo", "task": "th02", "answer": 91}
+{"arm": "sumo", "task": "cc12", "answer": {"closed": 145, "not-closed": 67}}
+{"arm": "bfo", "task": "th06", "answer": 1353}
+{"arm": "schema-org", "task": "er11", "answer": ["find-subagent-worktree-isolation", "find-zk-member-checklist"]}
+{"arm": "proton", "task": "er03", "answer": 72}
+{"arm": "no-fo", "task": "er02", "answer": ["doc-agents-md", "find-merge-ci-summary-gate", "find-subagent-shared-contract", "find-trust-graph-clear-path", "find-trust-graph-mpc-semi-honest", "find-trust-graph-unlinkability-not-v1", "find-zk-privacy-claims-gate"]}
+{"arm": "gufo", "task": "er12", "answer": ["skill-genai-retrieval", "skill-http-server", "skill-sparql-query", "skill-shacl-validation", "skill-vector-search"]}
+{"arm": "gfo", "task": "th06", "answer": 1353}
+{"arm": "proton", "task": "th04", "answer": ["surface-sparql-query", "surface-shacl-validation", "surface-vector-search", "surface-http-server", "surface-genai-retrieval"]}
+{"arm": "sumo", "task": "cc05", "answer": 64}
+{"arm": "no-fo", "task": "cc11", "answer": 61}
+{"arm": "gist", "task": "th09", "answer": {"held-true": 15, "to-read": 71, "approach": 5}}
+{"arm": "no-fo", "task": "er09", "answer": 46}
+{"arm": "sumo", "task": "er12", "answer": ["skill-genai-retrieval", "skill-http-server", "skill-shacl-validation", "skill-sparql-query", "skill-vector-search"]}
+{"arm": "gfo", "task": "er06", "answer": 22}
+{"arm": "bfo", "task": "cc01", "answer": ["doc-agents-md", "doc-research-trust-graph-authorisation-2026-07"]}
+{"arm": "bfo", "task": "th02", "answer": 91}
+{"arm": "gist", "task": "cc01", "answer": ["doc-agents-md", "doc-research-trust-graph-authorisation-2026-07"]}
+{"arm": "schema-org", "task": "th10", "answer": 76}
+{"arm": "bfo", "task": "er08", "answer": 413}
+{"arm": "dolce-dul", "task": "th10", "answer": 76}
+{"arm": "dolce-dul", "task": "er09", "answer": 46}
+{"arm": "gufo", "task": "th10", "answer": 76}
+{"arm": "dolce-dul", "task": "er02", "answer": ["doc-agents-md", "find-merge-ci-summary-gate", "find-subagent-shared-contract", "find-trust-graph-clear-path", "find-trust-graph-mpc-semi-honest", "find-trust-graph-unlinkability-not-v1", "find-zk-privacy-claims-gate"]}
+{"arm": "gist", "task": "cc03", "answer": ["skill-sparql-query", "skill-shacl-validation", "skill-vector-search", "skill-http-server", "skill-genai-retrieval"]}
+{"arm": "gist", "task": "er05", "answer": ["task-sq-6qkq", "task-sq-fvz8", "task-sq-hbg7", "task-sq-nge6", "task-sq-qhy4", "task-sq-qmth"]}
+{"arm": "proton", "task": "cc12", "answer": {"closed": 145, "not-closed": 67}}
+{"arm": "gufo", "task": "cc10", "answer": ["find-merge-ci-summary-gate", "find-subagent-no-push-selfid", "find-subagent-proceed-no-greenlight", "find-subagent-provenance-honesty", "find-subagent-shared-contract", "find-subagent-staging", "find-subagent-worktree-isolation", "find-trust-graph-clear-path", "find-trust-graph-closure-decision-record", "find-trust-graph-mpc-semi-honest", "find-trust-graph-unlinkability-not-v1", "find-zk-arming-model", "find-zk-circuit-gate", "find-zk-privacy-claims-gate"]}
+{"arm": "bfo", "task": "er05", "answer": ["task-sq-6qkq", "task-sq-fvz8", "task-sq-hbg7", "task-sq-nge6", "task-sq-qhy4", "task-sq-qmth"]}
+{"arm": "no-fo", "task": "er01", "answer": 86}
+{"arm": "proton", "task": "th10", "answer": 76}
+{"arm": "gufo", "task": "er09", "answer": 294}
+{"arm": "schema-org", "task": "cc10", "answer": ["find-merge-ci-summary-gate", "find-subagent-no-push-selfid", "find-subagent-proceed-no-greenlight", "find-subagent-provenance-honesty", "find-subagent-shared-contract", "find-subagent-staging", "find-subagent-worktree-isolation", "find-trust-graph-clear-path", "find-trust-graph-closure-decision-record", "find-trust-graph-mpc-semi-honest", "find-trust-graph-unlinkability-not-v1", "find-zk-arming-model", "find-zk-circuit-gate", "find-zk-privacy-claims-gate"]}
+{"arm": "proton", "task": "er06", "answer": 22}
+{"arm": "dolce-dul", "task": "er03", "answer": 72}
+{"arm": "proton", "task": "er08", "answer": 413}
+{"arm": "gist", "task": "th07", "answer": ["find-merge-ci-summary-gate", "find-subagent-no-push-selfid", "find-subagent-proceed-no-greenlight", "find-subagent-provenance-honesty", "find-subagent-shared-contract", "find-subagent-staging", "find-subagent-worktree-isolation", "find-trust-graph-clear-path", "find-trust-graph-closure-decision-record", "find-trust-graph-mpc-semi-honest", "find-trust-graph-unlinkability-not-v1", "find-zk-arming-model", "find-zk-circuit-gate", "find-zk-member-checklist", "find-zk-privacy-claims-gate", "surface-genai-retrieval", "surface-http-server", "surface-shacl-validation", "surface-sparql-query", "surface-vector-search"]}
+{"arm": "dolce-dul", "task": "th04", "answer": ["surface-genai-retrieval", "surface-http-server", "surface-shacl-validation", "surface-sparql-query", "surface-vector-search"]}
+{"arm": "bfo", "task": "cc02", "answer": {"doc-agents-md": 11, "doc-research-trust-graph-authorisation-2026-07": 4}}
+{"arm": "no-fo", "task": "er12", "answer": ["skill-genai-retrieval", "skill-http-server", "skill-shacl-validation", "skill-sparql-query", "skill-vector-search"]}
+{"arm": "no-fo", "task": "er11", "answer": ["find-subagent-worktree-isolation", "find-zk-member-checklist"]}
+{"arm": "sumo", "task": "er06", "answer": 22}
+{"arm": "gfo", "task": "cc05", "answer": 64}
+{"arm": "schema-org", "task": "er04", "answer": ["task-sq-oy1f_4", "task-sq-bhgve", "task-sq-5oru9"]}
+{"arm": "dolce-dul", "task": "cc03", "answer": ["skill-genai-retrieval", "skill-http-server", "skill-shacl-validation", "skill-sparql-query", "skill-vector-search"]}
+{"arm": "gufo", "task": "cc09", "answer": ["topic-merge-discipline", "topic-subagent-rules", "topic-trust-graph-authz"]}
+{"arm": "schema-org", "task": "cc02", "answer": {"doc-agents-md": 11, "doc-research-trust-graph-authorisation-2026-07": 4}}
+{"arm": "no-fo", "task": "th03", "answer": ["find-merge-ci-summary-gate", "find-subagent-no-push-selfid", "find-subagent-proceed-no-greenlight", "find-subagent-provenance-honesty", "find-subagent-shared-contract", "find-subagent-staging", "find-subagent-worktree-isolation", "find-trust-graph-clear-path", "find-trust-graph-closure-decision-record", "find-trust-graph-mpc-semi-honest", "find-trust-graph-unlinkability-not-v1", "find-zk-arming-model", "find-zk-circuit-gate", "find-zk-member-checklist", "find-zk-privacy-claims-gate"]}
+{"arm": "gist", "task": "cc08", "answer": 11}
+{"arm": "proton", "task": "cc01", "answer": ["doc-agents-md", "doc-research-trust-graph-authorisation-2026-07"]}
+{"arm": "gist", "task": "cc06", "answer": 7}
+{"arm": "sumo", "task": "cc02", "answer": {"doc-agents-md": 11, "doc-research-trust-graph-authorisation-2026-07": 4}}
+{"arm": "dolce-dul", "task": "th05", "answer": 71}
+{"arm": "gfo", "task": "th04", "answer": ["surface-genai-retrieval", "surface-http-server", "surface-shacl-validation", "surface-sparql-query", "surface-vector-search"]}
+{"arm": "schema-org", "task": "cc07", "answer": 212}
+{"arm": "no-fo", "task": "cc05", "answer": 64}
+{"arm": "dolce-dul", "task": "cc02", "answer": {"doc-agents-md": 11, "doc-research-trust-graph-authorisation-2026-07": 4}}
+{"arm": "sumo", "task": "th01", "answer": 1262}
+{"arm": "sumo", "task": "cc03", "answer": ["skill-genai-retrieval", "skill-http-server", "skill-shacl-validation", "skill-sparql-query", "skill-vector-search"]}
+{"arm": "schema-org", "task": "th03", "answer": ["find-merge-ci-summary-gate", "find-subagent-no-push-selfid", "find-subagent-proceed-no-greenlight", "find-subagent-provenance-honesty", "find-subagent-shared-contract", "find-subagent-staging", "find-subagent-worktree-isolation", "find-trust-graph-clear-path", "find-trust-graph-closure-decision-record", "find-trust-graph-mpc-semi-honest", "find-trust-graph-unlinkability-not-v1", "find-zk-arming-model", "find-zk-circuit-gate", "find-zk-member-checklist", "find-zk-privacy-claims-gate"]}
+{"arm": "gist", "task": "th03", "answer": ["find-merge-ci-summary-gate", "find-subagent-no-push-selfid", "find-subagent-proceed-no-greenlight", "find-subagent-provenance-honesty", "find-subagent-shared-contract", "find-subagent-staging", "find-subagent-worktree-isolation", "find-trust-graph-clear-path", "find-trust-graph-closure-decision-record", "find-trust-graph-mpc-semi-honest", "find-trust-graph-unlinkability-not-v1", "find-zk-arming-model", "find-zk-circuit-gate", "find-zk-member-checklist", "find-zk-privacy-claims-gate"]}
+{"arm": "gfo", "task": "th08", "answer": {"over-time": 1262, "knowledge": 91}}
+{"arm": "proton", "task": "cc03", "answer": ["skill-sparql-query", "skill-shacl-validation", "skill-vector-search", "skill-http-server", "skill-genai-retrieval"]}
+{"arm": "no-fo", "task": "er08", "answer": 413}
+{"arm": "schema-org", "task": "cc11", "answer": 61}
+{"arm": "proton", "task": "cc08", "answer": 11}
+{"arm": "gufo", "task": "cc02", "answer": {"doc-agents-md": 11, "doc-research-trust-graph-authorisation-2026-07": 4}}
+{"arm": "sumo", "task": "er07", "answer": 1334}
+{"arm": "gfo", "task": "er09", "answer": 294}
+{"arm": "proton", "task": "cc07", "answer": 67}
+{"arm": "proton", "task": "er05", "answer": ["task-sq-6qkq", "task-sq-fvz8", "task-sq-hbg7", "task-sq-nge6", "task-sq-qhy4", "task-sq-qmth"]}
+{"arm": "gist", "task": "cc04", "answer": 212}
+{"arm": "proton", "task": "er02", "answer": ["doc-agents-md", "find-merge-ci-summary-gate", "find-subagent-shared-contract", "find-trust-graph-clear-path", "find-trust-graph-mpc-semi-honest", "find-trust-graph-unlinkability-not-v1", "find-zk-privacy-claims-gate"]}
+{"arm": "gfo", "task": "cc01", "answer": ["doc-agents-md", "doc-research-trust-graph-authorisation-2026-07"]}
+{"arm": "dolce-dul", "task": "cc10", "answer": ["find-zk-circuit-gate", "find-zk-privacy-claims-gate", "find-subagent-provenance-honesty", "find-subagent-shared-contract", "find-subagent-staging", "find-trust-graph-closure-decision-record", "find-merge-ci-summary-gate", "find-subagent-worktree-isolation", "find-trust-graph-clear-path", "find-zk-arming-model", "find-subagent-proceed-no-greenlight", "find-trust-graph-unlinkability-not-v1", "find-subagent-no-push-selfid", "find-trust-graph-mpc-semi-honest"]}
+{"arm": "gfo", "task": "cc06", "answer": 7}
+{"arm": "sumo", "task": "cc08", "answer": 11}
+{"arm": "gufo", "task": "cc08", "answer": 11}
+{"arm": "gist", "task": "th01", "answer": 1262}
+{"arm": "schema-org", "task": "cc09", "answer": ["topic-merge-discipline", "topic-subagent-rules", "topic-trust-graph-authz", "topic-zk-discipline"]}
+{"arm": "schema-org", "task": "er09", "answer": 46}
+{"arm": "gfo", "task": "cc03", "answer": ["skill-genai-retrieval", "skill-http-server", "skill-shacl-validation", "skill-sparql-query", "skill-vector-search"]}
+{"arm": "dolce-dul", "task": "cc05", "answer": 64}
+{"arm": "gufo", "task": "th03", "answer": ["find-zk-circuit-gate", "find-zk-privacy-claims-gate", "find-subagent-provenance-honesty", "find-subagent-shared-contract", "find-subagent-staging", "find-trust-graph-closure-decision-record", "find-merge-ci-summary-gate", "find-subagent-worktree-isolation", "find-trust-graph-clear-path", "find-zk-member-checklist", "find-zk-arming-model", "find-subagent-proceed-no-greenlight", "find-trust-graph-unlinkability-not-v1", "find-subagent-no-push-selfid", "find-trust-graph-mpc-semi-honest"]}
+{"arm": "bfo", "task": "er01", "answer": 86}
+{"arm": "gist", "task": "th02", "answer": 91}
+{"arm": "gist", "task": "cc05", "answer": 64}
+{"arm": "bfo", "task": "cc05", "answer": 64}
+{"arm": "bfo", "task": "er03", "answer": 72}
+{"arm": "gufo", "task": "cc12", "answer": {"closed": 145, "not-closed": 67}}
+{"arm": "gufo", "task": "er11", "answer": ["find-subagent-worktree-isolation", "find-zk-member-checklist"]}
+{"arm": "gufo", "task": "cc01", "answer": ["doc-agents-md", "doc-research-trust-graph-authorisation-2026-07"]}
+{"arm": "gfo", "task": "cc02", "answer": {"doc-agents-md": 11, "doc-research-trust-graph-authorisation-2026-07": 4}}
+{"arm": "gist", "task": "er03", "answer": 72}
+{"arm": "gufo", "task": "th05", "answer": 71}
+{"arm": "bfo", "task": "er06", "answer": 22}
+{"arm": "sumo", "task": "cc01", "answer": ["doc-agents-md", "doc-research-trust-graph-authorisation-2026-07"]}
+{"arm": "no-fo", "task": "th04", "answer": ["surface-genai-retrieval", "surface-http-server", "surface-shacl-validation", "surface-sparql-query", "surface-vector-search"]}
+{"arm": "gfo", "task": "er10", "answer": {"0": 6, "1": 175, "2": 544, "3": 466, "4": 71}}
+{"arm": "bfo", "task": "th09", "answer": {"held-true": 15, "to-read": 71, "approach": 5}}
+{"arm": "dolce-dul", "task": "th03", "answer": ["find-merge-ci-summary-gate", "find-subagent-no-push-selfid", "find-subagent-proceed-no-greenlight", "find-subagent-provenance-honesty", "find-subagent-shared-contract", "find-subagent-staging", "find-subagent-worktree-isolation", "find-trust-graph-clear-path", "find-trust-graph-closure-decision-record", "find-trust-graph-mpc-semi-honest", "find-trust-graph-unlinkability-not-v1", "find-zk-arming-model", "find-zk-circuit-gate", "find-zk-member-checklist", "find-zk-privacy-claims-gate"]}
+{"arm": "gist", "task": "er04", "answer": ["task-sq-5oru9", "task-sq-bhgve", "task-sq-oy1f_4"]}
+{"arm": "no-fo", "task": "th02", "answer": 91}
+{"arm": "gufo", "task": "th07", "answer": ["find-merge-ci-summary-gate", "find-subagent-no-push-selfid", "find-subagent-proceed-no-greenlight", "find-subagent-provenance-honesty", "find-subagent-shared-contract", "find-subagent-staging", "find-subagent-worktree-isolation", "find-trust-graph-clear-path", "find-trust-graph-closure-decision-record", "find-trust-graph-mpc-semi-honest", "find-trust-graph-unlinkability-not-v1", "find-zk-arming-model", "find-zk-circuit-gate", "find-zk-member-checklist", "find-zk-privacy-claims-gate", "surface-genai-retrieval", "surface-http-server", "surface-shacl-validation", "surface-sparql-query", "surface-vector-search"]}
+{"arm": "sumo", "task": "th09", "answer": {"held-true": 15, "to-read": 71, "approach": 5}}
+{"arm": "proton", "task": "er04", "answer": ["task-sq-oy1f_4", "task-sq-5oru9", "task-sq-bhgve"]}
+{"arm": "gist", "task": "cc12", "answer": {"closed": 145, "not-closed": 67}}
+{"arm": "dolce-dul", "task": "er06", "answer": 22}
+{"arm": "no-fo", "task": "cc12", "answer": {"closed": 145, "not-closed": 67}}
+{"arm": "dolce-dul", "task": "th07", "answer": ["find-merge-ci-summary-gate", "find-subagent-no-push-selfid", "find-subagent-proceed-no-greenlight", "find-subagent-provenance-honesty", "find-subagent-shared-contract", "find-subagent-staging", "find-subagent-worktree-isolation", "find-trust-graph-clear-path", "find-trust-graph-closure-decision-record", "find-trust-graph-mpc-semi-honest", "find-trust-graph-unlinkability-not-v1", "find-zk-arming-model", "find-zk-circuit-gate", "find-zk-member-checklist", "find-zk-privacy-claims-gate", "surface-genai-retrieval", "surface-http-server", "surface-shacl-validation", "surface-sparql-query", "surface-vector-search"]}
+{"arm": "schema-org", "task": "th07", "answer": ["find-merge-ci-summary-gate", "find-subagent-no-push-selfid", "find-subagent-proceed-no-greenlight", "find-subagent-provenance-honesty", "find-subagent-shared-contract", "find-subagent-staging", "find-subagent-worktree-isolation", "find-trust-graph-clear-path", "find-trust-graph-closure-decision-record", "find-trust-graph-mpc-semi-honest", "find-trust-graph-unlinkability-not-v1", "find-zk-arming-model", "find-zk-circuit-gate", "find-zk-member-checklist", "find-zk-privacy-claims-gate", "surface-genai-retrieval", "surface-http-server", "surface-shacl-validation", "surface-sparql-query", "surface-vector-search"]}
+{"arm": "gufo", "task": "er01", "answer": 86}
+{"arm": "bfo", "task": "th08", "answer": {"over-time": 1262, "knowledge": 91}}
+{"arm": "dolce-dul", "task": "th09", "answer": {"held-true": 15, "to-read": 71, "approach": 5}}
+{"arm": "gist", "task": "cc10", "answer": ["find-merge-ci-summary-gate", "find-subagent-no-push-selfid", "find-subagent-proceed-no-greenlight", "find-subagent-provenance-honesty", "find-subagent-shared-contract", "find-subagent-staging", "find-subagent-worktree-isolation", "find-trust-graph-clear-path", "find-trust-graph-closure-decision-record", "find-trust-graph-mpc-semi-honest", "find-trust-graph-unlinkability-not-v1", "find-zk-arming-model", "find-zk-circuit-gate", "find-zk-privacy-claims-gate"]}
+{"arm": "schema-org", "task": "cc04", "answer": 15}
+{"arm": "gfo", "task": "cc08", "answer": 11}
+{"arm": "bfo", "task": "er12", "answer": ["skill-genai-retrieval", "skill-http-server", "skill-sparql-query", "skill-shacl-validation", "skill-vector-search"]}
+{"arm": "dolce-dul", "task": "cc09", "answer": ["topic-merge-discipline", "topic-subagent-rules", "topic-trust-graph-authz"]}
+{"arm": "gufo", "task": "cc03", "answer": ["skill-sparql-query", "skill-shacl-validation", "skill-vector-search", "skill-http-server", "skill-genai-retrieval"]}
+{"arm": "bfo", "task": "th01", "answer": 1262}
+{"arm": "no-fo", "task": "th06", "answer": 1353}
+{"arm": "gufo", "task": "cc06", "answer": 7}
+{"arm": "schema-org", "task": "er10", "answer": {"0": 6, "1": 175, "2": 544, "3": 466, "4": 71}}
+{"arm": "schema-org", "task": "th04", "answer": ["surface-sparql-query", "surface-shacl-validation", "surface-vector-search", "surface-http-server", "surface-genai-retrieval"]}
+{"arm": "gufo", "task": "th09", "answer": {"held-true": 15, "to-read": 71, "approach": 5}}
+{"arm": "gist", "task": "er12", "answer": ["skill-genai-retrieval", "skill-http-server", "skill-shacl-validation", "skill-sparql-query", "skill-vector-search"]}
+{"arm": "gufo", "task": "er07", "answer": 1334}
+{"arm": "proton", "task": "th02", "answer": 91}
+{"arm": "no-fo", "task": "cc04", "answer": 212}
+{"arm": "gufo", "task": "th04", "answer": ["surface-sparql-query", "surface-shacl-validation", "surface-vector-search", "surface-http-server", "surface-genai-retrieval"]}
+{"arm": "proton", "task": "th08", "answer": {"over-time": 1262, "knowledge": 91}}
+{"arm": "sumo", "task": "cc04", "answer": 212}
+{"arm": "sumo", "task": "th08", "answer": {"over-time": 1262, "knowledge": 91}}
+{"arm": "gfo", "task": "th09", "answer": {"held-true": 15, "to-read": 71, "approach": 5}}
+{"arm": "schema-org", "task": "cc03", "answer": ["skill-genai-retrieval", "skill-http-server", "skill-shacl-validation", "skill-sparql-query", "skill-vector-search"]}
+{"arm": "proton", "task": "er10", "answer": {"0": 6, "1": 175, "2": 544, "3": 466, "4": 71}}
+{"arm": "dolce-dul", "task": "cc06", "answer": 7}
+{"arm": "gfo", "task": "er08", "answer": 413}
+{"arm": "gist", "task": "th05", "answer": 71}
+{"arm": "sumo", "task": "er02", "answer": ["doc-agents-md", "find-merge-ci-summary-gate", "find-subagent-shared-contract", "find-trust-graph-clear-path", "find-trust-graph-mpc-semi-honest", "find-trust-graph-unlinkability-not-v1", "find-zk-privacy-claims-gate"]}
+{"arm": "proton", "task": "er09", "answer": 199}
+{"arm": "no-fo", "task": "er10", "answer": {"0": 6, "1": 175, "2": 544, "3": 466, "4": 71}}
+{"arm": "no-fo", "task": "er04", "answer": ["task-sq-oy1f_4", "task-sq-bhgve", "task-sq-5oru9"]}
+{"arm": "gufo", "task": "th08", "answer": {"over-time": 1262, "knowledge": 91}}
+{"arm": "dolce-dul", "task": "er04", "answer": ["task-sq-5oru9", "task-sq-oy1f_4", "task-sq-bhgve"]}
+{"arm": "dolce-dul", "task": "th08", "answer": {"over-time": 1262, "knowledge": 91}}
+{"arm": "gist", "task": "er06", "answer": 22}
+{"arm": "schema-org", "task": "th02", "answer": 91}
+{"arm": "gfo", "task": "er01", "answer": 86}
+{"arm": "gist", "task": "er07", "answer": 1334}
+{"arm": "gfo", "task": "cc11", "answer": 61}
+{"arm": "gufo", "task": "cc11", "answer": 61}
+{"arm": "dolce-dul", "task": "er01", "answer": 86}
+{"arm": "sumo", "task": "cc07", "answer": 67}
+{"arm": "sumo", "task": "er03", "answer": 72}
+{"arm": "dolce-dul", "task": "th01", "answer": 1262}
+{"arm": "gufo", "task": "er04", "answer": ["task-sq-5oru9", "task-sq-bhgve", "task-sq-oy1f_4"]}
+{"arm": "proton", "task": "er11", "answer": ["find-subagent-worktree-isolation", "find-zk-member-checklist"]}
+{"arm": "sumo", "task": "th07", "answer": ["find-merge-ci-summary-gate", "find-subagent-no-push-selfid", "find-subagent-proceed-no-greenlight", "find-subagent-provenance-honesty", "find-subagent-shared-contract", "find-subagent-staging", "find-subagent-worktree-isolation", "find-trust-graph-clear-path", "find-trust-graph-closure-decision-record", "find-trust-graph-mpc-semi-honest", "find-trust-graph-unlinkability-not-v1", "find-zk-arming-model", "find-zk-circuit-gate", "find-zk-member-checklist", "find-zk-privacy-claims-gate", "surface-genai-retrieval", "surface-http-server", "surface-shacl-validation", "surface-sparql-query", "surface-vector-search"]}
+{"arm": "bfo", "task": "cc10", "answer": ["find-merge-ci-summary-gate", "find-subagent-no-push-selfid", "find-subagent-proceed-no-greenlight", "find-subagent-provenance-honesty", "find-subagent-shared-contract", "find-subagent-staging", "find-subagent-worktree-isolation", "find-zk-arming-model", "find-zk-circuit-gate", "find-zk-privacy-claims-gate"]}
+{"arm": "sumo", "task": "th10", "answer": 76}
+{"arm": "gist", "task": "cc09", "answer": ["topic-merge-discipline", "topic-subagent-rules", "topic-trust-graph-authz"]}
+{"arm": "bfo", "task": "er07", "answer": 1334}
+{"arm": "gufo", "task": "cc04", "answer": 212}
+{"arm": "sumo", "task": "er05", "answer": ["task-sq-6qkq", "task-sq-fvz8", "task-sq-hbg7", "task-sq-nge6", "task-sq-qhy4", "task-sq-qmth"]}
+{"arm": "sumo", "task": "er09", "answer": 294}
+{"arm": "bfo", "task": "cc09", "answer": ["topic-merge-discipline", "topic-subagent-rules", "topic-trust-graph-authz"]}

@@ -215,6 +215,10 @@ must add the **TH/ER/CC strata to reach ≥30 FO-exercising tasks** before any
 
 #### Metric 1 — agent NL→tool/pkg-query accuracy + real token cost (RUNNABLE ON THIS BOX)
 
+Round 2 of this metric, with eight ontologies and 34 questions, has run: no ontology helps. Its
+record, [`bench/fo-km/round2/RESULTS.md`](../bench/fo-km/round2/RESULTS.md), also says what that
+run could not show.
+
 **Machinery (already on `main`):** `bench/pkg-dogfood/` —
 `run.py` + `tokens.py` (char/token-proxy read-payload A/B, no API key needed;
 cache-discounted `effective_input = 1.0·fresh + 0.1·cache_read + 1.25·cache_write`),
@@ -238,6 +242,9 @@ workflow fan-out generates transcripts. Both are **NON-CANONICAL** and never fro
 committed markdown (the no-perf-numbers gate; the numbers live in `bench/pkg-dogfood/`).
 
 #### Metric 2 — KGE closure-prior MRR (NEEDS A CANONICAL / EC2 BOX)
+
+The plan for round 2, [`bench/fo-km/round2/PLAN.md`](../bench/fo-km/round2/PLAN.md), has the
+current design of this metric for eight ontologies. It replaces the ablation described here.
 
 **Machinery:** `crates/sparq-vectors/src/eval.rs` (`kge` feature) —
 `run_ablation_multiseed_paired` returns per-axis `PairedDelta { mean, std, se, n,

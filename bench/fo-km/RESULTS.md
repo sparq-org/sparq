@@ -16,6 +16,10 @@ Fable returns. -->
 > pre-registered prior (design §7) was **NEUTRAL** — built to be able to return the null
 > honestly. The measured Metric-1 result is **NOT** neutral; see the finding below.
 
+> **Round 2 did not repeat the finding below.** With 34 questions, exact scoring and no class
+> names in the questions, schema.org had the most wrong answers and no ontology helped:
+> [`round2/RESULTS.md`](round2/RESULTS.md).
+
 ## The question
 
 Does any foundational ontology beat the **no-FO incumbent** — and the named **gUFO**

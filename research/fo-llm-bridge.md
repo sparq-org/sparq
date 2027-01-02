@@ -337,6 +337,12 @@ The whole design is a hypothesis; pre-register the conditions under which each p
   → the recommendation collapses to "no FO; keep the no-FO incumbent + post-hoc validation."
 - **K2 (gist vs schema.org).** If gist does **not** match-or-beat schema.org, gist-as-named-facade
   is dropped and schema.org-as-top stays the facade.
+
+  **K1 and K2 after round 2 (2026-12-30).** Neither schema.org nor gist beat the graph without an
+  upper ontology, so the facade premise fails and the graph keeps the vocabularies it has. gist did
+  not fall behind schema.org. The questions were easy for the graph alone, which leaves open whether
+  a facade helps with harder ones: see
+  [`bench/fo-km/round2/RESULTS.md`](../bench/fo-km/round2/RESULTS.md).
 - **K3 (rich-FO backbone).** If Metric 2 on a **real** schema-bearing KG shows the rich-FO
   closure-prior lift is **null or negative** (consistent with the current sign-unstable synthetic
   signal), then *the rich-FO backbone is rejected entirely* — there is no reasoner payoff to
@@ -353,7 +359,8 @@ compile-gate); K3 is **EC2/canonical-box only** and is the gate on the rich-FO b
 
 ## 5. Honest stance — the design is falsifiable, not assumed-better
 
-- **Do not assume any of this beats the no-FO / schema.org incumbent.** The *only* arm that has
+- **Do not assume any of this beats the no-FO / schema.org incumbent.** (Round 2 did not repeat the
+  win of schema.org described here, see K1 above.) The *only* arm that has
   beaten the incumbent in a real measurement is **schema.org-as-top (a fluent facade)**, and that
   result is N=16, single run, heuristic grading, and **not yet on `main`** (PRs #1107/#1108). The
   gap is large (0.30) and consistent across TH/ER/CC, so it is robust to grading noise — but it is

@@ -5,6 +5,8 @@
 > NOT a perf claim — the actual A/B numbers live here (the `bench/` tree), never frozen
 > into markdown.
 
+**Round 2** has eight ontologies, 34 questions and exact scoring: see [`round2/`](round2/README.md) and its [results](round2/RESULTS.md). The rest of this file describes round 1, whose results are in `RESULTS.md`.
+
 ## What this measures
 
 An **apples-to-apples A/B**: the same NL-tool (`crates/sparq-kb` `pkg-query`, the
@@ -28,6 +30,8 @@ rdfs11 transitive subclass).
 | **gUFO** (named baseline) | `overlays/gufo.ttl` | Task→`gufo:Event`; Finding→`gufo:AbstractIndividual`; Source/Technique→`gufo:Object` | nemo-ufes.github.io/gufo |
 | **DOLCE-DUL** | `overlays/dolce-dul.ttl` | Task→`dul:Action`; Finding→`dul:Description`; Source→`dul:InformationObject`; Technique→`dul:Method` | ontologydesignpatterns.org DUL |
 | **schema.org-as-top** | `overlays/schema-org.ttl` | Task→`schema:Action`; Finding→`schema:Claim`; Source→`schema:DigitalDocument`; Technique→`schema:HowTo` | schema.org |
+
+The overlays `bfo.ttl`, `gfo.ttl`, `gist.ttl`, `proton.ttl` and `sumo.ttl` belong to round 2.
 
 `--no-tree` leaves out the graph of the current tree, which `pkg-query` otherwise loads when it has
 been built. The tasks are frozen against an earlier state of the committed graph, so the counts of

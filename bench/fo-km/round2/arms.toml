@@ -1,0 +1,126 @@
+# The nine arms of round 2. `size` counts the classes in the source that the overlay names.
+#
+# `terms` says how an arm's own classes express the six groups that the questions use.
+# `any` is a union of classes, `but` takes classes away. A group that is missing here cannot be
+# expressed with the ontology's own classes. That does not excuse the arm: the question is still
+# asked, and the agent may use the graph's own classes.
+
+[[arm]]
+id      = "no-fo"
+name    = "none"
+role    = "the graph as we ship it"
+overlay = "no-fo.ttl"
+size    = 0
+
+[[arm]]
+id        = "proton"
+name      = "PROTON"
+role      = "small, general, made for information extraction"
+overlay   = "proton.ttl"
+namespace = "http://www.ontotext.com/proton/protontop#"
+size      = 25
+[arm.terms]
+work     = { any = ["Event"] }
+claim    = { any = ["Statement"], but = ["InformationResource"] }
+document = { any = ["Document"] }
+method   = { any = ["Topic"] }
+content  = { any = ["Statement", "Topic"] }
+all      = { any = ["Entity"] }
+
+[[arm]]
+id        = "bfo"
+name      = "BFO"
+role      = "small, realist"
+overlay   = "bfo.ttl"
+namespace = "http://purl.obolibrary.org/obo/"
+size      = 36
+[arm.terms]
+work    = { any = ["BFO_0000015"] }
+content = { any = ["BFO_0000031"] }
+all     = { any = ["BFO_0000001"] }
+
+[[arm]]
+id        = "gufo"
+name      = "gUFO"
+role      = "the named baseline of round 1"
+overlay   = "gufo.ttl"
+namespace = "http://purl.org/nemo/gufo#"
+size      = 51
+[arm.terms]
+work    = { any = ["Event"] }
+claim   = { any = ["AbstractIndividual"] }
+content = { any = ["Object", "AbstractIndividual"] }
+all     = { any = ["Individual"] }
+
+[[arm]]
+id        = "gfo"
+name      = "GFO"
+role      = "middle size, formal"
+overlay   = "gfo.ttl"
+namespace = "https://w3id.org/gfo/base/"
+size      = 77
+[arm.terms]
+work    = { any = ["Action"] }
+content = { any = ["Symbol_structure"] }
+all     = { any = ["Entity"] }
+
+[[arm]]
+id        = "dolce-dul"
+name      = "DOLCE-DUL"
+role      = "middle size, descriptive"
+overlay   = "dolce-dul.ttl"
+namespace = "http://www.ontologydesignpatterns.org/ont/dul/DUL.owl#"
+size      = 80
+[arm.terms]
+work     = { any = ["Action"] }
+claim    = { any = ["Description"], but = ["Method"] }
+document = { any = ["InformationObject"] }
+method   = { any = ["Method"] }
+content  = { any = ["SocialObject"] }
+all      = { any = ["Entity"] }
+
+[[arm]]
+id        = "gist"
+name      = "gist"
+role      = "middle size, everyday business terms"
+overlay   = "gist.ttl"
+namespace = "https://w3id.org/semanticarts/ns/ontology/gist/"
+size      = 96
+[arm.terms]
+work     = { any = ["Task"] }
+claim    = { any = ["Content"], but = ["FormattedContent"] }
+document = { any = ["FormattedContent"] }
+method   = { any = ["TaskTemplate"] }
+content  = { any = ["Content", "TaskTemplate"] }
+
+[[arm]]
+id        = "schema-org"
+name      = "schema.org"
+role      = "large web vocabulary, the winner of round 1"
+overlay   = "schema-org.ttl"
+namespace = "http://schema.org/"
+size      = 800
+# The shipped graph itself says that a pkg:Task is a schema:Action.
+shipped   = ["work"]
+[arm.terms]
+work     = { any = ["Action"] }
+claim    = { any = ["Claim"] }
+document = { any = ["DigitalDocument"] }
+method   = { any = ["HowTo"] }
+content  = { any = ["CreativeWork"] }
+all      = { any = ["Thing"] }
+
+[[arm]]
+id        = "sumo"
+name      = "SUMO"
+role      = "very large"
+overlay   = "sumo.ttl"
+namespace = "http://www.ontologyportal.org/SUMO.owl#"
+size      = 2461
+[arm.terms]
+work     = { any = ["IntentionalProcess"] }
+claim    = { any = ["Proposition"], but = ["Procedure"] }
+document = { any = ["Document"] }
+method   = { any = ["Procedure"] }
+content  = { any = ["Proposition", "Document"] }
+all      = { any = ["Entity"] }
