@@ -4,7 +4,7 @@
 
 mod explain_common;
 
-use explain_common::{check_proof, proof_leaves};
+use explain_common::{check_depth_cap, check_proof, proof_leaves};
 use rustc_hash::FxHashSet;
 use sparq_core::dict::{Dict, Id};
 use sparq_reason::{MaterializedGraph, MaterializedOwlGraph, OwlMode, ProofTree};
@@ -81,6 +81,27 @@ fn check_all(
         );
     }
     closure.len()
+}
+
+#[test]
+fn depth_limits_on_cyclic_subclasses() {
+    let mut dict = Dict::default();
+    let base = [
+        [":a", "rdf:type", ":C"],
+        [":C", "rdfs:subClassOf", ":D"],
+        [":D", "rdfs:subClassOf", ":E"],
+        [":E", "rdfs:subClassOf", ":C"],
+    ]
+    .map(|fact| fact.map(|name| id(&mut dict, name)));
+    let target = [":a", "rdf:type", ":E"].map(|name| id(&mut dict, name));
+    let rdfs = MaterializedGraph::new(&mut dict, &base);
+    let owl = MaterializedOwlGraph::new(&mut dict, &base);
+
+    // Both provers must reach the target and reject a budget too small to derive it.
+    check_all(&dict, &base, vec![target], |fact| rdfs.why(&dict, fact));
+    check_all(&dict, &base, vec![target], |fact| owl.why(&dict, fact));
+    assert!(check_depth_cap(|opts| rdfs.why_with(&dict, target, opts)) > 0);
+    assert!(check_depth_cap(|opts| owl.why_with(&dict, target, opts)) > 0);
 }
 
 #[test]
