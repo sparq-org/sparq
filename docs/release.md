@@ -310,6 +310,10 @@ under the dated version heading, appends merged changes with breaking entries
 first and updates compare links. Manual PRs should preserve the same structure.
 The version entries below are historical records.
 
+### v0.2.2
+
+See the [changelog](../CHANGELOG.md) and [changes since v0.2.1](https://github.com/sparq-org/sparq/compare/v0.2.1...v0.2.2).
+
 ### v0.2.1
 
 See the [changelog](../CHANGELOG.md) and [changes since v0.2.0](https://github.com/sparq-org/sparq/compare/v0.2.0...v0.2.1).
