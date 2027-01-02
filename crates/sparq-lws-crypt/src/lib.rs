@@ -1,4 +1,4 @@
-//! Native key providers and the versioned e1 blob envelope.
+//! Native key providers, the versioned e1 blob envelope and the s1 sealed stream.
 //!
 //! See the crate README for the binary formats, key lifecycle and threat model.
 //! This crate has no server or environment-variable wiring.
@@ -18,6 +18,7 @@ mod envelope;
 pub mod http;
 mod key;
 mod local;
+mod stream;
 mod wire;
 
 #[cfg(feature = "attested")]
@@ -38,6 +39,7 @@ pub use envelope::{is_envelope, open, parse_header, seal, Dek, Header, MAX_SEALS
 pub use http::{HttpRequest, HttpResponse, HttpTransport, ReqwestTransport};
 pub use key::{KeyContext, KeyProvider, SecretKey, WrappedKey};
 pub use local::LocalKeyProvider;
+pub use stream::{StreamHeader, StreamOpener, StreamSealer};
 
 /// An error that carries no caller-supplied data or key material.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

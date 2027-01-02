@@ -19,12 +19,15 @@ ex:river geo:asWKT "LINESTRING(-0.122 51.498, -0.121 51.503, -0.117 51.508, -0.1
 ex:centre geo:hasGeometry ex:box .
 ex:box geo:asWKT "POLYGON((-0.132 51.496, -0.111 51.496, -0.111 51.512, -0.132 51.512, -0.132 51.496))"^^geo:wktLiteral .`;
 
-const geometries = `${triplePattern({ kind: "all" })("?resource", "?property", "?geometry")}
+const triple = triplePattern({ kind: "all" });
+const geometries = `${triple("?resource", "?property", "?geometry")}
   FILTER(DATATYPE(?geometry) IN (geo:wktLiteral, geo:gmlLiteral))`;
 
 export function inspectGeo(dataset: GeoDataset) {
   const ask = `PREFIX geo: <${GEO}> ASK { ${geometries} }`;
-  return { dataset, hasGeometry: askValue(JSON.parse(dataset.query(ask, false))) === true };
+  const hasGeometry = askValue(JSON.parse(dataset.query(ask, false)));
+  if (hasGeometry === null) throw new Error("Expected a boolean ASK result for the geometry check.");
+  return { dataset, hasGeometry };
 }
 
 export const GEO_EXAMPLES = [
@@ -48,7 +51,7 @@ SELECT DISTINCT ?resource ?metres ?geometry WHERE {
     sparql: `${prefix}
 SELECT DISTINCT ?resource ?region ?geometry ?area WHERE {
   ${geometries}
-  ${triplePattern({ kind: "all" })("?region", "?p", "?area")}
+  ${triple("?region", "?p", "?area")}
   FILTER(STR(geof:geometryType(?area)) = "http://www.opengis.net/ont/sf#Polygon")
   FILTER(?resource != ?region && geof:sfWithin(?geometry, ?area))
 } ORDER BY ?resource`,

@@ -21,13 +21,14 @@ bench/sp2b/
 ├── gen.sh                 build-once-and-cache the real sp2b_gen, emit a FIXED corpus
 ├── expected-rows.tsv      deterministic per-commit solution counts (correctness diff)
 ├── queries/              14 per-commit-safe queries (sub-second at 250k)
-└── queries-heavy/         3 intentionally-expensive queries → EC2/nightly tier
+└── queries-heavy/         3 intentionally-expensive queries → EC2 tier
 ```
 
 ## Generator decision (empirical)
 
 The real `sp2b_gen` is small BSD-licensed C++ with a **plain Makefile (no cmake)** and builds
-hermetically from source given only `g++`. Measured on this box (aarch64): build ~few-seconds,
+with `make` and `g++`. A cold cache also needs `curl`, `sha256sum`, `tar` and GNU `sed`.
+Measured on this box (aarch64): build ~few-seconds,
 `-t 250000` generation **0.36 s** producing a **26 MB** Turtle corpus; the output is
 **byte-identical across runs** (sha256-verified) and sparq loads it in **~0.17 s**. Because the
 build is hermetic (one sha256-pinned 2.7 MB tarball GET, then fully cached) and the corpus is
@@ -48,22 +49,22 @@ CORPUS=$(bench/sp2b/gen.sh 250000)               # build+cache gen, emit fixed c
 target/release/sparq-cli bench "$CORPUS" turtle bench/sp2b/queries 3 count   # also materialize|json
 ```
 
-CI wires the per-commit subset through `scripts/ci-bench.sh` (iters=3) as metrics
-`sp2b_<query>_<mode>_us` — **trend-only** (NOT in the deterministic hard perf-gate,
-`scripts/perf-gate.py`), with a hard **expected-rows equality** check (`expected-rows.tsv`)
-on count mode so a correctness regression fails the build even though the latency is trend-only.
+`scripts/ci-bench.sh` skips this subset if generation fails. `SP2B_TRIPLES` changes the
+corpus size but leaves the expected counts fixed. On successful generation it collects
+`sp2b_<query>_<mode>_us` (iters=3) and fails on count-mode differences from `expected-rows.tsv`.
+On main, `scripts/bench_hardzone.py` checks timings against history.
 
-## Tiering — per-commit vs EC2/nightly
+## Tiering — CI subset and EC2
 
 At the 250k per-commit scale, three queries are intentionally pathological (SP2Bench designed
 them to stress unselective joins / negation) and take tens of seconds, so they are **not** in
-the per-commit path — they live in `queries-heavy/` for the EC2/nightly tier. Measured at 250k
+the per-commit path — they live in `queries-heavy/` for the EC2 tier. Measured at 250k
 (1 iter, count): q05a ~58 s, q06 ~52 s, q12a ~59 s; everything in `queries/` is sub-second
 (the slowest, q04, is ~0.32 s). The **full-scale SP2Bench tier (5M-100M triples)** belongs to
-`bench-ec2.yml` / nightly with per-query timeouts and result-size assertions — run
+the full suite in `bench-ec2.yml` (`SP2B_EC2=1`) with per-query timeouts and result-size assertions — run
 `bench/sp2b/gen.sh <triples>` at the larger `-t` there.
 
-`bench/sp2b/run-ec2.sh` is the self-asserting EC2/nightly entry point. It runs the three heavy
+`bench/sp2b/run-ec2.sh` is the self-asserting EC2 entry point. It runs the three heavy
 queries at 250k, then generates 5M, 25M, and 100M corpora and runs the committed reference
 subset at each scale. Each query has an independent timeout (set
 `SP2B_QUERY_TIMEOUT_SECONDS`), and each count must match `expected-rows-ec2.tsv`. Set

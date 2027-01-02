@@ -8,7 +8,12 @@
 > / `[measured-here]` (this repo) / `[uncertain]`. No performance numbers are frozen into
 > this doc (`check-no-perf-numbers.py`).
 
-**Status: design-only / proposed. Nothing here is adopted.**
+**Status: built, measured and not adopted.** [`crates/sparq-terse`](../crates/sparq-terse/README.md)
+has the keywords (lever 1) and `V("…")` (lever 3). `sparq-cli` and `sparq-server` offer them behind
+the feature `terse`, which is off by default. The measurement in
+[`bench/terse/RESULTS.md`](../bench/terse/RESULTS.md) did not support adopting either lever. Of
+lever 2 only the suggestions in error messages exist. "Future bead" below means the plan of June
+2026.
 
 ---
 

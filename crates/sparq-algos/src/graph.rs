@@ -1,18 +1,21 @@
 //! The directed adjacency view that every algorithm in this crate runs over.
 //!
-//! [`NodeGraph`] projects a [`sparq_core::Graph`] onto a *node graph*: subjects and
-//! objects of triples become **nodes**, and each triple `(s, p, o)` contributes a
-//! directed edge `s → o` (the predicate `p` is dropped — these are *topology* algorithms;
-//! see the crate docs for predicate filtering). The projection is built once, in a single
-//! pass over `Graph::iter_ids`, and is keyed by **dense, contiguous node indices**
+//! [`NodeGraph`] projects the default graph of a [`sparq_core::Graph`] onto a directed
+//! graph. Subjects and eligible objects become nodes. Each distinct pair of subject and
+//! eligible object contributes one edge regardless of predicate. The projection uses one
+//! pass over `Graph::iter_ids` and assigns **dense, contiguous node indices**
 //! (`0..n`) so the algorithms can use flat `Vec`s rather than hash maps on the hot path.
 //! Each node index maps back to its sparq-core dictionary [`Id`] (and hence to an
 //! [`oxrdf::Term`]) via [`NodeGraph::dict_id`] / [`NodeGraph::term`].
 //!
 //! Only **IRI and blank-node** terms become nodes by default: an RDF *literal* in the
 //! object position is data, not a graph vertex, and including literals would let, e.g.,
-//! every entity with `foaf:age 30` share a "neighbour". Pass [`NodeFilter::All`] to
-//! [`NodeGraph::build_with`] to include literal objects as nodes too.
+//! every entity with `foaf:age 30` share a "neighbour". A *triple term* (the object of
+//! `rdf:reifies`) names a statement, not an entity, and is left out in the same way. Pass
+//! [`NodeFilter::All`] to [`NodeGraph::build_with`] to include both as nodes too.
+//!
+//! The view covers the triples of the [`Graph`] it is given: the default graph of a dataset,
+//! or one named graph when it is given the result of [`Graph::named_graph`].
 
 use rustc_hash::FxHashMap;
 use sparq_core::dict::{self, Id};
@@ -23,15 +26,15 @@ use oxrdf::Term;
 /// Which object terms are promoted to graph nodes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum NodeFilter {
-    /// Only IRIs and blank nodes are nodes; a triple whose object is a literal
-    /// contributes **no** edge, while its subject remains an isolated node unless it has
+    /// Only IRIs and blank nodes are nodes; a triple whose object is a literal or a triple
+    /// term contributes **no** edge, while its subject remains an isolated node unless it has
     /// another entity-valued edge. This is the default — analytics over the *entity*
     /// graph, not its data values.
     #[default]
     EntitiesOnly,
-    /// Every distinct subject/object term — including literals — is a node. A literal
-    /// then becomes a sink that incoming edges point at (it never has out-edges, as a
-    /// literal is never a subject in RDF).
+    /// Every distinct subject/object term — including literals and triple terms — is a node.
+    /// Such a term then becomes a sink that incoming edges point at (it never has out-edges,
+    /// as neither is ever a subject in RDF).
     All,
 }
 
@@ -68,8 +71,8 @@ impl NodeGraph {
     ///
     /// # Determinism
     ///
-    /// Node indices `0..n` are assigned in **canonical ascending-term order** (the
-    /// `oxrdf::Term` total order), NOT in graph traversal / dictionary-id order. This makes
+    /// Node indices `0..n` follow ascending lexicographic order of `oxrdf::Term::to_string()`
+    /// including blank node labels. This makes
     /// the view — and hence every algorithm over it — REPRODUCIBLE regardless of how the
     /// source graph's dictionary ids were assigned. That matters because `sparq-core`'s
     /// parallel sharded dictionary merge (the default `parallel` feature) assigns ids in a
@@ -78,6 +81,11 @@ impl NodeGraph {
     /// [`label_propagation`](crate::label_propagation) would otherwise return a
     /// host-dependent partition for the same graph; canonicalising the node order here pins a
     /// single answer. sq-lqty.
+    ///
+    /// Blank nodes are ordered by their label. Turtle's anonymous nodes (`[]`, collections)
+    /// get a new random label each time a document is parsed, so their order, and with it the
+    /// outcome of a tie-break between them, can differ between two loads of one document.
+    /// Give such nodes labels, or IRIs, when a run has to be repeated exactly.
     pub fn build_with(graph: &Graph, filter: NodeFilter) -> NodeGraph {
         // Map sparq-core dict id -> provisional (first-seen) node index. The final indices
         // are re-derived below in canonical term order, so this first pass only needs to
@@ -103,7 +111,7 @@ impl NodeGraph {
             // always a node, even when the object is excluded. This also preserves
             // data-only entities as isolated nodes in the topology projection.
             let si = intern(s, &mut index_of, &mut dict_ids);
-            if filter == NodeFilter::EntitiesOnly && is_literal(graph, o) {
+            if filter == NodeFilter::EntitiesOnly && !is_entity(graph, o) {
                 continue;
             }
             let oi = intern(o, &mut index_of, &mut dict_ids);
@@ -170,6 +178,10 @@ impl NodeGraph {
     }
 
     /// The sparq-core dictionary [`Id`] of node `i`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `i >= self.len()`.
     #[inline]
     pub fn dict_id(&self, i: usize) -> Id {
         self.dict_ids[i]
@@ -182,12 +194,20 @@ impl NodeGraph {
 
     /// Resolves node `i` back to its [`oxrdf::Term`] via the source graph's dictionary.
     /// `graph` must be the same graph the view was built from (the ids are its dict ids).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `i >= self.len()`.
     #[inline]
     pub fn term(&self, graph: &Graph, i: usize) -> Term {
         graph.dict().term(self.dict_ids[i])
     }
 
-    /// Out-neighbours (targets of out-edges) of node `i`.
+    /// Out-neighbours (targets of out-edges) of node `i`. Returned in ascending index order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `i >= self.len()`.
     #[inline]
     pub fn out_neighbors(&self, i: usize) -> &[u32] {
         let lo = self.out_offsets[i] as usize;
@@ -195,7 +215,11 @@ impl NodeGraph {
         &self.out_targets[lo..hi]
     }
 
-    /// In-neighbours (sources of in-edges) of node `i`.
+    /// In-neighbours (sources of in-edges) of node `i`. Returned in ascending index order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `i >= self.len()`.
     #[inline]
     pub fn in_neighbors(&self, i: usize) -> &[u32] {
         let lo = self.in_offsets[i] as usize;
@@ -204,25 +228,34 @@ impl NodeGraph {
     }
 
     /// Out-degree of node `i` (number of distinct out-neighbours).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `i >= self.len()`.
     #[inline]
     pub fn out_degree(&self, i: usize) -> usize {
         self.out_neighbors(i).len()
     }
 
     /// In-degree of node `i` (number of distinct in-neighbours).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `i >= self.len()`.
     #[inline]
     pub fn in_degree(&self, i: usize) -> usize {
         self.in_neighbors(i).len()
     }
 }
 
-/// `true` if dict id `o` resolves to a literal term in `graph`. Inline ids encode
-/// integer/date/etc. literals, so they are always literals; real ids resolve via the dict.
-fn is_literal(graph: &Graph, o: Id) -> bool {
-    if dict::is_inline(o) {
-        return true;
-    }
-    matches!(graph.dict().term(o), Term::Literal(_))
+/// `true` if dict id `o` resolves to an IRI or a blank node in `graph`. Inline ids encode
+/// integer/date/etc. literals, so they never do; real ids resolve via the dict.
+fn is_entity(graph: &Graph, o: Id) -> bool {
+    !dict::is_inline(o)
+        && matches!(
+            graph.dict().term(o),
+            Term::NamedNode(_) | Term::BlankNode(_)
+        )
 }
 
 /// Groups a `(key, value)` edge list (already sorted by `key`) into CSR

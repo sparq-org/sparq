@@ -6,8 +6,8 @@
 OWL 2 DL profile check, hypertableau consistency and classification) compiled to wasm.
 
 It is a SEPARATE bundle from the lean [`sparq-wasm`](../sparq-wasm/README.md) one. The
-npm package ships it as `wasm-dl/` and imports it dynamically on the first `checkOwlDl`
-call, so pages that never call it never fetch it.
+npm package ships it as `wasm-dl/` and imports it dynamically on the first call to
+`checkOwlDl` or `openOwlDlSession`.
 
 > Distributed via npm, not crates.io (`publish = false`). It is a wasm packaging layer
 > over `sparq-reason-dl`, built with `wasm-pack`, not a Rust library dependency.
@@ -32,8 +32,8 @@ Most callers want the typed wrapper instead: `import { checkOwlDl } from '@sparq
 
 - **A stateless export.** `checkOwlDl` parses the TBox and the optional ABox into ONE
   graph (blank-node labels never join across the two documents), runs
-  `owl2dl::extract` then `owl2dl::check` (which runs the profile check itself), and returns
-  the result as a JSON string:
+  `owl2dl::extract_with_datatype_map` then `owl2dl::check_with_datatype_map` (including
+  the profile check), and returns the result as a JSON string:
 
   ```text
   { "consistent": true | false | "unknown",
@@ -65,11 +65,11 @@ Most callers want the typed wrapper instead: `import { checkOwlDl } from '@sparq
   (`owl2dl::IncrementalChecker`).
 - **Fail-closed.** An ontology the reverse mapping refuses is a result
   (`"consistent": "unknown"` with the refusal as `reason`), not an error; only a parse error
-  or malformed options throw. The top and bottom properties,
-  datatypes outside the selected map and object/data property punning are outside the decided
-  fragment (SROIQ(D) without them) and answer `"unknown"` with reason `OutOfFragment`; an undecided
-  datatype question answers `DatatypeUnknown`, and a model with nominals the reasoner
-  cannot confirm `Unconfirmed`.
+  or malformed options throw. The reasoner handles top and bottom properties with
+  restrictions. For example, `owl:topDataProperty` can be a superproperty, but placing
+  another property above `owl:topObjectProperty` gives `OutOfFragment`. An undecided
+  datatype question gives `DatatypeUnknown`. A model with nominals that the reasoner
+  cannot confirm gives `Unconfirmed`.
 - **No serde.** The JSON is written (and the options object parsed) by a small hand-written,
   unit-tested JSON module; all logic is the plain-Rust `check_owl_dl_json`, tested natively
   with `cargo test -p sparq-dl-wasm`. The `#[wasm_bindgen]` export only maps the error;

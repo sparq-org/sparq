@@ -65,7 +65,8 @@ pub enum R2S {
 pub struct WindowResult {
     /// Window bounds, as reported by the window operator: time windows are
     /// half-open `[start, end)`; count and session windows carry the inclusive
-    /// `[first.ts, last.ts]` of their content (see `crate::window`).
+    /// `[first.ts, last.ts]` of their content. For multi-window results, `start` is
+    /// the earliest start among contributing windows and `end` is the evaluation tick.
     pub start: u64,
     /// See `start`.
     pub end: u64,
@@ -180,9 +181,8 @@ impl ContinuousQuery {
     /// `max_bytes` caps the executor-accounted ESTIMATED evaluation working
     /// set, not total process memory nor the memory of the materialised
     /// windows themselves. A `deadline` inside `budget` stays an ABSOLUTE
-    /// instant (it does not reset per window — once it passes, every later
-    /// window fails); for a deadline REFRESHED at each window evaluation use
-    /// [`with_window_timeout`](Self::with_window_timeout). A tripped budget
+    /// instant across windows. On native targets, `with_window_timeout` also
+    /// sets a relative deadline for each evaluation. A tripped budget
     /// surfaces as the evaluation error of the `push`/`flush` that closed
     /// the window (`"query budget exceeded (…)"`), so — like any evaluation
     /// error — remaining closed windows are dropped.
@@ -216,8 +216,8 @@ impl ContinuousQuery {
     }
 
     /// Sets the window materialisation strategy (builder style). Call BEFORE
-    /// the first push: switching modes resets the stream state (buffered open
-    /// windows are discarded).
+    /// the first push. This discards buffered windows and resets the late counter,
+    /// even for the same mode. It retains the previous result used for differences.
     pub fn with_mode(mut self, mode: EvalMode) -> Self {
         self.eval = WindowEval::new(self.eval.spec(), mode);
         self
@@ -251,9 +251,7 @@ impl ContinuousQuery {
     /// Pushes one stream element; `on_result` fires once per window this
     /// closes (zero or more times), oldest window first.
     ///
-    /// Errors are evaluation errors from the engine (the query itself was
-    /// validated at registration). On error, remaining closed windows are
-    /// dropped.
+    /// Materialisation or evaluation errors discard the remaining closed windows.
     pub fn push(
         &mut self,
         triple: [Term; 3],
@@ -267,7 +265,7 @@ impl ContinuousQuery {
     /// End-of-stream: closes every window up to the last timestamp seen
     /// (ignoring `max_delay`) and delivers the results. See
     /// [`WindowedStream::flush`](crate::WindowedStream::flush) for the exact
-    /// closure rule.
+    /// closure rule. An error discards the remaining closed windows.
     pub fn flush(&mut self, mut on_result: impl FnMut(WindowResult)) -> Result<(), String> {
         self.emit(true, &mut on_result)
     }
@@ -384,7 +382,8 @@ impl ContinuousConstruct {
     }
 
     /// Sets the window materialisation strategy (builder style). Call BEFORE
-    /// the first push (switching resets the stream state).
+    /// the first push. This resets the window state but retains the previous graph
+    /// used for differences.
     pub fn with_mode(mut self, mode: EvalMode) -> Self {
         self.eval = WindowEval::new(self.eval.spec(), mode);
         self
@@ -400,7 +399,8 @@ impl ContinuousConstruct {
         self.eval.spec()
     }
 
-    /// Pushes one stream element; `on_result` fires once per closed window.
+    /// Pushes one element and calls `on_result` per closed window, oldest first.
+    /// An error discards the remaining closed windows.
     pub fn push(
         &mut self,
         triple: [Term; 3],
@@ -411,7 +411,7 @@ impl ContinuousConstruct {
         self.emit(false, &mut on_result)
     }
 
-    /// End-of-stream: closes every window up to the last timestamp seen.
+    /// Flushes pending windows. An error discards the remaining closed windows.
     pub fn flush(&mut self, mut on_result: impl FnMut(GraphResult)) -> Result<(), String> {
         self.emit(true, &mut on_result)
     }
@@ -514,7 +514,8 @@ impl ContinuousAsk {
         self.eval.spec()
     }
 
-    /// Pushes one stream element; `on_result` fires once per closed window.
+    /// Pushes one element and calls `on_result` per closed window, oldest first.
+    /// An error discards the remaining closed windows.
     pub fn push(
         &mut self,
         triple: [Term; 3],
@@ -525,7 +526,7 @@ impl ContinuousAsk {
         self.emit(false, &mut on_result)
     }
 
-    /// End-of-stream: closes every window up to the last timestamp seen.
+    /// Flushes pending windows. An error discards the remaining closed windows.
     pub fn flush(&mut self, mut on_result: impl FnMut(AskResult)) -> Result<(), String> {
         self.emit(true, &mut on_result)
     }

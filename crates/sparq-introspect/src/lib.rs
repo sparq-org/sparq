@@ -148,8 +148,8 @@ const WELL_KNOWN: &[(&str, &str, &str)] = &[
 /// grounding: small per-entry histograms, a bounded characteristic-set table.
 #[derive(Clone, Debug)]
 pub struct BuildOptions {
-    /// Sample object values kept per predicate (taken from the sorted POS block, so
-    /// they are deterministic and start at the predicate's minimum value).
+    /// Maximum samples per predicate, globally and per class. Keeps the
+    /// lexicographically smallest rendered values.
     pub samples_per_predicate: usize,
     /// Cap on each class histogram: inferred domains/ranges per predicate and
     /// `rdf:type` annotations per characteristic set.
@@ -164,14 +164,14 @@ pub struct BuildOptions {
     /// Cross-class `(C, p, D)` join hints retained (by descending triple count); the
     /// tail is aggregated into [`JoinHints::elided_hints`]/`elided_triples`.
     pub max_join_hints: usize,
-    /// Sample values are truncated to this many characters.
+    /// Character limit for rendered samples, including the ellipsis. A zero limit
+    /// still keeps the ellipsis for nonempty strings. Inline integers are never cut.
     pub max_sample_chars: usize,
     /// sq-lc3: **ABSTAT-style type minimalization** over the graph's
     /// `rdfs:subClassOf` hierarchy. When `true`, before any pattern is mined each
     /// subject's asserted type set is folded to its **minimal** (most-specific) types:
     /// a type `D` is dropped from a subject iff the subject also carries some type `C`
-    /// for which `(C rdfs:subClassOf+ D)` holds and `C ≠ D` — i.e. `D` is a proper
-    /// superclass of an asserted (more specific) class of the same subject. The
+    /// for which `(C rdfs:subClassOf+ D)` holds but the reverse does not. The
     /// subsumption relation is the transitive closure of the `rdfs:subClassOf` triples
     /// **present in the graph** (no external ontology fetch, no OWL reasoning); cycles
     /// are tolerated (mutually-`subClassOf` classes are treated as equivalent and none
@@ -181,7 +181,7 @@ pub struct BuildOptions {
     /// minimalized type map. Untyped subjects, literal/blank type objects, and classes
     /// with no `subClassOf` edge are unaffected.
     ///
-    /// Default `false`: the mined schema reports **every** asserted type (the ABSTAT
+    /// Default `false`: the mined schema reports every asserted IRI type (the ABSTAT
     /// "full" profile). This is opt-in and additive — it neither pulls a new dependency
     /// nor changes the default output.
     pub minimalize_types: bool,
@@ -203,7 +203,7 @@ impl Default for BuildOptions {
     }
 }
 
-/// An IRI with a count — the unit of every histogram in this crate.
+/// A label with a count. Facet values use rendered RDF terms, including literals.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Counted {
     pub iri: String,
@@ -262,7 +262,7 @@ pub struct ClassPredicate {
     pub samples: Vec<String>,
 }
 
-/// A class (an `rdf:type` object) and how its instances are described.
+/// A class (an IRI used as an `rdf:type` object) and how its instances are described.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClassProfile {
     pub class: String,
@@ -295,9 +295,8 @@ pub struct PredicateProfile {
     /// language-tagged strings appear as `rdf:langString`, inline integers as
     /// `xsd:integer`).
     pub datatypes: Vec<Counted>,
-    /// Sample object values (literals quoted, IRIs bare): the lexicographically
-    /// smallest rendered distinct values, so the selection is deterministic across
-    /// store builds (index order varies with dictionary-id assignment).
+    /// Samples from distinct object IDs, ordered by rendered value (literals quoted,
+    /// IRIs bare). Different objects can yield the same sample string.
     pub samples: Vec<String>,
     /// **Observed domain**: classes of this predicate's subjects, by descending
     /// distinct-subject count (most-common first) — inferred from usage.
@@ -305,10 +304,23 @@ pub struct PredicateProfile {
     /// **Observed range**: classes of this predicate's IRI objects, by descending
     /// distinct-object count — inferred from usage.
     pub inferred_ranges: Vec<Counted>,
-    /// Declared `rdfs:domain` / `rdfs:range` objects present in the graph (often
+    /// Declared `rdfs:domain` / `rdfs:range` IRI objects present in the graph (often
     /// absent or wrong — which is why the observed histograms exist).
     pub declared_domains: Vec<String>,
     pub declared_ranges: Vec<String>,
+}
+
+impl PredicateProfile {
+    fn object_label(&self) -> String {
+        match self.objects {
+            ObjectKinds { literal, .. } if literal == self.triples => "literals".into(),
+            ObjectKinds { iri, .. } if iri == self.triples => "IRIs".into(),
+            ObjectKinds { blank, .. } if blank == self.triples => "blank nodes".into(),
+            ObjectKinds { triple_term, .. } if triple_term == self.triples => "triple terms".into(),
+            ObjectKinds { literal: 0, .. } => "mixed".into(),
+            _ => format!("{}% literals", (self.literal_fraction * 100.0).round()),
+        }
+    }
 }
 
 /// A namespace in use, with its distinct-term count and (when recognised) the
@@ -335,9 +347,8 @@ pub struct Vocabularies {
 }
 
 /// A cross-class join hint: `(subject_class) --predicate--> (object_class)` with the
-/// triple count behind that edge — the C–p→D table the introspect TODO records as a
-/// follow-up. Mined from the same SPO scan that builds the characteristic sets: for
-/// each triple whose subject is typed `C` and whose (IRI) object is typed `D`, the
+/// triple count behind that edge. The SPO scan counts typed blank nodes as well as
+/// IRIs. For each triple whose subject is typed `C` and whose object is typed `D`, the
 /// `(C, p, D)` cell is incremented. It quantifies which classes actually join through
 /// which predicate, the join-cardinality signal a planner or NL→SPARQL prompt wants
 /// beyond the per-predicate global observed range.
@@ -347,9 +358,9 @@ pub struct JoinHint {
     pub predicate: String,
     pub object_class: String,
     /// Triples whose subject is an instance of `subject_class`, whose predicate is
-    /// `predicate`, and whose (IRI) object is an instance of `object_class`. A triple
-    /// contributes to every `(C, p, D)` cell its subject's and object's types span
-    /// (multi-typed subjects/objects count under each declared type).
+    /// `predicate`, and whose object is an instance of `object_class`. A triple
+    /// contributes to every combination of subject and object types retained after
+    /// optional type minimalization.
     pub triples: u64,
 }
 
@@ -360,7 +371,7 @@ pub struct JoinHints {
     pub distinct: u64,
     /// The top edges by triple count (bounded by [`BuildOptions::max_join_hints`]).
     pub hints: Vec<JoinHint>,
-    /// Edges beyond the cap, and the triples they cover.
+    /// Edges beyond the cap and the sum of their counts. A triple can count more than once.
     pub elided_hints: u64,
     pub elided_triples: u64,
 }
@@ -372,8 +383,8 @@ pub struct Introspection {
     pub triples: u64,
     /// Distinct subjects.
     pub subjects: u64,
-    /// Distinct subjects that carry at least one `rdf:type` (the typed entities — the
-    /// `void:entities` count). `<= subjects`.
+    /// Distinct subjects with at least one IRI as an `rdf:type` object, including
+    /// blank subjects. Used for `void:entities`.
     pub entities: u64,
     /// Classes by descending instance count.
     pub classes: Vec<ClassProfile>,
@@ -464,9 +475,7 @@ pub struct CsIdSet {
 }
 
 /// The EXACT characteristic-set table of the graph's default graph in
-/// **dictionary-id space** — the planner-facing accessor recorded in this crate's
-/// TODO ("keep the pre-resolution `FxHashMap<Box<[Id]>, CsAcc>` form behind a
-/// `cs-planner`-facing accessor"). One full SPO scan, no string resolution, no
+/// **dictionary-id space**. One full SPO scan, no string resolution, no
 /// caps (unlike [`Introspection::build`]'s LLM-facing table, which resolves IRIs
 /// and elides the tail): cardinality estimation needs every set, exactly.
 ///
@@ -531,11 +540,10 @@ pub fn characteristic_set_ids(graph: &Graph) -> Vec<CsIdSet> {
 }
 
 impl Introspection {
-    /// Builds the full introspection with default [`BuildOptions`]. Cost: one full SPO
-    /// scan (characteristic sets + per-class usage + observed domains + cross-class
-    /// join hints), one pass over the POS blocks of every predicate (object kinds,
-    /// datatypes, samples, observed ranges), one pass over the dictionary
-    /// (vocabularies) — all sorted scans over indexes the store already keeps.
+    /// Builds the full introspection of the default graph with default [`BuildOptions`].
+    /// Scans type, domain and range declarations, the SPO index and per-predicate POS
+    /// blocks. Vocabulary counts use this graph's entire dictionary. Named graphs
+    /// have separate dictionaries.
     pub fn build(graph: &Graph) -> Introspection {
         Self::build_with(graph, &BuildOptions::default())
     }
@@ -632,7 +640,7 @@ impl Introspection {
                     // IRI object). One object-type lookup per triple; only typed
                     // subjects with typed object reach the inner product.
                     if let Some(ts) = types {
-                        if let Some(os) = subj_types.get(&o3) {
+                        if let Some(os) = subj_types.get(&o3).filter(|_| is_iri(graph, o3)) {
                             for &c in ts {
                                 for &d in os {
                                     *join.entry((c, p, d)).or_default() += 1;
@@ -757,10 +765,8 @@ impl Introspection {
                         TermParts::Triple(_) => acc.kinds.triple_term += n,
                     }
                 }
-                // Sample label — rendered by the shared helper so the global samples and
-                // the per-class samples (sq-3n4) are byte-identical. Distinct
-                // objects are already run-collapsed here, so `keep_min_sample` suffices.
-                keep_min_sample(
+                // Distinct objects can share a label after truncation.
+                keep_min_sample_distinct(
                     &mut acc.samples,
                     opts.samples_per_predicate,
                     render_object_sample(graph, o, opts.max_sample_chars),
@@ -835,15 +841,21 @@ impl Introspection {
             }
         };
         let top_counted = |map: &FxHashMap<Id, u64>, cap: usize| -> Vec<Counted> {
-            let mut v: Vec<(Id, u64)> = map.iter().map(|(&k, &n)| (k, n)).collect();
-            v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-            v.truncate(cap);
-            v.into_iter()
-                .map(|(k, n)| Counted {
+            let mut v: Vec<_> = map
+                .iter()
+                .map(|(&k, &count)| Counted {
                     iri: iri_str(k),
-                    count: n,
+                    count,
                 })
-                .collect()
+                .collect();
+            v.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.iri.cmp(&b.iri)));
+            v.truncate(cap);
+            v
+        };
+        let declared = |ids: &Vec<Id>| {
+            let mut iris: Vec<_> = ids.iter().map(|&id| iri_str(id)).collect();
+            iris.sort_unstable();
+            iris
         };
 
         let mut classes: Vec<ClassProfile> = class_instances
@@ -905,11 +917,11 @@ impl Introspection {
                     inferred_ranges: top_counted(&oa.ranges, opts.max_classes_per_histogram),
                     declared_domains: declared_domains
                         .get(&p)
-                        .map(|v| v.iter().map(|&c| iri_str(c)).collect())
+                        .map(declared)
                         .unwrap_or_default(),
                     declared_ranges: declared_ranges
                         .get(&p)
-                        .map(|v| v.iter().map(|&c| iri_str(c)).collect())
+                        .map(declared)
                         .unwrap_or_default(),
                 }
             })
@@ -1021,10 +1033,13 @@ impl Introspection {
     /// [`to_json`](Introspection::to_json) produced — the in-memory inverse of
     /// [`save`](Introspection::save)/[`load`](Introspection::load) for callers that hold
     /// the bytes themselves (e.g. a WASM tab that cached the sidecar in IndexedDB). Once
-    /// rehydrated, every O(output) export — [`to_text_summary`](Introspection::to_text_summary),
+    /// rehydrated, each export — [`to_text_summary`](Introspection::to_text_summary),
     /// [`schema_summary_for`](Introspection::schema_summary_for),
     /// [`to_void`](Introspection::to_void), … — runs off the struct with **no graph
     /// rescan**, the whole point of the sidecar.
+    ///
+    /// # Errors
+    /// Returns a JSON error for invalid syntax or incompatible data.
     pub fn from_json(json: &str) -> serde_json::Result<Introspection> {
         serde_json::from_str(json)
     }
@@ -1032,11 +1047,15 @@ impl Introspection {
     /// sq-3n4: writes the introspection to a persisted **`*.introspect`
     /// sidecar** — the mined effective schema as JSON, alongside the source graph — so a
     /// later process can produce summaries / VoID / retrieval-mode cards **without
-    /// rescanning the graph** ([`build`](Introspection::build) is `O(|G| + |dict|)`;
-    /// reloading the sidecar is `O(output)`). The conventional extension is
+    /// rescanning the graph**. The conventional extension is
     /// [`SIDECAR_EXTENSION`] (`.introspect`); see [`sidecar_path_for`] to derive it from
     /// a dataset path. The format is exactly [`to_json`](Introspection::to_json)'s, so a
     /// sidecar is also a plain JSON document any other tool can read.
+    ///
+    /// Overwrites an existing file at `path`.
+    ///
+    /// # Errors
+    /// Returns an I/O error if the file cannot be created or written.
     pub fn save(&self, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
         std::fs::write(path, self.to_json())
     }
@@ -1051,30 +1070,27 @@ impl Introspection {
     }
 
     /// Emits a [W3C VoID](https://www.w3.org/TR/void/) description of the dataset as
-    /// **N-Triples** (a syntactic subset of Turtle, so the output parses as either —
-    /// no serializer dependency, oxrdf renders every term RFC-correctly).
+    /// **N-Triples**. Supply a valid absolute `dataset_iri`. IRIs are not validated.
     ///
     /// `dataset_iri` names the `void:Dataset` resource (e.g. the dataset's URL).
     /// The top-level dataset carries:
     /// - `void:triples` — total triples (exact);
-    /// - `void:entities` — distinct subjects carrying an `rdf:type` (exact);
+    /// - `void:entities` — distinct subjects with an IRI as an `rdf:type` object,
     /// - `void:distinctSubjects` — distinct subjects (exact);
-    /// - `void:classes` — distinct classes (`rdf:type` objects) (exact);
+    /// - `void:classes` — distinct classes retained after optional type minimalization,
     /// - `void:properties` — distinct predicates (exact).
     ///
     /// It also emits one `void:classPartition` per class (with `void:class` and
     /// `void:entities` = instance count) and one `void:propertyPartition` per predicate
-    /// (with `void:property`, `void:triples`, and `void:distinctSubjects` for that
-    /// predicate). Partitions are blank nodes.
+    /// (with `void:property`, `void:triples`, `void:distinctSubjects` and
+    /// `void:distinctObjects` for that predicate, all exact; VoID counts literals as
+    /// objects too). Partitions are blank nodes. A query planner needs both distinct
+    /// counts: `triples / distinctObjects` is how many matches a pattern with a fixed
+    /// object has.
     ///
-    /// NOT emitted (honest scope): `void:distinctObjects` — the crate tracks distinct
-    /// objects only *per predicate*, never a global de-duplicated count, so a faithful
-    /// global figure is unavailable without an extra union pass; the per-predicate
-    /// partitions carry `void:distinctSubjects` but not a per-predicate
-    /// `void:distinctObjects` either (the per-predicate `distinct_objects` mixes IRIs
-    /// and literals, which VoID's `void:distinctObjects` does not distinguish — left
-    /// out rather than emitted misleadingly). `void:vocabulary`/`void:uriSpace`
-    /// linkset partitions are also out of scope here.
+    /// NOT emitted: `void:distinctObjects` of the whole dataset. The crate counts distinct
+    /// objects per predicate, and one object of two predicates would count twice in their
+    /// sum. `void:vocabulary`/`void:uriSpace` linkset partitions are also out of scope here.
     pub fn to_void(&self, dataset_iri: &str) -> String {
         use std::fmt::Write as _;
         let v = |local: &str| format!("{VOID_NS}{local}");
@@ -1131,6 +1147,12 @@ impl Introspection {
                 v("distinctSubjects"),
                 int(p.distinct_subjects)
             );
+            let _ = writeln!(
+                out,
+                "{b} <{}> {} .",
+                v("distinctObjects"),
+                int(p.distinct_objects)
+            );
         }
         out
     }
@@ -1140,7 +1162,8 @@ impl Introspection {
     ///
     /// This is the served federation-descriptor surface: it is a strict superset of
     /// `to_void` — every standard VoID triple is emitted unchanged — followed by the
-    /// characteristic-set extension (see `CS_NS`). sparq already mines these sets
+    /// characteristic-set extension under `http://sparq.dev/ns/cs#`. As in `to_void`,
+    /// supply a valid absolute `dataset_iri`. sparq already mines these sets
     /// (Neumann & Moerkotte's per-entity-type predicate co-occurrence + per-predicate
     /// multiplicity); exposing them lets a remote, CostFed/Odyssey-class source-selector
     /// estimate star- and multi-join cardinalities against this node far more accurately
@@ -1164,7 +1187,7 @@ impl Introspection {
     /// The elided long tail is summarised on the dataset (`scs:distinctCharacteristicSets`
     /// is the EXACT distinct-set count, not just the retained count, so a consumer knows
     /// whether the served sets are complete). Reuses `void:property`/`void:triples` on the
-    /// per-predicate nodes so a VoID-aware client still reads them as property partitions.
+    /// per-predicate nodes, which are linked via `scs:predicateStat`.
     pub fn to_void_with_cs(&self, dataset_iri: &str) -> String {
         use std::fmt::Write as _;
         let mut out = self.to_void(dataset_iri);
@@ -1216,17 +1239,14 @@ impl Introspection {
         out
     }
 
-    /// sq-bde: export each mined characteristic set as a W3C **SHACL node
+    /// Export each retained characteristic set as a W3C **SHACL node
     /// shape**, returned as one N-Triples document (valid Turtle).
     ///
     /// A characteristic set (Neumann & Moerkotte: the exact set of predicates a group of
     /// subjects emits, with per-predicate multiplicity) maps almost one-to-one onto an
     /// `sh:NodeShape`: "an entity of this kind carries exactly these properties, this
-    /// many times". The mined statistics are derived **only from what the data actually
-    /// asserts**, so every constraint emitted is one the current graph already satisfies
-    /// — the shapes describe the effective schema, they are not an aspirational contract.
-    /// (A consumer who wants a stricter contract edits the generated shapes; a CS is the
-    /// data-grounded floor.)
+    /// many times". The constraints hold for members of the set. Other instances of
+    /// a target class may belong to different sets and fail these constraints.
     ///
     /// Per retained set (`self.characteristic_sets.sets`, already bounded by
     /// [`BuildOptions::max_char_sets`] and ordered by descending subject count, so the
@@ -1254,17 +1274,14 @@ impl Introspection {
     ///   is emitted — never an unsound upper bound.
     ///
     /// `sh:targetClass <C>` is emitted only for a class **universal** to the set — one
-    /// whose subject count within the set equals the set's total subject count, so every
-    /// instance the shape would target genuinely has this exact predicate set. (The
-    /// per-set `classes` histogram is bounded by [`BuildOptions::max_classes_per_histogram`];
-    /// a universal class with count == subjects is necessarily retained, as it is the most
-    /// common.) `rdf:type` itself is expressed through targeting, so it is **not** repeated
-    /// as an `sh:property`. A set whose subjects share no universal class (untyped or
-    /// heterogeneous entities) yields a **target-less** node shape — still a valid,
+    /// whose count in the retained class histogram equals the set's subject count.
+    /// [`BuildOptions::max_classes_per_histogram`] can omit universal classes.
+    /// `rdf:type` itself is never repeated as an `sh:property`. A set with no retained
+    /// universal class yields a **target-less** node shape — still a valid,
     /// reusable schema template, just not auto-applied to any class.
     ///
-    /// The `scs:subjects` provenance triple (see `CS_NS`) records the support behind each
-    /// shape; a SHACL processor that does not know the term simply ignores it.
+    /// The `scs:subjects` provenance triple (`http://sparq.dev/ns/cs#subjects`) records
+    /// the support behind each shape.
     pub fn to_shacl(&self) -> String {
         use std::fmt::Write as _;
         let sh = |local: &str| format!("{SHACL_NS}{local}");
@@ -1310,17 +1327,16 @@ impl Introspection {
         out
     }
 
-    /// Renders a compact, prompt-ready text digest under `budget_chars` characters,
+    /// Renders a compact, prompt-ready text digest of at most `budget_chars` characters,
     /// most important information first: dataset totals, then a prefix glossary of
-    /// exactly the namespaces the summary uses, then classes (with per-class predicate
+    /// namespaces used before truncation, then classes (with per-class predicate
     /// usage, coverage, range hints and samples), then the characteristic-set
     /// patterns, then global predicate stats. Output is truncated greedily at line
-    /// granularity; a final `…` line marks elision.
+    /// granularity. A final `…` line marks elision if the budget is at least two.
     ///
     /// Prefixes are assigned lazily, in order of first use: well-known vocabularies
     /// get their conventional prefix (`foaf:`, `xsd:`, …), everything else `ns1`,
-    /// `ns2`, … — so the glossary stays small and every compacted name in the body is
-    /// resolvable from it.
+    /// `ns2`, … The glossary and body share the same character budget.
     pub fn to_text_summary(&self, budget_chars: usize) -> String {
         let mut prefixes = PrefixAssigner::new();
         // ---- Body lines (everything below the glossary), built in full first so the
@@ -1393,14 +1409,7 @@ impl Introspection {
         if !self.predicates.is_empty() {
             body.push("## Predicates (global)".to_string());
             for p in &self.predicates {
-                let lit_pct = (p.literal_fraction * 100.0).round() as u64;
-                let kinds = if lit_pct == 0 {
-                    "IRIs".to_string()
-                } else if lit_pct == 100 {
-                    "literals".to_string()
-                } else {
-                    format!("{lit_pct}% literals")
-                };
+                let kinds = p.object_label();
                 let sample = p
                     .samples
                     .first()
@@ -1494,26 +1503,23 @@ impl Introspection {
     /// **Retrieval-mode summary**: a prompt-ready digest scoped to a set of seed IRIs,
     /// for KGs whose full schema is too large to fit a prompt (the 10k-property-KG
     /// path). Each seed is matched against the mined schema — a seed naming a **class**
-    /// pulls that class's profile (per-predicate usage) and the cross-class join edges
-    /// it participates in (as subject or object); a seed naming a **predicate** pulls
-    /// that predicate's global profile. Only the matched slice is rendered, under
-    /// `budget_chars`, most-relevant-first, with the same prefix glossary discipline as
-    /// `to_text_summary`.
+    /// pulls up to 12 predicates other than `rdf:type` and up to eight retained join
+    /// edges involving the class. A **predicate** seed pulls its global profile.
+    /// Class matches precede predicate matches, each in seed order with repetitions.
+    /// Both sections share the `budget_chars` limit and prefix glossary.
     ///
     /// This is struct-level scoping (it filters the already-mined profiles by IRI);
     /// it does not re-scan the graph, so it cannot expand to neighbours the build did
     /// not already profile (e.g. it will not chase the *instances* of a seed entity —
     /// the crate retains class/predicate profiles, not per-subject adjacency). Seeds
-    /// that match nothing are reported in a trailing note.
+    /// that match nothing are counted in a trailing note if space permits.
     pub fn schema_summary_for(&self, seeds: &[&str], budget_chars: usize) -> String {
         let mut prefixes = PrefixAssigner::new();
         let mut body: Vec<String> = Vec::new();
-        let mut matched = 0usize;
 
         // ---- Seed classes: profile + join edges touching the class.
         for &seed in seeds {
             if let Some(c) = self.classes.iter().find(|c| c.class == seed) {
-                matched += 1;
                 body.push(format!(
                     "### {} — {} instances",
                     prefixes.compact(&c.class),
@@ -1561,15 +1567,7 @@ impl Introspection {
         // ---- Seed predicates: global profile.
         for &seed in seeds {
             if let Some(p) = self.predicates.iter().find(|p| p.predicate == seed) {
-                matched += 1;
-                let lit_pct = (p.literal_fraction * 100.0).round() as u64;
-                let kinds = if lit_pct == 0 {
-                    "IRIs".to_string()
-                } else if lit_pct == 100 {
-                    "literals".to_string()
-                } else {
-                    format!("{lit_pct}% literals")
-                };
+                let kinds = p.object_label();
                 let sample = p
                     .samples
                     .first()
@@ -1598,6 +1596,8 @@ impl Introspection {
                     && !self.predicates.iter().any(|p| p.predicate == s)
             })
             .collect();
+
+        let matched = seeds.len() - unmatched.len();
 
         // ---- Assemble: header, glossary, body, unmatched note.
         let mut w = BudgetWriter::new(budget_chars);
@@ -1745,7 +1745,7 @@ fn minimalize_type_set(types: &mut Vec<Id>, supers: &FxHashMap<Id, FxHashMap<Id,
 /// byte-for-byte identically (same selection key, same truncation).
 fn render_object_sample(graph: &Graph, o: Id, max_chars: usize) -> String {
     if dict::is_inline(o) {
-        return format!("\"{}\"", o - INLINE_BASE);
+        return truncate_chars(&format!("\"{}\"", o - INLINE_BASE), max_chars);
     }
     match graph.dict().term_parts(o) {
         TermParts::Iri { prefix, suffix } => {
@@ -1756,10 +1756,11 @@ fn render_object_sample(graph: &Graph, o: Id, max_chars: usize) -> String {
             lang,
             datatype: _,
         } => {
-            let rendered = match lang {
-                Some(l) => format!("\"{value}\"@{l}"),
-                None => format!("\"{value}\""),
-            };
+            let mut rendered = oxrdf::LiteralRef::new_simple_literal(value).to_string();
+            if let Some(l) = lang {
+                rendered.push('@');
+                rendered.push_str(l);
+            }
             truncate_chars(&rendered, max_chars)
         }
         TermParts::Blank(b) => truncate_chars(&format!("_:{b}"), max_chars),
@@ -1797,7 +1798,7 @@ impl PrefixAssigner {
     /// Compacts an IRI to `prefix:local`; quoted samples and unsplittable strings
     /// pass through unchanged.
     fn compact(&mut self, s: &str) -> String {
-        if s.starts_with('"') {
+        if s.starts_with(['"', '<']) {
             return s.to_string();
         }
         let cut = match s.rfind(['#', '/']) {
@@ -1812,8 +1813,8 @@ impl PrefixAssigner {
             return format!("{pfx}:{local}");
         }
         let pfx = match WELL_KNOWN.iter().find(|(_, n, _)| *n == ns) {
-            Some((p, _, _)) => p.to_string(),
-            None => {
+            Some((p, _, _)) if !self.assigned.iter().any(|(_, used)| used == p) => p.to_string(),
+            _ => {
                 self.generated += 1;
                 format!("ns{}", self.generated)
             }
@@ -1845,6 +1846,9 @@ impl BudgetWriter {
     /// Appends `s` + newline if it fits (reserving 2 chars for the elision marker);
     /// returns whether it was appended.
     fn line(&mut self, s: &str) -> bool {
+        if self.full() {
+            return false;
+        }
         let cost = s.chars().count() + 1;
         if self.used + cost + 2 > self.limit {
             self.truncated = true;
@@ -2403,6 +2407,46 @@ mod tests {
         );
         // The Person class partition's entity count (2) appears.
         assert!(nt2.contains("http://xmlns.com/foaf/0.1/Person"));
+    }
+
+    /// Each property partition has its exact counts of subjects and of objects, IRIs and
+    /// literals alike. An object that repeats counts once.
+    #[test]
+    fn void_property_partitions_count_subjects_and_objects() {
+        let g = graph(
+            ":a :status \"open\", \"late\" . :b :status \"open\" . :c :status :closed .
+             :a :part :b, :c .",
+        );
+        let nt = Introspection::build(&g).to_void("http://ex.org/dataset");
+        let objects: std::collections::HashMap<(String, String), String> =
+            oxttl::NTriplesParser::new()
+                .for_slice(nt.as_bytes())
+                .map(|t| {
+                    let t = t.expect("valid N-Triples");
+                    let object = match t.object {
+                        oxrdf::Term::Literal(l) => l.value().to_string(),
+                        o => o.to_string(),
+                    };
+                    let predicate = t.predicate.as_str().replace(VOID_NS, "");
+                    ((t.subject.to_string(), predicate), object)
+                })
+                .collect();
+        let mut partitions: Vec<[&str; 4]> = objects
+            .keys()
+            .filter(|(_, p)| p == "property")
+            .map(|(node, _)| {
+                ["property", "triples", "distinctSubjects", "distinctObjects"]
+                    .map(|p| objects[&(node.clone(), p.to_string())].as_str())
+            })
+            .collect();
+        partitions.sort();
+        assert_eq!(
+            partitions,
+            [
+                ["<http://ex.org/part>", "2", "1", "2"],
+                ["<http://ex.org/status>", "4", "3", "3"],
+            ]
+        );
     }
 
     /// sq-mr32 (federation A3/Z2): the VoID+CS export is a strict superset of

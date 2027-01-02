@@ -34,8 +34,8 @@
 //!   budget defaults to [`DEFAULT_SLOP`] and is set by a `?lit text:slop N`
 //!   companion. Also needs a positions-enabled index.
 //! - `?lit text:score ?s` — companion to exactly one scored match on the same
-//!   `?lit` in the same BGP — `text:matches`/`text:matchesAny` (the BM25 score)
-//!   or `text:near` (the proximity score `1/(1+gap)`) — binds it as an
+//!   `?lit` in the same BGP. It binds the BM25 score for `text:matches`, `text:matchesAny`
+//!   or `text:fuzzy`, or the proximity score `1/(1+gap)` for `text:near`, as an
 //!   `xsd:double`. NOT valid for `text:phrase` (boolean adjacency, unscored).
 //!
 //! is REMOVED and replaced by an inline [`Values`](GraphPattern::Values)

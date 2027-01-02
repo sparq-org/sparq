@@ -108,7 +108,7 @@ export function useCommandPalette() {
 // the GUI. Selecting "App" via Cmd-K was the last live instance of that /app txt-redirect bug.
 const TOP_PAGES: { href: string; title: string; blurb: string; external?: boolean }[] = [
   { href: "/", title: "Home", blurb: "Overview — what sparq is, the live REPL, the flagships." },
-  // [OPUS-4.8] sq-vw3ax.6 — the curated "show me it working" gallery (3 flagships + Live REPL).
+  // [OPUS-4.8] sq-vw3ax.6 — the curated "show me it working" gallery (the flagships + Live REPL).
   // Discoverable here in Cmd-K (0 clicks) without bloating the slim top bar — the bar stays at 6.
   { href: "/examples", title: "Examples", blurb: "The curated 'show me it working' demo gallery." },
   { href: "/capabilities", title: "Capabilities", blurb: "Every surface in one gallery, by theme." },
@@ -129,6 +129,7 @@ const TOP_PAGES: { href: string; title: string; blurb: string; external?: boolea
   // ASSURANCE.md, PR #1562). Cmd-K only (like /papers, /specs, /dogfooding) so the slim
   // top bar stays at 6 destinations; the maintainer asked to surface it, not to grow the bar.
   { href: "/assurance", title: "Assurance", blurb: "How to check that sparq works in 15 minutes — the 5-minute health check, the layer-by-layer proof + testing estate, and what green does not mean." },
+  { href: "/assurance/packages", title: "Why each package is correct", blurb: "One short argument for every package: what checks it, what that doesn't show, and where to look." },
   // (sq-549m0) [FABLE-5] — the honest GenAI-retrieval status ledger: implemented (crate +
   // feature) vs proposed (bead id). Cmd-K only (like /assurance, /dogfooding) — bar stays at 6.
   { href: "/genai-retrieval", title: "GenAI retrieval — implemented vs proposed", blurb: "The honest status ledger for the RDF-native retrieval composition — ANN-in-SPARQL, embedding provenance, NL→SPARQL, citations — implemented vs designed-only." },

@@ -187,7 +187,7 @@ def _read(reply, deadline, limit=float("inf")):
             break
         parts.append(part)
         size += len(part)
-    return b"".join(parts).decode("utf-8", "replace")
+    return b"".join(parts)
 
 
 def _ask_endpoint(url, word, sparql, update, token, timeout):
@@ -209,7 +209,10 @@ def _ask_endpoint(url, word, sparql, update, token, timeout):
         with error:
             moved = error.headers.get("Location") if 300 <= error.code < 400 else None
             try:
-                detail = f"it moved to {moved}" if moved else _read(error.fp, deadline, 1000)[:1000]
+                if moved:
+                    detail = f"it moved to {moved}"
+                else:
+                    detail = _read(error.fp, deadline, 1000).decode("utf-8", "replace")[:1000]
             except (OSError, http.client.HTTPException):
                 detail = "its message did not arrive"
         raise UsageError(_printable(f"{url} answered HTTP {error.code} {error.reason}: {detail}")) from None
@@ -224,10 +227,14 @@ def _ask_endpoint(url, word, sparql, update, token, timeout):
         return None
     if kind not in kinds:
         raise UsageError(_printable(f"{url} answered with {kind}, not {kinds[0]}; is it a SPARQL endpoint?"))
+    try:
+        body = body.decode("utf-8")
+    except UnicodeDecodeError:
+        raise UsageError(f"{url} returned a result with invalid UTF-8") from None
     if kinds is _TRIPLES:
         return RdfText(body)
     try:
-        return _read_results(json.loads(body))
+        return _read_results(json.loads(body), word)
     except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
         raise UsageError(f"{url} answered with something that is not a SPARQL JSON result") from None
 
@@ -246,13 +253,15 @@ class RdfText(str):
         p.text("\n".join(shown))
 
 
-def _read_results(document):
+def _read_results(document, word):
     """A SPARQL JSON results document as the values an in-process query gives."""
     if "boolean" in document:
-        if not isinstance(document["boolean"], bool):
+        if word != "ASK" or not isinstance(document["boolean"], bool) or "results" in document:
             raise ValueError(document["boolean"])
         return document["boolean"]
     rows = document["results"]["bindings"]
+    if word != "SELECT" or not isinstance(rows, list):
+        raise ValueError("expected SELECT bindings")
     return QueryResult._make(
         document["head"]["vars"],
         [{name: _read_term(term) for name, term in row.items()} for row in rows],
@@ -271,6 +280,7 @@ def _read_term(term):
     if language is None:
         datatype = term.get("datatype") or _XSD + "string"
     else:
+        language = language.lower()
         datatype = _RDF + ("dirLangString" if direction else "langString")
     return Term._make("literal", value, language, datatype, direction)
 

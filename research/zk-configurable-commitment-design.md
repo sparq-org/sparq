@@ -22,6 +22,24 @@ His direction (#769, verbatim):
 > compatibility, ideally support commitments of W3C Verifiable Credentials using
 > their different cryptosuites as well."
 
+What exists today:
+
+> **Status on `main` (2026-12-30).** This record is the design as reviewed; the text below is
+> kept, and only statements about what exists were corrected. Most of the program has landed,
+> all of it opt-in and none of it externally audited (sq-qhy4):
+> the method registry; the dual-leaf host encoders and whole-graph builders
+> (`crates/sparq-zk/src/dual_leaf*.rs`, feature `dual-leaf`); the value members
+> (`filter_value_dl_*`) and the component-witnessed scan and join members of the versioned
+> `DualLeafV2`; the fail-closed resolver `dispatch::resolve_circuit`, which `verify_manifest`
+> consults with the method authenticated from the issuer signature; flat verification of V2
+> value FILTERs; the open `IssuerSignatureScheme` trait with one implementation; the off-circuit
+> VC bridge (feature `vc-bridge`); the per-configuration benchmark matrix. `DualLeafV1`, the
+> version this record calls "dual-leaf", is superseded by `DualLeafV2`
+> (`research/zk-field-native-encoding.md` §14.5) and no longer selectable for new issuance.
+> NOT built: a leaf encoder or circuit for value-only, a second signature scheme, a general
+> builder for the V2 component witnesses. The removed INV-VL invariant (§1.C) is unchanged.
+> For the current behaviour read `skills/zk-query-proofs/SKILL.md`.
+
 ## 0. Honesty framing (load-bearing — read first)
 
 - The whole ZK estate is **remediated but NOT externally audited** (`SECURITY.md`,
@@ -73,11 +91,12 @@ compliance pass, not edited here unless the maintainer wants it inline.
 | Method | Leaf shape (per literal object) | Where it lives today |
 |---|---|---|
 | **(i) string-canonical** (`poseidon2-rdfc10-v1`) | `Enc = h2(TYPE_CODE_LITERAL, blake3(canonical N-Triples token))` | **IMPLEMENTED** — `crates/sparq-zk/src/encode.rs:52-55`; the `RegistryEntry.scheme` default (`ZK_SCHEME_POSEIDON2_RDFC10_V1`, `registry.rs:72,136`) |
-| **(ii) value-only** (`VALUE_HOOK`) | single value-first leaf, lexical hash *dropped* | **DESIGNED-ONLY** — drafted in PR #765, **superseded** by dual-leaf (#794 §1); not implemented |
-| **(iii) dual-leaf** (value + lexical) | `Enc = h3(value_component, lexical_component, TYPE_CODE_LITERAL)` where `value_component = h3(VALUE_HOOK, DATATYPE_CONST, LANG_CONST)` and `lexical_component = blake3(canonical token)` | **DESIGNED-ONLY (FINAL)** — `research/zk-field-native-encoding.md` §3.1 (#794); not implemented (impl bead `sq-j506`, audit-gated) |
+| **(ii) value-only** (`VALUE_HOOK`) | single value-first leaf, lexical hash *dropped* | **NOT IMPLEMENTED** — drafted in PR #765, **superseded** by dual-leaf (#794 §1); only the method name exists, behind the OFF-by-default `commitment-value-only` feature |
+| **(iii) dual-leaf** (value + lexical) | `Enc = h3(value_component, lexical_component, TYPE_CODE_LITERAL)` where `value_component = h3(VALUE_HOOK, DATATYPE_CONST, LANG_CONST)` and `lexical_component = blake3(canonical token)` | **IMPLEMENTED, opt-in** — feature `dual-leaf`: `crates/sparq-zk/src/dual_leaf_v2.rs` (`DualLeafV2`, for new issuance) and `dual_leaf.rs` (`DualLeafV1`, already-issued credentials only); design in `research/zk-field-native-encoding.md` §3.1 and §14.5; not externally audited |
 
-Method (i) is the *only implemented* commitment today. Methods (ii)/(iii) are
-design-only and audit-gated. The configurability program makes the **method an
+Method (i) is the default and the only one a default build can commit under. Method (iii)
+is an opt-in; production reliance on it is audit-gated (CR-G8). Method (ii) is not
+implemented. The configurability program makes the **method an
 explicit, recorded selection** rather than the single hard-wired `poseidon2-rdfc10-v1`
 the registry assumes today.
 
@@ -260,8 +279,11 @@ Three properties make it a boundary rather than a lookup:
    that to test what the RELATION refuses rather than what the host permits).
 
 Scope, stated plainly: (1)–(3) are HOST-side refusals plus one structural pre-filter
-refusal. The value-lane verifier GATES stay closed until the verifier authenticates the
-commitment method and pins member, lane, scale and bound itself (sq-j506), and
+refusal. Since #7220 the flat verifier also authenticates the commitment method, pins
+member, lane, scale and bound itself, and accepts a V2 value member only when it
+discharges an obligation derived from the query
+([`value-obligations.md`](https://github.com/sparq-org/sparq/blob/5b17ccc9bee6ae74343fe5654d85957f0c8ba202/skills/zk-query-proofs/references/value-obligations.md)).
+V1 value members, and every value member in the extended verifier, are refused.
 `LegacyAlreadyIssued` is a caller assertion, not evidence of issuance history. Nothing
 here is an audited soundness property (CR-G8 / sq-qhy4).
 
@@ -320,12 +342,13 @@ and never lets a value FILTER target a method with no value handle.
 `sig::SignatureScheme` (`sig.rs:93`) is the modularity swap-point the maintainer's
 prior codebases used; its doc already names BBS+ / SD-JWT-VC / post-quantum as
 "parallel variants." Today it has one variant, `Poseidon2SchnorrV1` (Schnorr over
-Baby-JubJub, Poseidon2 challenge), chosen because Baby-JubJub's base field **is**
-BN254's scalar field, so the verifier-side signature is *exactly* the one an
-in-circuit verifier checks (`sig.rs:17-27`) — that is why this scheme, not Ed25519,
-is the v1 choice. The configurability program **does not change the scheme**; it
-**hardens the trait boundary** so a second scheme can be added without touching the
-registry/verifier call sites.
+Baby-JubJub, Poseidon2 challenge; still the only implementation of the open trait that
+§4.2 proposes and that has landed as `sig::IssuerSignatureScheme`), chosen because
+Baby-JubJub's base field **is** BN254's scalar field, so the verifier-side signature is
+*exactly* the one an in-circuit verifier checks (`sig.rs:17-27`) — that is why this
+scheme, not Ed25519, is the v1 choice. The configurability program **does not change the
+scheme**; it **hardens the trait boundary** so a second scheme can be added without
+touching the registry/verifier call sites.
 
 ### 4.2 The trait/config boundary to introduce
 
@@ -573,7 +596,8 @@ tests, and a `bb gates` re-baseline where a member changes.
 3. **Dual-leaf host encoding + same-leaf co-binding at ingest.** Implement the
    dual-leaf leaf shape in `encode.rs`/`commit.rs` with the fail-closed co-binding
    (#794 §6); this is largely the existing `sq-j506` scope — **align/merge with it**
-   rather than duplicate. (Depends on 2.)
+   rather than duplicate. (Depends on 2.) *Landed in `crates/sparq-zk/src/dual_leaf*.rs`,
+   which left `encode.rs` and the string-canonical pipeline unchanged.*
 4. **Value-only host encoding (comparison-only).** Implement the value-only leaf as a
    `CommitmentMethod` variant **flagged not-for-production** (§2.2); exists for the
    §6/§7 comparison. (Depends on 2; independent of 3.)

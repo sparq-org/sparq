@@ -57,6 +57,7 @@ On the `sparq.Graph` class, except the JSON-LD document functions below. Constru
 - `g.frozen -> bool` — `True` when a failed directory swap (a `save` that compacted the directory `g` was opened from, and could neither complete nor roll back) froze `g`: its queries, `save` and updates then raise (`OSError` for queries and `save`). Drop it and re-open the directory.
 - `g.save(dir) -> None` — persist indexes + dictionary into `dir` for later `Graph.open`. Into the directory `g` was opened from (however the path is spelled) it compacts that directory instead; a directory another open graph holds raises `OSError`.
 - `g.query(sparql) -> QueryResult` — SPARQL SELECT, materialised.
+  The Python wheel enables `sep-0002` by default for date, time and duration arithmetic, casts and `ADJUST`. For example, subtracting February 28 from March 1 in 2024 as `xsd:date` values returns `P2D`. When building with `--no-default-features`, add `--features sep-0002` to retain this support.
 - `g.query_json(sparql) -> str` — SELECT as a SPARQL 1.1 JSON results document string (fast path; skips per-cell Term objects).
 - `g.query_arrow(sparql) -> pyarrow.Table` — SELECT as a `pyarrow.Table` (**opt-in**: a wheel built with the `arrow` feature / `pip install sparq-rdf[arrow]`, and `pyarrow` ≥ 14 installed). One Arrow `struct<kind, value, datatype, language, direction>` column per variable — the faithful, round-trippable RDF-term projection of the `sparq-arrow` crate, bridged through the Arrow C Data Interface (no re-serialisation). An UNBOUND binding is a null struct slot (distinct from a bound empty-string literal). Same v1 boundary as `sparq-arrow`: no numeric narrowing yet (`42^^xsd:integer` is `"42"` + a `datatype`, not an Arrow `Int64`), RDF 1.2 triple terms stringified to N-Triples in `value`. Only present when the wheel was built with the feature; a missing `pyarrow` raises `ImportError`.
 - `g.ask(sparql) -> bool` — ASK query (a SELECT is also accepted: True iff it yields ≥1 row).
@@ -152,6 +153,7 @@ SELECT ?s ?age WHERE { ?s ex:age ?age }
 
 - The target is a variable that holds a `sparq.Graph` or an endpoint URL, or the URL itself: `%%sparq endpoint`.
 - `-o NAME` also keeps the result in a variable. The result is the same for a graph and an endpoint: SELECT gives a `QueryResult`, ASK a `bool`, CONSTRUCT and DESCRIBE a `str` that `Graph.load` reads.
+- Endpoint results must be valid UTF-8 and match the query form. Language tags are lowercased as they are for local queries.
 - Every `QueryResult` shows as a table once the extension is loaded, also one from `g.query(...)`. The table stops after 100 rows, and triples after 100 lines, and both say so. A cell or a line of triples shows at most 500 characters. The variable has everything.
 - Updates need `--update`: `%%sparq g --update`. Without it, only queries run.
 - For an endpoint: `--token NAME` names the variable that holds a bearer token, and `--timeout SECONDS` changes the 60-second limit for the whole reply. Redirects are reported and not followed.
@@ -206,7 +208,11 @@ g4 = sparq.Graph.open("./mydb")
 ## Gotchas / prerequisites
 
 - **Alpha + build-from-source.** Package is Development Status 3 - Alpha; `requires-python >= 3.9`. The wheel is abi3-py39 (one wheel per platform covers CPython ≥ 3.9). Build it with `maturin develop` (dev) from `crates/sparq-py`; for distributable wheels use `maturin build --profile python-release` — the workspace's plain `release` profile is `panic = "abort"`, which would turn any Rust panic into a hard interpreter abort, so do NOT use a plain release build for the wheel.
-- **Errors map to `ValueError`** (parse/eval failures) and **`IOError`/`OSError`** (file read / `open` missing dir). Catch `ValueError` around `query`/`update`/etc.
+- Parse and evaluation errors raise `ValueError`. Missing files and stores raise `FileNotFoundError`. Invalid UTF-8 in an RDF file raises `UnicodeDecodeError`.
+- File paths can be strings or `os.PathLike` objects, for `open` and `save` also bytes. `load` refuses bytes, because they could be data or a path. Exceptions from `__fspath__` propagate.
+- A frozen graph displays as `Graph(frozen)`. Reads including `len(g)`, copying, consistency checks and text search raise `OSError`.
+- After compaction, a named graph that cannot be opened raises `OSError` when a query, update or dataset writer needs it.
+- A JSON-LD option set to `None` uses its default. Unknown option names still raise `ValueError`.
 - **`load(str)` path-vs-data heuristic:** a `str` is treated as a file path ONLY if a file by that name exists and the string has no newline; otherwise it is parsed as RDF. Pass `pathlib.Path` to force file semantics.
 - **`update()` / `reason()` / `reason_n3_with()` rebuild the immutable store (O(n) per call)** and mutate the `Graph` in place. Reasoning materialises over the **default graph**; named graphs are carried across untouched. `len(g)` counts default-graph triples only.
 - **Full-text indexes the default graph's plain + language-tagged string literals only** (typed literals like `42`/`xsd:integer` and named graphs are NOT indexed). The index is built lazily on first `text_search`/`query_text`, cached, and **invalidated by every mutating call** (`update`/`reason`/`reason_n3_with`) — the next text call rebuilds it. `query_text` without any `text:` pattern behaves exactly like `query`.

@@ -13,7 +13,6 @@ import { Badge } from "@/components/ui/badge";
 const TIER_ORDER: Tier[] = [
   "live",
   "live-new-wasm",
-  "live-bbjs",
   "live-sim",
   "hosted",
   "native",
@@ -25,7 +24,6 @@ const TIER_ORDER: Tier[] = [
 const TIER_GLOSS: Record<Tier, string> = {
   live: "shipped wasm, running in your tab now",
   "live-new-wasm": "an additional wasm bundle, lazy-loaded on expand",
-  "live-bbjs": "in-tab proving via 3rd-party bb.js UltraHonk",
   "live-sim": "a faithful in-tab JS simulation of the native protocol",
   hosted: "a sparq-server endpoint",
   native: "a built, opt-in Rust crate with code and docs linked from this static site",

@@ -12,13 +12,14 @@ Run the hermetic smoke gate:
 bash bench/reason-ql-e2e/run.sh --smoke
 ```
 
-For a quiet-box sparq measurement, omit `--smoke`. To add Ontop, provide a gathered TSV whose columns
-are `case`, `answers`, and `end_to_end_ms`:
+For a quiet-box sparq measurement, omit `--smoke`. To add Ontop, provide a gathered TSV with a header row and columns
+named `case`, `answers`, and `end_to_end_ms`:
 
 ```sh
 ONTOP_RESULTS=/path/to/ontop.tsv bash bench/reason-ql-e2e/run.sh
 ```
 
-Both implementations must agree with `expected.tsv` before the script prints any timing row. The
+The script checks sparq's answer counts and any supplied Ontop counts against `expected.tsv`
+before printing timings. Without `ONTOP_RESULTS` the Ontop column reads `NA`. The
 sparq rewriter-phase and end-to-end columns are deliberately distinct. Durations are non-canonical
 and must be regenerated on the intended measurement host.

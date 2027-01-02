@@ -8,9 +8,8 @@ use sparq_core::dict::{split_lang_dir, Dict, Id};
 use sparq_core::Graph;
 
 use hdt::containers::ControlInfo;
-use hdt::header::Header;
 use hdt::{Hdt, IdKind};
-use std::io::BufRead;
+use std::io::{BufRead, Read};
 use std::path::Path;
 
 // Direct sparq-side decoder (plan levers H1–H4): one-shot SPO scan that
@@ -29,7 +28,7 @@ pub use decode::{graph_from_reader_timed, StageTimings};
 // via the `write` feature (it pulls the wrapped crate's `sophia` feature for the
 // section builders/writers). `save` (write.rs) encodes the FourSectDict PFC +
 // BitmapTriples sections DIRECTLY from sparq's in-memory dict + triples via
-// `encode::write_hdt` (the inverse of `decode`) — skipping the previous temporary
+// `encode::Archive` (the inverse of `decode`) — skipping the previous temporary
 // N-Triples round-trip entirely.
 #[cfg(feature = "write")]
 mod encode;
@@ -50,15 +49,14 @@ pub type TriplePattern = (
     Option<oxrdf::Term>,
 );
 
-/// The error type for HDT loading.
+/// Errors reading or writing HDT archives.
 #[derive(Debug)]
 pub enum Error {
-    /// The file could not be opened / read.
+    /// An I/O error or invalid data such as a bitmap checksum mismatch.
     Io(std::io::Error),
-    /// The archive could not be decoded (unsupported section type, checksum
-    /// mismatch, truncation, …).
+    /// The `hdt` crate reported a read, validation or write error.
     Hdt(hdt::hdt::Error),
-    /// A dictionary entry could not be translated to an RDF term.
+    /// An RDF term or header conversion failed, or the triples format or order is unsupported.
     Term(String),
 }
 
@@ -107,9 +105,8 @@ fn with_hdt_stream<T>(
 ///
 /// Supports the standard HDT v1.0 layout (FourSectionDictionary with Plain Front
 /// Coding + BitmapTriples in SPO order) as written by hdt-cpp, hdt-java and the
-/// `hdt` crate; GZipped containers (`.hdt.gz`) are detected by magic bytes and
-/// decompressed on the fly. HDT carries a single graph, so the result has no
-/// named graphs.
+/// `hdt` crate. Gzip, bzip2 and zstd are detected by magic bytes and decompressed
+/// on the fly. HDT carries a single graph, so the result has no named graphs.
 pub fn load(path: impl AsRef<Path>) -> Result<Graph, Error> {
     let file = std::fs::File::open(path)?;
     load_reader(std::io::BufReader::new(file))
@@ -118,8 +115,7 @@ pub fn load(path: impl AsRef<Path>) -> Result<Graph, Error> {
 /// Loads an HDT archive from any buffered reader into a sparq [`Graph`].
 ///
 /// The reader must be positioned at the start of the HDT data: the `$HDT`
-/// cookie, or the gzip magic of a compressed container (decompressed
-/// transparently, as in [`load`]).
+/// cookie or the magic bytes of a compressed container, as in [`load`].
 pub fn load_reader<R: BufRead>(reader: R) -> Result<Graph, Error> {
     // Default path is the direct decoder (H1–H4): it never builds the
     // upstream wavelet matrix / OP-index that a one-shot SPO load throws away.
@@ -160,8 +156,8 @@ pub fn load_reader_filtered<R: BufRead>(
 
 /// Loads via the WRAPPED `hdt` crate's full `Hdt::read` (which builds the query
 /// indexes) and the per-id `id_to_string` translation — the path the direct
-/// decoder ([`load_reader`]) replaces. Kept as the in-process differential oracle
-/// for the round-trip tests and for callers that need an [`Hdt`] for other reasons.
+/// decoder ([`load_reader`]) replaces. Returns the converted graph only.
+/// To keep the `Hdt`, use [`graph_from_hdt`] on a borrowed archive.
 pub fn load_reader_via_upstream<R: BufRead>(reader: R) -> Result<Graph, Error> {
     with_hdt_stream(reader, |r| graph_from_hdt(&Hdt::read(r)?))
 }
@@ -173,6 +169,9 @@ pub fn load_reader_via_upstream<R: BufRead>(reader: R) -> Result<Graph, Error> {
 ///
 /// (The wrapped `hdt` crate decodes the header during `Hdt::read` but keeps it
 /// private, so this re-reads the head of the stream — it is a few KB.)
+///
+/// Some writers put a file name into an IRI as it is, spaces included. A line that is not
+/// N-Triples for that or another reason is left out; the other lines are kept.
 pub fn header(path: impl AsRef<Path>) -> Result<Graph, Error> {
     let file = std::fs::File::open(path)?;
     header_reader(std::io::BufReader::new(file))
@@ -182,26 +181,49 @@ pub fn header(path: impl AsRef<Path>) -> Result<Graph, Error> {
 pub fn header_reader<R: BufRead>(reader: R) -> Result<Graph, Error> {
     with_hdt_stream(reader, |mut r| {
         ControlInfo::read(&mut r).map_err(hdt::hdt::Error::from)?;
-        let header = Header::read(&mut r).map_err(hdt::hdt::Error::from)?;
-        // The in-crate Header stores parsed triples whose Display is their
-        // N-Triples line (Header::write round-trips through it): render and
-        // hand them to sparq's own N-Triples loader.
-        let mut nt = String::new();
-        for triple in &header.body {
-            nt.push_str(&triple.to_string());
-            nt.push('\n');
+        // Not `Header::read`: it keeps the triples in a form that no longer says which
+        // quotes, backslashes and line breaks of a literal were escaped.
+        let info = ControlInfo::read(&mut r).map_err(hdt::hdt::Error::from)?;
+        let length = header_length(&info).map_err(hdt::hdt::Error::from)?;
+        let mut body = String::new();
+        let read = r.take(length).read_to_string(&mut body)?;
+        if read as u64 != length {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("HDT header truncated: declared {length} bytes, got {read}"),
+            )));
         }
-        Graph::load_str(&nt, "ntriples").map_err(Error::Term)
+        Graph::load_str(&body, "ntriples")
+            .or_else(|_| {
+                let readable: String = body
+                    .split_inclusive('\n')
+                    .filter(|line| Graph::load_str(line, "ntriples").is_ok())
+                    .collect();
+                Graph::load_str(&readable, "ntriples")
+            })
+            .map_err(Error::Term)
     })
+}
+
+/// The number of bytes in the body of the header that `info` introduces.
+fn header_length(info: &ControlInfo) -> Result<u64, hdt::header::Error> {
+    use hdt::header::Error;
+    if info.format != "ntriples" {
+        return Err(Error::InvalidHeaderFormat(info.format.clone()));
+    }
+    let length = info.get("length").ok_or(Error::MissingHeaderLength)?;
+    length
+        .parse()
+        .map_err(|_| Error::InvalidHeaderLength(length))
 }
 
 /// Cardinalities stored in an HDT archive's dictionary and triples sections.
 ///
-/// These values are read directly from the validated HDT metadata without
-/// decoding dictionary strings, materializing triples, or building indexes.
+/// [`stats_reader`] reads these from metadata. With `load-filter`, a non-wildcard
+/// `stats_reader_filtered` call decodes the dictionary and counts matching triples.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HdtStats {
-    /// The exact number of triples in the archive.
+    /// The number of matching triples, or all triples for unfiltered statistics.
     pub triples: usize,
     /// Terms used in both subject and object position.
     pub shared: usize,
@@ -259,8 +281,7 @@ pub fn stats_reader_filtered<R: BufRead>(
     with_hdt_stream(reader, |r| decode::stats_from_reader_filtered(r, pattern))
 }
 
-/// Converts an already-decoded [`hdt::Hdt`] into a sparq [`Graph`] — the seam for
-/// callers that hold an `Hdt` (e.g. to also query its header metadata).
+/// Converts an already-decoded [`hdt::Hdt`] into a sparq [`Graph`].
 pub fn graph_from_hdt(hdt: &Hdt) -> Result<Graph, Error> {
     // HDT id spaces (all 1-based):
     //   subject id  s: 1..=n_shared          -> shared section (terms used as S and O)

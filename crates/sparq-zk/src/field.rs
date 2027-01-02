@@ -61,7 +61,7 @@ pub fn field_from_hex_str_strict(s: &str) -> Option<Fr> {
 /// 32-byte big-endian (left-zero-padded) representation of a field element —
 /// exactly one word of bb's `public_inputs` blob layout (each public input is a
 /// 32-byte BE field element, no length prefix; determined empirically against
-/// bb 5.0.0-nightly, see the `sparq-zk-compose` verifier reconstruction). The
+/// bb 5.0.0-nightly). The
 /// hex of this word is `field_to_hex` minus the `0x`.
 // added for the verifier's public-input reconstruction (audit #1).
 pub fn field_to_be_bytes_32(f: &Fr) -> [u8; 32] {

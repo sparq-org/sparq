@@ -542,43 +542,36 @@ fn apply_filter_scalar_block(
             idfast_rewrite(&mut compiled, &cols);
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    let decided = integers::verdicts(&compiled, &b.rows, cost)?;
+    #[cfg(target_arch = "wasm32")]
+    let decided: Vec<Option<bool>> = Vec::new();
     #[cfg(feature = "scalar-program")]
     let compiled = scalar_program::compile(graph, &compiled, b.rows.len());
-    #[cfg(feature = "parallel")]
-    let keep: Vec<bool> = if (_parallel_tail || b.rows.len() >= PAR_THRESHOLD)
-        && !budget::evaluation_capacity_active()
-    {
-        use rayon::prelude::*;
-        let state = WorkerState::capture();
-        let keep = b
-            .rows
-            .par_iter()
-            .enumerate()
-            .map_init(|| state.enter(), |_, (i, row)| {
-                budget::check_rows(cost)?;
-                let _row = RowIndex::enter(i);
-                Ok(effective_boolean(&eval_scalar(graph, local, b, row, &compiled)?, local.ebv_semantics))
-            })
-            .collect::<Result<Vec<bool>, String>>();
-        state.finish(keep)?
-    } else {
-        let mut keep = Vec::with_capacity(b.rows.len());
-        for (i, row) in b.rows.iter().enumerate() {
-            budget::check_rows(cost)?;
-            let _row = RowIndex::enter(i);
-            keep.push(effective_boolean(&eval_scalar(graph, local, b, row, &compiled)?, local.ebv_semantics));
+    let verdict = |(i, row): (usize, &Row)| -> Result<bool, String> {
+        if let Some(&Some(verdict)) = decided.get(i) {
+            return Ok(verdict);
         }
-        keep
+        budget::check_rows(cost)?;
+        let _row = RowIndex::enter(i);
+        Ok(effective_boolean(&eval_scalar(graph, local, b, row, &compiled)?, local.ebv_semantics))
     };
-    #[cfg(not(feature = "parallel"))]
-    let keep: Vec<bool> = {
-        let mut keep = Vec::with_capacity(b.rows.len());
-        for (i, row) in b.rows.iter().enumerate() {
-            budget::check_rows(cost)?;
-            let _row = RowIndex::enter(i);
-            keep.push(effective_boolean(&eval_scalar(graph, local, b, row, &compiled)?, local.ebv_semantics));
+    #[cfg(feature = "parallel")]
+    let parallel = (_parallel_tail || b.rows.len() >= PAR_THRESHOLD) && !budget::evaluation_capacity_active();
+    let keep: Vec<bool> = if !decided.is_empty() && decided.iter().all(Option::is_some) {
+        decided.into_iter().flatten().collect()
+    } else {
+        #[cfg(feature = "parallel")]
+        if parallel {
+            use rayon::prelude::*;
+            let state = WorkerState::capture();
+            let keep = b.rows.par_iter().enumerate().map_init(|| state.enter(), |_, row| verdict(row)).collect();
+            state.finish(keep)?
+        } else {
+            b.rows.iter().enumerate().map(verdict).collect::<Result<_, _>>()?
         }
-        keep
+        #[cfg(not(feature = "parallel"))]
+        b.rows.iter().enumerate().map(verdict).collect::<Result<_, _>>()?
     };
     // zk-trace hook: record the FILTER obligation — expression, in-scope
     // variables, and per-row operand bindings with the verdict (the witness

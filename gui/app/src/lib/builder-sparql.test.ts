@@ -276,3 +276,106 @@ test("isQueryIri accepts full IRIs only", () => {
     assert.ok(!isQueryIri(bad), bad);
   }
 });
+
+test("query IRIs allow IP literals only as hosts", () => {
+  for (const host of ["[::1]", "[2001:db8::1]", "[::ffff:192.0.2.1]", "[v1.site:abc]"]) {
+    assert.ok(isQueryIri(`http://reader@${host}:8080/x`), host);
+  }
+  for (const bad of ["http://[abc]/", "http://[1::2::3]", "urn:[::1]", "https://x/[::1]", "http://[::1]:bad/"]) {
+    assert.ok(!isQueryIri(bad), bad);
+  }
+});
+
+test("private use characters are allowed only in the query component", () => {
+  for (const c of ["\uE000", "\u{F0000}", "\u{10FFFD}"]) {
+    assert.ok(isQueryIri(`urn:item?k=${c}#ok`));
+    assert.ok(!isQueryIri(`urn:item${c}`));
+    assert.ok(!isQueryIri(`urn:item#${c}`));
+  }
+});
+
+test("a datatype named like an object property still gives a filter", () => {
+  const model = addFilter(people().model, "name", {
+    kind: "compare", operator: "=", value: { kind: "literal", value: "x", datatype: XSD + "constructor" },
+  });
+  assert.match(generateQuery(model).text, /FILTER\(\?name = "x"\^\^xsd:constructor\)/);
+});
+
+test("date filters check calendar days, times and offsets", () => {
+  const problem = (value: string) => conditionProblem({
+    kind: "compare", operator: ">=",
+    value: { kind: "literal", value, datatype: XSD + (value.includes("T") ? "dateTime" : "date") },
+  });
+  for (const bad of ["1900-02-29", "2024-04-31", "2024-01-01+14:01", "2024-02-29T24:00:00.1",
+    "2024-02-29T01:60:00", "2024-02-29T11:59:60Z", "2024-02-29T25:00:00"]) {
+    assert.ok(problem(bad), bad);
+  }
+  for (const good of ["2000-02-29", "2024-04-30-14:00", "2024-01-31T24:00:00.00Z", "2024-01-31T23:59:59.9+05:30"]) {
+    assert.equal(problem(good), null, good);
+  }
+});
+
+test("a language and a datatype cannot silently replace each other", () => {
+  const { model, name } = people();
+  const result = generateQuery(setNodeTerm(model, name, {
+    kind: "literal", value: "1", language: "en", datatype: XSD + "integer",
+  }));
+  assert.equal(result.omitted.length, 1);
+  assert.doesNotMatch(result.text, /"1"@en/);
+});
+
+test("a link's new object is independent of its variable predicate", () => {
+  const { model, person } = people();
+  const link = addLink(model, person, null, { kind: "variable", name: "value" });
+  assert.match(generateQuery(link.model).text, /\?person \?value \?value2 \./);
+});
+
+test("names derived from labels stay usable when the first letter changes case", () => {
+  assert.equal(freeName(emptyModel(), "𐐀bc"), "𐐨bc");
+});
+
+test("lowercasing a label does not introduce a forbidden combining mark", () => {
+  assert.ok(isVariableName(freeName(emptyModel(), "İstanbul")));
+});
+
+test("reversing a link keeps its group and removing its predicate clears dependent options", () => {
+  const { model, link } = people();
+  let m = moveToNewGroup(model, link, "optional");
+  m = updateStatement(m, link, { reverse: true, predicate: { kind: "variable", name: "p" } });
+  m = addFilter(m, "p", { kind: "bound", present: false });
+  m = setOptions(m, { orderBy: [{ variable: "p", descending: true }] });
+  assert.match(generateQuery(m).text, /OPTIONAL \{\s+\?name \?p \?person/);
+  const back = updateStatement(m, link, { predicate: iri(EX + "knows") });
+  assert.deepEqual([back.columns, back.filters, back.orderBy], [["person", "name"], [], []]);
+  assert.match(generateQuery(m).text, /ORDER BY DESC\(\?p\)/);
+});
+
+test("renaming an aggregate keeps the sort on that column", () => {
+  const m = addAggregate(people().model, "COUNT", null);
+  const sorted = setOptions(m, { orderBy: [{ variable: "rows", descending: false }] });
+  const renamed = renameAlias(sorted, m.aggregates[0].id, "total");
+  assert.match(generateQuery(renamed).text, /COUNT\(\*\) AS \?total[\s\S]*ORDER BY \?total/);
+});
+
+test("a comparison keeps its value and operator on exactly one union branch", () => {
+  const { model, person, link } = people();
+  let m = moveToNewGroup(model, link, "union");
+  const [group] = m.groups;
+  assert.ok(group.kind === "union");
+  m = addLink(m, person, null, iri(EX + "nickname"), group.branches[1]).model;
+  m = addFilter(m, "name", {
+    kind: "compare", operator: "!=", value: { kind: "literal", value: "Ada", language: "en" },
+  }, group.branches[0]);
+  const { text, omitted } = generateQuery(m);
+  assert.deepEqual(omitted, []);
+  assert.match(text, /foaf:name \?name \.\s+FILTER\(\?name != "Ada"@en\)\s+\} UNION \{\s+\?person ex:nickname \?nickname \.\s+\}\s+\}/);
+});
+
+test("full IRIs preserve supplementary characters and exclude noncharacters", () => {
+  for (const c of ["😀", "\u{10000}", "\u{DFFFD}", "\u{E1000}", "\u{EFFFD}"]) {
+    assert.ok(isQueryIri(`https://example.org/${c}`), c);
+  }
+  for (const c of ["\u{1FFFE}", "\u{DFFFF}", "\u{E0001}", "\u{EFFFE}"]) {
+    assert.ok(!isQueryIri(`https://example.org/${c}`), c);
+  }
+});

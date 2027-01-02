@@ -523,10 +523,12 @@ fn xml_text_escape<W: Write + ?Sized>(w: &mut W, s: &str) -> Res {
     write_escaped(w, &s[prefix_len + trimmed.len()..], ws_charref)
 }
 
-/// Escapes the XML-significant characters (`&`, `<`, `>`) in text content; boundary
-/// whitespace handling is done by [`xml_text_escape`].
+/// Escapes the XML-significant characters (`&`, `<`, `>`) in text content, and a carriage return,
+/// which an XML parser reads as a line feed. Boundary whitespace handling is done by
+/// [`xml_text_escape`].
 fn xml_text_body_escape(b: u8) -> Option<&'static str> {
     match b {
+        b'\r' => Some("&#13;"),
         b'&' => Some("&amp;"),
         b'<' => Some("&lt;"),
         b'>' => Some("&gt;"),

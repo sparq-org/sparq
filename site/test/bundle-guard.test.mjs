@@ -54,32 +54,23 @@ test("healthy build passes with zero errors", () => {
 
 test("ISOLATION: a heavy chunk leaked into a route first-load is flagged", () => {
   const inputs = healthyInputs();
-  // Force the zk-car-hire chunk into the /capabilities first-load set (the regression we guard).
-  const zkChunk = inputs.loadable["src -> @/components/zk-car-hire"].files[0];
-  inputs.app.pages["/capabilities/page"].push(zkChunk);
+  // Force the geosparql-demo chunk into the /capabilities first-load set (the regression we guard).
+  const demoChunk = inputs.loadable["src -> @/components/geosparql-demo"].files[0];
+  inputs.app.pages["/capabilities/page"].push(demoChunk);
   const { errors } = analyzeBundle(inputs);
   assert.equal(errors.length, 1);
   assert.match(errors[0], /^ISOLATION: \/capabilities/);
-  assert.match(errors[0], new RegExp(zkChunk.replace(/[.]/g, "\\.")));
+  assert.match(errors[0], new RegExp(demoChunk.replace(/[.]/g, "\\.")));
 });
 
 test("PRESENCE: a demo switched to a static import (no split point) is flagged", () => {
   const inputs = healthyInputs();
-  // Simulate zk-car-hire becoming a static import: its dynamic entry disappears from the manifest.
-  delete inputs.loadable["src -> @/components/zk-car-hire"];
+  // Simulate geosparql-demo becoming a static import: its dynamic entry disappears from the manifest.
+  delete inputs.loadable["src -> @/components/geosparql-demo"];
   const { errors } = analyzeBundle(inputs);
   assert.equal(errors.length, 1);
   assert.match(errors[0], /^PRESENCE:/);
-  assert.match(errors[0], /@\/components\/zk-car-hire/);
-});
-
-test("PRESENCE: the ZK prover deps must stay dynamic", () => {
-  const inputs = healthyInputs();
-  delete inputs.loadable["src -> @aztec/bb.js"];
-  delete inputs.loadable["src -> @noir-lang/noir_js"];
-  const { errors } = analyzeBundle(inputs);
-  assert.equal(errors.length, 2);
-  assert.ok(errors.every((e) => e.startsWith("PRESENCE:")));
+  assert.match(errors[0], /@\/components\/geosparql-demo/);
 });
 
 test("PRESENCE: the hero Graph view must stay a nested split point", () => {
@@ -197,7 +188,7 @@ test("firstLoadFromEntryFiles flags heavy JS or CSS in the page entrypoint or a 
   ];
   for (const entryFiles of cases) {
     const inputs = healthyInputs();
-    inputs.loadable["src -> @/components/zk-car-hire"].files.push("static/css/heavy.css");
+    inputs.loadable["src -> @/components/geosparql-demo"].files.push("static/css/heavy.css");
     inputs.app.pages["/page"] = firstLoadFromEntryFiles(entryFiles, ROOT_MAIN, "/page").chunks;
     const { errors } = analyzeBundle(inputs);
     assert.ok(errors.some((e) => e.startsWith("ISOLATION: / ")), errors.join("\n"));

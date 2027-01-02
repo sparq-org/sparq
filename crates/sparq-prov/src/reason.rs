@@ -21,10 +21,12 @@
 //! * one [`prov:Entity`] per distinct fact (the node's conclusion), with a stable
 //!   content-addressed IRI so the same fact names the same entity across proofs;
 //! * one [`prov:Activity`] per rule application (a non-leaf node), labelled with
-//!   the rule id ([`rdfs:label`]) and time-stamped if a clock is configured;
+//!   the rule id ([`rdfs:label`]);
 //! * the lineage edges: `entity` [`prov:wasGeneratedBy`] `activity`, and for each
 //!   premise `activity` [`prov:used`] `premiseEntity` + `entity`
-//!   [`prov:wasDerivedFrom`] `premiseEntity`.
+//!   [`prov:wasDerivedFrom`] `premiseEntity`;
+//! * if a clock is configured, `entity` [`prov:generatedAtTime`] the current time, for
+//!   each fact that a rule generated.
 //!
 //! Asserted leaves and `axiom-*` tautologies are entities with no generating
 //! activity (they were not *derived* — they are the inputs the derivation rests on),
@@ -32,19 +34,16 @@
 //!
 //! # Why content-addressed IRIs
 //!
-//! A proof's `conclusion` strings are self-contained N-Triples-style term strings
-//! (no engine ids leak — see the `sparq-reason::explain` module docs), so the same
-//! fact stringifies identically everywhere. Hashing that string into the entity IRI
-//! makes the lineage **stitchable**: emit PROV for two overlapping proofs and the
-//! shared sub-facts coincide, so `wasDerivedFrom` chains join up into one DAG
-//! instead of two disconnected trees. Activities are addressed by `(rule,
-//! conclusion)` for the same reason (one activity per distinct rule firing).
+//! Entity IRIs hash the three parts of `ProofNode::key`. Overlapping proofs
+//! therefore share entities for the same facts. Activity IRIs hash the rule
+//! and the same key. Display strings and premise indices do not enter these hashes.
 //!
 //! [`prov:Entity`]: https://www.w3.org/TR/prov-o/#Entity
 //! [`prov:Activity`]: https://www.w3.org/TR/prov-o/#Activity
 //! [`prov:wasGeneratedBy`]: https://www.w3.org/TR/prov-o/#wasGeneratedBy
 //! [`prov:used`]: https://www.w3.org/TR/prov-o/#used
 //! [`prov:wasDerivedFrom`]: https://www.w3.org/TR/prov-o/#wasDerivedFrom
+//! [`prov:generatedAtTime`]: https://www.w3.org/TR/prov-o/#generatedAtTime
 //! [`rdfs:label`]: http://www.w3.org/2000/01/rdf-schema#label
 
 use std::time::SystemTime;
@@ -74,12 +73,13 @@ const RDFS_LABEL: &str = "http://www.w3.org/2000/01/rdf-schema#label";
 #[derive(Clone, Debug)]
 pub struct ProvProofConfig {
     /// IRI prefix the per-fact entities and per-rule activities are minted under.
-    /// Defaults to [`SPARQ_PROV_NS`]. Set it to integrate with an external store.
+    /// Defaults to [`SPARQ_PROV_NS`]. Supply a valid absolute IRI prefix.
+    /// The generated IRIs are not validated.
     pub namespace: String,
-    /// Optional wall clock: when `Some`, every rule-application activity is
-    /// time-stamped with `prov:generatedAtTime` (a single instant — the moment
-    /// lineage was captured, not a per-rule duration, which a finished proof no
-    /// longer has). `None` ⇒ no timestamps (fully deterministic output).
+    /// Optional wall clock: when `Some`, every fact that a rule generated carries
+    /// [`prov:generatedAtTime`](https://www.w3.org/TR/prov-o/#generatedAtTime) (a single
+    /// instant — the moment lineage was captured, not a per-rule duration, which a
+    /// finished proof no longer has). `None` ⇒ no timestamps (fully deterministic output).
     pub clock: Option<fn() -> SystemTime>,
     /// Optional [`prov:Agent`](https://www.w3.org/TR/prov-o/#Agent) every rule
     /// activity is [`prov:wasAssociatedWith`](https://www.w3.org/TR/prov-o/#wasAssociatedWith)
@@ -99,7 +99,7 @@ impl Default for ProvProofConfig {
 
 impl ProvProofConfig {
     /// A config minting under the default [`SPARQ_PROV_NS`] namespace, time-stamping
-    /// activities with the given clock (so `prov:generatedAtTime` is recorded).
+    /// generated facts with the given clock (so `prov:generatedAtTime` is recorded).
     pub fn with_clock(clock: fn() -> SystemTime) -> Self {
         ProvProofConfig {
             clock: Some(clock),
@@ -117,8 +117,8 @@ impl ProvProofConfig {
 /// rests on; every internal node becomes a rule-application activity.
 ///
 /// Deterministic for a given proof + config (modulo the optional clock): node
-/// order follows the proof's premises-before-conclusion order, and all IRIs are
-/// content-addressed.
+/// order follows the proof's premises-before-conclusion order. Generated fact and
+/// rule IRIs are content-addressed.
 pub fn prov_from_proof(proof: &ProofTree, config: &ProvProofConfig) -> Vec<Triple> {
     let now = config.clock.map(|c| datetime_literal(c()));
     let mut out: Vec<Triple> = Vec::new();
@@ -179,13 +179,6 @@ pub fn prov_from_proof(proof: &ProofTree, config: &ProvProofConfig) -> Vec<Tripl
             NamedNode::new_unchecked(RDFS_LABEL),
             Term::Literal(Literal::new_simple_literal(&node.rule)),
         );
-        if let Some(ref lit) = now {
-            push(
-                activity.clone(),
-                prov("generatedAtTime"),
-                Term::Literal(lit.clone()),
-            );
-        }
         if let Some(agent) = &config.agent {
             push(
                 activity.clone(),
@@ -199,6 +192,15 @@ pub fn prov_from_proof(proof: &ProofTree, config: &ProvProofConfig) -> Vec<Tripl
             prov("wasGeneratedBy"),
             Term::NamedNode(activity_iri.clone()),
         );
+        // PROV-O gives the generation time to the entity. On the activity it would make
+        // that activity an entity too, and nothing may be both.
+        if let Some(ref lit) = now {
+            push(
+                entity.clone(),
+                prov("generatedAtTime"),
+                Term::Literal(lit.clone()),
+            );
+        }
         // Lineage to each premise: the activity used it, the fact derives from it.
         for &p in &node.premises {
             let prem = &entity_iris[p as usize];

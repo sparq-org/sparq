@@ -1,56 +1,29 @@
 #!/usr/bin/env python3
-# [OPUS-5] sq-gum8.5 (parent sq-gum8, design record research/paper-selection.md §3.1 + §5-P1).
+# The constraint count tables of zk/compose (sq-gum8.5): a deterministic view of how large
+# each compiled circuit is, and how its size moves with the parameters in its name.
 #
-# THE CONSTRAINT-COUNT EVALUATION PACK — the reproducible, submission-support evaluation
-# artefact for the zkSPARQL ISWC 2026 submission (zksparql.org) and for the spec draft
-# site/specs/zksparql.typ §16.2.
+#   1. per FAMILY (successful results, inference, credential layer), with each member's
+#      PARAMETERS parsed out of its name;
+#   2. per-parameter SCALING: every pair of members inside a family that differs in EXACTLY
+#      ONE parameter, with the gate delta and ratio;
+#   3. INVARIANCES: parameter axes along which the count does not move in the snapshot;
+#   4. a RELATED-WORK block that records, per cited system, that NO figure of it is
+#      transcribed here, and why a cross-system constraint ratio would not be a measurement.
 #
-# WHAT IT IS. A deterministic, machine-independent view of the circuit-family's CONSTRAINT
-# COUNTS, organised the way a reviewer actually asks about them:
+# Every integer is JOINED from the regression-gated snapshot
+# crates/sparq-zk-compose/tests/gate_count_snapshot.json. Nothing is typed by hand. The
+# generator needs no nargo and no bb, so a re-run is byte-identical. If the snapshot has a
+# member that this script does not recognise, it FAILS (see classify(), below).
 #
-#   1. per FAMILY (scan / join / bounded path / the four FILTER lanes / the credential-layer
-#      members), with each member's family PARAMETERS parsed out of its name;
-#   2. per-parameter SCALING — every pair of members inside a family that differs in EXACTLY
-#      ONE parameter, with the gate delta and ratio, so "how does the circuit grow in k / n /
-#      r / d / na / nb" is answered by data rather than by prose;
-#   3. INVARIANCES — parameter axes along which the count provably does not move in the
-#      committed snapshot (the blake3-token FILTER lanes are the load-bearing case: the
-#      canonical token fits one 64-byte blake3 block for every supported digit count, so `d`
-#      does not move the circuit at all);
-#   4. the string-lane vs value-lane comparison, both sides JOINED from the snapshot;
-#   5. a RELATED-WORK block that records, per cited system, that NO figure of it is
-#      transcribed here — and why a cross-system constraint ratio would not be a measurement.
+# What the numbers don't say:
 #
-# WHERE THE NUMBERS COME FROM. Every integer is JOINED from the regression-gated snapshot
-# crates/sparq-zk-compose/tests/gate_count_snapshot.json — the same single source of truth
-# that gate_counts.sh re-baselines and that sparql_catalog.py and bb_gates_matrix.py join.
-# NOTHING is hand-typed here. The generator needs NO nargo and NO bb, so it is deterministic
-# and re-runs byte-identically (that is the acceptance criterion of the bead), and it can
-# never fabricate a gate count: if a member is missing from the snapshot it simply is not in
-# the pack, and if the snapshot grows a member this script does not recognise it FAILS
-# (see classify(), below) rather than silently dropping it.
-#
-# HONESTY — load-bearing, and the reason this file is long-winded about it:
-#
-#   * A gate count is the SIZE of a compiled circuit under the pinned toolchain. It is NOT a
-#     running time. This pack reports NO wall-clock number, by design: prove/verify timings
-#     are machine-dependent and the repo's canonical-measurement rule puts them behind the
-#     canonical EC2 runner, not a work box. bench/zk-compose/family_cost_curve.json holds the
-#     (non-canonical, work-box) timing curve separately; it is deliberately NOT joined here.
-#   * A gate count says NOTHING about whether a circuit proves the right statement. Coverage
-#     is site/specs/zksparql.typ §7.1 + sparql_feature_catalog.json, never a circuit size. In
-#     particular the `path_reach` family proves a BOUNDED-EXISTENCE statement (there exists a
-#     chain of <= D committed triples, D public) — strictly weaker than the SPARQL property
-#     path — and no gate number changes that.
-#   * The whole ZK estate is internally re-audited but NOT externally audited (open gate
-#     sq-qhy4); the forge suite is toolchain-gated (sq-1gir); the value lane carries the
-#     documented INV-VL / CR-G8 downgrade (value<->lexical agreement is trusted-issuer
-#     honesty, not machine-enforced). This pack asserts NO soundness, privacy, or
-#     zero-knowledge property whatsoever — it counts gates.
+#   * A gate count is the SIZE of a compiled circuit under the pinned toolchain, NOT a
+#     running time. There is no wall-clock number here.
+#   * It says NOTHING about what a circuit proves, or whether it proves the right statement.
+#   * The ZK estate is NOT externally audited (sq-qhy4). This pack asserts NO soundness,
+#     privacy or zero-knowledge property.
 #   * NO third-party figure is reproduced. Constraint counts are incomparable across proof
-#     systems, arithmetizations, and circuit granularities; a ratio between this family and a
-#     differently-arithmetized published system would not measure anything. Related work is
-#     CITED, never re-measured (the related_work block records exactly this, per system).
+#     systems, arithmetizations and circuit granularities.
 #
 # Usage:
 #   bench/zk-compose/scripts/constraint_pack.py                  # JSON to stdout
@@ -97,11 +70,18 @@ TOOL = "bb gates -s ultra_honk"
 # member none of them matches — so adding a circuit family to the estate without describing
 # it here is a hard error, never a silent omission from the evaluation.
 #
-# `layer` separates the proof contracts represented by the compiled members:
-#   query      — the SPARQL-algebra members (section 7.3 of the spec draft)
-#   credential — the credential-layer members (possession, revocation, issuer attestation)
-#   result     — integrated support for released mappings, without result completeness
+# `layer` separates the proof contracts represented by the compiled members. LAYERS holds
+# the headings of the Markdown file, in their order.
 # ---------------------------------------------------------------------------------------
+LAYERS = {
+    # Integrated support for released mappings, without result completeness.
+    "result": "Successful-result circuits (released mapping support)",
+    # Conclusions from hidden facts.
+    "inference": "Inference circuits (conclusions from hidden facts)",
+    # Possession, revocation, issuer attestation.
+    "credential": "Credential-layer circuits",
+}
+
 FAMILIES: list[dict] = [
     {
         "key": "result_v5_integer",
@@ -191,150 +171,68 @@ FAMILIES: list[dict] = [
         "p patterns, r released rows, f private FILTERs per row. Does not establish "
         "result completeness or holder identity.",
     },
-    # sq-j506: the V2 DUAL-LEAF component-witnessed members. Separate families from
-    # the shipped scan / join_eq ones, because they prove the same body over leaf
-    # components recomputed IN-CIRCUIT and so are not comparable as a parameter
-    # point of those families. The regexes pin the exact measured profiles.
     {
-        "key": "scan_v2dl",
-        "pattern": r"scan_v2dl_k(?P<k>1)_n(?P<n>16)_r(?P<r>4)",
-        "params": ["k", "n", "r"],
-        "layer": "query",
-        "role": "BGP row membership over V2 dual-leaf graphs whose per-slot term "
-        "encodings are RECOMPUTED in-circuit from witnessed leaf components, with the "
-        "reserved-sentinel band check and the reserved language-tag check applied at "
-        "those component sites, before the unchanged scan body runs. Compiled only for "
-        "k=1, n=16, r=4.",
+        "key": "derivation",
+        "pattern": r"derivation_k(?P<k>\d+)_n(?P<n>\d+)_m(?P<m>\d+)",
+        "params": ["k", "n", "m"],
+        "layer": "inference",
+        "role": "RDFS conclusion from hidden facts of k committed graphs with up to n triples "
+        "each; m is the number of facts and rule applications together. Says that the "
+        "conclusion follows, never that no other one does.",
     },
     {
-        "key": "join_eq_v2dl",
-        "pattern": r"join_eq_v2dl_na(?P<na>16)_nb(?P<nb>16)",
-        "params": ["na", "nb"],
-        "layer": "query",
-        "role": "Hidden equality join between two V2 dual-leaf committed sides whose "
-        "per-slot term encodings are RECOMPUTED in-circuit from witnessed leaf "
-        "components, under the same component-site checks as the V2 scan member, "
-        "before the unchanged join body runs. Compiled only for na=nb=16.",
+        "key": "sameas",
+        "pattern": r"sameas_k(?P<k>\d+)_n(?P<n>\d+)_u(?P<u>\d+)",
+        "params": ["k", "n", "u"],
+        "layer": "inference",
+        "role": "A hidden fact with terms replaced along committed owl:sameAs links; u is the "
+        "number of terms in the table of equal terms.",
     },
     {
-        "key": "scan",
-        "pattern": r"scan_k(?P<k>\d+)_n(?P<n>\d+)_r(?P<r>\d+)",
-        "params": ["k", "n", "r"],
-        "layer": "query",
-        "role": "BGP row membership + per-scan completeness over k committed graphs, "
-        "n slot bucket, r disclosed-row bucket.",
+        "key": "n3_join",
+        "pattern": r"n3_k(?P<k>\d+)_n(?P<n>\d+)_r(?P<r>\d+)_p(?P<p>\d+)_c(?P<c>\d+)_m(?P<m>\d+)_v(?P<v>\d+)",
+        "params": ["k", "n", "r", "p", "c", "m", "v"],
+        "layer": "inference",
+        "role": "Conclusion from hidden facts by r hidden but committed N3 rules with up to p "
+        "premises, c conclusions and v variables, without calculations.",
     },
     {
-        "key": "join_eq",
-        "pattern": r"join_eq_na(?P<na>\d+)_nb(?P<nb>\d+)",
-        "params": ["na", "nb"],
-        "layer": "query",
-        "role": "Hidden equality join between two committed sides of bucket sizes na, nb.",
+        "key": "n3_math",
+        "pattern": r"n3_k(?P<k>\d+)_n(?P<n>\d+)_r(?P<r>\d+)_p(?P<p>\d+)_c(?P<c>\d+)_m(?P<m>\d+)_v(?P<v>\d+)_o(?P<o>\d+)",
+        "params": ["k", "n", "r", "p", "c", "m", "v", "o"],
+        "layer": "inference",
+        "role": "The same with the math: calculations and comparisons over 64-bit integers; o is "
+        "how many different numbers they use. Each number is hashed once.",
     },
     {
-        "key": "path_reach",
-        "pattern": r"path_reach_d(?P<d>\d+)_k(?P<k>\d+)_n(?P<n>\d+)",
-        "params": ["d", "k", "n"],
-        "layer": "query",
-        "role": "BOUNDED-EXISTENCE property path: there exists a chain of at most d "
-        "committed triples (d is a PUBLIC input). Strictly weaker than the SPARQL path "
-        "operator — never completeness, never a 'no path exists' claim.",
-    },
-    {
-        "key": "filter_int",
-        "pattern": r"filter_int_d(?P<d>\d+)",
-        "params": ["d"],
-        "layer": "query",
-        "role": "xsd:integer FILTER, string lane: operand bound via the canonical "
-        "decimal-digit token under a blake3 blackbox (d = digit count).",
-    },
-    {
-        "key": "filter_signed_int",
-        "pattern": r"filter_signed_int_d(?P<d>\d+)",
-        "params": ["d"],
-        "layer": "query",
-        "role": "Signed-integer FILTER, string lane (sign handled above the token).",
-    },
-    {
-        "key": "filter_decimal",
-        "pattern": r"filter_decimal_i(?P<i>\d+)_f(?P<f>\d+)",
-        "params": ["i", "f"],
-        "layer": "query",
-        "role": "xsd:decimal FILTER, string lane (i integer digits, f fraction digits).",
-    },
-    {
-        "key": "filter_f64_composable",
-        "pattern": r"filter_f64_d(?P<d>\d+)",
-        "params": ["d"],
-        "layer": "query",
-        "role": "xsd:double FILTER, string lane: manifest-composable member binding the "
-        "operand via the same canonical decimal-digit token as filter_int.",
-    },
-    {
-        "key": "filter_f64_raw",
-        "pattern": r"filter_f64",
-        "params": [],
-        "layer": "query",
-        "role": "The non-composable xsd:double building block: a bare IEEE-754 comparison "
-        "with no token binding. Kept for reference; it is NOT manifest-composable, so its "
-        "count is not comparable with the composable members above.",
-    },
-    {
-        "key": "filter_value_dl",
-        "pattern": r"filter_value_dl_(?P<datatype>[a-z0-9]+)",
-        "params": ["datatype"],
-        "layer": "query",
-        "role": "VALUE lane: FILTER against the committed value handle of the dual-leaf "
-        "commitment method — no in-circuit token hashing. Carries the documented INV-VL / "
-        "CR-G8 downgrade and requires a method that committed a value handle.",
-    },
-    {
-        "key": "holder_pok",
-        "pattern": r"holder_pok",
-        "params": [],
-        "layer": "credential",
-        "role": "Holder proof of possession.",
-    },
-    {
-        "key": "holder_set",
-        "pattern": r"holder_set_d(?P<d>\d+)",
+        "key": "holder_set_once",
+        "pattern": r"holder_set_once_d(?P<d>\d+)",
         "params": ["d"],
         "layer": "credential",
-        "role": "Holder membership in a registry set of depth d.",
+        "role": "Holder membership in a registry set of depth d, with a number that the "
+        "holder can show once per period.",
     },
     {
-        "key": "revoke_unset",
-        "pattern": r"revoke_unset_d(?P<d>\d+)",
-        "params": ["d"],
+        "key": "unlinkable_claims",
+        "pattern": r"unlinkable_claims_n(?P<n>\d+)_c(?P<c>\d+)_i(?P<i>\d+)_d(?P<d>\d+)"
+        r"_a(?P<a>\d+)",
+        "params": ["n", "c", "i", "d", "a"],
         "layer": "credential",
-        "role": "Revocation non-membership against a depth-d status structure.",
+        "role": "c claims from a hidden credential of n facts: issuer, holder, revocation and "
+        "one use per period in one relation, for 2^i issuers and 2^a lists of 2^d places.",
     },
     {
-        "key": "revoke_hidden_ref",
-        "pattern": r"revoke_hidden_ref_d(?P<d>\d+)_a(?P<a>\d+)",
-        "params": ["d", "a"],
+        "key": "unlinkable_delegated",
+        "pattern": r"unlinkable_delegated_n(?P<n>\d+)_c(?P<c>\d+)_i(?P<i>\d+)_d(?P<d>\d+)"
+        r"_a(?P<a>\d+)",
+        "params": ["n", "c", "i", "d", "a"],
         "layer": "credential",
-        "role": "Revocation non-membership with a hidden status-list reference "
-        "(depth d, a authority slots).",
-    },
-    {
-        "key": "hidden_issuer",
-        "pattern": r"hidden_issuer_d(?P<d>\d+)",
-        "params": ["d"],
-        "layer": "credential",
-        "role": "Issuer attestation against a hidden issuer drawn from a depth-d trusted set.",
+        "role": "The same claims, shown by a hidden delegate under the terms that the hidden "
+        "holder signed.",
     },
 ]
 
 _COMPILED = [(f, re.compile(f["pattern"] + r"\Z")) for f in FAMILIES]
-
-# The string-lane / value-lane pairs the #769 comparison is about. Emitted ONLY when BOTH
-# members exist in the snapshot, so the comparison can never be half-fabricated.
-LANE_PAIRS = [
-    ("integer", "filter_int_d2", "filter_value_dl_int"),
-    ("double", "filter_f64_d2", "filter_value_dl_f64"),
-    ("decimal", "filter_decimal_i3_f2", "filter_value_dl_decimal"),
-]
 
 # The related-work block. NO figure of any of these systems is transcribed — the point of the
 # block is to record that refusal, per system, with the reason. `metric_reported` describes
@@ -394,15 +292,10 @@ WHY_NOT_TRANSCRIBED = (
 
 HONESTY = (
     "GATE COUNTS ONLY. A circuit_size is the SIZE of a compiled circuit under the pinned "
-    "toolchain, not a running time; this pack reports NO wall-clock figure, because timings "
-    "are machine-dependent and only canonical runs may carry them. A gate count also says "
-    "nothing about WHAT a circuit proves: coverage lives in site/specs/zksparql.typ section "
-    "7.1 and in sparql_feature_catalog.json, and the path_reach family proves a strictly "
-    "weaker BOUNDED-EXISTENCE statement regardless of its size. The ZK estate is internally "
-    "re-audited but NOT externally audited (open gate sq-qhy4); the forge suite is "
-    "toolchain-gated (sq-1gir); the value lane carries the documented INV-VL / CR-G8 "
-    "downgrade (value<->lexical agreement is trusted-issuer honesty, not machine-enforced). "
-    "NO soundness, privacy, or zero-knowledge property is asserted here."
+    "toolchain, not a running time; this pack reports NO wall-clock figure. A gate count "
+    "also says nothing about WHAT a circuit proves. The ZK estate is internally re-audited "
+    "but NOT externally audited (sq-qhy4). NO soundness, privacy, or zero-knowledge "
+    "property is asserted here."
 )
 
 
@@ -518,7 +411,7 @@ def invariances(rows: list[dict], family: dict) -> list[dict]:
     """Parameter axes along which the count does NOT move, over >= 2 compiled members.
 
     Reported as a fact about the committed snapshot only — not as a general theorem about
-    the construction. The blake3-token FILTER lanes are the interesting case.
+    the construction.
     """
     facts: list[dict] = []
     for p in family["params"]:
@@ -550,33 +443,14 @@ def invariances(rows: list[dict], family: dict) -> list[dict]:
     return facts
 
 
-def lane_comparison(members: dict[str, int]) -> dict:
-    out: dict[str, dict] = {}
-    for datatype, string_member, value_member in LANE_PAIRS:
-        if string_member not in members or value_member not in members:
-            continue
-        out[datatype] = {
-            "string_lane_member": string_member,
-            "string_lane_circuit_size": members[string_member],
-            "value_lane_member": value_member,
-            "value_lane_circuit_size": members[value_member],
-            "gate_reduction_x": round(
-                members[string_member] / members[value_member], 4
-            ),
-            "caveat": "The value lane requires a commitment method that committed a value "
-            "handle (dual-leaf), whose host-leaf encoding is NOT yet implemented and which "
-            "carries the INV-VL / CR-G8 downgrade. This is a circuit-size comparison of two "
-            "designs, not a claim that the value lane is available end-to-end today.",
-        }
-    return out
-
-
 def build_pack(snapshot: dict, gate_counts: dict) -> dict:
     members: dict[str, int] = snapshot["members"]
     families = build_families(members)
 
     by_layer: dict[str, dict] = {}
     for key, fam in families.items():
+        if fam["layer"] not in LAYERS:
+            raise SystemExit(f"constraint_pack: family {key} has the unknown layer {fam['layer']}")
         bucket = by_layer.setdefault(fam["layer"], {"families": [], "members": 0})
         bucket["families"].append(key)
         bucket["members"] += len(fam["members"])
@@ -612,7 +486,6 @@ def build_pack(snapshot: dict, gate_counts: dict) -> dict:
         },
         "layers": by_layer,
         "families": families,
-        "lane_comparison": lane_comparison(members),
         "related_work": {
             "why_no_figures_transcribed": WHY_NOT_TRANSCRIBED,
             "systems": RELATED_WORK,
@@ -666,17 +539,13 @@ def render_markdown(pack: dict) -> str:
         "are machine-dependent; only canonical runs may carry them."
     )
     add(
-        "- **A size, not a coverage claim.** What each circuit *proves* is "
-        "`site/specs/zksparql.typ` §7.1 and `sparql_feature_catalog.json`. The `path_reach` "
-        "family proves a **bounded-existence** statement — there exists a chain of at most "
-        "`d` committed triples, `d` public — which is strictly weaker than the SPARQL "
-        "property path, whatever its gate count."
+        "- **A size, not a coverage claim.** The role of each family says what its circuits "
+        "prove, whatever their gate count."
     )
     add(
         "- **A size, not a security claim.** The estate is internally re-audited but **not "
-        "externally audited** (open gate `sq-qhy4`); the forge suite is toolchain-gated "
-        "(`sq-1gir`); the value lane carries the documented INV-VL / CR-G8 downgrade. "
-        "Nothing here asserts a soundness, privacy, or zero-knowledge property."
+        "externally audited** (`sq-qhy4`). Nothing here asserts a soundness, privacy, or "
+        "zero-knowledge property."
     )
     add(
         "- **No third-party figure is reproduced.** See "
@@ -690,11 +559,7 @@ def render_markdown(pack: dict) -> str:
     )
     add("")
 
-    for layer_name, layer_title in (
-        ("result", "Successful-result circuits (released mapping support)"),
-        ("query", "Query-layer circuits (SPARQL algebra fragment)"),
-        ("credential", "Credential-layer circuits"),
-    ):
+    for layer_name, layer_title in LAYERS.items():
         add(f"## {layer_title}")
         add("")
         for key, fam in pack["families"].items():
@@ -738,33 +603,6 @@ def render_markdown(pack: dict) -> str:
                         f"({', '.join('`' + m + '`' for m in inv['members'])})."
                     )
                 add("")
-
-    if pack["lane_comparison"]:
-        add("## String lane vs value lane")
-        add("")
-        add(
-            "The value lane binds the FILTER operand through the committed value handle of "
-            "the dual-leaf commitment method instead of hashing a canonical token in "
-            "circuit. Both sides are joined from the snapshot."
-        )
-        add("")
-        add("| datatype | string lane | gates | value lane | gates | reduction |")
-        add("| --- | --- | --- | --- | --- | --- |")
-        for datatype, row in pack["lane_comparison"].items():
-            add(
-                f"| {datatype} | `{row['string_lane_member']}` "
-                f"| {row['string_lane_circuit_size']:,} "
-                f"| `{row['value_lane_member']}` "
-                f"| {row['value_lane_circuit_size']:,} "
-                f"| {row['gate_reduction_x']:.4f}× |"
-            )
-        add("")
-        add(
-            "> The dual-leaf host-leaf encoding is **not yet implemented** and the resolver "
-            "is not wired into `verify_manifest`. This is a circuit-size comparison of two "
-            "designs, not a claim that the value lane is usable end to end today."
-        )
-        add("")
 
     add("## Related work — cited, never re-measured")
     add("")
@@ -865,14 +703,6 @@ def self_consistency_errors(pack: dict, snapshot: dict) -> list[str]:
     missing = sorted(set(members) - seen)
     if missing:
         errors.append(f"snapshot members absent from the pack: {missing}")
-
-    for row in pack["lane_comparison"].values():
-        for m_key, size_key in (
-            ("string_lane_member", "string_lane_circuit_size"),
-            ("value_lane_member", "value_lane_circuit_size"),
-        ):
-            if members.get(row[m_key]) != row[size_key]:
-                errors.append(f"lane_comparison: {row[m_key]} disagrees with the snapshot")
 
     for s in pack["related_work"]["systems"]:
         if s["figures_transcribed"]:
